@@ -1,6 +1,6 @@
 # Capture
 
-Desktop Capture is available from the app, shortcuts and the menu bar. Choose Note, Web page, Document, Photo, Recording or Table. Each kind keeps its input while you switch. Paste a link or table to suggest a matching kind, or drop a file to attach it. Choose Inbox or a library when saving. See [keyboard shortcuts](DESIGN_SYSTEM.md#keyboard).
+Desktop Capture is available from the app, shortcuts and the menu bar. Choose Note, Web page, Document, Photo, Recording or Table. Each kind keeps its input while you switch. Paste a link or table to suggest a matching kind, or drop a file to attach it. Choose Inbox or a library when saving. Dismissing the Capture overlay via backdrop click, Escape or Close confirms before discarding unsaved work. See [keyboard shortcuts](DESIGN_SYSTEM.md#keyboard).
 
 ## Save and read
 
@@ -41,15 +41,15 @@ Desktop dictation starts at offset zero and advances the clock by sample count u
 
 Use the microphone in a supported desktop text field to insert a transcript. Ask's composer also supports its dictation shortcut. Dictation uses its own transcription job. [Desktop shortcut registry](../apps/desktop/src/shortcuts/shortcuts.ts)
 
-On macOS, press Option+Space to open the dictation panel while your current app keeps focus. The panel shows **正在启动…** while the microphone starts and **正在听…** once it receives audio. It opens on the display under the pointer, above the usable lower edge, and works across displays with different scales.
+On macOS, press Option+Space to open the dictation panel while your current app keeps focus. The panel shows **Starting…** while the microphone starts and **Listening…** (with Capture's rose live indicator) once it receives audio, following the transcript tail only while the preview is scrolled near the end. It opens on the display under the pointer, above the usable lower edge, and works across displays with different scales.
 
-Press Option+Space again or click Stop to release the microphone. The panel keeps the preview visible under **正在整理…** while transcription and the clipboard write finish. The panel closes after the clipboard write succeeds. You can then paste into the app that still has focus. Press Option+Space during finishing to queue a new take in the same panel after the copy. Press it again to withdraw that request.
+Press Option+Space again or click Stop to release the microphone. The panel keeps the preview visible under **Finishing…** while transcription and the clipboard write finish. The panel closes after the clipboard write succeeds. You can then paste into the app that still has focus. Press Option+Space during finishing to queue a new take in the same panel after the copy. Press it again to withdraw that request.
 
-While the panel says **正在启动…**, Stop cancels the take if microphone permission or audio context startup is pending. The panel closes immediately or opens the queued take. Once the capture graph is wired, Stop commits even if zero audio blocks have arrived. If no speech was recognized, the panel closes automatically without changing the clipboard, or opens a new take if you queued one.
+While the panel says **Starting…**, Stop cancels the take if microphone permission or audio context startup is pending. The panel closes immediately or opens the queued take. Once the capture graph is wired, Stop commits even if zero audio blocks have arrived. If no speech was recognized, the panel closes automatically without changing the clipboard, or opens a new take if you queued one.
 
 Desktop dictation commits all blocks delivered by its 1,024-frame ScriptProcessor. Stop disconnects the processor immediately and can leave an in-flight block undelivered. One block spans 21.3 ms at 48 kHz, 23.2 ms at 44.1 kHz, or 64 ms at 16 kHz. Device buffering and delayed main-thread callbacks can add to that interval.
 
-Capture or transcription failure and clipboard write failure clear a queued restart and keep the panel visible until you dismiss it or start again. A retryable clipboard failure keeps the text available and **重试复制** retries the write. If the copy succeeds but the window fails to close or start the next take, the panel confirms the copy and offers dismissal.
+Capture or transcription failure and clipboard write failure clear a queued restart and keep the panel visible until you dismiss it or start again. A retryable clipboard failure keeps the text available and **Retry copy** retries the write. If the copy succeeds but the window fails to close or start the next take, the panel confirms the copy and offers dismissal.
 
 The menu-bar G has idle, draft, preparing, recording, paused, review and attention states. Recording shows a red light with elapsed time, and pause uses amber bars. The menu offers the actions for the current state, including Pause, Resume, Mark Moment, Finish and Show Recorder. Settings can show the item only during work. A preference change applies after it is saved. Hiding Capture keeps an active recording going. Quit checks for unsaved or active capture work. [Tray states SVG](CAPTURE_TRAY_STATES.svg) · [Native capture shell](../apps/desktop/src-tauri/src/capture_shell.rs)
 

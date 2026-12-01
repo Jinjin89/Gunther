@@ -195,6 +195,7 @@ describe("PlanningWorkspace", () => {
     expect(within(footer).getByText("Choose an available model in Settings.")).toBeVisible();
     expect(app.turn).not.toHaveBeenCalled();
 
+    await user.type(text("Title"), "Evidence review");
     await user.type(text("Focus"), "Show the conclusion");
     await user.selectOptions(screen.getByRole("combobox", { name: "Use" }), "read");
     await user.selectOptions(screen.getByRole("combobox", { name: "Theme" }), "editorial");
@@ -205,7 +206,7 @@ describe("PlanningWorkspace", () => {
     await user.type(text("Language"), "French{Enter}");
     expect(app.turn).not.toHaveBeenCalled();
     expect(app.getLocal()).toMatchObject({
-      touched: true, setup: { scope: selection, focus: "Show the conclusion", language: "French", use: "read", theme: "editorial" },
+      touched: true, setup: { scope: selection, title: "Evidence review", focus: "Show the conclusion", language: "French", use: "read", theme: "editorial" },
     });
     expect(new Set([app.getLocal().setup.emphasize?.[0]?.id, app.getLocal().setup.avoid?.[0]?.id]).size).toBe(2);
     expect(app.getLocal().setup.avoid?.[0]?.id).toMatch(/^[A-Za-z][A-Za-z0-9_-]{0,63}$/);
@@ -219,6 +220,42 @@ describe("PlanningWorkspace", () => {
       kind: "plan", planId: address.planId, clientRequestId: "initial_request", setup: app.getLocal().setup,
     });
     expect(app.patch).not.toHaveBeenCalled();
+  });
+
+  it("folds advanced Setup choices and reveals the blocked control automatically and on request", async () => {
+    const user = userEvent.setup();
+    const app = mount({ initial: null, type: slides, local: setupFor(slides) });
+    const summary = screen.getByText("More options");
+    const more = summary.closest("details")!;
+    expect(more).not.toHaveAttribute("open");
+    for (const name of ["Title", "Focus"]) expect(text(name)).toBeVisible();
+    for (const name of ["Audience", "Length", "Use"]) expect(screen.getByRole("combobox", { name })).toBeVisible();
+    for (const name of ["Model", "Effort", "Language", "Search the web", "New item for What to emphasize"]) {
+      expect(within(more).getByLabelText(name, { exact: true })).not.toBeVisible();
+    }
+
+    app.props({ modelMenu: { ...models, default: null } });
+    expect(more).toHaveAttribute("open");
+    const model = screen.getByRole("combobox", { name: "Model" });
+    expect(model).toHaveAttribute("aria-invalid", "true");
+    await user.click(summary);
+    expect(more).not.toHaveAttribute("open");
+    await user.click(screen.getByRole("button", { name: "Choose an available model." }));
+    expect(more).toHaveAttribute("open");
+    expect(model).toHaveFocus();
+    await user.selectOptions(model, "studio");
+    expect(screen.getByRole("button", { name: "Plan" })).toBeEnabled();
+    expect(app.turn).not.toHaveBeenCalled();
+  });
+
+  it("shows reviewed web status in the proposal and keeps the options editable in review", () => {
+    mount({ initial: detailFor(flashcards, planFor(flashcards, { options: { ...options(flashcards), web: true } })) });
+    const proposal = within(screen.getByRole("region", { name: "Plan summary" }));
+    expect(proposal.getByText("Web search complete")).toBeVisible();
+    expect(proposal.queryByRole("list", { name: "Effective settings" })).not.toBeInTheDocument();
+    expect(screen.queryByText("More options")).not.toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Search the web" })).toBeChecked();
+    expect(text("Language")).toBeVisible();
   });
 
   it.each([
@@ -254,6 +291,7 @@ describe("PlanningWorkspace", () => {
     detail.brief.avoid = [{ id: "prior", text: "Unverified claims", mark: "you" }];
     const app = mount({ initial: detail });
     expect(text("Focus")).toHaveValue("Keep the prior focus");
+    await userEvent.click(screen.getByText("More options"));
     expect(text("What to avoid, item 1")).toHaveValue("Unverified claims");
     expect(app.turn).not.toHaveBeenCalled();
     await userEvent.click(screen.getByRole("button", { name: "Plan" }));
@@ -284,17 +322,19 @@ describe("PlanningWorkspace", () => {
     });
 
     expect(text("Focus")).toHaveValue(restored.focus);
+    await userEvent.click(screen.getByText("More options"));
     expect(text("Language")).toHaveValue(restored.language);
     expect(screen.getByRole("combobox", { name: "Theme" })).toHaveValue(restored.theme);
     expect(app.turn).not.toHaveBeenCalled();
     await userEvent.click(screen.getByRole("button", { name: "Plan" }));
     expect(app.turn.mock.calls[0]?.[1]).toMatchObject({ kind: "plan", planId: address.planId, setup: restored });
     expect(app.turn.mock.calls[0]?.[1]).not.toHaveProperty("initialOutline");
-    outline.forEach((row, index) => {
+    for (const [index, row] of outline.entries()) {
       expect(text(`Heading ${index + 1}`)).toHaveValue(row.heading);
       expect(text(`Goal ${index + 1}`)).toHaveValue(row.goal);
+      await userEvent.click(screen.getByRole("button", { name: `Notes & layout ${index + 1}` }));
       expect(text(`Writer notes ${index + 1}`)).toHaveValue(row.notes);
-    });
+    }
     expect(app.patch).not.toHaveBeenCalled();
   });
 
@@ -303,6 +343,7 @@ describe("PlanningWorkspace", () => {
     const user = userEvent.setup();
     expect(screen.getByRole("button", { name: "Plan" })).toBeDisabled();
     await user.click(screen.getByRole("button", { name: "Use current selection" }));
+    await user.click(screen.getByText("More options"));
     await user.selectOptions(screen.getByRole("combobox", { name: "Speaker A voice" }), "two");
     await user.selectOptions(screen.getByRole("combobox", { name: "Speaker B voice" }), "one");
     await user.click(screen.getByRole("button", { name: "Plan" }));
@@ -372,6 +413,7 @@ describe("PlanningWorkspace", () => {
     expect(approve()).toBeDisabled();
     expect(app.patch).not.toHaveBeenCalled();
     await user.type(text("Heading 3"), "Uncertainty{Enter}");
+    await user.click(screen.getByRole("button", { name: "Notes & layout 3" }));
     await user.selectOptions(screen.getByRole("combobox", { name: "Layout 3" }), "figure");
     await user.type(text("Writer notes 3"), "Show the confidence interval.");
     await user.tab();
@@ -385,6 +427,51 @@ describe("PlanningWorkspace", () => {
     expect(screen.getByText("Edited · Ready to generate")).toBeVisible();
     expect(approve()).toBeEnabled();
     expect(app.turn).not.toHaveBeenCalled();
+  });
+
+  it("tabs across collapsed outline rows and keeps expanded details with the row when it moves", async () => {
+    const user = userEvent.setup();
+    const outline = [
+      part("cover", "Overview", "title"), part("methods", "Methods", null),
+      { ...part("limits", "Limits", "text"), notes: "Explain the uncertainty." },
+    ];
+    mount({ type: slides, initial: detailFor(slides, planFor(slides, { outline })) });
+    const toggle = (position: number) => screen.getByRole("button", { name: `Notes & layout ${position}` });
+    const detailsId = toggle(2).getAttribute("aria-controls")!;
+    const details = document.getElementById(detailsId);
+    expect(details).not.toBeVisible();
+    expect(screen.getByText("Notes added · Text layout")).toBeVisible();
+
+    text("Heading 2").focus();
+    await user.tab();
+    expect(text("Goal 2")).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "Move down slide 2" })).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "Remove slide 2" })).toHaveFocus();
+    await user.tab();
+    expect(toggle(2)).toHaveFocus();
+    expect(toggle(2)).toHaveAttribute("aria-expanded", "false");
+    expect(details).not.toBeVisible();
+    await user.tab();
+    expect(text("Heading 3")).toHaveFocus();
+    await user.tab({ shift: true });
+    await user.keyboard("{Enter}");
+    expect(toggle(2)).toHaveAttribute("aria-expanded", "true");
+    await user.tab();
+    expect(text("Writer notes 2")).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("combobox", { name: "Layout 2" })).toHaveFocus();
+
+    await user.click(screen.getByRole("button", { name: "Move down slide 2" }));
+    expect(text("Heading 3")).toHaveFocus();
+    expect(text("Heading 3")).toHaveValue("Methods");
+    expect(toggle(2)).toHaveAttribute("aria-expanded", "false");
+    expect(toggle(3)).toHaveAttribute("aria-controls", detailsId);
+    expect(toggle(3)).toHaveAttribute("aria-expanded", "true");
+    await user.click(toggle(3));
+    expect(toggle(3)).toHaveAttribute("aria-expanded", "false");
+    expect(details).not.toBeVisible();
   });
 
   it("runs multiple structured question rounds and a feedback turn without approving from Enter", async () => {
@@ -474,6 +561,7 @@ describe("PlanningWorkspace", () => {
       return accepted;
     });
 
+    if (field === "notes") await userEvent.click(screen.getByRole("button", { name: "Notes & layout 2" }));
     change(label, value);
     fireEvent.click(approve());
     await waitFor(() => expect(app.turn).toHaveBeenCalledTimes(1));

@@ -27,7 +27,7 @@
   transition: background-color var(--gx-dur-fast) var(--gx-ease);
 }
 .service-summary:hover { background: var(--gx-surface-2); }
-.service-summary:focus-visible { outline: none; box-shadow: inset var(--gx-ring); }
+.service-summary:focus-visible { outline-offset: -2px; }
 .service-icon {
   width: 30px;
   height: 30px;
@@ -109,9 +109,7 @@
 .service-secret-input input { font-family: var(--gx-font-mono); font-size: calc(12.5px * var(--gx-fs, 1)); }
 .service-control input::placeholder { color: var(--gx-ghost); }
 .service-control input:hover { border-color: var(--gx-line-3); }
-.service-control input:focus { border-color: var(--gx-line-3); outline: none; box-shadow: var(--gx-ring); }
 .service-field.has-problem input { border-color: color-mix(in srgb, var(--gx-danger) 55%, transparent); }
-.service-field.has-problem input:focus { box-shadow: 0 0 0 3px var(--gx-danger-wash); }
 
 .service-segmented {
   width: fit-content;
@@ -137,7 +135,6 @@
   transition: background-color var(--gx-dur-fast) var(--gx-ease), color var(--gx-dur-fast) var(--gx-ease), box-shadow var(--gx-dur-fast) var(--gx-ease);
 }
 .service-segmented button:hover { color: var(--gx-ink); }
-.service-segmented button:focus-visible { outline: none; box-shadow: var(--gx-ring); }
 .service-segmented button.is-selected { background: var(--gx-surface); color: var(--gx-ink); box-shadow: var(--gx-shadow-xs), 0 0 0 1px var(--gx-line); }
 
 .service-secret-input { max-width: 440px; display: flex; align-items: center; gap: 6px; }
@@ -163,10 +160,10 @@
 .service-switch { position: relative; width: 34px; height: 20px; display: inline-block; margin-top: 6px; cursor: pointer; }
 .service-switch input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
 .service-switch i { position: absolute; inset: 0; border-radius: 10px; background: var(--gx-line-3); transition: background-color var(--gx-dur) var(--gx-ease); }
-.service-switch i::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: var(--gx-shadow-xs); transition: transform var(--gx-dur) var(--gx-ease-spring); }
+.service-switch i::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--gx-ink); box-shadow: var(--gx-shadow-xs); transition: transform var(--gx-dur) var(--gx-ease-spring); }
 .service-switch input:checked + i { background: var(--gx-ink); }
-.service-switch input:checked + i::after { transform: translateX(14px); }
-.service-switch input:focus-visible + i { box-shadow: var(--gx-ring); }
+.service-switch input:checked + i::after { background: var(--gx-on-ink); transform: translateX(14px); }
+.service-switch input:focus-visible + i { outline: 2px solid var(--gx-ink); outline-offset: 2px; }
 
 .service-editor-footer {
   margin-top: 16px;
@@ -229,7 +226,6 @@
 }
 .settings-nav-item:hover { background: var(--gx-hover); color: var(--gx-ink); }
 .settings-nav-item[aria-current="page"] { background: var(--gx-hover); color: var(--gx-ink); font-weight: 600; }
-.settings-nav-item:focus-visible { outline: none; box-shadow: var(--gx-ring); }
 .settings-nav-icon { display: inline-flex; color: var(--gx-faint); }
 .settings-nav-item[aria-current="page"] .settings-nav-icon { color: var(--gx-ink); }
 .settings-nav-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

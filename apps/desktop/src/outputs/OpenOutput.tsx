@@ -1,6 +1,6 @@
 import type { Artifact, ArtifactConversationMessage, ArtifactPart, ConversationCitation, ModelMenu, OutputKind, OutputScope, OutputType, PlanPart, PlanPartEdit, SavedArtifactTurnInput } from "@gunther/contracts";
 import { invoke } from "@tauri-apps/api/core";
-import { MessageSquarePlus, Trash2 } from "lucide-react";
+import { MessageSquarePlus, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiRequestError, isTurnResult, knowledgeApi } from "../api";
 import { CitationDetails } from "../components/evidence/CitationButton";
@@ -21,7 +21,7 @@ import { outputViews } from "./OutputViews";
 import { ApprovedPlanDisclosure, PlanDetailReader, PlanningWorkspace, sameScope, SavedPlanPreferences, type EditFlush } from "./PlanningWorkspace";
 import { prepareForPrint } from "./printReady";
 import { PrintRoot } from "./PrintRoot";
-import { parseSlides, withAccent, withTheme, type DeckStyle, type DeckTheme } from "./sections";
+import { parseSlides, splitDocument, withAccent, withTheme, type DeckStyle, type DeckTheme } from "./sections";
 import { StudioWebSwitch } from "./StudioWebSwitch";
 import { type OutputListener, type OutputTarget, type OutputTrashTarget, type SourceState, type useStudio } from "./useStudio";
 import "./outputs.css";
@@ -35,7 +35,7 @@ function earlierSiblings(element: Element) {
   return siblings;
 }
 
-function useSlideStageBudget(enabled: boolean) {
+function useSlideStageBudget(enabled: boolean, refineOpen: boolean) {
   const reader = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
     const article = reader.current;
@@ -55,7 +55,9 @@ function useSlideStageBudget(enabled: boolean) {
       slides = article.querySelector<HTMLElement>(":scope > .outputs-slides");
       const stage = slides?.querySelector<HTMLElement>(".outputs-stage");
       const thumbs = slides?.querySelector<HTMLElement>(".outputs-thumbs");
+      const refine = refineOpen ? article.querySelector<HTMLFormElement>(":scope > .output-refine") : null;
       const next = new Set<Element>([page]);
+      if (refine) next.add(refine);
       if (slides && stage && thumbs) {
         for (const element of earlierSiblings(slides)) next.add(element);
         for (const element of earlierSiblings(thumbs)) if (element !== stage) next.add(element);
@@ -75,7 +77,8 @@ function useSlideStageBudget(enabled: boolean) {
       // The gap can include a fit or layout notice between the stage and the thumbnails.
       const gap = Math.max(Number.parseFloat(getComputedStyle(slides).rowGap) || 14,
         thumbs.getBoundingClientRect().top - stageBounds.bottom);
-      const below = gap + thumbs.offsetHeight + 12;
+      const refineInset = refine ? Number.parseFloat(getComputedStyle(refine).insetBlockEnd) || 0 : 0;
+      const below = gap + thumbs.offsetHeight + 12 + (refine?.offsetHeight ?? 0) + refineInset;
       const overhead = `${Math.max(240, Math.ceil(window.innerHeight - page.clientHeight + above + below))}px`;
       if (article.style.getPropertyValue("--stage-overhead") !== overhead) article.style.setProperty("--stage-overhead", overhead);
     };
@@ -95,7 +98,7 @@ function useSlideStageBudget(enabled: boolean) {
       window.removeEventListener("resize", schedule);
       article.style.removeProperty("--stage-overhead");
     };
-  }, [enabled]);
+  }, [enabled, refineOpen]);
   return reader;
 }
 
@@ -183,7 +186,8 @@ export function OpenOutput({ baseId, workspaceId, target, studio, scope, sourceS
   const partInView = useRef<number | null>(null);
   const refine = useRef<HTMLTextAreaElement>(null);
   const refineTrigger = useRef<HTMLButtonElement>(null);
-  const refineOrigin = useRef<{ part: number | null; trigger: HTMLButtonElement | undefined } | undefined>(undefined);
+  const readerHeading = useRef<HTMLHeadingElement>(null);
+  const refineOrigin = useRef<{ part: number | null; returnTo: HTMLElement | null } | undefined>(undefined);
   const focusRefineOnOpen = useRef(false);
   const refineId = useId();
   const styleRun = useRef<{ running: DeckStyle; pending: DeckStyle | null } | null>(null);
@@ -217,7 +221,9 @@ export function OpenOutput({ baseId, workspaceId, target, studio, scope, sourceS
     && !studio.artifacts.some((item) => item.id === shownId) && planWork?.versionId !== shownId;
   const artifact = opened?.id === shownId && !unavailable ? opened : null;
   const savedSlides = artifact?.kind === "slides" && !editing;
-  const reader = useSlideStageBudget(savedSlides);
+  const reader = useSlideStageBudget(savedSlides, refineOpen);
+  const hasSlides = useMemo(() => artifact?.kind === "slides" && splitDocument(artifact.content, "slides").sections.length > 0,
+    [artifact?.kind, artifact?.content]);
   const keyResults = useKeyResultsStatus(baseId, artifact?.keyResults, true);
   const cite = (_citation: ConversationCitation, index: number) => { if (artifact) onCite(artifact, index); };
   const job = conversationId ? studio.jobs.get(conversationId) : undefined;
@@ -253,7 +259,7 @@ export function OpenOutput({ baseId, workspaceId, target, studio, scope, sourceS
   useLayoutEffect(() => {
     if (refineOpen && focusRefineOnOpen.current && refine.current) {
       focusRefineOnOpen.current = false;
-      refine.current.focus();
+      refine.current.focus({ preventScroll: true });
     }
   }, [refineOpen]);
   useEffect(() => { setError(""); setFocus(undefined); }, [baseId, shownId, workspaceId]);
@@ -424,21 +430,23 @@ export function OpenOutput({ baseId, workspaceId, target, studio, scope, sourceS
     link.href = url; link.download = `${baseId}-${version.kind}-v${version.versionNumber}.md`; link.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
-  const openRefine = (trigger?: HTMLButtonElement) => {
-    refineOrigin.current = { part: partInView.current, trigger };
-    if (refine.current?.form?.hidden) {
+  const openRefine = (returnTo: HTMLElement | null) => {
+    refineOrigin.current = { part: partInView.current, returnTo };
+    if (!refineOpen) {
       focusRefineOnOpen.current = true;
       setRefineOpen(true);
-    } else refine.current?.focus();
+    } else refine.current?.focus({ preventScroll: true });
   };
-  const closeRefine = (trigger?: HTMLButtonElement) => {
+  const closeRefine = (returnTo = refineOrigin.current?.returnTo) => {
     setRefineOpen(false);
     refineOrigin.current = undefined;
-    (trigger?.isConnected ? trigger : refineTrigger.current)?.focus();
+    (returnTo?.isConnected ? returnTo : refineTrigger.current ?? readerHeading.current)?.focus({ preventScroll: true });
   };
   const point = (index: number, quote?: string) => {
     const active = document.activeElement;
-    const trigger = !quote && active instanceof HTMLButtonElement && active.matches(".outputs-ask-section") ? active : undefined;
+    // The selection button is removed when the quote is cleared. Return to its section.
+    const section = reader.current?.querySelector<HTMLElement>(`[data-section="${index}"]`) ?? null;
+    const trigger = !quote && active instanceof HTMLButtonElement && reader.current?.contains(active) ? active : section;
     setFocus({ section: index + 1, selected: true, ...(quote ? { quote } : {}) });
     openRefine(trigger);
   };
@@ -464,7 +472,7 @@ export function OpenOutput({ baseId, workspaceId, target, studio, scope, sourceS
   const kind = artifact?.kind ?? targetType?.shape ?? conversation?.shape ?? "report";
   const type = artifact ? resolveOutputType(studio.types, artifact) : undefined;
   const controls = type ?? studio.types.find((item) => item.shape === kind);
-  const refineInHeader = kind !== "slides";
+  const refineInHeader = !hasSlides || !latest;
   const Icon = outputIcon(artifact ? controls : targetType);
   const { Reader, Review, headingTrack, wide = false, printLabel, savedStage, file } = outputViews[kind];
   const writingAttachment = Boolean(savedStage && (!runVersion || workingOnVersion)
@@ -530,6 +538,7 @@ export function OpenOutput({ baseId, workspaceId, target, studio, scope, sourceS
     </PlanDetailReader.Provider>;
   }
   const canRefine = changeable && !editing;
+  const scopeDiffers = latest && !sameScope(useScope, scope);
   const savedPreferences = canRefine && conversation && savedWork && <PlanDetailReader.Provider value={read}>
     <SavedPlanPreferences key={savedWork.key} detail={conversation} work={savedWork} controller={studio.planning}
       disabled={busy} dirty={readerEdits.preferences} editFlush={editFlush} />
@@ -540,10 +549,10 @@ export function OpenOutput({ baseId, workspaceId, target, studio, scope, sourceS
     type={controls} currentTitle={artifact.title} />;
   const disclosures = (savedPreferences || approvedPlan || keyResultsInDisclosures) &&
     <div className="reader-track output-reader-disclosures" data-track={kind === "slides" ? "deck" : "prose"}>
-      {refineInHeader && savedPreferences}
+      {kind !== "slides" && savedPreferences}
       {approvedPlan}
       {keyResultsInDisclosures && <div><KeyResultsStatusView status={keyResults} /></div>}
-      {!refineInHeader && savedPreferences}
+      {kind === "slides" && savedPreferences}
     </div>;
   const visualReview = artifact?.provenance.skill?.visualReview;
   const reviewNeedsAttention = visualReview && (visualReview.findings.length > 0
@@ -587,14 +596,15 @@ export function OpenOutput({ baseId, workspaceId, target, studio, scope, sourceS
       ]} />;
 
   return <CitationDetails.Provider value={artifact?.citations ?? []}><article ref={reader}
-    className="output-reader" data-kind={kind} data-mode={editing ? "edit" : "read"} aria-label="Open output">
+    className="output-reader" data-kind={kind} data-mode={editing ? "edit" : "read"}
+    data-refining={canRefine && refineOpen ? "" : undefined} aria-label="Open output">
     <header className="output-reader-heading reader-track" data-track={editing ? "full" : headingTrack}>
-      {refineInHeader && (artifact || targetType) && <div className="output-reader-meta">
+      {kind !== "slides" && (artifact || targetType) && <div className="output-reader-meta">
         <Icon size={16} strokeWidth={1.75} aria-hidden="true" />
         <span>{artifact?.outputType || targetType?.label}</span>
         {artifact && <span>Version {artifact.versionNumber}</span>}
       </div>}
-      <h1>{title}</h1>
+      <h1 ref={readerHeading} tabIndex={-1}>{title}</h1>
       <div className="output-reader-actions">
         {refineInHeader && canRefine && <button ref={refineTrigger} type="button" className="gx-btn gx-btn-quiet gx-btn-sm" aria-label="Refine output"
           aria-controls={refineId} aria-expanded={refineOpen} onClick={(event) => {
@@ -665,23 +675,33 @@ export function OpenOutput({ baseId, workspaceId, target, studio, scope, sourceS
     {!job && last?.kind === "paused" && !last.payload.plan && <div className="reader-track" data-track="prose">
       <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" onClick={() => void send({ kind: "continue" })}>Continue</button>
     </div>}
-    {canRefine && <form className="output-refine reader-track" data-track="prose" id={refineId}
-      aria-label={refineInHeader ? "Refine output" : undefined} hidden={refineInHeader && !refineOpen}
-      onKeyDown={refineInHeader ? (event) => {
-        if (event.key === "Escape") { event.stopPropagation(); closeRefine(refineOrigin.current?.trigger); }
-      } : undefined} onSubmit={(event) => { event.preventDefault(); refineFromForm(draft); }}>
-      {latest && !sameScope(useScope, scope) && <div className="output-scope">
-        <span>Using {useScope.mode === "selection" ? "this output’s " : ""}{scopeLabel(useScope)}</span>
-        <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" disabled={busy || sourceState(scope) !== "ready"} onClick={() => void updateScope()}>
-          {scope.mode === "library" ? "Update to all sources" : `Update to current ${scopeLabel(scope)}`}
-        </button>
+    {canRefine && <form className="output-refine reader-track" data-track="prose" id={refineId} aria-label="Refine output" hidden={!refineOpen}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+          event.preventDefault();
+          event.stopPropagation();
+          closeRefine();
+        }
+      }} onSubmit={(event) => { event.preventDefault(); refineFromForm(draft); }}>
+      {(scopeDiffers || pending || focus) && <div className="output-refine-context">
+        {scopeDiffers && <div className="output-scope">
+          <span>Using {useScope.mode === "selection" ? "this output’s " : ""}{scopeLabel(useScope)}</span>
+          <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" disabled={busy || sourceState(scope) !== "ready"} onClick={() => void updateScope()}>
+            {scope.mode === "library" ? "Update to all sources" : `Update to current ${scopeLabel(scope)}`}
+          </button>
+        </div>}
+        {pending && <div className="output-question"><p>{pending.question}</p>{pending.options.map((option) => <button key={option} type="button" className="gx-btn gx-btn-quiet gx-btn-sm" disabled={busy} onClick={() => refineFromForm(option)}>{option}</button>)}</div>}
+        {focus && <small>About {focus.quote ? `“${focus.quote}”` : `${unit} ${focus.section}`}
+          <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" onClick={() => setFocus(undefined)}>Clear</button></small>}
       </div>}
-      {pending && <div className="output-question"><p>{pending.question}</p>{pending.options.map((option) => <button key={option} type="button" className="gx-btn gx-btn-quiet gx-btn-sm" disabled={busy} onClick={() => refineFromForm(option)}>{option}</button>)}</div>}
-      {focus && <small>About {focus.quote ? `“${focus.quote}”` : `${unit} ${focus.section}`}
-        <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" onClick={() => setFocus(undefined)}>Clear</button></small>}
       <label>Refine<textarea ref={refine} value={draft} maxLength={20_000} rows={2} onChange={(event) => setDraft(event.target.value)} /></label>
-      <StudioWebSwitch available={webAvailable} checked={web} onChange={setWeb} />
-      <button type="submit" className="gx-btn gx-btn-primary gx-btn-sm" disabled={busy || !draft.trim()}>Refine</button>
+      <div className="output-refine-actions">
+        <StudioWebSwitch available={webAvailable} checked={web} onChange={setWeb} />
+        <button type="submit" className="gx-btn gx-btn-primary gx-btn-sm" disabled={busy || !draft.trim()}>Refine</button>
+        <button type="button" className="gx-icon-button" aria-label="Close refine" title="Close refine" onClick={() => closeRefine()}>
+          <X size={16} aria-hidden="true" />
+        </button>
+      </div>
     </form>}
   </article></CitationDetails.Provider>;
 }

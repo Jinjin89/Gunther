@@ -25,6 +25,7 @@ const selected: SessionMessage = { ...answer("selected", [paper, web]), context:
     { id: "supported", n: 2, text: "A second finding [2].", refs: [3], verdict: "supported", reason: "" },
     { id: "transition", n: 3, text: "Here is what comes next.", refs: [], verdict: "nonfactual", reason: "" },
   ] },
+  searched: [{ kind: "library", sourceId: source.id, title: "Searched paper", url: null, locator: "Page 1", snippet: "Another passage.", query: "question", kept: true }],
   research: { state: "done", budget: "standard", used: { searches: 1, reads: 1 }, limits: { searches: 4, reads: 4 }, coreQuestion: "What changed?", doneWhen: "" },
 } };
 const session: KnowledgeSession = { id: "chat", knowledgeBaseId: "library", title: "Chat", summary: "", focusChapterId: null,
@@ -35,13 +36,16 @@ const props = () => ({ session, selected, chatVisible: true, sources: [source], 
   webEnabled: false, onFocusSources: vi.fn(), detail: null as EvidenceTarget | null, ...handlers() });
 
 describe("EvidencePane", () => {
-  it("shows current scope and Web status for an empty chat", () => {
+  it("shows current scope and Web status before the Brief when no answer is selected", () => {
     const values = props();
-    const { rerender } = render(<EvidencePane {...values} selected={null} />);
+    const conversation = { ...session, brief: { goal: "Compare sources", constraints: [], open: [], settled: [], edited: [], error: null } };
+    const brief = { updating: false, readOnly: false, save: vi.fn(), retry: vi.fn() };
+    const { rerender } = render(<EvidencePane {...values} session={conversation} selected={null} brief={brief} />);
+    expect(screen.getByRole("region", { name: "Scope" }).nextElementSibling).toBe(screen.getByRole("region", { name: "Brief" }));
     expect(screen.getByText("All 1 source")).toBeVisible();
     expect(screen.getByText("1 paper")).toBeVisible();
     expect(screen.getByText("Web off")).toBeVisible();
-    rerender(<EvidencePane {...values} selected={null} allSelected={false} selectedSourceIds={[]} webEnabled />);
+    rerender(<EvidencePane {...values} session={conversation} selected={null} brief={brief} allSelected={false} selectedSourceIds={[]} webEnabled />);
     expect(screen.getByText("0 of 1 selected")).toBeVisible();
     expect(screen.queryByText("1 paper")).not.toBeInTheDocument();
     expect(screen.getByText("Web on")).toBeVisible();
@@ -71,7 +75,12 @@ describe("EvidencePane", () => {
     const brief = { updating: false, readOnly: false, save: vi.fn(), retry: vi.fn() };
     render(<EvidencePane {...values} session={conversation} brief={brief} />);
     const card = screen.getByRole("region", { name: "Brief" });
-    expect(card).toBe(card.parentElement?.firstElementChild);
+    const check = screen.getByRole("region", { name: "Answer check" });
+    const cited = screen.getByRole("region", { name: "Cited sources" });
+    expect(Array.from(card.parentElement!.children)).toEqual([
+      check, cited, card, screen.getByText("Also searched").closest("details"), screen.getByText("Earlier in this conversation").closest("details"),
+    ]);
+    expect(within(cited).getByRole("heading")).toHaveAttribute("tabindex", "-1");
     await user.click(within(card).getByRole("button", { name: "[1]" }));
     expect(values.onOpen).toHaveBeenLastCalledWith(old.citations, 0);
     await user.click(within(card).getByRole("button", { name: "[2]" }));
@@ -188,7 +197,7 @@ describe("EvidencePane", () => {
     const old = answer("old", []);
     const { rerender } = render(<EvidencePane {...values} selected={old} />);
     expect(screen.getByText("No sources needed")).toBeVisible();
-    expect(screen.queryByRole("region", { name: "Answer check" })).toBeNull();
+    expect(within(screen.getByRole("region", { name: "Answer check" })).getByText("Source check not recorded")).toBeVisible();
     rerender(<EvidencePane {...values} detail={{ contextKey: "chat", citations: [paper, web], index: 1 }} />);
     expect(screen.getByText("2 / 2")).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Previous source" }));

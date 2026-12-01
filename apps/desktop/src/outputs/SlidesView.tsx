@@ -6,6 +6,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSPrope
 import { createPortal } from "react-dom";
 import { citationNumbers } from "../pages/AnswerBody";
 import { CitationDetails } from "../components/evidence/CitationButton";
+import { useModalFocusTrap } from "../shortcuts/useModalFocusTrap";
 import { ArtifactMenu } from "./ArtifactMenu";
 import { sectionCheckSummary, SectionStatus } from "./OutputParts";
 import { SlideFace } from "./SlideFace";
@@ -146,22 +147,18 @@ export function SlidesView({ artifact, onCite, onSlide, onAsk, goTo, changed, on
   useEffect(() => { if (slides.length) onSlide?.(Math.min(current, slides.length - 1)); }, [current, artifact.id, slides.length]);
 
   const leave = useCallback(() => setPresenting(false), []);
+  useModalFocusTrap(layer, presenting, layer);
   useEffect(() => {
     if (!presenting) return undefined;
-    const opener = document.activeElement as HTMLElement | null;
-    layer.current?.focus();
     // Reveal takes Esc for its overview and cancels the event, so Esc has to be taken before it gets there.
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || event.isComposing || !layer.current?.contains(document.activeElement)) return;
       event.preventDefault();
       event.stopPropagation();
       leave();
     };
     window.addEventListener("keydown", onKey, true);
-    return () => {
-      window.removeEventListener("keydown", onKey, true);
-      opener?.focus?.();
-    };
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [presenting, leave]);
 
   // Reveal scales the deck to its box when it starts and when the window changes, but not when

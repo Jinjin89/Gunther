@@ -1,6 +1,7 @@
 import type { KnowledgeSessionSummary } from "@gunther/contracts";
-import { Archive, ChevronDown, ChevronRight, GitBranch, MoreHorizontal, Pin, Plus, Search, SquarePen, X } from "lucide-react";
+import { Archive, ChevronDown, ChevronRight, GitBranch, Pin, Plus, Search, SquarePen, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { PopMenu } from "../contents/SectionMenu";
 import { persistentStorage } from "../persistentStorage";
 import type { UseLibraryChats } from "./useLibraryChats";
 import "./libraryChats.css";
@@ -39,7 +40,6 @@ function ChatRow({
   onPin: () => void;
   onArchive: () => void;
 }) {
-  const [menuOpen, setMenuOpen] = useState(false);
   const [title, setTitle] = useState(session.title);
   useEffect(() => setTitle(session.title), [session.title]);
   const cancelRename = () => {
@@ -59,10 +59,7 @@ function ChatRow({
     </form>;
   }
   return (
-    <div className={`library-chat-row ${active ? "is-active" : ""} ${session.archived ? "is-archived" : ""}`}
-      onKeyDown={(event) => {
-        if (event.key === "Escape" && menuOpen) { event.stopPropagation(); setMenuOpen(false); }
-      }}>
+    <div className={`library-chat-row ${active ? "is-active" : ""} ${session.archived ? "is-archived" : ""}`}>
       <button type="button" className="library-chat-open" onClick={onOpen} aria-current={active ? "page" : undefined}>
         <span>{session.title}</span>
         {parentTitle && <span className="library-chat-branch" title={`Branched from ${parentTitle}`}>
@@ -71,21 +68,11 @@ function ChatRow({
         {session.pinned && <Pin className="library-chat-pin" size={10} fill="currentColor" aria-label="Pinned" />}
         <time>{relativeChatTime(session.updatedAt)}</time>
       </button>
-      <button type="button" className="library-chat-more" aria-label={`Actions for ${session.title}`}
-        aria-expanded={menuOpen} aria-haspopup="menu" onClick={() => setMenuOpen((value) => !value)}>
-        <MoreHorizontal size={13} />
-      </button>
-      {menuOpen && <div className="library-chat-menu" role="menu" onMouseLeave={() => setMenuOpen(false)}>
-        <button type="button" role="menuitem" onClick={() => { setMenuOpen(false); onStartRename(); }}>
-          <SquarePen size={12} />Rename
-        </button>
-        <button type="button" role="menuitem" onClick={() => { setMenuOpen(false); onPin(); }}>
-          <Pin size={12} />{session.pinned ? "Unpin" : "Pin"}
-        </button>
-        <button type="button" role="menuitem" onClick={() => { setMenuOpen(false); onArchive(); }}>
-          <Archive size={12} />{session.archived ? "Restore" : "Archive"}
-        </button>
-      </div>}
+      <PopMenu label={`Actions for ${session.title}`} triggerClass="gx-icon-button library-chat-more" items={[
+          { label: "Rename", icon: SquarePen, onSelect: onStartRename },
+          { label: session.pinned ? "Unpin" : "Pin", icon: Pin, onSelect: onPin },
+          { label: session.archived ? "Restore" : "Archive", icon: Archive, onSelect: onArchive },
+        ]} />
     </div>
   );
 }

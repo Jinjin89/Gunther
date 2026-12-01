@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Square, X } from "lucide-react";
 import { useDictation } from "../services/useDictation";
+import { formatCombo } from "../shortcuts/shortcuts";
 import {
   completeDictation,
   dragDictation,
@@ -44,6 +45,7 @@ export default function DictationWindowApp() {
   const pendingOutcome = useRef<PendingOutcome | null>(null);
   const capturedText = useRef("");
   const preview = useRef<HTMLDivElement>(null);
+  const followTail = useRef(true);
   const latest = useRef<ReturnType<typeof useDictation> | null>(null);
 
   function retryPendingOutcome(explicitStop = false) {
@@ -76,7 +78,7 @@ export default function DictationWindowApp() {
       if (!isCurrent()) return;
       applyRequest(snapshot, true);
     } catch {
-      if (isCurrent()) setCommandError("无法结束语音输入，请重试停止。");
+      if (isCurrent()) setCommandError("Could not finish voice input. Try stopping again.");
       return;
     } finally {
       pending.inFlight = false;
@@ -138,6 +140,7 @@ export default function DictationWindowApp() {
         cancelCapture();
         pendingOutcome.current = null;
         capturedText.current = "";
+        followTail.current = true;
         setPresentation({ phase: "active" });
         captureTakeId.current = takeId;
         void latest.current?.start();
@@ -179,7 +182,7 @@ export default function DictationWindowApp() {
         notice.inFlight = false;
         notice.failed = true;
         setOutcomeReadFailed(true);
-        setCommandError("无法读取语音输入结果。");
+        setCommandError("Could not load the voice input result.");
       }
     });
   }
@@ -221,7 +224,7 @@ export default function DictationWindowApp() {
       if (!disposed) applyRequest(snapshot);
     })().catch(() => {
       if (!disposed && lastRequest.current === null) {
-        setCommandError("无法连接语音输入，请重新打开 Gunther 后再试。");
+        setCommandError("Could not connect to voice input. Reopen Gunther to try again.");
       }
     });
 
@@ -254,11 +257,11 @@ export default function DictationWindowApp() {
         && latestRequest?.action === "outcome" && latestRequest.takeId === takeId;
       if (latestRevision !== revision && !restoredOutcome) return;
       if (dismissing) {
-        setCommandError("无法收起语音输入窗口，请重试。");
+        setCommandError("Could not close voice input. Try again.");
       } else if (captureTakeId.current === takeId) {
-        setCommandError("停止失败，语音输入仍在进行。请重试。");
+        setCommandError("Voice input is still running. Try stopping again.");
       } else {
-        setCommandError("无法停止语音输入，请重试。");
+        setCommandError("Could not stop voice input. Try again.");
       }
     }
   }
@@ -270,23 +273,27 @@ export default function DictationWindowApp() {
   const outcome = presentation.phase === "outcome" ? presentation.outcome : null;
   const copyRetryText = outcome?.kind === "copy_failed" ? outcome.text ?? null : null;
   const message = commandError ?? outcome?.message;
+  const shortcut = formatCombo("alt+space");
+  const dismissing = Boolean(outcome || displayedRequest?.action === "outcome");
+  const buttonLabel = dismissing ? "Dismiss voice input" : "Stop voice input";
 
   let text = "";
-  let placeholder = "正在启动…";
+  let placeholder = "Starting…";
   if (outcome) {
     text = outcome.text ?? "";
     placeholder = "";
   } else if (listening) {
     text = dictation.transcript;
-    placeholder = "正在听…";
+    placeholder = "Listening…";
   } else if (finishing) {
     text = (presentation.phase === "finishing" ? presentation.text : undefined) ?? dictation.transcript;
-    placeholder = "正在整理…";
+    placeholder = "Finishing…";
   }
 
   useEffect(() => {
-    if (preview.current) preview.current.scrollTop = preview.current.scrollHeight;
-  }, [text]);
+    const pane = preview.current;
+    if (pane && followTail.current) pane.scrollTop = pane.scrollHeight;
+  }, [text, displayedRequest?.takeId]);
 
   return (
     <main className="dictation-panel" aria-label="Voice input">
@@ -304,7 +311,7 @@ export default function DictationWindowApp() {
           } : undefined}
         />
         <span className="dictation-label" role={message ? "alert" : "status"} title={message ?? undefined}>
-          {message ?? (finishing ? "正在整理…" : "语音输入")}
+          {message ?? (finishing ? "Finishing…" : "Voice input")}
         </span>
         {copyRetryText !== null && (
           <button type="button" className="dictation-retry" onClick={() => {
@@ -312,23 +319,23 @@ export default function DictationWindowApp() {
                 && displayedRequest.revision === lastRequest.current?.revision) {
               void finish(displayedRequest.takeId, { kind: "completed", text: copyRetryText });
             }
-          }}>重试复制</button>
+          }}>Retry copy</button>
         )}
         {outcomeReadFailed && pendingNotice.current && (
           <button type="button" className="dictation-retry" onClick={() => {
             const notice = pendingNotice.current;
             if (notice && !notice.inFlight) fetchOutcomeSnapshot(notice.event);
-          }}>重试读取</button>
+          }}>Retry loading</button>
         )}
-        <span className="dictation-key" aria-hidden>⌥ Space</span>
+        <span className="dictation-key" aria-hidden>{shortcut}</span>
         <button
           type="button"
           className="dictation-stop"
-          aria-label={outcome || displayedRequest?.action === "outcome" ? "Dismiss voice input" : "Stop voice input"}
-          title={outcome || displayedRequest?.action === "outcome" ? "关闭语音输入" : "停止语音输入 · ⌥Space"}
+          aria-label={buttonLabel}
+          title={dismissing ? buttonLabel : `${buttonLabel} · ${shortcut}`}
           onClick={() => { if (displayedRequest) void stopPanel(displayedRequest); }}
         >
-          {outcome || displayedRequest?.action === "outcome" ? <X size={13} /> : <Square size={11} fill="currentColor" />}
+          {dismissing ? <X size={13} /> : <Square size={11} fill="currentColor" />}
         </button>
       </header>
       <div
@@ -336,6 +343,11 @@ export default function DictationWindowApp() {
         className={`dictation-preview${text ? "" : " is-empty"}`}
         aria-label="Transcribed text"
         aria-live="polite"
+        onScroll={(event) => {
+          const pane = event.currentTarget;
+          // Half the preview is about one line of text at its default size.
+          followTail.current = pane.scrollHeight - pane.scrollTop - pane.clientHeight <= pane.clientHeight / 2;
+        }}
       >
         {text || placeholder}
       </div>

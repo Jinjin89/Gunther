@@ -2,7 +2,6 @@ import { Bookmark, Download, Search, X } from "lucide-react";
 import { useId, useMemo, useState, type ReactNode } from "react";
 import { AudioPlayer, useAudioPlayer } from "../../components/AudioPlayer";
 import { MarkdownView } from "../../components/markdown/MarkdownView";
-import { useShortcut } from "../../shortcuts/shortcuts";
 import { TranscribeAgainButton, TranscribeAgainLine, useTranscribeAgain } from "./TranscribeAgain";
 import { formatClock, type RecordingContent, type TranscriptSegment } from "../sourceContent";
 
@@ -118,15 +117,11 @@ export function RecordingBody({ parsed, audioUrl, downloadName, onTranscribed }:
   const player = useAudioPlayer(audioUrl, parsed.durationSeconds);
   const { duration, enabled, seek } = player;
   const playbackReasonId = useId();
-  const time = player.time ?? 0;
-  useShortcut("space", player.toggle, { enabled });
-  useShortcut("arrowleft", () => seek(time - 5), { enabled });
-  useShortcut("arrowright", () => seek(time + 5), { enabled });
   const hasOverview = Boolean(parsed.summary || parsed.keyPoints.length || parsed.actions.length || parsed.openQuestions.length || parsed.terms.length);
   const [tab, setTab] = useState<"overview" | "transcript">(hasOverview ? "overview" : "transcript");
   return (
     <div className="gx-recording">
-      {audioUrl ? <AudioPlayer player={player}
+      {audioUrl ? <AudioPlayer player={player} scopedShortcuts
         trackMarks={duration > 0 && parsed.moments.map((moment) => (
           <button type="button" key={`${moment.seconds}-${moment.label}`} className="gx-player-marker"
             style={{ left: `${Math.min(100, (moment.seconds / duration) * 100)}%` }}

@@ -57,9 +57,16 @@
 .usage-status { font-size: var(--gx-text-2xs); }
 .usage-status.is-error { color: var(--gx-danger); font-weight: 600; }
 
-.usage-chart { padding: 2px 17px 14px; }
+.usage-chart {
+  --gx-usage-cached: #92928c;
+  --gx-usage-uncached: var(--gx-muted);
+  --gx-usage-output: var(--gx-ink);
+  padding: 2px 17px 14px;
+  font-variant-numeric: tabular-nums;
+}
+:root[data-theme="dark"] .usage-chart { --gx-usage-cached: #73736c; }
 .usage-chart svg { display: block; width: 100%; }
-.usage-chart text { fill: var(--gx-faint); font-family: inherit; font-size: 11px; }
+.usage-chart text { fill: var(--gx-faint); font-family: inherit; font-size: var(--gx-text-2xs); }
 .usage-chart-tick line { stroke: var(--gx-line); }
 .usage-legend { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 8px; color: var(--gx-muted); font-size: var(--gx-text-xs); }
 .usage-legend span { display: inline-flex; align-items: center; gap: 5px; }

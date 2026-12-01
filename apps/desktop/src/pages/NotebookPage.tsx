@@ -19,6 +19,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { KnowledgeBase } from "../atlas";
 import { knowledgeApi } from "../api";
+import { comboKeys } from "../shortcuts/shortcuts";
 
 type NotebookTab = NotebookNote["status"];
 
@@ -216,7 +217,7 @@ export function NotebookPage({ bases, focusNoteId, onFocused, onFiled, onNotify 
   return <div className="notebook-page page-enter">
     <header className="notebook-header">
       <span><h1>Notebook</h1><p>Catch a thought before it has a home. Notes stay lightweight and searchable until their place becomes clear.</p></span>
-      <button className="primary-button" onClick={() => void createNote()} disabled={creating}>{creating ? <LoaderCircle className="spin" size={14} /> : <Plus size={14} />}New note <kbd>⌘N</kbd></button>
+      <button className="primary-button" onClick={() => void createNote()} disabled={creating}>{creating ? <LoaderCircle className="spin" size={14} /> : <Plus size={14} />}New note <kbd>{comboKeys("mod+n").join(" ")}</kbd></button>
     </header>
 
     {error && <div className="notebook-error" role="alert"><CircleAlert size={14} /><span>{error}</span><button onClick={() => setError(null)}>Dismiss</button></div>}

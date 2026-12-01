@@ -118,14 +118,14 @@ const dismissButton = () => screen.getByRole("button", { name: "Dismiss voice in
 
 it("shows startup, capture and finishing using the actual microphone state", async () => {
   const panel = await openPanel();
-  expect(screen.getByRole("status")).toHaveTextContent("语音输入");
-  expect(preview()).toHaveTextContent("正在启动…");
+  expect(screen.getByRole("status")).toHaveTextContent("Voice input");
+  expect(preview()).toHaveTextContent("Starting…");
   expect(preview()).toHaveClass("is-empty");
   expect(panel.signal).toHaveClass("is-starting");
   expect(panel.signal).not.toHaveAttribute("style");
 
   panel.capture("listening", "", 0.6);
-  expect(preview()).toHaveTextContent("正在听…");
+  expect(preview()).toHaveTextContent("Listening…");
   expect(panel.signal).toHaveClass("is-listening");
   expect(panel.signal).toHaveStyle({ opacity: "0.78" });
 
@@ -133,12 +133,54 @@ it("shows startup, capture and finishing using the actual microphone state", asy
   expect(mock.stop).toHaveBeenCalledTimes(1);
   expect(mock.snapshot).toHaveBeenCalledTimes(1);
   panel.capture("finishing", "听到的文字", 0.6);
-  expect(screen.getByRole("status")).toHaveTextContent("正在整理…");
+  expect(screen.getByRole("status")).toHaveTextContent("Finishing…");
   expect(preview()).toHaveTextContent("听到的文字");
   expect(panel.signal).not.toHaveClass("is-starting");
   expect(panel.signal).not.toHaveClass("is-listening");
   expect(panel.signal.style.opacity).toBe("");
   expect(panel.signal.style.transform).toBe("");
+});
+
+it.each([["MacIntel", "⌥Space"], ["Win32", "Alt+Space"]])("formats the voice input shortcut on %s", async (platform, shortcut) => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+  await openPanel();
+  expect(screen.getByText(shortcut)).toBeVisible();
+  expect(stopButton()).toHaveAttribute("title", `Stop voice input · ${shortcut}`);
+
+  await deliverOutcome(copyRefused);
+  expect(screen.getByRole("button", { name: "Retry copy" })).toBeVisible();
+  expect(dismissButton()).toHaveAttribute("title", "Dismiss voice input");
+});
+
+it("follows the transcript until the reader scrolls up and resumes near the bottom", async () => {
+  const panel = await openPanel();
+  const pane = preview();
+  let height = 200;
+  Object.defineProperties(pane, {
+    clientHeight: { value: 44 },
+    scrollHeight: { get: () => height },
+  });
+
+  panel.capture("listening", "First lines of the live transcript.");
+  expect(pane.scrollTop).toBe(height);
+  pane.scrollTop = 40;
+  fireEvent.scroll(pane);
+  height += 40;
+  panel.capture("listening", "First lines of the live transcript. A few more words follow.");
+  expect(pane.scrollTop).toBe(40);
+
+  pane.scrollTop = height - pane.clientHeight - 12;
+  fireEvent.scroll(pane);
+  height += 40;
+  panel.capture("listening", "First lines of the live transcript. A few more words follow. More dictation.");
+  expect(pane.scrollTop).toBe(height);
+
+  pane.scrollTop = 40;
+  fireEvent.scroll(pane);
+  deliver(nextStart);
+  height = 100;
+  panel.capture("listening", "A new take.");
+  expect(pane.scrollTop).toBe(height);
 });
 
 it("keeps the terminal presentation until native completion and clears on native dismissal", async () => {
@@ -154,7 +196,7 @@ it("keeps the terminal presentation until native completion and clears on native
   act(() => { mock.options!.onComplete("完整的语音文字。", "completed"); });
   panel.capture("idle", "完整的语音文字。");
   expect(mock.complete).toHaveBeenCalledExactlyOnceWith(1, { kind: "completed", text: "完整的语音文字。" });
-  expect(screen.getByRole("status")).toHaveTextContent("正在整理…");
+  expect(screen.getByRole("status")).toHaveTextContent("Finishing…");
   expect(preview()).toHaveTextContent("完整的语音文字。");
 
   await act(async () => terminal.resolve({ status: "applied", copied: true }));
@@ -171,11 +213,11 @@ it("settles a no-speech take through native closure without asking for dismissal
 
   act(() => { mock.options!.onComplete("", "no_speech"); });
   expect(mock.complete).toHaveBeenCalledExactlyOnceWith(1, { kind: "no_speech" });
-  expect(screen.getByRole("status")).toHaveTextContent("正在整理…");
+  expect(screen.getByRole("status")).toHaveTextContent("Finishing…");
   await act(async () => terminal.resolve({ status: "applied", copied: false, request: idleRequest }));
 
-  expect(screen.getByRole("status")).toHaveTextContent("语音输入");
-  expect(preview()).toHaveTextContent("正在启动…");
+  expect(screen.getByRole("status")).toHaveTextContent("Voice input");
+  expect(preview()).toHaveTextContent("Starting…");
   expect(preview()).toHaveClass("is-empty");
   expect(screen.queryByRole("button", { name: "Dismiss voice input" })).not.toBeInTheDocument();
   expect(mock.stopWindow).not.toHaveBeenCalled();
@@ -192,10 +234,10 @@ it("keeps a settled empty take idle when an older initial snapshot arrives", asy
   deliver(startRequest);
   deliver(stopRequest);
   await act(async () => mock.options!.onComplete("", "no_speech"));
-  expect(preview()).toHaveTextContent("正在启动…");
+  expect(preview()).toHaveTextContent("Starting…");
 
   await act(async () => initial.resolve(stopRequest));
-  expect(preview()).toHaveTextContent("正在启动…");
+  expect(preview()).toHaveTextContent("Starting…");
   expect(mock.start).toHaveBeenCalledTimes(1);
   expect(mock.stop).toHaveBeenCalledTimes(1);
   expect(mock.complete).toHaveBeenCalledTimes(1);
@@ -246,7 +288,7 @@ it("cancels on an outcome notice before fetching its details and ignores the sta
   expect(mock.start).toHaveBeenCalledTimes(2);
   expect(mock.cancel).toHaveBeenCalledTimes(1);
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-  expect(preview()).toHaveTextContent("正在启动…");
+  expect(preview()).toHaveTextContent("Starting…");
 });
 
 it("sends the displayed take and revision when Dismiss races a new Start", async () => {
@@ -276,7 +318,7 @@ it("retains the latest preview and reports capture and transcription errors", as
     mock.options!.onError(message);
   });
   expect(mock.complete).toHaveBeenCalledExactlyOnceWith(1, { kind: "error", text, message });
-  expect(screen.getByRole("status")).toHaveTextContent("正在整理…");
+  expect(screen.getByRole("status")).toHaveTextContent("Finishing…");
   expect(preview()).toHaveTextContent(text);
 
   await act(async () => terminal.resolve(reported(outcomeRequest({ kind: "error", copied: false, text, message }))));
@@ -331,7 +373,7 @@ it("drops an ignored terminal payload when native has already dismissed its take
   mock.snapshot.mockResolvedValueOnce({ revision: 3, takeId: 1, action: "idle" });
   await act(async () => mock.options!.onError("ASR disconnected."));
   expect(mock.complete).toHaveBeenCalledTimes(1);
-  expect(preview()).toHaveTextContent("正在启动…");
+  expect(preview()).toHaveTextContent("Starting…");
   deliver(nextStart);
   expect(mock.start).toHaveBeenCalledTimes(2);
   expect(mock.stop).not.toHaveBeenCalled();
@@ -343,8 +385,8 @@ it("surfaces a failed Stop command while the microphone remains active", async (
   mock.stopWindow.mockRejectedValueOnce(new Error("Stop delivery failed"));
   fireEvent.click(stopButton());
 
-  expect(await screen.findByRole("alert")).toHaveTextContent("语音输入仍在进行");
-  expect(preview()).toHaveTextContent("正在听…");
+  expect(await screen.findByRole("alert")).toHaveTextContent("Voice input is still running. Try stopping again.");
+  expect(preview()).toHaveTextContent("Listening…");
   expect(panel.signal).toHaveClass("is-listening");
   expect(mock.stop).not.toHaveBeenCalled();
   fireEvent.click(stopButton());
@@ -368,7 +410,7 @@ it("retains failed clipboard text and retries the same take without dragging eit
 
   expect(screen.getByRole("alert")).toHaveTextContent("无法完成复制");
   expect(preview()).toHaveTextContent(text);
-  const retry = screen.getByRole("button", { name: "重试复制" });
+  const retry = screen.getByRole("button", { name: "Retry copy" });
   fireEvent.mouseDown(retry, { button: 0 });
   expect(mock.drag).toHaveBeenCalledTimes(1);
 
@@ -377,7 +419,7 @@ it("retains failed clipboard text and retries the same take without dragging eit
   fireEvent.click(retry);
   expect(mock.complete).toHaveBeenCalledTimes(2);
   expect(mock.complete).toHaveBeenLastCalledWith(1, { kind: "completed", text });
-  expect(screen.getByRole("status")).toHaveTextContent("正在整理…");
+  expect(screen.getByRole("status")).toHaveTextContent("Finishing…");
   expect(preview()).toHaveTextContent(text);
   await act(async () => terminal.resolve({ status: "applied", copied: true }));
 });
@@ -392,7 +434,7 @@ it("restores a refused copy and its same-take retry from a snapshot after remoun
 
   mock.snapshot.mockResolvedValueOnce(copyRefused);
   render(<DictationWindowApp />);
-  const retry = await screen.findByRole("button", { name: "重试复制" });
+  const retry = await screen.findByRole("button", { name: "Retry copy" });
   expect(preview()).toHaveTextContent(text);
   expect(screen.getByRole("alert")).toHaveTextContent("无法完成复制");
   await act(async () => { fireEvent.click(retry); });
@@ -411,13 +453,13 @@ it("preserves the copy retry when an attempted restart restores the same visible
   await deliverOutcome(restored);
   mock.complete.mockResolvedValueOnce(ignored);
   mock.snapshot.mockResolvedValueOnce(restored);
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "重试复制" })); });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Retry copy" })); });
   expect(preview()).toHaveTextContent(text);
   expect(screen.getByRole("alert")).toHaveTextContent("无法完成复制");
   expect(mock.complete).toHaveBeenCalledTimes(2);
 
   mock.complete.mockResolvedValueOnce({ status: "applied", copied: true });
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "重试复制" })); });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Retry copy" })); });
   expect(mock.complete).toHaveBeenLastCalledWith(1, { kind: "completed", text });
   expect(mock.start).toHaveBeenCalledTimes(1);
 });
@@ -434,7 +476,7 @@ it.each(["无法自动收起窗口", "无法开始下一次语音输入"])(
 
     await act(async () => mock.options!.onComplete("已经复制的文字。", "completed"));
     expect(screen.getByRole("alert")).toHaveTextContent(message);
-    expect(screen.queryByRole("button", { name: "重试复制" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry copy" })).not.toBeInTheDocument();
     await act(async () => { fireEvent.click(dismissButton()); });
     expect(mock.stopWindow).toHaveBeenCalledTimes(1);
     expect(mock.complete).toHaveBeenCalledTimes(1);
@@ -447,13 +489,13 @@ it.each(["dismiss", "restart"])("recovers from delayed hide failure with %s", as
   panel.capture("idle");
   mock.complete.mockResolvedValueOnce({ status: "applied", copied: true });
   await act(async () => mock.options!.onComplete("已经复制的文字。", "completed"));
-  expect(screen.getByRole("status")).toHaveTextContent("正在整理…");
+  expect(screen.getByRole("status")).toHaveTextContent("Finishing…");
 
   await deliverOutcome(outcomeRequest({
     kind: "copied_presentation_failed", copied: true, message: "已复制到剪贴板，但无法自动收起窗口。",
   }, 4));
   expect(screen.getByRole("alert")).toHaveTextContent("已复制到剪贴板");
-  expect(screen.queryByRole("button", { name: "重试复制" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Retry copy" })).not.toBeInTheDocument();
   if (action === "dismiss") {
     await act(async () => { fireEvent.click(dismissButton()); });
     expect(mock.stopWindow).toHaveBeenCalledTimes(1);
@@ -477,7 +519,7 @@ it("keeps over-limit text visible with a permanent error and dismissal", async (
   await act(async () => mock.options!.onComplete(text, "completed"));
   expect(screen.getByRole("alert")).toHaveTextContent("文字超过 200000 字节");
   expect(preview().textContent).toBe(text);
-  expect(screen.queryByRole("button", { name: "重试复制" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Retry copy" })).not.toBeInTheDocument();
   await act(async () => { fireEvent.click(dismissButton()); });
   expect(mock.stopWindow).toHaveBeenCalledTimes(1);
   expect(mock.complete).toHaveBeenCalledTimes(1);
@@ -501,7 +543,7 @@ it("deduplicates revisions and starts a native queued take even while the old re
   await act(async () => terminal.reject(new Error("old reply lost")));
   deliver({ takeId: copyRefused.takeId, revision: copyRefused.revision, action: "outcome" });
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-  expect(preview()).toHaveTextContent("正在启动…");
+  expect(preview()).toHaveTextContent("Starting…");
 });
 
 class CaptureSocket {
@@ -632,7 +674,7 @@ it("keeps a failed outcome notice dismissible at its real revision and allows sn
   }, 4);
   mock.snapshot.mockRejectedValueOnce(new Error("ipc busy")).mockResolvedValueOnce(delayedOutcome);
   deliver({ revision: 4, takeId: 1, action: "outcome" });
-  expect(await screen.findByRole("alert")).toHaveTextContent("无法读取语音输入结果。");
+  expect(await screen.findByRole("alert")).toHaveTextContent("Could not load the voice input result.");
 
   // Dismissing while details failed to load targets revision 4, not obsolete revision 2.
   fireEvent.click(screen.getByRole("button", { name: "Dismiss voice input" }));
@@ -641,8 +683,8 @@ it("keeps a failed outcome notice dismissible at its real revision and allows sn
   // Redelivering revision 4 (or retrying snapshot read) recovers the outcome with no second clipboard write.
   deliver({ revision: 4, takeId: 1, action: "outcome" });
   expect(await screen.findByRole("alert")).toHaveTextContent("已复制到剪贴板，但无法自动收起窗口。");
-  expect(screen.queryByRole("button", { name: "重试复制" })).not.toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "重试读取" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Retry copy" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Retry loading" })).not.toBeInTheDocument();
   expect(mock.complete).toHaveBeenCalledTimes(1);
 
   // A higher revision supersedes an in-flight outcome read.
@@ -652,5 +694,5 @@ it("keeps a failed outcome notice dismissible at its real revision and allows sn
   deliver({ revision: 6, takeId: 2, action: "start" });
   await act(async () => lateRead.resolve(outcomeRequest({ kind: "error", copied: false, message: "Service disconnected" }, 5)));
   expect(mock.start).toHaveBeenCalledTimes(2);
-  expect(preview()).toHaveTextContent("正在启动…");
+  expect(preview()).toHaveTextContent("Starting…");
 });

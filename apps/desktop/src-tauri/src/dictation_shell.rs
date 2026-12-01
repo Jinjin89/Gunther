@@ -509,10 +509,10 @@ impl VisibleOutcome {
             Self::failure(
                 VisibleOutcomeKind::CopiedPresentationFailed,
                 None,
-                format!("已复制到剪贴板，但{message}。"),
+                format!("Copied to clipboard, but {message}."),
             )
         } else {
-            Self::failure(VisibleOutcomeKind::Error, None, format!("{message}。"))
+            Self::failure(VisibleOutcomeKind::Error, None, format!("{message}."))
         }
     }
 }
@@ -895,7 +895,7 @@ impl Requests {
             return None;
         }
         let outcome = previous
-            .unwrap_or_else(|| VisibleOutcome::presentation_failed(copied, "无法自动收起窗口"));
+            .unwrap_or_else(|| VisibleOutcome::presentation_failed(copied, "could not close the panel automatically"));
         Some(self.show_outcome(take_id, outcome))
     }
 
@@ -979,9 +979,9 @@ impl Requests {
         let step = match outcome {
             DictationOutcome::Completed { text } => {
                 let invalid = if text.len() > MAX_CLIPBOARD_BYTES {
-                    Some(format!("文字超过 {MAX_CLIPBOARD_BYTES} 字节，无法复制。"))
+                    Some(format!("Text exceeds {MAX_CLIPBOARD_BYTES} bytes and could not be copied."))
                 } else if text.trim().is_empty() {
-                    Some("没有可复制的语音输入文字。".into())
+                    Some("No dictated text to copy.".into())
                 } else {
                     None
                 };
@@ -1063,7 +1063,7 @@ impl Requests {
                 let outcome = VisibleOutcome::failure(
                     VisibleOutcomeKind::CopyFailed,
                     Some(text),
-                    "无法完成复制，文字已保留。".into(),
+                    "Could not copy to clipboard; text was kept.".into(),
                 );
                 Err(self.outcome_result(take_id, CompleteStatus::CopyFailed, outcome))
             }
@@ -1222,7 +1222,7 @@ fn run_completion(
                 requests.abort_start(revision).map(|_| {
                     requests.show_outcome(
                         take_id,
-                        VisibleOutcome::presentation_failed(copied, "无法开始下一次语音输入"),
+                        VisibleOutcome::presentation_failed(copied, "could not start the next dictation"),
                     )
                 })
             }
@@ -2298,7 +2298,7 @@ mod tests {
         let outcome = visible(&snapshot, VisibleOutcomeKind::CopiedPresentationFailed);
         assert!(outcome.copied);
         assert!(outcome.text.is_none());
-        assert!(outcome.message.as_ref().unwrap().contains("已复制到剪贴板"));
+        assert!(outcome.message.as_ref().unwrap().contains("Copied to clipboard"));
         let duplicate = complete_without_effects(&shell, first.take_id, completed("single copy"));
         assert_result(&duplicate, CompleteStatus::Ignored, true);
         dismiss(&shell);

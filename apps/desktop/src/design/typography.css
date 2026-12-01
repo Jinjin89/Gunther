@@ -3,12 +3,10 @@
  * typography.ts (--gx-fs on the root).
  */
 :root[data-font="serif"] {
-  --gx-font-sans: ui-serif, "New York", "Iowan Old Style", Charter, "Bitstream Charter", "Source Serif Pro", Georgia, serif;
-  --atlas-sans: var(--gx-font-sans);
+  --gx-font-sans: var(--gx-font-display);
 }
 :root[data-font="rounded"] {
   --gx-font-sans: ui-rounded, "SF Pro Rounded", "Hiragino Maru Gothic ProN", "Segoe UI Variable Text", "Segoe UI", "Noto Sans", sans-serif;
-  --atlas-sans: var(--gx-font-sans);
 }
 /* Native controls do not inherit the face on their own. */
 :root[data-font] button, :root[data-font] input, :root[data-font] select, :root[data-font] textarea { font-family: inherit; }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { isMac } from "../shortcuts/shortcuts";
 import { flushAudio } from "./audioQueue";
 import {
   appendLiveAudio,
@@ -47,7 +48,11 @@ let owner: Session | null = null;
 
 function micMessage(reason: unknown): string {
   const name = reason instanceof DOMException ? reason.name : "";
-  if (name === "NotAllowedError" || name === "SecurityError") return "Microphone access was denied. Allow Gunther in System Settings → Privacy & Security → Microphone.";
+  if (name === "NotAllowedError" || name === "SecurityError") {
+    return isMac()
+      ? "Microphone access was denied. Allow Gunther in System Settings → Privacy & Security → Microphone."
+      : "Microphone access was denied. Allow Gunther to use the microphone in your system settings.";
+  }
   if (name === "NotFoundError") return "No microphone was found.";
   return "The microphone is busy or unavailable.";
 }

@@ -413,6 +413,7 @@ async function main() {
     await planning.getByRole("heading", { name: "Set up Slides", exact: true }).waitFor();
     assert.equal(await newOutput.getAttribute("aria-expanded"), "false", "The picker should fold after the first Setup.");
     await planning.getByRole("textbox", { name: "Focus", exact: true }).fill(FOCUS);
+    await planning.getByText("More options", { exact: true }).click();
     const newPreference = planning.getByRole("textbox", { name: "New item for What to emphasize", exact: true });
     await newPreference.fill(PREFERENCE);
     await newPreference.press("Enter");
@@ -450,14 +451,19 @@ async function main() {
       scroller.scrollTop = 0;
       const atTop = bar.getBoundingClientRect().bottom;
       scroller.scrollTop = (scroller.scrollHeight - scroller.clientHeight) / 2;
-      return { bottom, atTop, midScroll: bar.getBoundingClientRect().bottom, offset: scroller.scrollTop };
+      return {
+        bottom, atTop, midScroll: bar.getBoundingClientRect().bottom, offset: scroller.scrollTop,
+        height: bar.offsetHeight, padding: parseFloat(getComputedStyle(scroller).scrollPaddingBlockEnd),
+      };
     });
     assert.ok(footer.offset > 0, "The plan did not scroll at the narrow viewport.");
     assert.ok(Math.abs(footer.bottom - footer.atTop) <= 2 && Math.abs(footer.bottom - footer.midScroll) <= 2,
       "The planning action bar did not stay at the bottom of the scroller.");
+    assert.equal(footer.padding, footer.height, "The scroller did not reserve the planning action bar's height.");
     await page.setViewportSize(viewport);
 
     const { detail: planned, work: { plan: firstPlan }, workRoute } = await readPlan(initial);
+    await planning.getByRole("button", { name: "Notes & layout 2", exact: true }).click();
     const notes = planning.getByRole("textbox", { name: "Writer notes 2", exact: true });
     await notes.fill(WRITER_NOTES);
     const [patch] = await Promise.all([
@@ -495,9 +501,21 @@ async function main() {
     // Refine the selected slide, then read back the new head of the same lineage.
     await reader.getByRole("button", { name: "Go to slide 2", exact: true }).click();
     await reader.getByText("Slide 2 of 3", { exact: true }).waitFor();
+    const closedBudget = await reader.evaluate((surface) => parseFloat(getComputedStyle(surface).getPropertyValue("--stage-overhead")));
     await reader.getByRole("button", { name: "Refine slide", exact: true }).click();
-    await reader.getByRole("textbox", { name: "Refine", exact: true }).fill(REFINEMENT);
-    await submitTurn(page, reader.getByRole("button", { name: "Refine", exact: true }), "message");
+    const refine = reader.getByRole("form", { name: "Refine output", exact: true });
+    const refineBar = await refine.evaluate(async (bar) => {
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const pane = bar.closest(".library-middle-page");
+      return {
+        inset: pane.getBoundingClientRect().bottom - bar.getBoundingClientRect().bottom,
+        budget: parseFloat(getComputedStyle(bar.closest(".output-reader")).getPropertyValue("--stage-overhead")),
+      };
+    });
+    assert.ok(Math.abs(refineBar.inset - 8) <= 2, "Refine did not anchor to the bottom of the slide pane.");
+    assert.ok(refineBar.budget > closedBudget, "The slide stage did not reserve room for Refine.");
+    await refine.getByRole("textbox", { name: "Refine", exact: true }).fill(REFINEMENT);
+    await submitTurn(page, refine.getByRole("button", { name: "Refine", exact: true }), "message");
     await reader.locator(".outputs-stage").getByText(REVISED_HEADING, { exact: true }).waitFor();
     assert.deepEqual(turns.map(({ body }) => body.kind), ["plan", "approve", "message"]);
     assert.equal(turns[2].pathname, initial.pathname);

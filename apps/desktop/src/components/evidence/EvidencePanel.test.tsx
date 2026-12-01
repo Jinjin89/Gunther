@@ -6,7 +6,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { knowledgeApi } from "../../api";
 import { EvidenceDetail } from "./EvidenceDetail";
 import { EvidencePanel } from "./EvidencePanel";
-import { highlightRenderer } from "./highlight";
 
 vi.mock("./PdfViewer", () => ({ default: ({ page, quote }: { page?: number; quote?: string }) => <div data-testid="pdf" data-page={page} data-quote={quote} /> }));
 vi.mock("../../api", async (importOriginal) => {
@@ -266,13 +265,4 @@ it("returns from an inline original PDF to its cited passage", async () => {
   await userEvent.click(screen.getByRole("button", { name: "Passage" }));
   expect(screen.queryByTestId("pdf")).not.toBeInTheDocument();
   expect(screen.getByText("Second block.")).toHaveClass("is-cited");
-});
-
-describe("helpers", () => {
-  it("marks the text runs that belong to the cited passage and escapes the rest", () => {
-    const mark = highlightRenderer("The CD3D gene marks T cells.");
-    expect(mark({ str: "CD3D gene" })).toBe("<mark>CD3D gene</mark>");
-    expect(mark({ str: "<b>" })).toBe("&lt;b&gt;");
-    expect(mark({ str: "of" })).toBe("of");
-  });
 });

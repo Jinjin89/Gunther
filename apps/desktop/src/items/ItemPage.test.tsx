@@ -220,11 +220,14 @@ describe("source pages", () => {
     await user.click(screen.getByRole("button", { name: "Jump to 3:05: Definition" }));
     expect(audio.currentTime).toBe(185);
     expect(play).toHaveBeenCalledOnce();
-    fireEvent.keyDown(window, { key: "ArrowLeft" });
+    const player = screen.getByRole("group", { name: "Audio player" });
+    player.focus();
+    fireEvent.keyDown(player, { key: "ArrowLeft" });
     expect(audio.currentTime).toBe(180);
     await user.click(screen.getByRole("button", { name: /3:05\s*Definition/ }));
     expect(audio.currentTime).toBe(185);
-    fireEvent.keyDown(window, { key: " " });
+    player.focus();
+    fireEvent.keyDown(player, { key: " " });
     expect(play).toHaveBeenCalledTimes(3);
     await user.click(screen.getByRole("button", { name: "Playback speed 1×" }));
     expect(audio.playbackRate).toBe(1.25);

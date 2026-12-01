@@ -30,7 +30,7 @@ import { OPEN_SETTINGS_EVENT } from "./models/askModel";
 import { OPEN_HOME_SESSION_KEY } from "./pages/useHomeAsk";
 import { itemKey, sameItem, type ItemOrigin, type ItemRef } from "./items/itemRef";
 import { ShortcutSheet } from "./shortcuts/ShortcutSheet";
-import { formatCombo, useEscape, useShortcut } from "./shortcuts/shortcuts";
+import { formatCombo, useShortcut } from "./shortcuts/shortcuts";
 import { moveToTrash, restoreFromTrash, trashedMessage } from "./trash/trash";
 import "./atlas.css";
 
@@ -203,15 +203,6 @@ export default function App() {
     // In the desktop app the Capture window reports its own status; here the sheet is the recorder.
     if (!isTauriRuntime()) publishRecordingStatus({ ...snapshot, title });
   }, []);
-
-  const closeCapture = useCallback((force = false) => {
-    if (captureRecordingActive && !force) {
-      window.dispatchEvent(new CustomEvent("gunther:minimize-capture"));
-      notify("Recording continues in the background. Open the dock whenever you need it.");
-      return;
-    }
-    setCaptureOpen(false);
-  }, [captureRecordingActive, notify]);
 
   /** Move to a top-level view; Home only restores a search when coming back from a result. */
   const navigate = useCallback((next: AtlasView) => {
@@ -512,12 +503,6 @@ export default function App() {
     document.querySelector<HTMLElement>(".atlas-workspace")?.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
   }, [view, activeBaseId, openItemState?.ref]);
 
-  // Layers close top-most first: Capture, library sheets, the shortcut sheet.
-  useEscape(() => closeCapture(), captureOpen && !isTauriRuntime());
-  useEscape(() => setCreateBaseOpen(false), createBaseOpen);
-  useEscape(() => setEditingBaseId(null), Boolean(editingBaseId));
-
-  const layerOpen = captureOpen || createBaseOpen || Boolean(editingBaseId) || shortcutsOpen;
   const newNote = useCallback(() => {
     if (view === "base" && chatVisible.current) window.dispatchEvent(new CustomEvent("gunther:new-session"));
     else void openQuickNote();
@@ -526,19 +511,19 @@ export default function App() {
   // In the desktop app the native menu owns these keys (and shows them), so
   // the web layer only handles them in a browser; one path, never two.
   const menuOwnsKeys = isTauriRuntime();
-  useShortcut("/", openSearch, { enabled: !layerOpen });
-  useShortcut("mod+k", openSearch, { enabled: !layerOpen && !menuOwnsKeys });
-  useShortcut("mod+,", () => navigate("settings"), { enabled: !layerOpen && !menuOwnsKeys });
-  useShortcut("mod+1", () => navigate("home"), { enabled: !layerOpen });
-  useShortcut("mod+2", () => navigate("library"), { enabled: !layerOpen });
-  useShortcut("mod+3", () => navigate("inbox"), { enabled: !layerOpen });
-  useShortcut("mod+shift+c", () => openCapture(), { enabled: !layerOpen && !menuOwnsKeys });
-  useShortcut("mod+shift+r", () => openCapture("recording", "lecture", view === "base" ? activeBase?.id ?? null : null), { enabled: !layerOpen && !menuOwnsKeys });
-  useShortcut("mod+shift+l", toggleTheme, { enabled: !layerOpen && !menuOwnsKeys });
+  useShortcut("/", openSearch);
+  useShortcut("mod+k", openSearch, { enabled: !menuOwnsKeys });
+  useShortcut("mod+,", () => navigate("settings"), { enabled: !menuOwnsKeys });
+  useShortcut("mod+1", () => navigate("home"));
+  useShortcut("mod+2", () => navigate("library"));
+  useShortcut("mod+3", () => navigate("inbox"));
+  useShortcut("mod+shift+c", () => openCapture(), { enabled: !menuOwnsKeys });
+  useShortcut("mod+shift+r", () => openCapture("recording", "lecture", view === "base" ? activeBase?.id ?? null : null), { enabled: !menuOwnsKeys });
+  useShortcut("mod+shift+l", toggleTheme, { enabled: !menuOwnsKeys });
   useShortcut("?", () => setShortcutsOpen((current) => !current), { allowInModal: shortcutsOpen });
   useShortcut("mod+/", () => setShortcutsOpen((current) => !current), { allowInModal: shortcutsOpen, enabled: !menuOwnsKeys });
-  useShortcut("mod+[", () => navigate("library"), { enabled: view === "base" && !layerOpen });
-  useShortcut("mod+n", newNote, { enabled: !layerOpen && !menuOwnsKeys });
+  useShortcut("mod+[", () => navigate("library"), { enabled: view === "base" });
+  useShortcut("mod+n", newNote, { enabled: !menuOwnsKeys });
   // ⌘Z inside a field stays the field's own undo.
   useShortcut("mod+z", runToastAction, { enabled: Boolean(toast?.action), allowInInputs: false });
 
@@ -620,7 +605,7 @@ export default function App() {
         </main>
       </div>
 
-      <CaptureSheet open={captureOpen} bases={bases} workspaceId={captureWorkspaceId} resolveWorkspaceId={refreshWorkspaceId} baseId={captureTargetBaseId} initialKind={captureKind} initialRecordingContext={recordingContext} onRecordingState={setCaptureRecordingActive} onRecorderSnapshot={trackCaptureSnapshot} onClose={closeCapture} onSearch={openSearch} onCaptured={async (title, baseId, content, kind, captureId, url, boundWorkspaceId) => {
+      <CaptureSheet open={captureOpen} bases={bases} workspaceId={captureWorkspaceId} resolveWorkspaceId={refreshWorkspaceId} baseId={captureTargetBaseId} initialKind={captureKind} initialRecordingContext={recordingContext} onRecordingState={setCaptureRecordingActive} onRecorderSnapshot={trackCaptureSnapshot} onClose={() => setCaptureOpen(false)} onSearch={openSearch} onCaptured={async (title, baseId, content, kind, captureId, url, boundWorkspaceId) => {
         const result = await persistTextCapture({ title, baseId, content, kind, captureId, url, workspaceId: boundWorkspaceId });
         await refreshKnowledgeBases().catch(() => undefined);
         window.dispatchEvent(new CustomEvent("gunther:sources-updated"));

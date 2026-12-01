@@ -1,8 +1,10 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeBase } from "../../test/fixtures";
-import { HomeAsk, looksLikeQuestion } from "./HomeAsk";
+import { HomeAsk } from "./HomeAsk";
+
+afterEach(() => vi.restoreAllMocks());
 
 const noop = () => undefined;
 const baseProps = {
@@ -20,28 +22,24 @@ const baseProps = {
   onOpenSource: noop,
 };
 
-describe("looksLikeQuestion", () => {
-  it.each([
-    ["What marks T cells?", true],
-    ["why is the sky blue", true],
-    ["为什么 CD3D 重要", true],
-    ["compare the two papers on attention", true],
-    ["CD3D", false],
-    ["t cell markers", false],
-    ["", false],
-  ])("%s → %s", (text, expected) => expect(looksLikeQuestion(text)).toBe(expected));
-});
-
 describe("HomeAsk", () => {
-  it("offers to ask a search, loudly for a question and quietly for keywords", async () => {
+  it.each(["What marks T cells?", "CD3D", "资料整理"])("offers Ask Gunther for %s", async (query) => {
     const onAsk = vi.fn();
-    const { rerender } = render(<HomeAsk {...baseProps} query="What marks T cells?" onAsk={onAsk} />);
+    render(<HomeAsk {...baseProps} query={query} onAsk={onAsk} />);
     await userEvent.click(screen.getByRole("button", { name: /Ask Gunther/ }));
-    expect(onAsk).toHaveBeenCalledWith("What marks T cells?");
-    rerender(<HomeAsk {...baseProps} query="CD3D" onAsk={onAsk} />);
-    expect(screen.getByText("Or ask Gunther about this")).toBeInTheDocument();
-    rerender(<HomeAsk {...baseProps} query="" onAsk={onAsk} />);
-    expect(screen.queryByRole("button", { name: /Ask Gunther/ })).toBeNull();
+    expect(onAsk).toHaveBeenCalledExactlyOnceWith(query);
+  });
+
+  it("omits the offer until the search has text", () => {
+    render(<HomeAsk {...baseProps} query=" " />);
+    expect(screen.queryByRole("button", { name: /Ask Gunther/ })).not.toBeInTheDocument();
+  });
+
+  it.each([["MacIntel", "⌘↵"], ["Linux x86_64", "Ctrl+↵"]])("shows the Ask shortcut for %s", (platform, combo) => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    render(<HomeAsk {...baseProps} query="CD3D" />);
+    const offer = screen.getByRole("button", { name: /Ask Gunther/ });
+    expect(within(offer).getByText(combo, { selector: "kbd" })).toBeVisible();
   });
 
   it("shows the conversation, takes a follow-up and files it in a library", async () => {
@@ -66,15 +64,25 @@ describe("HomeAsk", () => {
     expect(screen.queryByRole("complementary", { name: "Evidence" })).toBeNull();
     await userEvent.type(screen.getByRole("textbox", { name: "Ask a follow-up" }), "And its gene?{Enter}");
     expect(onAsk).toHaveBeenCalledWith("And its gene?");
-    await userEvent.selectOptions(screen.getByRole("combobox", { name: "File in a library" }), "base_1");
-    expect(onFile).toHaveBeenCalledWith("base_1");
+    const picker = screen.getByRole("button", { name: /^File in a library/ });
+    await userEvent.click(picker);
+    const libraries = screen.getByRole("listbox", { name: "File in a library" });
+    await userEvent.click(within(libraries).getByRole("option", { name: /Immunology/ }));
+    expect(onFile).toHaveBeenCalledExactlyOnceWith("base_1");
+    expect(picker).toHaveFocus();
   });
 
   it("can be stopped while it is answering", async () => {
     const onCancel = vi.fn();
     render(<HomeAsk {...baseProps} active query="" pending="Why?" live={{ steps: [], text: "" }} onCancel={onCancel} />);
+    expect(screen.getByRole("button", { name: /^File in a library/ })).toBeDisabled();
     await userEvent.click(screen.getByRole("button", { name: "Stop" }));
     expect(onCancel).toHaveBeenCalledOnce();
+  });
+
+  it("disables filing for a new conversation before any messages are saved", () => {
+    render(<HomeAsk {...baseProps} active query="" />);
+    expect(screen.getByRole("button", { name: /^File in a library/ })).toBeDisabled();
   });
 
   it("says it is answering, and brings the search results back on request", async () => {

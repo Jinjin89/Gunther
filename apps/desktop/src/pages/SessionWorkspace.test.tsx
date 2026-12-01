@@ -6,6 +6,7 @@ import { AnswerStoppedError, ServiceUnavailableError, knowledgeApi, type AnswerE
 import { WEB_PREFERENCE_KEY, WEB_SEARCH_HINT } from "../models/askModel";
 import { persistentStorage } from "../persistentStorage";
 import { makeBase, makeSource } from "../test/fixtures";
+import { KnowledgeBaseWorkspace } from "./KnowledgeBaseWorkspace";
 import { Composer, ConversationMessage, SessionWorkspace } from "./SessionWorkspace";
 import { useLibraryChats } from "./useLibraryChats";
 
@@ -195,6 +196,29 @@ describe("Library Chat actions", () => {
     expect(markdown).toContain("# Markers");
     expect(markdown).toContain("> CD3D is a T-cell marker.");
     await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith("blob:session-export"), { timeout: 1500 });
+  });
+
+  it.each([1280, 1024])("focuses the cited sources heading from an answer at %dpx", async (width) => {
+    const user = userEvent.setup();
+    const earlier = { ...answer, id: "earlier-answer", content: "An older answer [1].", citations: [{ ...answer.citations[0]!, sourceTitle: "Earlier notes" }] };
+    vi.mocked(knowledgeApi.session).mockResolvedValue({ ...first, messages: [earlier, answer], messageCount: 2 });
+    vi.spyOn(knowledgeApi, "contents").mockResolvedValue({ sections: [], placements: [], sources: [] });
+    vi.stubGlobal("innerWidth", width);
+    vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains("library-workspace") ? new DOMRect(0, 0, width - 50, 720) : new DOMRect();
+    });
+    render(<KnowledgeBaseWorkspace base={base} workspaceId={null} onAdd={vi.fn()} onNotify={vi.fn()} onOpenSource={vi.fn()} onTrashed={vi.fn()} />);
+
+    const [earlierSources] = await screen.findAllByRole("button", { name: "1 source" });
+    if (width >= 1080) expect(screen.getByRole("tab", { name: "Studio" })).toHaveAttribute("aria-selected", "true");
+    else expect(screen.getByRole("button", { name: "Expand Evidence" })).toBeVisible();
+    await user.click(earlierSources!);
+
+    const evidence = within(screen.getByRole("tabpanel", { name: "Evidence" }));
+    const cited = within(evidence.getByRole("region", { name: "Cited sources" }));
+    expect(cited.getByRole("heading", { name: "Cited (1)" })).toHaveFocus();
+    expect(cited.getByText("Earlier notes")).toBeVisible();
   });
 });
 

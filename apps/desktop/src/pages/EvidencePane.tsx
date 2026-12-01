@@ -216,8 +216,7 @@ export function EvidencePane({ session, selected, chatVisible, sources, selected
     </article>;
   };
   return <div className="evidence-overview evidence-bands" aria-label="Evidence overview">
-    {briefPanel}
-    {(!noSources || process || context.coverage || context.checked) && <section className="evidence-context" aria-label="Answer check">
+    <section className="evidence-context" aria-label="Answer check">
       <header>
         <h3>Answer check</h3>
         {traceEnabled && onOpenTrace && <button type="button" className="gx-link" aria-label="View trace" onClick={onOpenTrace}>Trace ↗</button>}
@@ -227,12 +226,13 @@ export function EvidencePane({ session, selected, chatVisible, sources, selected
         <StepTimeline steps={steps} />
         <ResearchPlan context={context} />
       </EvidenceDisclosure>}
-    </section>}
+    </section>
     <section className="evidence-cited" aria-label="Cited sources">
       <CitedHeader citations={citations} imports={imports} />
       {citations.length ? citations.map((item, index) => card(item, index, citations, true))
         : <p>{noSources ? "No sources needed" : "Nothing cited"}</p>}
     </section>
+    {briefPanel}
     <SearchEvidence searched={context.searched} keyResultsUsed={context.keyResultsUsed}
       citations={citations} imports={imports} onOpen={onOpen} />
     {earlier.length > 0 && <EvidenceDisclosure title="Earlier in this conversation" count={earlier.length}>

@@ -15,7 +15,7 @@ export function CitedHeader({ citations, imports }: { citations: ConversationCit
     if (key && imports.status(find).status !== "imported" && !pending.has(key)) pending.set(key, find);
   }
   return <header className="evidence-cited-header">
-    <h3>Cited <span className="evidence-count">({citations.length})</span></h3>
+    <h3 className="evidence-cited-heading" tabIndex={-1}>Cited <span className="evidence-count">({citations.length})</span></h3>
     {imports && pending.size > 0 && <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm"
       disabled={imports.busy} onClick={() => void imports.importAll([...pending.values()])}>Add all cited ({pending.size})</button>}
   </header>;

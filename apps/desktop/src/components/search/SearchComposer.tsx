@@ -4,7 +4,7 @@ import type { KnowledgeBase } from "../../atlas";
 import { LibraryGlyph } from "../../design/LibraryGlyph";
 import { DictationStatus, MicGlyph } from "../Dictation";
 import { useDictatedField } from "../../services/useDictatedField";
-import { withShortcut } from "../../shortcuts/shortcuts";
+import { formatCombo, withShortcut } from "../../shortcuts/shortcuts";
 import { SkillChip, useAskSkills, useSkillMenu, type SkillBudget } from "./skills";
 import { MatchedTitle, TriggerMenu, useTriggerMenu, withoutTrigger } from "./TriggerMenu";
 
@@ -68,6 +68,13 @@ const sourceCount = (base: KnowledgeBase) => {
   const count = base.sourceCount;
   return `${count} ${count === 1 ? "source" : "sources"}`;
 };
+
+export function SearchWebToggle({ web, onWebChange }: Pick<SearchComposerProps, "web" | "onWebChange">) {
+  return <button type="button" className={`gx-tool ${web ? "is-on" : ""}`} onClick={() => onWebChange(!web)} aria-label="Web" aria-pressed={web} title={web ? "Web search is on" : "Include web search"}>
+    <Globe2 size={15} />
+    <span>Web</span>
+  </button>;
+}
 
 export const SearchComposer = forwardRef<SearchComposerHandle, SearchComposerProps>(function SearchComposer({
   bases,
@@ -194,14 +201,15 @@ export const SearchComposer = forwardRef<SearchComposerHandle, SearchComposerPro
     if (canSubmit) { dictation.discard(); onSubmit(); }
   };
 
+  const newLineHint = `${formatCombo("shift+enter")} for a new line`;
   const hint = skill
-    ? `/${skill} is on: ↵ to ask · ⇧↵ for a new line`
+    ? `/${skill} is on: ↵ to ask · ${newLineHint}`
     : opensLibrary
     ? `Press ↵ to open ${mentioned[0]!.title}, or type to search inside it`
     : mentioned.length
       ? `Searching ${mentioned.length === 1 ? mentioned[0]!.title : `${mentioned.length} libraries`}`
       : value.trim()
-        ? onAsk ? "↵ to search · ⌘↵ to ask · ⇧↵ for a new line" : "↵ to search · ⇧↵ for a new line"
+        ? ["↵ to search", onAsk && `${formatCombo("mod+enter")} to ask`, newLineHint].filter(Boolean).join(" · ")
         : "";
 
   return (
@@ -242,10 +250,7 @@ export const SearchComposer = forwardRef<SearchComposerHandle, SearchComposerPro
           <AtSign size={15} />
           <span>Library</span>
         </button>
-        <button type="button" className={`gx-tool ${web ? "is-on" : ""}`} onClick={() => onWebChange(!web)} aria-pressed={web} title={web ? "Web results are included" : "Include web results"}>
-          <Globe2 size={15} />
-          <span>Web</span>
-        </button>
+        <SearchWebToggle web={web} onWebChange={onWebChange} />
         {picker}
         <span className="gx-composer-hint" id={hintId} role={dictation.error ? "alert" : undefined}>{dictation.error ?? (dictating ? <DictationStatus state={dictation.state} level={dictation.level} /> : hint)}</span>
         <button type="button" className={`gx-tool gx-tool-icon gx-mic ${dictating ? "is-on" : ""} is-${dictation.state}`} onClick={dictation.toggle} aria-pressed={listening} aria-label={listening ? "Stop voice input" : "Voice input"} title={withShortcut(listening ? "Stop voice input" : "Speak instead of typing", "dictate")}>

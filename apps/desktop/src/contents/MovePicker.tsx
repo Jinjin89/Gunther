@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, Search, X } from "lucide-react";
 import type { ContentsItemRef, ContentsSource } from "@gunther/contracts";
+import { useEscape } from "../shortcuts/shortcuts";
+import { useModalFocusTrap } from "../shortcuts/useModalFocusTrap";
 import { isDescendant, rowDetail, sectionList, type ContentsTree } from "./contentsTree";
 
 type PickerProps = { tree: ContentsTree; onClose: () => void } & (
@@ -17,13 +19,10 @@ export function MovePicker(props: PickerProps) {
   const { tree, onClose } = props;
   const [filter, setFilter] = useState("");
   const [chosen, setChosen] = useState<Set<string>>(new Set());
+  const dialog = useRef<HTMLElement>(null);
   const field = useRef<HTMLInputElement>(null);
-  useEffect(() => { field.current?.focus(); }, []);
-  useEffect(() => {
-    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") { event.stopPropagation(); onClose(); } };
-    window.addEventListener("keydown", escape, true);
-    return () => window.removeEventListener("keydown", escape, true);
-  }, [onClose]);
+  useModalFocusTrap(dialog, true, field);
+  useEscape(onClose);
 
   const needle = filter.trim().toLowerCase();
   const sections = useMemo(() => sectionList(tree), [tree]);
@@ -60,7 +59,7 @@ export function MovePicker(props: PickerProps) {
 
   const title = props.mode === "move" ? "Move to…" : `Add sources to “${props.section.title}”`;
   return createPortal(<div className="contents-picker-overlay" role="presentation" onMouseDown={onClose}>
-    <section className="contents-picker" role="dialog" aria-modal="true" aria-label={title} onMouseDown={(event) => event.stopPropagation()}>
+    <section ref={dialog} className="contents-picker" role="dialog" aria-modal="true" aria-label={title} tabIndex={-1} onMouseDown={(event) => event.stopPropagation()}>
       <header><strong>{title}</strong><button type="button" className="gx-icon-btn" aria-label="Close" onClick={onClose}><X size={15} /></button></header>
       <label className="contents-picker-search"><Search size={14} /><input ref={field} value={filter} placeholder={props.mode === "move" ? "Filter sections" : "Filter sources"} aria-label="Filter" onChange={(event) => setFilter(event.target.value)} /></label>
       {body()}

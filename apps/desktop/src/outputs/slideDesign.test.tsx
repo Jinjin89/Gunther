@@ -60,6 +60,7 @@ describe("slide planning and design persistence", () => {
     const user = userEvent.setup();
     expect(screen.getByText("Quality remains unknown")).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Edit outline" }));
+    await user.click(screen.getByRole("button", { name: "Notes & layout 3" }));
     expect(screen.getByRole("combobox", { name: "Layout 3" })).toHaveValue("custom_saved");
     await user.click(screen.getByRole("button", { name: "Remove slide 2" }));
     expect(screen.getByRole("textbox", { name: "Heading 2" })).toHaveFocus();

@@ -2,8 +2,7 @@ import type { ActivityItem, OutputScope, OutputType, PlanStatus } from "@gunther
 import { LoaderCircle, Trash2 } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { knowledgeApi } from "../api";
-import type { MenuItem } from "../contents/SectionMenu";
-import { ArtifactMenu } from "./ArtifactMenu";
+import { ArtifactMenu, type MenuItem } from "./ArtifactMenu";
 import { outputActivityTarget, outputTargetKey, planAddress } from "./artifactConversations";
 import { outputActivity } from "./liveOutput";
 import { outputIcon, resolveOutputType } from "./outputCatalog";
@@ -223,9 +222,9 @@ export function StudioColumn({ studio, scope, sourceState, sourceCount, disabled
             {card.status === "saved" ? <small>
               {card.label}{" "}<span aria-hidden="true">/ v{card.version}</span>
               <span className="gx-sr-only">Version {card.version}</span>
-            </small> : <small>
+            </small> : <small className="studio-card-detail">
               <span className="studio-card-state" data-state={card.status}>{statusLabels[card.status]}</span>
-              {card.detail && <> · {card.detail}</>}
+              {card.detail && <span>· {card.detail}</span>}
             </small>}
           </span>
         </button>

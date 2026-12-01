@@ -1,6 +1,8 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import type { SessionMessage } from "@gunther/contracts";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { forgetAskSkills } from "../components/search/skills";
 import { makeBase, makeSource } from "../test/fixtures";
 import { HomePage } from "./HomePage";
 
@@ -9,6 +11,11 @@ const api = vi.hoisted(() => ({
   search: vi.fn(),
   webSearch: vi.fn(),
   importSource: vi.fn(),
+  askSkills: vi.fn().mockResolvedValue([]),
+  modelMenu: vi.fn().mockResolvedValue(null),
+  sessions: vi.fn().mockResolvedValue([]),
+  createSession: vi.fn(),
+  sendMessageStream: vi.fn(),
 }));
 
 vi.mock("../api", () => ({
@@ -47,6 +54,8 @@ const renderHome = (overrides: Partial<React.ComponentProps<typeof HomePage>> = 
 };
 
 const searchBox = () => screen.getByRole("textbox", { name: "Search your knowledge or the web" });
+
+afterEach(() => vi.restoreAllMocks());
 
 describe("HomePage", () => {
   beforeEach(() => {
@@ -190,6 +199,16 @@ describe("HomePage search", () => {
     expect(window.localStorage.getItem("gunther:search-web")).toBe("on");
   });
 
+  it.each([["MacIntel", "⌘↵"], ["Win32", "Ctrl+↵"]])("labels the composer shortcut for %s", async (platform, combo) => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    renderHome();
+
+    expect(screen.queryByRole("button", { name: /Ask Gunther/ })).not.toBeInTheDocument();
+    await userEvent.type(searchBox(), "notes");
+    expect(searchBox()).toHaveAccessibleDescription(expect.stringContaining(`${combo} to ask`));
+    expect(screen.getByRole("button", { name: /Ask Gunther/ })).toBeVisible();
+  });
+
   it("does not let an older slow query overwrite newer results", async () => {
     let resolveOlder: ((value: Awaited<ReturnType<typeof api.search>>) => void) | undefined;
     api.search
@@ -321,5 +340,88 @@ describe("HomePage search", () => {
     expect(screen.queryByRole("region", { name: "Search results" })).not.toBeInTheDocument();
     expect(searchBox()).toHaveValue("");
     expect(screen.getByRole("region", { name: "Jump back in" })).toBeVisible();
+  });
+});
+
+describe("HomePage Ask", () => {
+  const session = { id: "home-chat", knowledgeBaseId: "@home", messages: [], messageCount: 0 };
+  const message: SessionMessage = {
+    id: "question", sessionId: session.id, role: "user", content: "sampling", citations: [], createdAt: "2026-10-02T08:00:00.000Z",
+    context: { sourcesConsidered: 1, assertionsConsidered: 0, verifiedAssertions: 0, retrievalMode: "all", responderMode: "model" },
+  };
+  const answer: SessionMessage = { ...message, id: "answer", role: "assistant", content: "The forecast explains the change." };
+  const turn = { session: { ...session, messageCount: 2 }, userMessage: message, assistantMessage: answer };
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    forgetAskSkills();
+    api.sources.mockResolvedValue([]);
+    api.search.mockResolvedValue([]);
+    api.webSearch.mockResolvedValue({ query: "sampling", answer: "", sources: [], mode: "not_configured" });
+    api.createSession.mockResolvedValue(session);
+    api.sendMessageStream.mockReset().mockResolvedValue(turn);
+  });
+
+  afterEach(() => {
+    forgetAskSkills();
+    api.askSkills.mockResolvedValue([]);
+    api.modelMenu.mockResolvedValue(null);
+  });
+
+  it.each(["Search button", "search shortcut"])("shows one composer and restores search with the %s", async (method) => {
+    const base = makeBase({ id: "field", title: "Field notes" });
+    api.modelMenu.mockResolvedValue({
+      models: ["Summary", "Analysis"].map((label) => ({ ref: label, provider: "Provider", label, display: label, vision: false, levels: [] })),
+      default: { model: "Summary", effort: "high" }, efforts: [],
+    });
+    const { props, rerender } = renderHome({ bases: [base], focusRequest: 1 });
+
+    const search = searchBox();
+    fireEvent.change(search, { target: { value: "@field", selectionStart: 6 } });
+    fireEvent.keyDown(search, { key: "Enter" });
+    fireEvent.change(search, { target: { value: "sampling" } });
+    fireEvent.keyDown(search, { key: "Enter" });
+    fireEvent.click(screen.getByRole("button", { name: /Ask Gunther/ }));
+    expect(await screen.findByText(answer.content)).toBeVisible();
+    const followUp = screen.getByRole("textbox", { name: "Ask a follow-up" });
+    expect(screen.getAllByRole("textbox")).toEqual([followUp]);
+    const context = within(screen.getByRole("group", { name: "Ask settings" }));
+    expect(context.getByText("Field notes")).toBeVisible();
+    fireEvent.click(context.getByRole("button", { name: "Web" }));
+    expect(context.getByRole("button", { name: "Web" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(context.getByRole("button", { name: "Model: Summary" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /Analysis/ }));
+
+    if (method === "Search button") fireEvent.click(context.getByRole("button", { name: "Search" }));
+    else rerender(<HomePage {...props} focusRequest={2} />);
+
+    expect(searchBox()).toHaveValue("sampling");
+    expect(searchBox()).toHaveFocus();
+    expect(screen.queryByRole("textbox", { name: "Ask a follow-up" })).not.toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Search results" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Model: Analysis" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Web" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("carries the chosen research depth into the follow-up composer", async () => {
+    const user = userEvent.setup();
+    api.askSkills.mockResolvedValue([{ command: "research", title: "Deep research", description: "Explore evidence", budgets: ["standard", "deep"] }]);
+    api.sendMessageStream.mockResolvedValueOnce({ ...turn, assistantMessage: { ...answer, content: "Which locations?", context: {
+      ...answer.context, skill: { name: "research", version: 1, title: "Deep research", auto: false },
+      research: { state: "asking", budget: "deep", used: { searches: 0, reads: 0 }, limits: { searches: 8, reads: 8 }, coreQuestion: "", doneWhen: "" },
+    } } }).mockResolvedValueOnce({ ...turn, userMessage: { ...message, id: "follow-up", content: "The two coastal sites" }, assistantMessage: { ...answer, id: "follow-up-answer" } });
+    renderHome();
+
+    await user.type(searchBox(), "/res");
+    await screen.findByRole("option", { name: /Deep research/ });
+    await user.keyboard("{Enter}");
+    await user.click(await screen.findByRole("button", { name: "Deep" }));
+    await user.type(searchBox(), "sampling{Enter}");
+    expect(await screen.findByText("Which locations?")).toBeVisible();
+    const conversation = within(screen.getByRole("region", { name: "Conversation with Gunther" }));
+    expect(await conversation.findByRole("button", { name: "Deep" })).toHaveAttribute("aria-pressed", "true");
+
+    await user.type(conversation.getByRole("textbox", { name: "Ask a follow-up" }), "The two coastal sites{Enter}");
+    expect(api.sendMessageStream).toHaveBeenLastCalledWith(session.id, expect.objectContaining({ content: "The two coastal sites", skill: "research", budget: "deep" }), expect.any(Function), expect.any(AbortSignal));
   });
 });

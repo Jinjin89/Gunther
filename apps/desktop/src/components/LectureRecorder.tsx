@@ -59,6 +59,7 @@ import {
   type WindowOutcome,
 } from "../services/liveTranscript";
 import { parseTranscript } from "../items/sourceContent";
+import { isMac } from "../shortcuts/shortcuts";
 import { TranscriptParagraphs } from "./TranscriptParagraphs";
 import { preserveRecordingDraft, type ImportedAudioDraft, type RecordingDraft } from "../services/recordingDrafts";
 import {
@@ -99,7 +100,7 @@ export const MICROPHONE_PERMISSION_TIMEOUT_MS = 15_000;
 
 export class MicrophonePermissionTimeoutError extends Error {
   constructor() {
-    super("macOS did not answer the microphone permission request in time.");
+    super("The microphone permission request timed out.");
     this.name = "MicrophonePermissionTimeoutError";
   }
 }
@@ -182,28 +183,38 @@ function microphoneFailure(reason: unknown): { issue: MicrophoneIssue; notice: s
   const name = reason && typeof reason === "object" && "name" in reason
     ? String(reason.name)
     : "";
+  // Use Gunther's desktop guidance when there is no platform identifier.
+  const mac = !navigator.platform || isMac();
   if (name === "MicrophonePermissionTimeoutError") {
     return {
       issue: "timeout",
-      notice: "macOS has not answered the microphone request. Check for a permission dialog behind this window. If none appears, open System Settings → Privacy & Security → Microphone, enable Gunther, then choose Retry microphone.",
+      notice: mac
+        ? "macOS has not answered the microphone request. Check for a permission dialog behind this window. If none appears, open System Settings → Privacy & Security → Microphone, enable Gunther, then choose Retry microphone."
+        : "The microphone request timed out. Check for a permission dialog behind this window. If none appears, allow Gunther to use the microphone in your system settings, then choose Retry microphone.",
     };
   }
   if (name === "NotAllowedError" || name === "SecurityError") {
     return {
       issue: "denied",
-      notice: "Microphone access was denied. Open macOS System Settings → Privacy & Security → Microphone, enable Gunther, then return here and choose Retry microphone.",
+      notice: mac
+        ? "Microphone access was denied. Open macOS System Settings → Privacy & Security → Microphone, enable Gunther, then return here and choose Retry microphone."
+        : "Microphone access was denied. Allow Gunther to use the microphone in your system settings, then choose Retry microphone.",
     };
   }
   if (name === "NotFoundError" || name === "OverconstrainedError") {
     return {
       issue: "unavailable",
-      notice: "macOS could not find an available microphone. Connect or enable an input in System Settings → Sound → Input, then choose Retry microphone.",
+      notice: mac
+        ? "macOS could not find an available microphone. Connect or enable an input in System Settings → Sound → Input, then choose Retry microphone."
+        : "No microphone is available. Connect a microphone or enable an input in your system sound settings, then choose Retry microphone.",
     };
   }
   const detail = reason instanceof Error ? reason.message : "Unknown microphone error";
   return {
     issue: "failed",
-    notice: `macOS could not open the microphone. Check System Settings → Privacy & Security → Microphone and Sound → Input, then choose Retry microphone. Details: ${detail}`,
+    notice: mac
+      ? `macOS could not open the microphone. Check System Settings → Privacy & Security → Microphone and Sound → Input, then choose Retry microphone. Details: ${detail}`
+      : `Could not open the microphone. Check microphone permissions and audio input in your system settings, then choose Retry microphone. Details: ${detail}`,
   };
 }
 

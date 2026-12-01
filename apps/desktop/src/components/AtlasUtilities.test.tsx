@@ -1,7 +1,8 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import * as recordingSpool from "../services/recordingSpool";
 import { CaptureSheet, SettingsPageV2 } from "./AtlasUtilities";
 
 const menuBar = vi.hoisted(() => ({
@@ -152,6 +153,88 @@ describe("CaptureSheet web snapshots", () => {
     expect(onCaptured).toHaveBeenCalledExactlyOnceWith(
       queued.title, null, queued.content, "note", queued.id, undefined, "wsp_primary",
     );
+  });
+});
+
+describe("CaptureSheet overlay dismissal", () => {
+  function renderOverlay() {
+    const onClose = vi.fn();
+    const onSearch = vi.fn();
+    render(<CaptureSheet open bases={[]} onClose={onClose} onSearch={onSearch} onCaptured={vi.fn()} onAssetCaptured={vi.fn()} />);
+    return { onClose, onSearch };
+  }
+
+  it.each(["backdrop", "Close capture", "Search your knowledge"])("checks unsaved work before dismissal via %s", async (action) => {
+    const user = userEvent.setup();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    const { onClose, onSearch } = renderOverlay();
+    const source = screen.getByRole("textbox", { name: "Source content" });
+    await user.type(source, "Keep this draft while I decide.");
+    const dismiss = async () => {
+      if (action === "backdrop") fireEvent.mouseDown(screen.getByRole("dialog", { name: "Capture something" }));
+      else await user.click(screen.getByRole("button", { name: action }));
+    };
+
+    await dismiss();
+    expect(confirm).toHaveBeenCalledExactlyOnceWith("Discard this unsaved Capture? This cannot be undone.");
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onSearch).not.toHaveBeenCalled();
+    expect(source).toHaveValue("Keep this draft while I decide.");
+
+    await dismiss();
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(onSearch).toHaveBeenCalledTimes(action === "Search your knowledge" ? 1 : 0);
+  });
+
+  it("dismisses an empty overlay on backdrop press without confirmation", () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const { onClose } = renderOverlay();
+    fireEvent.mouseDown(screen.getByRole("dialog", { name: "Capture something" }));
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("minimizes an open microphone request on Escape and keeps the note beside it", async () => {
+    const user = userEvent.setup();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const onClose = vi.fn();
+    let denyMicrophone!: (error: DOMException) => void;
+    const pending = new Promise<MediaStream>((_resolve, reject) => { denyMicrophone = reject; });
+    const getUserMedia = vi.fn().mockReturnValue(pending);
+    const originalMedia = Object.getOwnPropertyDescriptor(navigator, "mediaDevices");
+    Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia } });
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+    vi.spyOn(recordingSpool, "assertRecordingSpoolAvailable").mockResolvedValue(undefined);
+    const view = render(<>
+      <main data-testid="workspace" />
+      <CaptureSheet open bases={[]} workspaceId="wsp_primary" onClose={onClose} onCaptured={vi.fn()} onAssetCaptured={vi.fn()} />
+    </>);
+    try {
+      await user.type(screen.getByRole("textbox", { name: "Source content" }), "A note beside the recording.");
+      await user.click(screen.getByRole("tab", { name: "Recording" }));
+      await user.click(screen.getByRole("button", { name: "Start recording" }));
+      await waitFor(() => expect(getUserMedia).toHaveBeenCalledOnce());
+      expect(screen.getByTestId("workspace")).toHaveAttribute("inert");
+
+      await user.keyboard("{Escape}");
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(screen.getByTestId("workspace")).not.toHaveAttribute("inert");
+      expect(onClose).not.toHaveBeenCalled();
+      expect(confirm).not.toHaveBeenCalled();
+
+      await user.click(screen.getByRole("button", { name: "Expand recording" }));
+      await user.click(screen.getByRole("tab", { name: "Note" }));
+      expect(screen.getByRole("textbox", { name: "Source content" })).toHaveValue("A note beside the recording.");
+      await user.click(screen.getByRole("tab", { name: /^Recording\b/ }));
+      await user.keyboard("{Escape}");
+      await act(async () => { denyMicrophone(new DOMException("Denied", "NotAllowedError")); });
+      expect(screen.getByRole("alert")).toHaveTextContent("Allow Gunther to use the microphone in your system settings");
+    } finally {
+      view.unmount();
+      if (originalMedia) Object.defineProperty(navigator, "mediaDevices", originalMedia);
+      else Reflect.deleteProperty(navigator, "mediaDevices");
+    }
   });
 });
 

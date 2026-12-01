@@ -24,7 +24,7 @@
 .create-base-sheet > header strong { font-family: var(--gx-font-display); font-weight: 500; letter-spacing: -0.01em; }
 .capture-sheet header small,
 .create-base-sheet > header small { color: var(--gx-faint) !important; font-size: calc(11px * var(--gx-fs, 1)); font-weight: 600; letter-spacing: 0.06em; }
-.capture-spark { border: 1px solid var(--gx-line); background: var(--gx-surface-2); color: var(--gx-brand); }
+.capture-spark { border: 1px solid var(--gx-line); background: var(--gx-surface-2); color: var(--gx-muted); }
 .capture-target-row,
 .capture-sheet > footer,
 .create-base-sheet > footer { background: var(--gx-surface-2); }
@@ -65,10 +65,10 @@
 .create-base-fields input,
 .create-base-fields textarea { border-color: var(--gx-line-2); background: var(--gx-surface); font-size: calc(13px * var(--gx-fs, 1)); }
 .create-base-fields textarea { font-family: var(--gx-font-sans); }
-.create-base-fields input:focus,
-.create-base-fields textarea:focus,
-.profile-edit-form input:focus,
-.profile-edit-form textarea:focus { border-color: var(--gx-line-3) !important; background: var(--gx-surface) !important; box-shadow: var(--gx-ring) !important; }
+:is(.create-base-fields, .profile-edit-form) :is(input, textarea):focus,
+.filing-target select:focus { border-color: var(--gx-line-3); background: var(--gx-surface); box-shadow: none; }
+:is(.create-base-fields, .profile-edit-form) :is(input, textarea):focus-visible,
+.filing-target select:focus-visible { outline: 2px solid var(--gx-ink); }
 .create-base-color button i { background: var(--gx-id-green); }
 .create-base-color button.color-blue i { background: var(--gx-id-blue); }
 .create-base-color button.color-clay i { background: var(--gx-id-clay); }
@@ -116,7 +116,6 @@
 .text-button:hover { text-decoration: underline; text-underline-offset: 3px; }
 .notebook-header kbd { border-color: rgba(255, 255, 255, 0.24); background: transparent; color: inherit; opacity: 0.7; }
 :root[data-theme="dark"] .notebook-header kbd { border-color: rgba(0, 0, 0, 0.2); }
-.send-button:hover:not(:disabled) { background: color-mix(in srgb, var(--gx-ink) 82%, var(--gx-canvas)); }
 .base-export:hover,
 .base-edit:hover { border-color: var(--gx-line-3); color: var(--gx-ink) !important; background: var(--gx-surface-2); }
 
@@ -151,7 +150,7 @@
   letter-spacing: -0.02em !important;
   line-height: 1.15 !important;
 }
-.chat-welcome h1 { font-size: clamp(30px, 2.6vw, 36px) !important; }
+.chat-welcome h1 { font-size: calc(clamp(30px, 2.6vw, 36px) * var(--gx-fs, 1)) !important; }
 .utility-page > header { margin-bottom: 28px; }
 .utility-page > header p,
 .notebook-header p,
@@ -161,23 +160,26 @@
 
 /* Library workspace chrome */
 .base-monogram,
-.welcome-orbit {
+.welcome-orbit,
+.context-monogram {
   border: 0;
   background: var(--gx-id-green) !important;
-  color: #fff !important;
+  color: var(--gx-on-ink) !important;
   font-family: var(--gx-font-sans) !important;
   font-weight: 650;
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14), inset 0 -1px 0 rgba(0, 0, 0, 0.12);
 }
 .base-monogram.color-blue,
-.welcome-orbit.color-blue { background: var(--gx-id-blue) !important; }
+.welcome-orbit.color-blue,
+.context-monogram.color-blue { background: var(--gx-id-blue) !important; }
 .base-monogram.color-clay,
-.welcome-orbit.color-clay { background: var(--gx-id-clay) !important; }
+.welcome-orbit.color-clay,
+.context-monogram.color-clay { background: var(--gx-id-clay) !important; }
 .studio-control-group label { color: var(--gx-faint); font-size: calc(11px * var(--gx-fs, 1)); font-weight: 600; letter-spacing: 0.06em; }
 .studio-control-group button { border-radius: var(--gx-radius-pill); padding: 0 11px; background: var(--gx-surface); transition: border-color var(--gx-dur-fast) var(--gx-ease), color var(--gx-dur-fast) var(--gx-ease); }
 .studio-control-group button:hover { border-color: var(--gx-line-3); color: var(--gx-ink) !important; }
 .studio-control-group button.is-active { border-color: var(--gx-ink); background: var(--gx-ink); color: var(--gx-on-ink) !important; }
-.studio-output-empty { color: var(--gx-brand); }
+.studio-output-empty { color: var(--gx-muted); }
 .studio-output-empty strong { font-family: var(--gx-font-display); font-weight: 500; }
 .studio-document.is-generated { box-shadow: var(--gx-shadow-md); }
 .overview-question,
@@ -190,7 +192,7 @@
 .notebook-tabs button:hover { color: var(--gx-ink) !important; }
 .notebook-tabs button.is-active { background: var(--gx-surface); color: var(--gx-ink) !important; box-shadow: var(--gx-shadow-sm); }
 .notebook-tabs button.is-active i { background: var(--gx-ink); color: var(--gx-on-ink); }
-.notebook-search:focus-within { border-color: var(--gx-line-3); box-shadow: var(--gx-ring); }
+.notebook-search:focus-within { border-color: var(--gx-ink); box-shadow: none; }
 .notebook-list > button { transition: background-color var(--gx-dur-fast) var(--gx-ease), border-color var(--gx-dur-fast) var(--gx-ease); }
 .notebook-list > button.is-active { box-shadow: var(--gx-shadow-sm); }
 .notebook-list > button strong { font-family: var(--gx-font-sans); font-size: calc(13px * var(--gx-fs, 1)); }
@@ -231,16 +233,16 @@
   min-height: 40px;
   padding: 0 16px 0 13px;
   gap: 9px;
-  border: 0;
+  border: 1px solid var(--gx-line-3);
   border-radius: 12px;
-  background: var(--gx-ink);
-  color: var(--gx-on-ink);
+  background: var(--gx-surface);
+  color: var(--gx-ink);
+  z-index: var(--gx-z-toast);
   box-shadow: var(--gx-shadow-lg);
   font-size: var(--gx-text-sm);
   animation: gx-toast-in 320ms var(--gx-ease-spring) both;
 }
-.atlas-toast svg { flex: none; color: #74d3b1; }
-:root[data-theme="dark"] .atlas-toast svg { color: #16745c; }
+.atlas-toast svg { flex: none; color: var(--gx-brand); }
 @keyframes gx-toast-in { from { opacity: 0; transform: translateY(10px) scale(0.96); } to { opacity: 1; transform: none; } }
 
 /* Recording dock */
@@ -258,8 +260,6 @@
 /* Serif is for reading and display; interface labels, inputs and numbers are sans. */
 .material-action-grid strong,
 .material-collection > header strong,
-.conversation-title > strong,
-.conversation-title form input,
 .recording-dock-summary strong,
 .recording-dock-time,
 .lecture-clock strong,
@@ -269,7 +269,6 @@
 .citation-card > header strong,
 .empty-citations strong,
 .accepted-units .unit-origin p,
-.composer textarea,
 .chapter-number,
 .studio-document section > span,
 .base-health-stats strong,
@@ -281,7 +280,6 @@
 .lecture-clock strong,
 .base-health-stats strong,
 .profile-stats-v2 strong { font-variant-numeric: tabular-nums; font-weight: 600 !important; letter-spacing: -0.02em; }
-.composer textarea { font-size: calc(15px * var(--gx-fs, 1)) !important; line-height: 1.5 !important; }
 .material-action-grid strong,
 .material-collection > header strong { font-weight: 600 !important; letter-spacing: -0.005em; }
 .material-collection > header strong { font-size: calc(15px * var(--gx-fs, 1)) !important; }
@@ -297,24 +295,6 @@
 .material-kind-icon.kind-link { color: var(--gx-id-amber); }
 .material-kind-icon.kind-image,
 .material-action-icon.is-meeting { color: var(--gx-id-violet); }
-.context-monogram {
-  background: var(--gx-id-green) !important;
-  color: #fff !important;
-  font-family: var(--gx-font-sans) !important;
-  font-weight: 650;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14), inset 0 -1px 0 rgba(0, 0, 0, 0.12);
-}
-.context-monogram.color-blue { background: var(--gx-id-blue) !important; }
-.context-monogram.color-clay { background: var(--gx-id-clay) !important; }
-:root[data-theme="dark"] .context-monogram { color: #1a1a18 !important; }
-
-/* Conversation */
-.assistant-mark { border: 1px solid var(--gx-line-2); background: var(--gx-surface) !important; color: var(--gx-brand) !important; }
-.user-mark { border-radius: 50%; background: var(--gx-hover) !important; color: var(--gx-muted) !important; }
-.conversation-message.role-user .message-body { font-family: var(--gx-font-sans); font-size: calc(15px * var(--gx-fs, 1)); }
-.message-body { color: var(--gx-ink); }
-.message-body sup { color: var(--gx-brand); }
-.thinking-row .gx-brandmark { color: var(--gx-brand); }
 
 /* Library identity inside the workspace */
 .welcome-glyph { margin-bottom: 18px; animation: gx-chip-in 420ms var(--gx-ease-spring) both; }
@@ -350,7 +330,6 @@
 .notebook-error { border-color: color-mix(in srgb, var(--gx-danger) 26%, transparent) !important; background: var(--gx-danger-wash) !important; }
 .recording-dock-controls .is-finish,
 .lecture-controls .record-stop,
-.send-button.is-stop:hover,
 .claim-status.is-disputed { color: var(--gx-danger) !important; }
 .lecture-notice,
 .transcription-state.is-local-only,

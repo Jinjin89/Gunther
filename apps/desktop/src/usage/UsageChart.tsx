@@ -4,9 +4,9 @@ import { count } from "./format";
 import type { UsageDay, UsageRange } from "./types";
 
 const SERIES = [
-  { label: "Cached input", color: "#d4d4d4" },
-  { label: "Uncached input", color: "#888888" },
-  { label: "Output", color: "#222222" },
+  { label: "Cached input", color: "var(--gx-usage-cached)" },
+  { label: "Uncached input", color: "var(--gx-usage-uncached)" },
+  { label: "Output", color: "var(--gx-usage-output)" },
 ];
 const dayLabel = (day: string) => new Date(`${day}T12:00:00`).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 const dayKey = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;

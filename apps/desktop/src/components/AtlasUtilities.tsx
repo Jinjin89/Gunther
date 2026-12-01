@@ -2,7 +2,7 @@ import { persistentStorage } from "../persistentStorage";
 import { flushPersistentStorage } from "../persistentStorage";
 import type { CreateKnowledgeBaseInput, RecordingSession } from "@gunther/contracts";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
 import {
   ArrowRight,
   Bookmark,
@@ -64,6 +64,7 @@ import {
   type RecordingDraft,
 } from "../services/recordingDrafts";
 import { comboKeys, formatCombo, useEscape, useShortcut, withShortcut } from "../shortcuts/shortcuts";
+import { useModalFocusTrap } from "../shortcuts/useModalFocusTrap";
 import { LibraryFolderSettings } from "./LibraryFolderSettings";
 import { SemanticSearchSetting } from "./SemanticSearchSetting";
 import { ServiceSettings } from "./ServiceSettings";
@@ -171,18 +172,22 @@ export function CaptureSheet({ open, bases, workspaceId = null, resolveWorkspace
   const [otherKind, setOtherKind] = useState<Exclude<CaptureKind, "recording">>("note");
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [recordingActive, setRecordingActive] = useState(false);
-  const [recordingMinimized, setRecordingMinimized] = useState(false);
+  const [minimized, setRecordingMinimized] = useState(false);
+  const recordingMinimized = recordingActive && minimized;
   const [recorderSnapshot, setRecorderSnapshot] = useState<RecorderSnapshot>(emptyRecorderSnapshot);
   const [recordingDraftId, setRecordingDraftId] = useState<string | null>(null);
   const [recordingDrafts, setRecordingDrafts] = useState<RecordingDraft[]>([]);
   const [dragging, setDragging] = useState(false);
   const [pasteHint, setPasteHint] = useState<{ kind: "link" | "table"; value: string } | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
-  const shortcutActions = useRef({ submit: () => undefined as void, switchKind: (_: CaptureKind) => undefined as void, hide: () => undefined as void, launch: (_: CaptureLaunchRequest) => undefined as void, showRecorder: () => undefined as void });
+  const shortcutActions = useRef({ submit: () => undefined as void, switchKind: (_: CaptureKind) => undefined as void, close: () => undefined as void, launch: (_: CaptureLaunchRequest) => undefined as void, showRecorder: () => undefined as void });
   const [interruptedRecordings, setInterruptedRecordings] = useState<RecordingSession[]>([]);
   const [recoveringRecordingId, setRecoveringRecordingId] = useState<string | null>(null);
   const recorderRef = useRef<LectureRecorderHandle>(null);
+  const captureDialogRef = useRef<HTMLElement>(null);
   const captureFormRef = useRef<HTMLFormElement>(null);
+  const captureUrlRef = useRef<HTMLInputElement>(null);
+  const captureContentRef = useRef<HTMLTextAreaElement>(null);
   const targetBase = bases.find((base) => base.id === targetBaseId);
   const recordingBase = bases.find((base) => base.id === recordingBaseId);
   const recordingTargetLabel = recordingBase?.title ?? "Inbox · organize later";
@@ -192,6 +197,17 @@ export function CaptureSheet({ open, bases, workspaceId = null, resolveWorkspace
   );
   // Text, a link or a file waiting in the non-recording tabs, whichever tab is showing.
   const hasUnreviewedWork = Boolean(title.trim() || content.trim() || linkUrl.trim() || selectedFile);
+  const captureVisible = open && !recordingMinimized;
+  useModalFocusTrap(captureDialogRef, surface === "overlay" && captureVisible);
+  useLayoutEffect(() => {
+    if (!captureVisible) return;
+    if (kind === "link") captureUrlRef.current?.focus({ preventScroll: true });
+    if (kind === "note" || kind === "table") captureContentRef.current?.focus({ preventScroll: true });
+  }, [captureVisible, kind]);
+  useEffect(() => {
+    // A failed microphone request can end the session while its dock is visible.
+    if (!recordingActive && minimized) setRecordingMinimized(false);
+  }, [minimized, recordingActive]);
   useEffect(() => {
     if (!open) return;
     setTargetBaseId(baseId ?? "");
@@ -245,13 +261,8 @@ export function CaptureSheet({ open, bases, workspaceId = null, resolveWorkspace
   }, []);
   useEffect(() => {
     const expand = () => shortcutActions.current.showRecorder();
-    const minimize = () => setRecordingMinimized(true);
     window.addEventListener("gunther:expand-capture", expand);
-    window.addEventListener("gunther:minimize-capture", minimize);
-    return () => {
-      window.removeEventListener("gunther:expand-capture", expand);
-      window.removeEventListener("gunther:minimize-capture", minimize);
-    };
+    return () => window.removeEventListener("gunther:expand-capture", expand);
   }, []);
   useEffect(() => {
     // The menu bar names the recording while there is one.
@@ -295,14 +306,13 @@ export function CaptureSheet({ open, bases, workspaceId = null, resolveWorkspace
     setPreviewUrl(url);
     return () => URL.revokeObjectURL(url);
   }, [selectedFile]);
-  useShortcut("mod+enter", () => shortcutActions.current.submit(), { enabled: open, allowInInputs: true, allowInModal: true });
+  useShortcut("mod+enter", () => shortcutActions.current.submit(), { enabled: captureVisible, allowInInputs: true, allowInModal: true });
   useShortcut(["mod+1", "mod+2", "mod+3", "mod+4", "mod+5", "mod+6"], (event) => {
     const index = Number(event.code.replace(/\D/g, "") || event.key) - 1;
     const next = captureKinds[index];
     if (next) shortcutActions.current.switchKind(next.id);
-  }, { enabled: open, allowInInputs: true, allowInModal: true });
-  // In its own window, Esc hides Capture to the menu bar; nothing is lost.
-  useEscape(() => shortcutActions.current.hide(), open && surface === "window");
+  }, { enabled: captureVisible, allowInInputs: true, allowInModal: true });
+  useEscape(() => shortcutActions.current.close(), captureVisible);
   if (!open) return null;
 
   const restoreRecording = async (draft: RecordingDraft) => {
@@ -572,11 +582,13 @@ export function CaptureSheet({ open, bases, workspaceId = null, resolveWorkspace
     setRecordingMinimized(true);
   };
   const closeCaptureSurface = () => {
-    if (surface === "window") {
-      onHide?.();
-      return;
+    if (surface === "window" || recordingActive) {
+      keepInBackground();
+      return true;
     }
+    if (!confirmDiscard()) return false;
     onClose();
+    return true;
   };
   const startWindowDrag = (event: ReactMouseEvent<HTMLElement>) => {
     if (surface !== "window" || event.button !== 0 || !("__TAURI_INTERNALS__" in window)) return;
@@ -624,7 +636,7 @@ export function CaptureSheet({ open, bases, workspaceId = null, resolveWorkspace
       </span>
       <span className={`gx-capture-status ${recorderIsLive ? "is-live" : ""}`} role="status" data-tauri-drag-region={surface === "window" ? true : undefined}>{recorderIsLive && <i />}{statusLine}</span>
       <span className="gx-capture-head-actions" data-no-drag>
-        {onSearch && <button type="button" className="gx-icon-button" onClick={() => { if (surface === "overlay") onClose(true); onSearch(); }} aria-label="Search your knowledge" title={withShortcut("Search your knowledge", "search")}><Search size={15} /></button>}
+        {onSearch && <button type="button" className="gx-icon-button" onClick={() => { if (surface === "window" || closeCaptureSurface()) onSearch(); }} aria-label="Search your knowledge" title={withShortcut("Search your knowledge", "search")}><Search size={15} /></button>}
         {surface === "window"
           ? <button type="button" className="gx-capture-hide" onClick={keepInBackground} title={`${hideActionLabel}  Esc`} aria-label={hideActionLabel}><Minimize2 size={14} /><span>{hideActionLabel}</span></button>
           : <>
@@ -684,7 +696,7 @@ export function CaptureSheet({ open, bases, workspaceId = null, resolveWorkspace
 
       {kind === "link" && <div className="gx-capture-url">
         <Globe size={16} />
-        <input type="text" inputMode="url" autoCapitalize="none" autoCorrect="off" spellCheck={false} value={linkUrl} onChange={(event) => { setLinkUrl(event.target.value); setFileError(null); }} placeholder="Paste a link — https://…" maxLength={2_048} aria-label="Web page URL" autoFocus />
+        <input ref={captureUrlRef} type="text" inputMode="url" autoCapitalize="none" autoCorrect="off" spellCheck={false} value={linkUrl} onChange={(event) => { setLinkUrl(event.target.value); setFileError(null); }} placeholder="Paste a link — https://…" maxLength={2_048} aria-label="Web page URL" />
         {linkPreview && <span className="gx-capture-url-ok"><Check size={13} />{hostLabel(linkPreview)}</span>}
       </div>}
       {kind === "link" && <p className="gx-capture-note">{linkPreview ? "Gunther keeps an unchangeable snapshot of this page, even if it changes or disappears later." : "Any public http or https page. The page itself is fetched and kept on this device."}</p>}
@@ -701,6 +713,7 @@ export function CaptureSheet({ open, bases, workspaceId = null, resolveWorkspace
         <LectureRecorder key={recorderKey} ref={recorderRef} title={recordingTitleText} knowledgeBaseId={recordingBaseId} workspaceId={workspaceId} recordingContext={recordingContext} onKnowledgeContent={updateLectureContent} onTitleChange={setRecordingTitleText} onStatusChange={setRecorderSnapshot} onDraftChange={updateRecordingDraft} onActiveChange={(active) => { setRecordingActive(active); onRecordingState?.(active); }} />
       </div>}
       {kind !== null && kind !== "recording" && <textarea
+        ref={captureContentRef}
         id="capture-content"
         className={`gx-capture-text ${kind === "table" ? "is-data" : ""} ${kind === "note" ? "is-note" : ""}`}
         value={content}
@@ -710,7 +723,6 @@ export function CaptureSheet({ open, bases, workspaceId = null, resolveWorkspace
         rows={kind === "note" ? 10 : kind === "table" ? 9 : 4}
         maxLength={1_000_000}
         aria-label="Source content"
-        autoFocus={kind === "note" || kind === "table"}
       />}
       {pasteHint && <div className="gx-capture-hint" role="status">
         {pasteHint.kind === "link" ? <Globe size={14} /> : <Table2 size={14} />}
@@ -744,7 +756,7 @@ export function CaptureSheet({ open, bases, workspaceId = null, resolveWorkspace
   shortcutActions.current = {
     submit: () => { if (canSubmit && !working) captureFormRef.current?.requestSubmit(); },
     switchKind: switchCaptureKind,
-    hide: closeCaptureSurface,
+    close: closeCaptureSurface,
     launch: applyLaunch,
     showRecorder,
   };
@@ -771,7 +783,10 @@ export function CaptureSheet({ open, bases, workspaceId = null, resolveWorkspace
   }
 
   return <>
-    <section className={`atlas-overlay ${recordingMinimized ? "is-capture-minimized" : ""}`} onMouseDown={recordingActive ? undefined : closeCaptureSurface} role="dialog" aria-modal="true" aria-label={kind === "recording" ? "Recording workspace" : "Capture something"}>
+    <section ref={captureDialogRef} className={`atlas-overlay ${recordingMinimized ? "is-capture-minimized" : ""}`}
+      onMouseDown={recordingActive ? undefined : (event) => { event.preventDefault(); closeCaptureSurface(); }}
+      role="dialog" aria-modal={recordingMinimized ? undefined : true} aria-label={kind === "recording" ? "Recording workspace" : "Capture something"}
+      hidden={recordingMinimized} tabIndex={-1}>
       {captureForm}
     </section>
     {recordingDock}
@@ -786,6 +801,10 @@ export function CreateKnowledgeBaseSheet({ open, base, onClose, onSave, onTrash 
   const [color, setColor] = useState<CreateKnowledgeBaseInput["color"]>("green");
   const [working, setWorking] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const dialog = useRef<HTMLElement>(null);
+  const titleField = useRef<HTMLInputElement>(null);
+  useModalFocusTrap(dialog, open, titleField);
+  useEscape(onClose, open);
   useEffect(() => {
     if (!open) return;
     setTitle(base?.title ?? "");
@@ -821,11 +840,11 @@ export function CreateKnowledgeBaseSheet({ open, base, onClose, onSave, onTrash 
     }
   };
 
-  return <section className="atlas-overlay" onMouseDown={onClose} role="dialog" aria-modal="true" aria-label={base ? "Edit library" : "Create library"}><form className="create-base-sheet" onMouseDown={(event) => event.stopPropagation()} onSubmit={(event) => void submit(event)}>
+  return <section ref={dialog} className="atlas-overlay" onMouseDown={onClose} role="dialog" aria-modal="true" aria-label={base ? "Edit library" : "Create library"} tabIndex={-1}><form className="create-base-sheet" onMouseDown={(event) => event.stopPropagation()} onSubmit={(event) => void submit(event)}>
     <header role="none"><span><small>{base ? "Library settings" : "New library"}</small><strong>{base ? "Edit library" : "Start a library"}</strong></span><button type="button" onClick={onClose} aria-label="Close library details"><X size={17} /></button></header>
     <div className="create-base-intro"><span><BookOpen size={18} /></span><div><h2>{base ? "Keep the field boundary explicit." : "Create a lasting home for this subject."}</h2><p>{base ? "Changes update the library’s identity without rewriting its sessions, sources, or accepted revisions." : "A library is a durable home for one subject — for example, Bioinformatics. Capture first, then file documents, notes, photos, links, recordings and data here once they belong together."}</p></div></div>
     {!base && <div className="create-base-path" aria-label="Library setup path"><span><i>1</i><strong>Name the subject</strong><small>Create its boundary</small></span><em /><span><i>2</i><strong>Bring sources</strong><small>Any captured material</small></span><em /><span><i>3</i><strong>Build knowledge</strong><small>Review and connect</small></span></div>}
-    <div className="create-base-fields"><label><span>Name</span><input autoFocus value={title} onChange={(event) => setTitle(event.target.value)} placeholder="e.g. Decision Science" maxLength={160} /></label><label><span>Field label</span><input value={eyebrow} onChange={(event) => setEyebrow(event.target.value)} placeholder="e.g. Applied reasoning" maxLength={80} /></label><label className="is-wide"><span>Guiding question</span><textarea value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="What do you want this library to help you understand?" rows={2} maxLength={1000} /></label><label className="is-wide"><span>Description</span><textarea value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Describe its scope, boundaries, and intended use." rows={3} maxLength={2000} /></label></div>
+    <div className="create-base-fields"><label><span>Name</span><input ref={titleField} value={title} onChange={(event) => setTitle(event.target.value)} placeholder="e.g. Decision Science" maxLength={160} /></label><label><span>Field label</span><input value={eyebrow} onChange={(event) => setEyebrow(event.target.value)} placeholder="e.g. Applied reasoning" maxLength={80} /></label><label className="is-wide"><span>Guiding question</span><textarea value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="What do you want this library to help you understand?" rows={2} maxLength={1000} /></label><label className="is-wide"><span>Description</span><textarea value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Describe its scope, boundaries, and intended use." rows={3} maxLength={2000} /></label></div>
     <fieldset className="create-base-color"><legend>Accent</legend>{(["green", "blue", "clay"] as const).map((item) => <button type="button" key={item} className={`color-${item} ${color === item ? "is-active" : ""}`} onClick={() => setColor(item)} aria-label={`Use ${item} accent`}><i />{item}{color === item && <Check size={12} />}</button>)}</fieldset>
     {error && <p className="create-base-error" role="alert"><CircleAlert size={13} />{error}</p>}
     <footer>{base && onTrash ? <button type="button" className="quiet-button gx-sheet-trash" onClick={onTrash}><Trash2 size={13} />Move library to Trash</button> : <span>{base ? "Session history and accepted knowledge stay unchanged." : "Inbox sources can be filed here at any time."}</span>}<div><button type="button" className="quiet-button" onClick={onClose}>Cancel</button><button className="primary-button" disabled={working || !title.trim() || question.trim().length < 3 || description.trim().length < 3}>{working ? "Saving…" : base ? "Save details" : "Create library"}<ArrowRight size={14} /></button></div></footer>

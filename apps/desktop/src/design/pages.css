@@ -16,7 +16,7 @@
   color: var(--gx-faint);
   transition: border-color var(--gx-dur-fast) var(--gx-ease), box-shadow var(--gx-dur-fast) var(--gx-ease);
 }
-.gx-filter:focus-within { border-color: var(--gx-line-3); box-shadow: var(--gx-ring); }
+.gx-filter:focus-within { border-color: var(--gx-ink); }
 .gx-filter input { min-width: 0; flex: 1; height: 100%; border: 0; outline: 0; background: transparent; color: var(--gx-ink); font-size: var(--gx-text-sm); }
 .gx-filter input::placeholder { color: var(--gx-ghost); }
 .gx-filter button { width: 22px; height: 22px; display: grid; place-items: center; border: 0; border-radius: 6px; background: transparent; color: var(--gx-faint) !important; }
@@ -216,7 +216,6 @@
   appearance: none;
   -webkit-appearance: none;
 }
-.gx-select-label select:focus-visible { outline: 0; border-color: var(--gx-line-3); box-shadow: var(--gx-ring); }
 .gx-inbox-skeleton { padding: 18px 16px; display: flex; gap: 14px; border-bottom: 1px solid var(--gx-line); }
 .gx-inbox-skeleton:last-child { border-bottom: 0; }
 .gx-inbox-skeleton i { width: 32px; height: 32px; flex: none; border-radius: 9px; }

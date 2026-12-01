@@ -1,6 +1,6 @@
 import type { ArtifactPart, OutlineItem, PlanPart, PlanPartEdit, SkillRun } from "@gunther/contracts";
-import { ArrowDown, ArrowUp, Plus, X } from "lucide-react";
-import { useId, useLayoutEffect, useRef } from "react";
+import { ArrowDown, ArrowUp, ChevronRight, Plus, X } from "lucide-react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { finishLineEdit, newPlanRowId } from "./PreferenceFields";
 import { sectionHash } from "./sections";
 
@@ -91,6 +91,7 @@ export function OutlineEditor({ value, onChange, unitLabel, max, layouts, firstP
   const hasTitle = layouts.includes("title");
   const firstMovable = firstPartRole || hasTitle ? 1 : 0;
   const uid = useId();
+  const [expandedRows, setExpandedRows] = useState(() => new Set<string>());
   const headings = useRef(new Map<string, HTMLInputElement>());
   const addButton = useRef<HTMLButtonElement>(null);
   const focus = useRef<string | null | undefined>(undefined);
@@ -102,6 +103,13 @@ export function OutlineEditor({ value, onChange, unitLabel, max, layouts, firstP
   }, [value]);
 
   const change = (id: string, edit: Partial<PlanPartEdit>) => onChange(value.map((row) => row.id === id ? { ...row, ...edit } : row));
+  const toggleDetails = (id: string) => {
+    setExpandedRows((previous) => {
+      const next = new Set(previous);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
+  };
   const move = (index: number, to: number) => {
     if (index < firstMovable || to < firstMovable || to >= value.length) return;
     const next = value.slice();
@@ -113,6 +121,8 @@ export function OutlineEditor({ value, onChange, unitLabel, max, layouts, firstP
   };
   const remove = (index: number) => {
     if (value.length <= 1 || index < firstMovable) return;
+    const id = value[index]?.id;
+    if (id && expandedRows.has(id)) toggleDetails(id);
     focus.current = value[index + 1]?.id ?? value[index - 1]?.id ?? null;
     onChange(value.filter((_, position) => position !== index));
   };
@@ -154,6 +164,13 @@ export function OutlineEditor({ value, onChange, unitLabel, max, layouts, firstP
         const position = index + 1;
         const error = headingIssue(row.heading);
         const errorId = `${uid}-${row.id}-heading`;
+        const detailsId = `${uid}-${row.id}-details`;
+        const expanded = expandedRows.has(row.id);
+        const detailsLabel = layouts.length ? "Notes & layout" : "Notes";
+        const savedDetails = [
+          row.notes?.trim() && "Notes added",
+          row.layout && `${LAYOUT_LABELS[row.layout] ?? row.layout} layout`,
+        ].filter(Boolean).join(" · ");
         const choices = layouts.filter((layout) => !hasTitle || (layout === "title") === (index === 0));
         return <li key={row.id}>
           <div className="outputs-outline-fields">
@@ -166,14 +183,6 @@ export function OutlineEditor({ value, onChange, unitLabel, max, layouts, firstP
             {error && <small className="plan-field-error" id={errorId}>{error}</small>}
             <label>Goal<input value={row.goal} aria-label={`Goal ${position}`} maxLength={400} disabled={disabled}
               onKeyDown={finishLineEdit} onChange={(event) => change(row.id, { goal: event.currentTarget.value })} /></label>
-            <label>Writer notes<textarea value={row.notes ?? ""} aria-label={`Writer notes ${position}`} rows={2} maxLength={400} disabled={disabled}
-              onChange={(event) => change(row.id, { notes: event.currentTarget.value })} /></label>
-            {layouts.length > 0 && <label>Layout<select value={row.layout ?? ""} aria-label={`Layout ${position}`} disabled={disabled}
-              onChange={(event) => change(row.id, { layout: event.currentTarget.value || null })}>
-              <option value="">Auto</option>
-              {row.layout && !choices.includes(row.layout) && <option value={row.layout}>{LAYOUT_LABELS[row.layout] ?? row.layout} (saved)</option>}
-              {choices.map((layout) => <option key={layout} value={layout}>{LAYOUT_LABELS[layout] ?? layout}</option>)}
-            </select></label>}
           </div>
           <div className="plan-row-actions">
             <button type="button" className="gx-icon-button" aria-label={`Move up ${unitLabel} ${position}`} title="Move up"
@@ -182,6 +191,23 @@ export function OutlineEditor({ value, onChange, unitLabel, max, layouts, firstP
               disabled={disabled || index < firstMovable || index === value.length - 1} onClick={() => move(index, index + 1)}><ArrowDown size={14} aria-hidden="true" /></button>
             <button type="button" className="gx-icon-button" aria-label={`Remove ${unitLabel} ${position}`} title="Remove"
               disabled={disabled || value.length <= 1 || index < firstMovable} onClick={() => remove(index)}><X size={14} aria-hidden="true" /></button>
+          </div>
+          <div className="outputs-outline-disclosure">
+            <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" aria-label={`${detailsLabel} ${position}`}
+              aria-expanded={expanded} aria-controls={detailsId} onClick={() => toggleDetails(row.id)}>
+              <ChevronRight size={14} aria-hidden="true" />{detailsLabel}
+            </button>
+            {!expanded && savedDetails && <small>{savedDetails}</small>}
+          </div>
+          <div className="outputs-outline-fields outputs-outline-details" id={detailsId} hidden={!expanded}>
+            <label>Writer notes<textarea value={row.notes ?? ""} aria-label={`Writer notes ${position}`} rows={2} maxLength={400} disabled={disabled}
+              onChange={(event) => change(row.id, { notes: event.currentTarget.value })} /></label>
+            {layouts.length > 0 && <label>Layout<select value={row.layout ?? ""} aria-label={`Layout ${position}`} disabled={disabled}
+              onChange={(event) => change(row.id, { layout: event.currentTarget.value || null })}>
+              <option value="">Auto</option>
+              {row.layout && !choices.includes(row.layout) && <option value={row.layout}>{LAYOUT_LABELS[row.layout] ?? row.layout} (saved)</option>}
+              {choices.map((layout) => <option key={layout} value={layout}>{LAYOUT_LABELS[layout] ?? layout}</option>)}
+            </select></label>}
           </div>
         </li>;
       })}</ol>

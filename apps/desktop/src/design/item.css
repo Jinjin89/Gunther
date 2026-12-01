@@ -211,7 +211,7 @@ input.gx-item-title.is-editable::placeholder { color: var(--gx-ghost); }
   transition: border-color var(--gx-dur-fast) var(--gx-ease), box-shadow var(--gx-dur-fast) var(--gx-ease);
 }
 .gx-picker-trigger:hover:not(:disabled) { border-color: var(--gx-line-3); }
-.gx-picker.is-open .gx-picker-trigger { border-color: var(--gx-line-3); box-shadow: var(--gx-ring); }
+.gx-picker.is-open .gx-picker-trigger { border-color: var(--gx-ink); }
 .gx-picker-trigger:disabled { opacity: 0.55; }
 .gx-picker-value { min-width: 0; flex: 1; overflow: hidden; font-size: calc(13.5px * var(--gx-fs, 1)); font-weight: 540; text-overflow: ellipsis; white-space: nowrap; }
 .gx-picker-chevron { flex: none; color: var(--gx-faint); }
@@ -603,7 +603,7 @@ input.gx-item-title.is-editable::placeholder { color: var(--gx-ghost); }
   color: var(--gx-faint);
   transition: border-color var(--gx-dur-fast) var(--gx-ease), box-shadow var(--gx-dur-fast) var(--gx-ease);
 }
-.gx-find:focus-within { border-color: var(--gx-line-3); box-shadow: var(--gx-ring); }
+.gx-find:focus-within { border-color: var(--gx-ink); }
 .gx-find input { min-width: 0; flex: 1; border: 0; outline: 0; background: transparent; color: var(--gx-ink); font-size: var(--gx-text-sm); }
 .atlas-app-shell .gx-find input:focus-visible { outline: 0; }
 .gx-find button { width: 22px; height: 22px; display: grid; place-items: center; border: 0; border-radius: 6px; background: transparent; color: var(--gx-faint) !important; }

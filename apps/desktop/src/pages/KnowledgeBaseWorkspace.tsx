@@ -418,11 +418,22 @@ export function KnowledgeBaseWorkspace({ base, workspaceId, onAdd, onNotify, onO
     setInspector({ tab: "evidence", detail: { contextKey: key, citations, index, passageSelector } });
     reveal("evidence");
   }, [contextKey, reveal]);
+  const citedFocusMessage = useRef<string | null>(null);
   const inspectSources = (message: SessionMessage) => {
+    citedFocusMessage.current = message.id;
     chats.setSelectedMessageId(message.id);
     setInspector({ tab: "evidence", detail: null });
     reveal("evidence");
   };
+  useLayoutEffect(() => {
+    const requested = citedFocusMessage.current;
+    citedFocusMessage.current = null;
+    if (requested === null || selectedMessage?.id !== requested || inspectorLayout.collapsed || inspector.tab !== "evidence" || inspector.detail) return;
+    const heading = inspectorColumn.current?.querySelector<HTMLHeadingElement>(".evidence-cited-heading");
+    heading?.focus({ preventScroll: true });
+    const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    heading?.scrollIntoView?.({ block: "nearest", behavior: reduceMotion ? "auto" : "smooth" });
+  });
   const inspectCitation = (message: SessionMessage, index: number) => {
     chats.setSelectedMessageId(message.id);
     openEvidence(message.citations, index, `chat:${message.sessionId}:${message.id}`);

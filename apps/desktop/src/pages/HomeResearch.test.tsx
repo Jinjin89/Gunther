@@ -64,7 +64,7 @@ describe("research from Home", () => {
     // The chip was cleared when the question went, and is back for the answer to it.
     expect(await screen.findByRole("button", { name: "Remove /research" })).toBeVisible();
     expect(await screen.findByRole("button", { name: "Deep" })).toHaveAttribute("aria-pressed", "true");
-    await user.type(box(), "Cool roofs and green roofs{Enter}");
+    await user.type(screen.getByRole("textbox", { name: "Ask a follow-up" }), "Cool roofs and green roofs{Enter}");
     await waitFor(() => expect(api.sendMessageStream).toHaveBeenCalledTimes(2));
     expect(api.sendMessageStream.mock.calls[1]![1]).toMatchObject({ skill: "research", budget: "deep" });
   });

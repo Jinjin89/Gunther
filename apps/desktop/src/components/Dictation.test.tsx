@@ -1,5 +1,5 @@
 import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { DictationStatus } from "./Dictation";
 
 describe("DictationStatus", () => {
@@ -12,5 +12,11 @@ describe("DictationStatus", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Listening — speak now");
     rerender(<DictationStatus state="finishing" level={0.5} />);
     expect(screen.getByRole("status")).toHaveTextContent("Finishing");
+  });
+
+  it.each([["MacIntel", "⌘⇧M"], ["Win32", "Ctrl+Shift+M"], ["Linux x86_64", "Ctrl+Shift+M"]])("labels the stop shortcut on %s", (platform, shortcut) => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    render(<DictationStatus state="listening" level={0.5} />);
+    expect(screen.getByRole("status")).toHaveTextContent(`${shortcut} to stop`);
   });
 });

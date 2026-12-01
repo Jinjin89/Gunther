@@ -89,15 +89,15 @@
 .atlas-toast .gx-toast-action {
   margin-left: 6px;
   padding: 3px 8px;
-  border: 1px solid color-mix(in srgb, var(--gx-on-ink) 28%, transparent);
+  border: 1px solid var(--gx-line-3);
   border-radius: 6px;
   background: transparent;
-  color: var(--gx-on-ink);
+  color: inherit;
   font: inherit;
   font-weight: 600;
   cursor: pointer;
 }
-.atlas-toast .gx-toast-action:hover { background: color-mix(in srgb, var(--gx-on-ink) 12%, transparent); }
+.atlas-toast .gx-toast-action:hover { background: var(--gx-hover); }
 .atlas-toast .gx-toast-action kbd { margin-left: 6px; opacity: 0.6; font-family: inherit; font-size: calc(11px * var(--gx-fs, 1)); }
 
 @media (max-width: 720px) {

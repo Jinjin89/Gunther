@@ -1,6 +1,7 @@
 import { Keyboard, X } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useRef } from "react";
 import { comboKeys, SHORTCUTS, useEscape, type ShortcutGroup } from "./shortcuts";
+import { useModalFocusTrap } from "./useModalFocusTrap";
 
 const GROUPS: ShortcutGroup[] = ["General", "Go to", "Capture", "Inbox and items", "Writing", "Recordings"];
 
@@ -10,22 +11,17 @@ function Combo({ combo }: { combo: string }) {
 
 /** Every shortcut in one calm sheet, generated from the same registry that handles them. */
 export function ShortcutSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const closeButton = useRef<HTMLButtonElement>(null);
+  const dialog = useRef<HTMLElement>(null);
+  useModalFocusTrap(dialog, open);
   useEscape(onClose, open);
-  useEffect(() => {
-    if (!open) return undefined;
-    const previous = document.activeElement as HTMLElement | null;
-    closeButton.current?.focus();
-    return () => previous?.focus?.();
-  }, [open]);
   if (!open) return null;
   return (
     <div className="gx-sheet-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <section className="gx-shortcut-sheet" role="dialog" aria-modal="true" aria-labelledby="gx-shortcuts-title">
+      <section ref={dialog} className="gx-shortcut-sheet" role="dialog" aria-modal="true" aria-labelledby="gx-shortcuts-title" tabIndex={-1}>
         <header>
           <span className="gx-shortcut-icon"><Keyboard size={16} /></span>
           <h2 id="gx-shortcuts-title">Keyboard shortcuts</h2>
-          <button ref={closeButton} type="button" className="gx-icon-button" onClick={onClose} aria-label="Close" title="Close  Esc"><X size={15} /></button>
+          <button type="button" className="gx-icon-button" onClick={onClose} aria-label="Close" title="Close  Esc"><X size={15} /></button>
         </header>
         <div className="gx-shortcut-groups">
           {GROUPS.map((group) => (

@@ -30,6 +30,8 @@ type ReadDetail = (conversationId: string) => Promise<ArtifactConversationDetail
 export const PlanDetailReader = createContext<ReadDetail | null>(null);
 
 type Preferences = Pick<PlanSetup, "emphasize" | "avoid">;
+type BlockerField = "scope" | "model" | "effort" | "web" | "voices" | "preferences" | "outline" | "coverage" | "count" | "plan";
+type PlanBlocker = { field: BlockerField; message: string; actionable?: true };
 type Fields = Required<Preferences> & {
   options: PlanOptions | null;
   outline: PlanPart[] | null;
@@ -49,8 +51,6 @@ type Draft = {
 const EMPTY_MARKS: Readonly<Record<string, ArtifactMark>> = {};
 const OUTLINE_FIELDS = ["heading", "goal", "layout", "notes"] as const;
 const LINE_FIELDS = ["text"] as const;
-const MODEL_BLOCKER = "Choose an available model.";
-const EFFORT_BLOCKER = "Choose a supported effort for this model.";
 const PLAN_CHANGED = "The plan changed. Review the current plan before generating.";
 const OPTION_LABELS: Partial<Record<keyof PlanOptions, string>> = {
   scope: "Source scope", focus: "Focus", title: "Title", audience: "Audience", length: "Length",
@@ -279,7 +279,7 @@ function mergeFields(base: Fields, mine: Fields, latest: Fields, preferMine: boo
 }
 
 function useWorkEdits(detail: ArtifactConversationDetail, work: ArtifactWork, controller: StudioPlanning,
-  validate: (fields: Fields) => string, dirty: { current: boolean } | undefined) {
+  validate: (fields: Fields) => PlanBlocker | null, dirty: { current: boolean } | undefined) {
   const read = useContext(PlanDetailReader);
   const state = useRef<Draft | null>(null);
   if (!state.current) {
@@ -479,33 +479,43 @@ function preferenceMarks(preferences: PlanPreferences, fields: Required<Preferen
   return marks;
 }
 
-function modelProblem(setup: PlanSetup, menu: ModelMenu | null) {
-  if (!menu?.models.length) return "Choose an available model in Settings.";
+function modelProblem(setup: PlanSetup, menu: ModelMenu | null): PlanBlocker | null {
+  if (!menu?.models.length) return { field: "model", message: "Choose an available model in Settings." };
   const model = menu.models.find((item) => item.ref === (setup.model ?? menu.default?.model));
-  if (!model) return MODEL_BLOCKER;
-  if (setup.effort && !model.levels.some((level) => level.id === setup.effort)) return EFFORT_BLOCKER;
-  return "";
+  if (!model) return { field: "model", message: "Choose an available model.", actionable: true };
+  if (setup.effort && !model.levels.some((level) => level.id === setup.effort)) {
+    return { field: "effort", message: "Choose a supported effort for this model.", actionable: true };
+  }
+  return null;
 }
 
 function settingsProblem(type: OutputType, setup: PlanSetup, props: Pick<PlanningWorkspaceProps,
-  "modelMenu" | "sourceState" | "webAvailable">, needsWeb = true) {
+  "modelMenu" | "sourceState" | "webAvailable">, needsWeb = true): PlanBlocker | null {
   const provider = modelProblem(setup, props.modelMenu);
   if (provider) return provider;
   const sources = props.sourceState(setup.scope);
-  if (sources === "loading") return "Sources are loading.";
-  if (sources === "error") return "The sources couldn’t load. Reopen the library to try again.";
-  if (sources === "empty") return setup.scope.mode === "selection"
-    ? "Select sources in the Library and choose Use current selection."
-    : "Add a source to the Library to continue.";
-  if (needsWeb && setup.web && !props.webAvailable) return "Turn off web search or connect a web search provider in Settings.";
+  if (sources === "loading") return { field: "scope", message: "Sources are loading." };
+  if (sources === "error") return { field: "scope", message: "The sources couldn’t load. Reopen the library to try again." };
+  if (sources === "empty") return {
+    field: "scope", message: setup.scope.mode === "selection"
+      ? "Select sources in the Library and choose Use current selection."
+      : "Add a source to the Library to continue.",
+  };
+  if (needsWeb && setup.web && !props.webAvailable) {
+    return { field: "web", message: "Turn off web search or connect a web search provider in Settings.", actionable: true };
+  }
   if (type.options.includes("voices")) {
     const voices = type.voices;
-    if (!voices || (!voices.defaults && !voices.allowCustom && !voices.choices.length)) return "Set up a voice provider in Settings.";
+    if (!voices || (!voices.defaults && !voices.allowCustom && !voices.choices.length)) {
+      return { field: "voices", message: "Set up a voice provider in Settings." };
+    }
     const pair = setup.voices ?? voices.defaults;
     if (!pair?.every((voice) => voice.trim() && (voices.allowCustom || voices.defaults?.includes(voice)
-      || voices.choices.some((choice) => choice.value === voice)))) return "Choose available voices for both speakers.";
+      || voices.choices.some((choice) => choice.value === voice)))) {
+      return { field: "voices", message: "Choose available voices for both speakers.", actionable: true };
+    }
   }
-  return "";
+  return null;
 }
 
 function lineProblem(field: string, rows: PlanLine[]) {
@@ -513,31 +523,36 @@ function lineProblem(field: string, rows: PlanLine[]) {
   if (rows.length > 8) return `Keep at most 8 items in ${field}.`;
   return "";
 }
-const preferenceProblem = (fields: Preferences) =>
-  lineProblem("What to emphasize", fields.emphasize ?? []) || lineProblem("What to avoid", fields.avoid ?? []);
+function preferenceProblem(fields: Preferences): PlanBlocker | null {
+  const message = lineProblem("What to emphasize", fields.emphasize ?? []) || lineProblem("What to avoid", fields.avoid ?? []);
+  return message ? { field: "preferences", message } : null;
+}
 
 function automaticCount(type: OutputType, length: PlanOptions["length"] | undefined, fallback: number) {
   return type.partLimit === undefined ? fallback : Math.max(type.minParts ?? 1, Math.floor(type.partLimit / DIVISORS[length ?? "standard"]));
 }
 
-function workProblem(type: OutputType, fields: Fields) {
+function workProblem(type: OutputType, fields: Fields): PlanBlocker | null {
   if (fields.outline) {
-    const problem = outlineIssue(fields.outline, type.partLimit ?? fields.outline.length);
-    if (problem) return problem;
+    const message = outlineIssue(fields.outline, type.partLimit ?? fields.outline.length);
+    if (message) return { field: "outline", message };
   } else if (!type.capabilities.outline && fields.coverage) {
-    if (!fields.coverage.length) return "Add at least one coverage topic.";
-    const problem = lineProblem("Coverage topics", fields.coverage);
-    if (problem) return problem;
+    if (!fields.coverage.length) return { field: "coverage", message: "Add at least one coverage topic." };
+    const message = lineProblem("Coverage topics", fields.coverage);
+    if (message) return { field: "coverage", message };
     if (fields.count && fields.count.mode !== "auto") {
       const number = Number(fields.count.value);
       const min = type.minParts ?? 1, max = type.partLimit;
       if (!Number.isSafeInteger(number) || number < min || (max !== undefined && number > max)) {
-        return max === undefined ? `Enter a whole number of at least ${min}.` : `Enter a whole number from ${min} to ${max}.`;
+        return { field: "count", message: max === undefined
+          ? `Enter a whole number of at least ${min}.` : `Enter a whole number from ${min} to ${max}.` };
       }
     }
   }
   const voices = fields.options?.voices;
-  if (voices?.some((voice) => !voice.trim() || voice.trim().length > 80)) return "Choose available voices for both speakers.";
+  if (voices?.some((voice) => !voice.trim() || voice.trim().length > 80)) {
+    return { field: "voices", message: "Choose available voices for both speakers.", actionable: true };
+  }
   return preferenceProblem(fields);
 }
 
@@ -621,15 +636,58 @@ const approvable = (work: ArtifactWork) => {
 };
 const materialEdited = (before: PlanOptions, after: PlanOptions) => !sameScope(before.scope, after.scope) || (!before.web && after.web);
 
+const ADVANCED_FIELDS = new Set<BlockerField>(["model", "effort", "web", "voices", "preferences"]);
+
+function revealPlanField(settings: HTMLElement | null | undefined, field: BlockerField) {
+  const more = ADVANCED_FIELDS.has(field) ? settings?.querySelector<HTMLDetailsElement>(".plan-more-options") : null;
+  if (more) more.open = true;
+  return settings?.querySelector<HTMLElement>(`[data-plan-field="${field}"]`);
+}
+
+function BlockerHint({ blocker, invalid = false }: { blocker: PlanBlocker; invalid?: boolean }) {
+  return <p className={invalid ? "plan-field-error" : "plan-hint"}>{blocker.actionable
+    ? <button type="button" className="plan-blocker-action" onClick={(event) => {
+      const settings = event.currentTarget.closest(".output-reader")?.querySelector<HTMLElement>(".plan-settings");
+      revealPlanField(settings, blocker.field)?.querySelector<HTMLElement>(":is(input, select, textarea, button):not(:disabled)")?.focus();
+    }}>{blocker.message}</button>
+    : blocker.message}</p>;
+}
+
+function PlanFooter({ children }: { children: ReactNode }) {
+  const ref = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const footer = ref.current;
+    const page = footer?.closest<HTMLElement>(".library-middle-page");
+    if (!footer || !page) return;
+    const measure = () => {
+      if (footer.offsetHeight) page.style.setProperty("--plan-footer-h", `${footer.offsetHeight}px`);
+    };
+    measure();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(footer, { box: "border-box" });
+    return () => {
+      observer?.disconnect();
+      page.style.removeProperty("--plan-footer-h");
+    };
+  }, []);
+  return <footer ref={ref} className="plan-footer">{children}</footer>;
+}
+
 function PlanSettings({ type, value, preferences, entries, marks, optionsChanged, preferencesChanged, currentScope,
-  currentSourceState, modelMenu, webAvailable, disabled, title, onBlur }: {
+  currentSourceState, modelMenu, webAvailable, disabled, stage, blockedField, title, onBlur }: {
   type: OutputType; value: PlanSetup; preferences: Required<Preferences>; marks: Readonly<Record<string, ArtifactMark>>;
   entries: LineEntries;
   optionsChanged: (options: Partial<PlanOptions>, completed?: boolean) => void;
   preferencesChanged: ChangeLineList;
   currentScope: OutputScope; currentSourceState: SourceState; modelMenu: ModelMenu | null;
+  stage: "setup" | "review"; blockedField?: BlockerField | undefined;
   webAvailable: boolean; disabled: boolean; title?: string; onBlur?: (event: FocusEvent) => void;
 }) {
+  const settings = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if (stage === "setup" && blockedField) revealPlanField(settings.current, blockedField);
+  }, [stage, blockedField]);
+
   const options = type.options;
   const defaultModel = modelMenu?.models.find((item) => item.ref === modelMenu.default?.model);
   const model = value.model ? modelMenu?.models.find((item) => item.ref === value.model) : defaultModel;
@@ -640,8 +698,54 @@ function PlanSettings({ type, value, preferences, entries, marks, optionsChanged
     const effort = modelMenu?.default?.model === ref ? modelMenu.default.effort : "high";
     optionsChanged({ model: ref, effort: resolveEffort(effort, selected.levels)?.id ?? null }, true);
   };
-  return <section className="plan-settings plan-panel" aria-label="Plan settings" onBlur={onBlur}>
-    <div className="plan-source-scope">
+  const advanced = <div className="plan-advanced">
+    <div className="plan-fields">
+      {options.includes("language") && <label>Language
+        <input value={value.language ?? ""} disabled={disabled} maxLength={100} placeholder="Automatic" onKeyDown={finishLineEdit}
+          onChange={(event) => optionsChanged({ language: event.currentTarget.value })} />
+      </label>}
+      {type.capabilities.design && <label>Theme
+        <select value={value.theme ?? ""} disabled={disabled}
+          onChange={(event) => optionsChanged({ theme: (event.currentTarget.value || null) as PlanOptions["theme"] }, true)}>
+          <option value="">Default (paper)</option>
+          {THEMES.map((theme) => <option key={theme} value={theme}>{capitalize(theme)}</option>)}
+        </select>
+      </label>}
+      {options.includes("voices") && <div className="plan-fields" data-plan-field="voices">
+        {type.voices ? <VoiceFields options={type.voices} value={value.voices ?? null}
+          disabled={disabled} onChange={(voices) => optionsChanged({ voices }, !type.voices?.allowCustom)} /> :
+          <small className="plan-hint">Set up a voice provider to choose voices.</small>}
+      </div>}
+      <div data-plan-field="web">
+        <StudioWebSwitch available={webAvailable} checked={value.web ?? false} disabled={disabled}
+          onChange={(web) => optionsChanged({ web }, true)} showHint allowTurnOff />
+      </div>
+    </div>
+    {modelMenu && modelMenu.models.length > 0 && <div className="plan-fields" aria-label="Model settings">
+      <label data-plan-field="model">Model
+        <select value={value.model ?? ""} disabled={disabled} aria-invalid={modelError?.field === "model" || undefined}
+          onChange={(event) => chooseModel(event.currentTarget.value || defaultModel?.ref || "")}>
+          <option value="" disabled={!defaultModel}>{defaultModel ? `Current default (${defaultModel.label})` : "Choose a model"}</option>
+          {value.model && !model && <option value={value.model} disabled>{value.model} (unavailable)</option>}
+          {modelMenu.models.map((item) => <option key={item.ref} value={item.ref}>{item.display || item.label}</option>)}
+        </select>
+      </label>
+      {(Boolean(model?.levels.length) || modelError?.field === "effort") && <label data-plan-field="effort">Effort
+        <select value={value.effort ?? ""} disabled={disabled} aria-invalid={modelError?.field === "effort" || undefined}
+          onChange={(event) => optionsChanged({ effort: (event.currentTarget.value || null) as PlanOptions["effort"] }, true)}>
+          <option value="">Default</option>
+          {modelError?.field === "effort" && <option value={value.effort ?? ""} disabled>{value.effort} (unavailable)</option>}
+          {model?.levels.map((level) => <option key={level.id} value={level.id}>{level.label}</option>)}
+        </select>
+      </label>}
+      {defaultModel && (modelError || value.model === null) && <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm"
+        disabled={disabled} onClick={() => chooseModel(defaultModel.ref)}>Use current model</button>}
+    </div>}
+    <PreferenceFields value={preferences} entries={entries} marks={marks} disabled={disabled} onChange={preferencesChanged} />
+  </div>;
+
+  return <section ref={settings} className="plan-settings plan-panel" aria-label="Plan settings" onBlur={onBlur}>
+    <div className="plan-source-scope" data-plan-field="scope">
       <h2>Sources</h2>
       <p>Using {scopeLabel(value.scope)}</p>
       {!sameScope(value.scope, currentScope) && <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm"
@@ -650,13 +754,13 @@ function PlanSettings({ type, value, preferences, entries, marks, optionsChanged
       </button>}
     </div>
     <div className="plan-fields" aria-label="Output options">
-      {title !== undefined && <label>Title
-        <input value={value.title ?? ""} placeholder={title} maxLength={160} disabled={disabled} onKeyDown={finishLineEdit}
-          onChange={(event) => optionsChanged({ title: event.currentTarget.value })} />
-      </label>}
       {options.includes("focus") && <label>Focus
         <textarea value={value.focus ?? ""} disabled={disabled} rows={3} maxLength={2_000}
           onChange={(event) => optionsChanged({ focus: event.currentTarget.value })} />
+      </label>}
+      {(stage === "setup" || title !== undefined) && <label>Title
+        <input value={value.title ?? ""} placeholder={title ?? "Automatic"} maxLength={160} disabled={disabled} onKeyDown={finishLineEdit}
+          onChange={(event) => optionsChanged({ title: event.currentTarget.value })} />
       </label>}
       {options.includes("audience") && <label>Audience
         <select value={value.audience ?? DEFAULT_AUDIENCE} disabled={disabled}
@@ -671,50 +775,17 @@ function PlanSettings({ type, value, preferences, entries, marks, optionsChanged
           {LENGTHS.map((length) => <option key={length} value={length}>{capitalize(length)}</option>)}
         </select>
       </label>}
-      {options.includes("language") && <label>Language
-        <input value={value.language ?? ""} disabled={disabled} maxLength={100} placeholder="Automatic" onKeyDown={finishLineEdit}
-          onChange={(event) => optionsChanged({ language: event.currentTarget.value })} />
-      </label>}
       {options.includes("use") && <label>Use
         <select value={value.use ?? ""} disabled={disabled}
           onChange={(event) => optionsChanged({ use: (event.currentTarget.value || null) as PlanOptions["use"] }, true)}>
           <option value="">Default (present)</option><option value="talk">Present</option><option value="read">Read</option>
         </select>
       </label>}
-      {type.capabilities.design && <label>Theme
-        <select value={value.theme ?? ""} disabled={disabled}
-          onChange={(event) => optionsChanged({ theme: (event.currentTarget.value || null) as PlanOptions["theme"] }, true)}>
-          <option value="">Default (paper)</option>
-          {THEMES.map((theme) => <option key={theme} value={theme}>{capitalize(theme)}</option>)}
-        </select>
-      </label>}
-      {options.includes("voices") && (type.voices ? <VoiceFields options={type.voices} value={value.voices ?? null}
-        disabled={disabled} onChange={(voices) => optionsChanged({ voices }, !type.voices?.allowCustom)} /> :
-        <small className="plan-hint">Set up a voice provider to choose voices.</small>)}
-      <StudioWebSwitch available={webAvailable} checked={value.web ?? false} disabled={disabled}
-        onChange={(web) => optionsChanged({ web }, true)} showHint allowTurnOff />
     </div>
-    {modelMenu && modelMenu.models.length > 0 && <div className="plan-fields" aria-label="Model settings">
-      <label>Model
-        <select value={value.model ?? ""} disabled={disabled} aria-invalid={modelError === MODEL_BLOCKER || undefined}
-          onChange={(event) => chooseModel(event.currentTarget.value || defaultModel?.ref || "")}>
-          <option value="" disabled={!defaultModel}>{defaultModel ? `Current default (${defaultModel.label})` : "Choose a model"}</option>
-          {value.model && !model && <option value={value.model} disabled>{value.model} (unavailable)</option>}
-          {modelMenu.models.map((item) => <option key={item.ref} value={item.ref}>{item.display || item.label}</option>)}
-        </select>
-      </label>
-      {Boolean(model?.levels.length) && <label>Effort
-        <select value={value.effort ?? ""} disabled={disabled} aria-invalid={modelError === EFFORT_BLOCKER || undefined}
-          onChange={(event) => optionsChanged({ effort: (event.currentTarget.value || null) as PlanOptions["effort"] }, true)}>
-          <option value="">Default</option>
-          {modelError === EFFORT_BLOCKER && <option value={value.effort ?? ""} disabled>{value.effort} (unavailable)</option>}
-          {model?.levels.map((level) => <option key={level.id} value={level.id}>{level.label}</option>)}
-        </select>
-      </label>}
-      {defaultModel && (modelError || value.model === null) && <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm"
-        disabled={disabled} onClick={() => chooseModel(defaultModel.ref)}>Use current model</button>}
-    </div>}
-    <PreferenceFields value={preferences} entries={entries} marks={marks} disabled={disabled} onChange={preferencesChanged} />
+    {stage === "setup" ? <details className="plan-more-options">
+      <summary>More options</summary>
+      {advanced}
+    </details> : advanced}
   </section>;
 }
 
@@ -773,7 +844,7 @@ function CountBadge({ count, unit }: { count: PlanCount; unit: string }) {
   }{number} {unit}{number === 1 ? "" : "s"}</span>;
 }
 
-function EffectiveOptions({ options, type, reviewedWeb = false }: { options: PlanSetup; type: OutputType; reviewedWeb?: boolean }) {
+function EffectiveOptions({ options, type }: { options: PlanSetup; type: OutputType }) {
   const use = options.use === "read" ? "Read" : "Present";
   const voice = (id: string) => type.voices?.choices.find((choice) => choice.value === id)?.label ?? id;
   return <ul className="plan-badges plan-effective-options" aria-label="Effective settings">
@@ -783,7 +854,7 @@ function EffectiveOptions({ options, type, reviewedWeb = false }: { options: Pla
     {type.options.includes("use") && <li>{use}</li>}
     {type.capabilities.design && <li>{capitalize(options.theme ?? "paper")}</li>}
     {options.voices?.every((entry) => entry.trim()) && <li>A · {voice(options.voices[0])} / B · {voice(options.voices[1])}</li>}
-    {options.web && <li>{reviewedWeb ? "Web search complete" : "Web search on"}</li>}
+    {options.web && <li>Web search complete</li>}
   </ul>;
 }
 
@@ -850,7 +921,7 @@ function PlanDisclosure({ type, options, proposal, outline, preferences, current
       {proposal.angle && <p>{proposal.angle}</p>}
       <p>Using {scopeLabel(options.scope)}</p>
       <CountBadge count={proposal.count} unit={type.capabilities.unitLabel} />
-      <EffectiveOptions options={options} type={type} reviewedWeb />
+      <EffectiveOptions options={options} type={type} />
       {outline?.length
         ? <OutlineEditor value={outline} onChange={() => {}} unitLabel={type.capabilities.unitLabel}
           max={type.partLimit ?? outline.length} layouts={type.outlineLayouts ?? []} firstPartRole={type.firstPartRole} disabled readOnly />
@@ -883,13 +954,14 @@ export function SavedPlanPreferences({ detail, work, controller, disabled, dirty
     return saved;
   });
   const { base, entries, fields, conflict } = edits.draft;
+  const invalid = preferenceProblem(fields);
   return <details className="output-history saved-plan-preferences" ref={disclosure}>
     <summary>Preferences for future changes</summary>
     <div className="plan-disclosure-body" onBlur={edits.onBlur}>
       {base.detail.works.length > 1 && <p className="plan-hint">These preferences apply to future changes in this conversation.</p>}
       <PreferenceFields value={fields} entries={entries} marks={preferenceMarks(base.detail.brief, fields)} disabled={disabled || Boolean(conflict)}
         onChange={edits.editList} />
-      {preferenceProblem(fields) && <p className="plan-field-error">{preferenceProblem(fields)}</p>}
+      {invalid && <BlockerHint blocker={invalid} invalid />}
       <EditStatus edits={edits} />
     </div>
   </details>;
@@ -939,15 +1011,16 @@ function Setup({ local, props, running, turn, problem }: {
       <header className="plan-heading"><h1>Set up {type.label}</h1><p>{type.description}</p></header>
       <PlanSettings type={type} value={setup} preferences={{ emphasize: setup.emphasize ?? [], avoid: setup.avoid ?? [] }} entries={entries}
         marks={EMPTY_MARKS} optionsChanged={update} preferencesChanged={editList}
-        currentScope={currentScope} currentSourceState={sourceState(currentScope)} modelMenu={modelMenu} webAvailable={webAvailable} disabled={running} />
+        currentScope={currentScope} currentSourceState={sourceState(currentScope)} modelMenu={modelMenu} webAvailable={webAvailable}
+        stage="setup" blockedField={blocker?.field} disabled={running} />
     </div>
-    <footer className="plan-footer">
+    <PlanFooter>
       {running ? <Progress stage={stage} generating={false} onStop={onStop} /> :
         <div className="plan-actions"><button type="button" className="gx-btn gx-btn-primary" disabled={Boolean(blocker)} onClick={plan}>Plan</button>
-          {blocker && <span className="plan-hint">{blocker}</span>}
+          {blocker && <BlockerHint blocker={blocker} />}
         </div>}
       {problem && <p className="plan-problem" role="alert">{problem}</p>}
-    </footer>
+    </PlanFooter>
   </>;
 }
 
@@ -965,6 +1038,7 @@ function PersistedPlan({ props, detail, work, sending, turn, problem }: {
   const question = plan.pending;
   const proposal = plan.proposal;
   const reviewing = Boolean(proposal || question);
+  const planStage = reviewing ? "review" : "setup";
   const activity = plan.attempt;
   const generating = plan.planStatus === "generating" || sending === "approve";
   const running = props.busy || Boolean(sending) || activity?.state === "running";
@@ -1060,10 +1134,10 @@ function PersistedPlan({ props, detail, work, sending, turn, problem }: {
   const recoveryText = recovery ? `${recovery.phase === "plan" ? "Planning" : "Generation"} ${recovery.state}.` : "";
   const approveLabel = recovery?.phase === "generate" ? (recovery.state === "failed" ? "Review & retry" : "Review & resume") : "Approve & Generate";
   const count = proposal ? effectiveCount(type, proposal, fields) : null;
-  const whyApproval = approvalAvailability || invalid || (changedMaterial ? "Plan with these sources before generating." : plan.blocker) ||
-    (!proposal ? "Plan this output before generating." : "");
+  const approvalMessage = changedMaterial ? "Plan with these sources before generating." : plan.blocker;
+  const whyApproval = approvalAvailability || invalid || (approvalMessage ? { field: "plan", message: approvalMessage } as const : null);
 
-  return <><div className="reader-track" data-track="plan" data-stage={reviewing ? "review" : "setup"}>
+  return <><div className="reader-track" data-track="plan" data-stage={planStage}>
     <div className="plan-review" ref={review} onBlur={edits.onBlur}>
       <header className="plan-heading">
         <h1 ref={heading} tabIndex={-1}>{proposal ? title : `${reviewing ? "Plan" : "Set up"} ${type.label}`}</h1>
@@ -1090,7 +1164,7 @@ function PersistedPlan({ props, detail, work, sending, turn, problem }: {
             <strong>Constraints</strong>
             <ul>{base.detail.brief.constraints.map((line, index) => <li key={index}>{line.text}</li>)}</ul>
           </div>}
-          <EffectiveOptions options={options} type={type} reviewedWeb={!changedMaterial && approvable(base.work)} />
+          {options.web && <p className="plan-hint">{!changedMaterial && approvable(base.work) ? "Web search complete" : "Web search on"}</p>}
           {type.capabilities.outline && proposal.coverage.length > 0 && <details>
             <summary>Coverage topics</summary>
             <ol>{proposal.coverage.map((row) => <li key={row.id}>{row.text}</li>)}</ol>
@@ -1111,7 +1185,7 @@ function PersistedPlan({ props, detail, work, sending, turn, problem }: {
     </div>
     {!generating && <PlanSettings type={type} value={options} preferences={fields} entries={entries} marks={preferenceMarks(plan.preferences, fields)}
       optionsChanged={edits.editOptions} preferencesChanged={edits.editList} currentScope={currentScope} webAvailable={webAvailable}
-      currentSourceState={sourceState(currentScope)} modelMenu={modelMenu}
+      currentSourceState={sourceState(currentScope)} modelMenu={modelMenu} stage={planStage} blockedField={planBlocker?.field}
       disabled={disabled} {...(proposal ? { title } : {})} onBlur={edits.onBlur} />}
     <div className="plan-followup">
       {recovery && !running && <div className="plan-problem" role={recovery.state === "failed" ? "alert" : "status"}>
@@ -1137,18 +1211,18 @@ function PersistedPlan({ props, detail, work, sending, turn, problem }: {
       <PlanHistory detail={base.detail} type={type} />
     </div>
   </div>
-    {!running && <footer className="plan-footer">
+    {!running && <PlanFooter>
       <div className="plan-actions">
         {proposal && <button type="button" className="gx-btn gx-btn-primary" disabled={!canApprove || acting}
           onClick={() => void act("approve")}>{approveLabel}</button>}
         {!question && <button type={showFeedback ? "submit" : "button"} form={showFeedback ? feedbackId : undefined}
           className={canApprove || needsFeedback ? "gx-btn gx-btn-quiet" : "gx-btn gx-btn-primary"}
           disabled={!canPlan} onClick={showFeedback ? undefined : submitPlan}>{planLabel}</button>}
-        {!reviewing && planBlocker && <span className={availability ? "plan-hint" : "plan-field-error"}>{planBlocker}</span>}
+        {!reviewing && planBlocker && <BlockerHint blocker={planBlocker} invalid={!availability} />}
       </div>
       <SaveStatus draft={draft} />
-      {reviewing && whyApproval && <p className={invalid ? "plan-field-error" : "plan-hint"}>{whyApproval}</p>}
-    </footer>}
+      {reviewing && whyApproval && <BlockerHint blocker={whyApproval} invalid={Boolean(invalid)} />}
+    </PlanFooter>}
   </>;
 }
 

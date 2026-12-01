@@ -1,6 +1,6 @@
 import { ChevronLeft, ChevronRight, RotateCcw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Document, Page, pdfjs } from "react-pdf";
+import { Document, Page, pdfjs, type PageProps, type TextContent } from "react-pdf";
 import "react-pdf/dist/Page/TextLayer.css";
 import "react-pdf/dist/Page/AnnotationLayer.css";
 import { highlightRenderer } from "./highlight";
@@ -10,6 +10,14 @@ pdfjs.GlobalWorkerOptions.workerSrc = new URL("pdfjs-dist/build/pdf.worker.min.m
 
 const PAGE_GAP = 12;
 const RENDER_MARGIN = "1600px 0px";
+
+function PdfPage({ quote, ...props }: Pick<PageProps, "pageNumber" | "width" | "onLoadSuccess"> & { quote?: string | undefined }) {
+  const [text, setText] = useState<TextContent | null>(null);
+  // A visible page can become the citation target after its PDF text layer has loaded.
+  const renderer = useMemo(() => quote && text ? highlightRenderer(quote, text.items) : undefined, [quote, text]);
+  return <Page {...props} renderAnnotationLayer={false} onGetTextSuccess={setText}
+    {...(renderer ? { customTextRenderer: renderer } : {})} />;
+}
 
 /** A PDF inside the app: every page in one scroll, opened on the cited page, with the cited words marked. */
 export default function PdfViewer({ url, page, quote, title }: { url: string; page?: number | undefined; quote?: string | undefined; title: string }) {
@@ -27,7 +35,6 @@ export default function PdfViewer({ url, page, quote, title }: { url: string; pa
   const settled = useRef(false);
   // The app forbids eval; pdf.js has a slower path that needs none.
   const options = useMemo(() => ({ isEvalSupported: false }), []);
-  const renderer = useMemo(() => (quote ? highlightRenderer(quote) : undefined), [quote]);
 
   useEffect(() => {
     setPages(0);
@@ -35,7 +42,12 @@ export default function PdfViewer({ url, page, quote, title }: { url: string; pa
     setNear(new Set());
     setCurrent(target);
     settled.current = false;
-  }, [url, target, attempt]);
+  }, [url, attempt]);
+
+  useEffect(() => {
+    setCurrent(target);
+    settled.current = false;
+  }, [target]);
 
   // Fetched here, past the web view's cache: it may hold an earlier plain load of this
   // address that carries no CORS headers, which pdf.js's own request would then be refused.
@@ -87,7 +99,10 @@ export default function PdfViewer({ url, page, quote, title }: { url: string; pa
   const reveal = useCallback((number: number, smooth = false) => {
     const node = stage.current;
     const holder = holders.current.get(number);
-    if (node && holder) node.scrollTo({ top: holder.offsetTop - PAGE_GAP, behavior: smooth ? "smooth" : "auto" });
+    if (!node || !holder) return;
+    const top = node.scrollTop + holder.getBoundingClientRect().top - node.getBoundingClientRect().top - PAGE_GAP;
+    const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    node.scrollTo({ top, behavior: smooth && !reduceMotion ? "smooth" : "auto" });
   }, []);
 
   // Land on the cited page, and keep it in place while the pages above settle to their real height.
@@ -99,9 +114,10 @@ export default function PdfViewer({ url, page, quote, title }: { url: string; pa
     const node = stage.current;
     if (!node) return;
     settled.current = true;
+    const readingLine = node.getBoundingClientRect().top + Math.max(PAGE_GAP, node.clientHeight / 3);
     let visible = 1;
     holders.current.forEach((holder, number) => {
-      if (holder.offsetTop + holder.offsetHeight / 2 <= node.scrollTop + node.clientHeight / 3) visible = Math.max(visible, number);
+      if (holder.getBoundingClientRect().top <= readingLine) visible = Math.max(visible, number);
     });
     setCurrent(visible);
   };
@@ -133,12 +149,11 @@ export default function PdfViewer({ url, page, quote, title }: { url: string; pa
           : <Document key={`${url}:${attempt}`} file={file} options={options} loading={<div className="gx-pdf-loading" aria-label={`Opening ${title}`} />} onLoadSuccess={({ numPages }) => setPages(numPages)} onLoadError={(reason) => setError(reason?.message || "The file could not be read.")}>
           {width > 0 && Array.from({ length: pages }, (_, index) => index + 1).map((number) => (
             <div key={number} className="gx-pdf-sheet" data-page={number} ref={(node) => { if (node) holders.current.set(number, node); else holders.current.delete(number); }} style={{ minHeight: holderHeight }}>
-              {near.has(number) && <Page
+              {near.has(number) && <PdfPage
                 pageNumber={number}
                 width={width}
-                renderAnnotationLayer={false}
                 onLoadSuccess={(loaded) => { if (number === target) setRatio(loaded.originalHeight / loaded.originalWidth); }}
-                {...(renderer && number === target ? { customTextRenderer: renderer } : {})}
+                quote={number === target ? quote : undefined}
               />}
             </div>
           ))}

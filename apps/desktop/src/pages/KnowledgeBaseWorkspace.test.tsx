@@ -711,12 +711,14 @@ it("allocates one local Setup on a double-click and restores touched fields afte
   expect(focus).toHaveValue("Compare the field observations");
   expect(planningPane().getByRole("button", { name: "Plan" })).toBeEnabled();
 
+  await user.click(planningPane().getByText("More options"));
   await user.type(planningPane().getByRole("textbox", { name: "New item for What to avoid" }), "Unverified claims");
   await user.click(screen.getByRole("button", { name: "Back to chat" }));
   await user.click(screen.getByRole("button", { name: "Clear source selection" }));
   await user.click(studio.getByRole("button", { name: "New output" }));
   await user.click(studio.getByRole("button", { name: "Report" }));
   expect(planningPane().getByRole("textbox", { name: "Focus" })).toHaveValue("Compare the field observations");
+  await user.click(planningPane().getByText("More options"));
   expect(planningPane().getByRole("textbox", { name: "What to avoid, item 1" })).toHaveValue("Unverified claims");
   expect(planningPane().getByRole("button", { name: "Use current selection" })).toBeVisible();
   expect(create).not.toHaveBeenCalled();
@@ -727,6 +729,7 @@ it("allocates one local Setup on a double-click and restores touched fields afte
   setup({ artifacts: [saved] });
   await user.click(await screen.findByRole("button", { name: /Report Setup · This device/ }));
   expect(planningPane().getByRole("textbox", { name: "Focus" })).toHaveValue("Compare the field observations");
+  await user.click(planningPane().getByText("More options"));
   expect(planningPane().getByRole("textbox", { name: "What to avoid, item 1" })).toHaveValue("Unverified claims");
   await user.click(screen.getByRole("button", { name: "Discard Report setup" }));
   expect(screen.getByRole("textbox", { name: "Message Gunther" })).toBeVisible();
@@ -886,6 +889,7 @@ it("starts an audio plan with the two voices selected in Setup", async () => {
   const { create, turn } = setup();
   await user.click(await screen.findByRole("button", { name: "Audio overview" }));
   const pane = planningPane();
+  await user.click(pane.getByText("More options"));
   expect(pane.getByLabelText("Speaker A voice")).toHaveValue("cedar");
   expect(pane.getByLabelText("Speaker B voice")).toHaveValue("ash");
   await user.selectOptions(pane.getByLabelText("Speaker B voice"), "elm");
@@ -1864,7 +1868,7 @@ it("follows the open slide when filtering output Evidence", async () => {
   await user.click(await screen.findByRole("button", { name: /Field deck Slides Version 1/ }));
   const reader = within(await screen.findByRole("article", { name: "Open output" }));
   expect(reader.getByRole("heading", { name: "Field deck", level: 1 })).toBeVisible();
-  expect(reader.getByRole("textbox", { name: "Refine" })).toBeVisible();
+  expect(reader.queryByRole("textbox", { name: "Refine" })).not.toBeInTheDocument();
   const actions = reader.getByRole("button", { name: "Output actions" });
   await user.click(actions);
   expect(screen.getByRole("menuitem", { name: "Style" })).toBeVisible();
@@ -2058,6 +2062,7 @@ it("rebuilds a historical version from the server's outline projection and prese
   await user.click(await screen.findByRole("button", { name: "Edit outline" }));
   expect(screen.getByRole("textbox", { name: "Heading 1" })).toHaveFocus();
   expect(screen.getByRole("button", { name: "Remove section 1" })).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "Notes 2" }));
   const notes = screen.getByRole("textbox", { name: "Writer notes 2" });
   expect(notes).toHaveValue("Keep the caveat.");
   await user.type(notes, " Give a concrete example.");
@@ -2273,6 +2278,30 @@ it.each([
   }), ws, expect.any(Function), expect.any(AbortSignal));
 });
 
+it("returns focus to the selected report section when closing Refine", async () => {
+  const user = userEvent.setup();
+  setup({ artifacts: [version()] });
+  await user.click(await screen.findByRole("button", { name: /Field findings Report Version 1/ }));
+  const reader = within(await screen.findByRole("article", { name: "Open output" }));
+  const passage = await reader.findByText("Conditions changed after midday.");
+  const section = passage.closest<HTMLElement>("[data-section]")!;
+  const selection = window.getSelection()!;
+  const range = document.createRange();
+  range.selectNodeContents(passage);
+  selection.removeAllRanges();
+  selection.addRange(range);
+  fireEvent(document, new Event("selectionchange"));
+
+  await user.click(screen.getByRole("button", { name: "Ask about this" }));
+  expect(screen.queryByRole("button", { name: "Ask about this" })).not.toBeInTheDocument();
+  const refine = within(reader.getByRole("form", { name: "Refine output" }));
+  expect(refine.getByRole("textbox", { name: "Refine" })).toHaveFocus();
+  expect(refine.getByText("About “Conditions changed after midday.”")).toBeVisible();
+  await user.click(refine.getByRole("button", { name: "Close refine" }));
+  expect(reader.queryByRole("form", { name: "Refine output" })).not.toBeInTheDocument();
+  expect(section).toHaveFocus();
+});
+
 it("uses the open slide after clearing an explicit Refine target", async () => {
   const user = userEvent.setup();
   const deck = version({ kind: "slides", format: "slides", style: "slides", outputType: "Slides", title: "Field deck",
@@ -2280,7 +2309,13 @@ it("uses the open slide after clearing an explicit Refine target", async () => {
   const { turn } = setup({ artifacts: [deck], conversations: [conversation("earlier")] });
   await user.click(await screen.findByRole("button", { name: /Field deck Slides Version 1/ }));
   const reader = within(await screen.findByRole("article", { name: "Open output" }));
-  await user.click(await reader.findByRole("button", { name: "Refine slide" }));
+  const refineSlide = await reader.findByRole("button", { name: "Refine slide" });
+  expect(reader.queryByRole("form", { name: "Refine output" })).not.toBeInTheDocument();
+  await user.click(refineSlide);
+  expect(reader.getByRole("textbox", { name: "Refine" })).toHaveFocus();
+  await user.keyboard("{Escape}");
+  expect(refineSlide).toHaveFocus();
+  await user.keyboard("{Enter}");
   expect(reader.getByText("About slide 1")).toBeVisible();
   await user.click(reader.getByRole("button", { name: "Clear" }));
   await user.click(reader.getByRole("button", { name: "Show second slide" }));
@@ -2952,6 +2987,7 @@ it("uses the shared Tavily availability and sends Web only for opted-in planning
   const { turn } = setup({ artifacts: [saved], conversations: [conversation("earlier")] });
   await user.click(await screen.findByRole("button", { name: "New output" }));
   await user.click(await screen.findByRole("button", { name: "Report" }));
+  await user.click(planningPane().getByText("More options"));
   const buildWeb = planningPane().getByRole("switch", { name: "Search the web" });
   expect(buildWeb).toBeDisabled();
   expect(buildWeb.closest("label")).toHaveAttribute("title", WEB_SEARCH_HINT);
@@ -3375,6 +3411,7 @@ it("keeps the narrow Library open while choosing a destination in its portaled p
   setup();
   await user.click(screen.getByRole("button", { name: "Expand Library" }));
   await user.click(await screen.findByRole("button", { name: "Actions for Lab notes" }));
+  expect(screen.getByRole("menu", { name: "Actions for Lab notes" }).parentElement).toBe(document.body);
   await user.click(screen.getByRole("menuitem", { name: "Move to…" }));
   const picker = screen.getByRole("dialog", { name: "Move to…" });
   expect(document.querySelector(".library-workspace")).not.toContainElement(picker);
@@ -3449,9 +3486,18 @@ it("handles chat and key result controls before closing the narrow Library drawe
   expect(screen.queryByRole("textbox", { name: "Search chats" })).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Collapse Library" })).toHaveAttribute("aria-expanded", "true");
 
-  await user.click(screen.getByRole("button", { name: "Actions for Original discussion" }));
+  const chatActions = screen.getByRole("button", { name: "Actions for Original discussion" });
+  await user.click(chatActions);
+  const menu = screen.getByRole("menu", { name: "Actions for Original discussion" });
+  expect(menu.parentElement).toBe(document.body);
+  expect(within(menu).getByRole("menuitem", { name: "Rename" })).toHaveFocus();
+  await user.keyboard("{ArrowUp}");
+  expect(within(menu).getByRole("menuitem", { name: "Archive" })).toHaveFocus();
+  await user.keyboard("{ArrowDown}");
+  expect(within(menu).getByRole("menuitem", { name: "Rename" })).toHaveFocus();
   await user.keyboard("{Escape}");
   expect(screen.queryByRole("menuitem", { name: "Rename" })).not.toBeInTheDocument();
+  expect(chatActions).toHaveFocus();
   expect(screen.getByRole("button", { name: "Collapse Library" })).toHaveAttribute("aria-expanded", "true");
   await user.click(screen.getByRole("button", { name: "Actions for Original discussion" }));
   await user.click(screen.getByRole("menuitem", { name: "Rename" }));

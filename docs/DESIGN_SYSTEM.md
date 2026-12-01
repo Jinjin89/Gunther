@@ -1,6 +1,6 @@
 # Gunther Design System
 
-Use neutral page surfaces and ink for actions. Green marks Gunther and grounded or saved work. Library identity, source kinds and status use small colour accents. Use a serif for titles and reading, and system sans for controls.
+Use neutral page surfaces and ink for actions, citations and keyboard focus. Green marks Gunther and grounded or saved work. Library identity, source kinds and status use small colour accents. Use local Source Serif 4 for titles and reading, and local Inter for controls (with Settings → Appearance serif and rounded overrides).
 
 ## Desktop styles
 
@@ -21,15 +21,17 @@ Use neutral page surfaces and ink for actions. Green marks Gunther and grounded 
 | `--gx-surface-2` | `#fafaf8` | `#2a2a27` | Secondary surfaces, including the Library Inspector |
 | `--gx-ink` | `#1a1a18` | `#f3f2ee` | Text and primary actions |
 | `--gx-muted` / `--gx-faint` | `#5f5e5a` / `#6b6a65` | `#b9b7af` / `#a3a19a` | Secondary text |
-| `--gx-brand` | `#16745c` | `#5fbf9f` | Brand mark, saved status and focus |
+| `--gx-brand` | `#16745c` | `#5fbf9f` | Brand mark and grounded or saved status |
 
-Choose tokens from the CSS when adding surfaces. Use `--gx-hover` and `--gx-active` for hover and selection, `--gx-ghost` for placeholders or disabled states, and `--gx-danger` for errors and destructive actions. Apply the selected Light, Dark or Match system appearance before paint. Use tabular figures for counters and times.
+Choose tokens from the CSS when adding surfaces. Use `--gx-hover` and `--gx-active` for hover and selection, `--gx-ghost` for placeholders or disabled states, `--gx-danger` for errors and destructive actions, and `--gx-z-sticky`, `--gx-z-overlay`, `--gx-z-menu`, `--gx-z-modal` and `--gx-z-toast` for stacking layers. Keyboard focus uses a 2 px ink outline (`outline-offset: 2px`, or container ink border on composite inputs). Apply the selected Light, Dark or Match system appearance before paint. Reading prose scales with `--gx-fs`. Use tabular figures for counters, charts and times.
 
-The Library workspace uses `--gx-sidebar` for Library, `--gx-canvas` for the middle, and `--gx-surface-2` with `--gx-surface` cards for Inspector. Their 44px headers share a hairline. Chat uses neutral ink and focus treatments.
+The adaptive app sidebar collapses automatically at `<= 1080px` and in a library workspace; pinning it open shows full navigation labels and libraries, and **Reset to automatic** appears in the sidebar footer only after a manual override. The titlebar keeps the theme button visible at narrow widths and uses the shared shortcut registry for Search.
 
-Studio rows use a 16 px catalog icon, a 14 px semibold title and 12 px details. Titles and details wrap as the Inspector resizes. The current row has a 2 px ink rule. Row menus appear on hover or keyboard focus and stay visible on touch. Empty Studio shows all ten creation tiles. From the first work card, **New output** opens the picker and choosing a type closes it. [Studio outputs](OUTPUTS.md#conversations-and-versions)
+The Library workspace uses `--gx-sidebar` for Library, `--gx-canvas` for the middle, and `--gx-surface-2` with `--gx-surface` cards for Inspector. Their headers share a 44px minimum height and hairline, growing cleanly with text size. Library Chat shares Home's elevated composer surface, sans user question cards, serif answers on the canvas, neutral ink citations and ink focus treatments.
 
-The Inspector uses underlined tabs and tabular Evidence counts. Evidence opens with context and status, followed by cited sources, key results, or a passage. Supporting provenance uses foldable rows. The Brief uses serif for the goal, selectable text for reading, and inline fields in edit mode. [Conversation Brief](ASK.md#conversation-brief)
+Studio, Sources and Chats share one body-portaled action menu (`ArtifactMenu` / `PopMenu`) with edge flipping, arrow navigation and focus restoration. Studio tiles and output cards use paper surfaces with subtle elevation; rows use a 16 px catalog icon, a 14 px semibold title and 12 px details. Titles and details wrap as the Inspector resizes. The current row has a 2 px ink rule. Row menus appear on hover or keyboard focus and stay visible on touch. Empty Studio shows all ten creation tiles. From the first work card, **New output** opens the picker and choosing a type closes it. [Studio outputs](OUTPUTS.md#conversations-and-versions)
+
+The Inspector uses underlined tabs and tabular Evidence counts. When an answer is selected, Evidence opens with **Answer check**, then **Cited sources**, then the collapsible **Brief**; clicking an answer's source count opens Evidence and focuses the **Cited sources** heading. With no answer selected, **Scope** precedes **Brief**. Supporting provenance uses foldable rows. The Brief uses serif for the goal, selectable text for reading, and inline fields in edit mode. [Conversation Brief](ASK.md#conversation-brief)
 
 Source cards and citation details share the same compact kind mark. Coverage bars and conclusion accents use the existing status colours. The citation header puts the number, source kind, title and locator together. Use passage chips for two to five passages and a select menu for larger lists. Evidence detail leads with a shorter saved quote when it occurs exactly once in the passage. **Show context** reveals the full passage with the quote marked in place. A long passage without a distinct quote starts with a verbatim preview and **Show full passage**.
 
@@ -66,14 +68,14 @@ Studio centers its sections at up to `45rem`. The tile grid uses `repeat(auto-fi
 | `prose` | Up to `min(66ch, 760px)` for narrative and conversation controls. |
 | `structured` | Up to 960px for flashcard and quiz surfaces, audio transport and voices. Prompts, explanations and transcript text use up to `66ch`. |
 | `report` | Up to 1280px for the report and exhibits. Headings, navigation and body text align to a nested prose column. Markdown wrappers in the preamble and sections, including the summary section, span the full grid. Their `.rp-table` children and structured `.rp-exhibit` blocks can use that width. Dense tables and display math scroll locally. |
-| `deck` | Saved readers cap the 16:9 stage at `max(480px, (100vh - var(--stage-overhead)) × 16/9)` within the available width, using `364px` as the initial fallback and measuring the mounted heading, toolbar, active notices and thumbnail strip on resize and font load. The height budget leaves room for the toolbar and one full thumbnail row with numbers even when a long title wraps. Short windows and expanded findings can scroll. Reveal uses 1280×720 internally. Notes text and fit notices cap at `66ch`. Present opens in a full-window layer. |
+| `deck` | Saved readers cap the 16:9 stage at `max(480px, (100vh - var(--stage-overhead)) × 16/9)` within the available width, using `364px` as the initial fallback and measuring the mounted heading, toolbar, active notices, thumbnail strip and open anchored **Refine** form on resize and font load. The height budget leaves room for the toolbar and one full thumbnail row with numbers even when a long title wraps. Short windows and expanded findings can scroll. Reveal uses 1280×720 internally. Notes text and fit notices cap at `66ch`. Present opens in a full-window layer. |
 | `review` | Up to 1320px with 20px inline insets. Full-size slide renders scroll inside the preview. |
 | `plan` | Initial Setup uses one centered column up to `min(66ch, 760px)`. Proposal and question review use up to 1200px. At `64em` of reader width the review and settings split into `2fr` and `1fr` tracks with a 24px gap. |
 | `full` | Uses the available inner width for the mind map and Edit. All Edit readers use two equal columns with a 24px gap and stack at `@container library-reader (max-width: 50em)`. |
 
 Report table exhibits use their data's natural width within the available track. Caption and source blocks have inline size containment so their wording wraps to the table's width. Charts retain the wider stage. Timeline entries keep the rail, headings and supporting content together in the prose column, with dense tables scrolling inside the entry. Contents opens in a bounded menu below the navigation bar, with room for every ordinal digit at the selected text size. Escape closes it and returns focus to its summary.
 
-Initial Setup places the sticky **Plan** action and its blocker below the settings. The plan review action bar also sticks to the bottom of the middle pane's scroller. Its buttons wrap, and scroll padding keeps the fields, feedback form and history reachable. Existing preference rows use textareas that wrap and grow with their content as the settings column narrows. [Planning styles](../apps/desktop/src/outputs/planning.css)
+Initial Setup shows primary creative options upfront, folds advanced options into **More options** (auto-opening when a blocker targets one of them), and places the sticky **Plan** action and its blocker below the settings. The plan review action bar also sticks to the bottom of the middle pane's scroller; a ResizeObserver keeps scroll padding equal to the footer height so fields, feedback and history stay reachable at any text size. Outline rows show Heading, Goal and row actions, with **Notes & layout** behind an explicit per-row toggle keyed by stable row ID. Existing preference rows use textareas that wrap and grow with their content as the settings column narrows. [Planning styles](../apps/desktop/src/outputs/planning.css)
 
 Saved Slides use the 28px base title token and place idle plan, preferences and rendered-review controls after thumbnails and notes. **Refine slide** targets the current slide, and its toolbar surfaces that slide's check findings and coverage flags. Keep verdicts and affected claims inline, with optional checker notes in a local **Check details** disclosure.
 
@@ -82,12 +84,12 @@ Print uses a dedicated `#print-root`. A4 output prepares at 178mm with static nu
 ## Panels and reading
 
 - Use shared ink, quiet and ghost buttons. Icon buttons carry an accessible name. Name the action where the user needs to decide.
-- Home starts with search. `@` opens the library list, and selecting a library adds a removable scope chip. Arrow keys and Enter move and open results. Use the labelled listbox and active descendant for the scope menu.
+- Home starts with search and keeps one composer visible at a time. Opening Ask collapses the top search bar into a compact context bar with Search, library scope, Web and model controls; filing uses the shared `LibraryPicker`. `@` opens the library list, and selecting a library adds a removable scope chip. Arrow keys and Enter move and open results. Use the labelled listbox and active descendant for the scope menu.
 - Library Contents shows sections and source rows. A source opens in its own detail page from Contents, search or Inbox. The detail toolbar handles navigation and Trash. Use the stable source identity when opening or updating a row.
 - Source pages give the original and its reading a single home. Use the matching reader for notes, recordings, captured web pages, documents, photos and tables. Display reading status, evidence and filing options beside the content where available.
 - Markdown uses React Markdown and GFM. Render text and trusted local evidence through their readers, and use links for remote images. CodeMirror provides the Markdown editing commands. The saved content is portable Markdown.
 - Code blocks use a mono font, a language label and a Copy action. Syntax colours follow the app theme. Closed blocks over 25 lines show the first 20 with a **Show all** control. Print shows every line with the light palette.
-- Picture cards use a white canvas and preserve the drawing's intrinsic size as a maximum. Mermaid uses the neutral palette in both themes. Keep Picture and Code visible, and reveal Copy, Save and Expand on hover or keyboard focus.
+- Picture cards, evidence figures and PDF pages use a paper canvas with subtle framing on dark screens so light figures never clash harshly against dark surfaces, and preserve drawing intrinsic size as a maximum. Mermaid uses the neutral palette in both themes. Keep Picture and Code visible, and reveal Copy, Save and Expand on hover or keyboard focus.
 - Moving to Trash offers Undo. Restore is available from Trash. Delete forever and Empty Trash require inline confirmation. [Library and Trash](LIBRARY.md#trash)
 
 ## Keyboard
@@ -103,7 +105,7 @@ The [shortcut registry](../apps/desktop/src/shortcuts/shortcuts.ts) supplies mat
 | Cmd+1–6 in Capture, Cmd+Return | Switch capture kind, save |
 | J / K, arrows and Return | Navigate or open an item |
 | E and Cmd+E | Edit a note and switch writing or preview |
-| Space and Left / Right | Play or pause a recording and seek by five seconds |
+| Space and Left / Right | Play or pause a recording and seek by five seconds (when the audio transport has focus) |
 | Cmd+Backspace, Cmd+Z | Move an item to Trash and undo |
 | Cmd+Shift+M and macOS Option+Space | Ask dictation and global dictation |
 
@@ -111,4 +113,4 @@ The tray icon and menu follow capture state. [Capture and menu bar](CAPTURE.md#d
 
 ## Accessibility
 
-Keep the workspace's main, navigation and banner landmarks. Label dialogs and input controls. Announce changing counts and status, give controls a visible focus state, and keep reading contrast in both themes. Use the reduced-motion setting for every surface. Desktop pages use shared test fixtures to exercise their accessible names and controls.
+Keep the workspace's main, navigation and banner landmarks. Label dialogs and input controls. Modal dialogs (Move Picker, Shortcut Sheet, Image Lightbox, Slides Present, Capture overlay and library sheets) trap Tab/Shift+Tab focus, mark background subtrees inert, and restore focus to their opener on close. Announce changing counts and status, give controls a visible focus state, and keep reading contrast in both themes. Use the reduced-motion setting for every surface. Desktop pages use shared test fixtures to exercise their accessible names and controls.

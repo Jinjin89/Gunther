@@ -29,6 +29,7 @@ beforeEach(() => {
   vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
   vi.stubGlobal("fetch", vi.fn(async (path: string) => path.endsWith("/workspace/bootstrap")
     ? Response.json({ workspaceId: "wsp" }) : Response.json([])));
+  vi.spyOn(knowledgeApi, "activity").mockResolvedValue({ version: 1, items: [] });
   vi.spyOn(knowledgeApi, "knowledgeBases").mockResolvedValue([savedLibrary]);
   vi.spyOn(knowledgeApi, "modelMenu").mockResolvedValue({ models: [], default: null, efforts: [] });
   vi.spyOn(knowledgeApi, "sessions").mockResolvedValue([savedSession]);
@@ -42,6 +43,40 @@ beforeEach(() => {
 });
 
 afterEach(() => vi.unstubAllGlobals());
+
+it("keeps an unsaved Capture open on Escape until discard is confirmed, then restores focus", async () => {
+  const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+  const user = userEvent.setup();
+  render(<App />);
+  const opener = screen.getByRole("button", { name: "Capture" });
+  await user.click(opener);
+  const dialog = screen.getByRole("dialog", { name: "Capture something" });
+  const source = within(dialog).getByRole("textbox", { name: "Source content" });
+  expect(source).toHaveFocus();
+  await user.type(source, "An unfiled observation.");
+
+  await user.keyboard("{Escape}");
+  expect(confirm).toHaveBeenCalledOnce();
+  expect(dialog).toBeInTheDocument();
+  expect(source).toHaveValue("An unfiled observation.");
+  await user.keyboard("{Escape}");
+  expect(confirm).toHaveBeenCalledTimes(2);
+  expect(dialog).not.toBeInTheDocument();
+  expect(opener).toHaveFocus();
+});
+
+it("closes an empty Capture on Escape without asking to discard", async () => {
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  const user = userEvent.setup();
+  render(<App />);
+  const opener = screen.getByRole("button", { name: "Capture" });
+  await user.click(opener);
+  expect(screen.getByRole("dialog", { name: "Capture something" })).toBeVisible();
+  await user.keyboard("{Escape}");
+  expect(screen.queryByRole("dialog", { name: "Capture something" })).not.toBeInTheDocument();
+  expect(confirm).not.toHaveBeenCalled();
+  expect(opener).toHaveFocus();
+});
 
 it("shows an unavailable library for a stale Activity link", async () => {
   vi.spyOn(knowledgeApi, "activity").mockResolvedValue({ version: 1, items: [activityItem({
@@ -69,7 +104,6 @@ it("uses stored metadata and Contents for a library with a former sample ID", as
     // jsdom does not measure the workspace beside the collapsed 62px sidebar.
     return this.classList.contains("library-workspace") ? new DOMRect(0, 0, 1280 - 62, 0) : measure.call(this);
   });
-  vi.spyOn(knowledgeApi, "activity").mockResolvedValue({ version: 1, items: [] });
   const user = userEvent.setup();
   render(<App />);
 
@@ -101,7 +135,6 @@ it("exports the library's kept usable key results in the workbook JSON", async (
       sourceTitle: "Calibration log", locator: "Page 2", quote: "We calibrated the recorder before each run.",
     }],
   };
-  vi.spyOn(knowledgeApi, "activity").mockResolvedValue({ version: 1, items: [] });
   const keyResults = vi.spyOn(knowledgeApi, "keyResults").mockResolvedValue([finding]);
   const createObjectURL = vi.fn((_: Blob) => "blob:library-workbook");
   vi.stubGlobal("URL", class extends URL {
@@ -132,7 +165,6 @@ it("exports the library's kept usable key results in the workbook JSON", async (
 
 it("moves a Studio card to Trash and restores its batch with Undo", async () => {
   vi.stubGlobal("innerWidth", 1280);
-  vi.spyOn(knowledgeApi, "activity").mockResolvedValue({ version: 1, items: [] });
   const artifact: ArtifactSummary = {
     id: "field-version", lineageId: "field-lineage", workspaceId: "wsp", knowledgeBaseId: savedLibrary.id,
     title: "Field report", kind: "report", format: "report", style: "report", outputType: "Report",
@@ -161,7 +193,6 @@ it("moves a Studio card to Trash and restores its batch with Undo", async () => 
 
 it("reopens the exact saved version after restoring from Trash following a remount", async () => {
   vi.stubGlobal("innerWidth", 1280);
-  vi.spyOn(knowledgeApi, "activity").mockResolvedValue({ version: 1, items: [] });
   vi.spyOn(knowledgeApi, "followArtifactTurn").mockResolvedValue(null);
   vi.spyOn(knowledgeApi, "artifactConversations").mockResolvedValue([]);
   const turn = vi.spyOn(knowledgeApi, "artifactTurnStream");
@@ -210,7 +241,6 @@ it("reopens the exact saved version after restoring from Trash following a remou
 });
 
 it("recovers queued links according to their stored URL and workspace", async () => {
-  vi.spyOn(knowledgeApi, "activity").mockResolvedValue({ version: 1, items: [] });
   const legacyLink = {
     id: "cap-legacy", title: "", content: "Existing reading", kind: "link",
     baseId: null, workspaceId: "wsp",
@@ -239,7 +269,6 @@ it("recovers queued links according to their stored URL and workspace", async ()
 });
 
 it("recovers a saved link when a storage flush would fail", async () => {
-  vi.spyOn(knowledgeApi, "activity").mockResolvedValue({ version: 1, items: [] });
   const flush = vi.spyOn(storage, "flushPersistentStorage")
     .mockRejectedValue(new Error("Native storage is unavailable"));
   const captureWeb = vi.spyOn(knowledgeApi, "captureWeb");

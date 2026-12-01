@@ -10,13 +10,14 @@ import {
   MoreHorizontal,
   NotebookPen,
   Plus,
+  Search,
   Table2,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState, type CSSProperties } from "react";
 import type { AtlasMode, KnowledgeBase } from "../atlas";
 import { knowledgeApi } from "../api";
 import { HomeAsk, RecentQuestions } from "../components/search/HomeAsk";
-import { SearchComposer, type SearchComposerHandle } from "../components/search/SearchComposer";
+import { SearchComposer, SearchWebToggle, type SearchComposerHandle } from "../components/search/SearchComposer";
 import { useAskSkills, type SkillBudget } from "../components/search/skills";
 import { SearchResults } from "../components/search/SearchResults";
 import { useKnowledgeSearch } from "../components/search/useKnowledgeSearch";
@@ -25,6 +26,7 @@ import { LibraryGlyph } from "../design/LibraryGlyph";
 import { refFromSearch, type ItemRef } from "../items/itemRef";
 import { readAnswerStyle, usableChoice, useDeviceChoice, useModelMenu, WEB_PREFERENCE_KEY } from "../models/askModel";
 import { ModelPicker } from "../models/ModelPicker";
+import { withShortcut } from "../shortcuts/shortcuts";
 import { useHomeAsk } from "./useHomeAsk";
 
 export type HomeCaptureKind = "note" | "link" | "file" | "image" | "recording" | "table";
@@ -141,6 +143,12 @@ export function HomePage({
   const [deviceChoice, setDeviceChoice] = useDeviceChoice();
   const { submitted, run, reset } = search;
   const homeAsk = useHomeAsk();
+  const asking = homeAsk.shown;
+  const restoreSearch = () => {
+    if (asking) homeAsk.close();
+    else composer.current?.focus();
+  };
+  const focusSearch = useEffectEvent(restoreSearch);
 
   useEffect(() => {
     let active = true;
@@ -152,7 +160,7 @@ export function HomePage({
   }, []);
 
   useEffect(() => {
-    if (focusRequest > 0) composer.current?.focus();
+    if (focusRequest > 0) focusSearch();
   }, [focusRequest]);
 
   // Returning from a result restores the search it was opened from.
@@ -319,12 +327,14 @@ export function HomePage({
   const hasResults = Boolean(submitted);
   // While a conversation is open it has the page: the greeting, captures, recents and
   // search results step aside (results can be brought back from the conversation's header).
-  const asking = homeAsk.shown;
   const [resultsWhileAsking, setResultsWhileAsking] = useState(false);
   useEffect(() => { if (!asking) setResultsWhileAsking(false); }, [asking]);
   const firstName = profileName.trim().split(/\s+/)[0] ?? "";
   const greeting = `${greetingFor(new Date())}${firstName ? `, ${firstName}` : ""}`;
   const recentBases = bases.slice(0, 3);
+  const scopedLibraries = bases.filter((base) => mentionIds.includes(base.id));
+  const scopeSummary = scopedLibraries.length <= 1 ? scopedLibraries[0]?.title ?? "All libraries" : `${scopedLibraries.length} libraries`;
+  const modelPicker = <ModelPicker menu={modelMenu} choice={usableChoice(modelMenu, deviceChoice)} onChange={setDeviceChoice} placement="down" />;
 
   return (
     <div className={`gx-home ${hasResults || asking ? "has-results" : "is-idle"} ${asking ? "is-asking" : ""}`}>
@@ -333,7 +343,16 @@ export function HomePage({
           <BrandMark size={30} animated busy={search.searching} className="gx-greeting-mark" />
           <span>{greeting}</span>
         </h1>
-        <SearchComposer
+        {asking ? (
+          <div className="gx-home-ask-context" role="group" aria-label="Ask settings">
+            <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" onClick={restoreSearch} title={withShortcut("Search", "search")}>
+              <Search size={14} />Search
+            </button>
+            <span className="gx-home-ask-scope" title={scopedLibraries.length > 1 ? scopedLibraries.map((base) => base.title).join(", ") : scopeSummary}>{scopeSummary}</span>
+            <SearchWebToggle web={web} onWebChange={changeWeb} />
+            {modelPicker}
+          </div>
+        ) : <SearchComposer
           ref={composer}
           bases={bases}
           value={query}
@@ -352,8 +371,8 @@ export function HomePage({
           onBudgetChange={setBudget}
           onClear={clear}
           onArrowDown={submitted ? focusFirstResult : undefined}
-          picker={<ModelPicker menu={modelMenu} choice={usableChoice(modelMenu, deviceChoice)} onChange={setDeviceChoice} placement="down" />}
-        />
+          picker={modelPicker}
+        />}
         {!hasResults && !asking && (
           <div className="gx-capture-row" role="group" aria-label="Capture">
             {captureActions.map(({ id, label, title, icon: Icon, tone }, index) => (
@@ -370,13 +389,17 @@ export function HomePage({
       </section>
 
       <HomeAsk
-        query={hasResults ? query : ""}
+        query={query}
         bases={bases}
         messages={homeAsk.messages}
         pending={homeAsk.pending}
         live={homeAsk.live}
         error={homeAsk.error}
-        active={homeAsk.shown}
+        active={asking}
+        skill={skill}
+        budget={budget}
+        onBudgetChange={setBudget}
+        onRemoveSkill={() => setSkill(null)}
         onAsk={askNow}
         onCancel={homeAsk.cancel}
         onClose={homeAsk.close}
@@ -401,7 +424,7 @@ export function HomePage({
           onOpenBase={(id) => onOpenBase(id)}
           onAsk={onAskBase}
           onSaveResearch={() => void saveResearch()}
-          onExit={() => composer.current?.focus()}
+          onExit={restoreSearch}
         />
       ) : (
         <section className="gx-home-recent" aria-label="Jump back in">

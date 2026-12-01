@@ -1,9 +1,11 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AtlasTitlebar } from "./AtlasChrome";
+import { makeBase } from "../test/fixtures";
+import { AtlasRail, AtlasTitlebar } from "./AtlasChrome";
 import { LibraryActions } from "./LibraryActions";
+import { useSidebarLayout } from "./useSidebarLayout";
 
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: vi.fn() }));
 
@@ -16,7 +18,9 @@ function setup() {
 
 afterEach(() => {
   delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  window.localStorage.removeItem("gunther:sidebar-layout");
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("library titlebar", () => {
@@ -29,8 +33,19 @@ describe("library titlebar", () => {
     await user.click(screen.getByRole("button", { name: "Library actions" }));
     await user.click(screen.getByRole("menuitem", { name: "Export library" }));
     expect(onExport).toHaveBeenCalledOnce();
-    expect(screen.getByRole("button", { name: "Search ⌘K" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Capture" })).toBeVisible();
+  });
+
+  it.each([
+    { platform: "MacIntel", shortcut: "⌘K", keys: ["⌘", "K"] },
+    { platform: "Win32", shortcut: "Ctrl+K", keys: ["Ctrl", "K"] },
+  ])("shows the search shortcut on $platform", ({ platform, shortcut, keys }) => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    setup();
+    const label = `Search ${shortcut}`;
+    const search = screen.getByRole("button", { name: label });
+    expect(search).toHaveAttribute("title", label);
+    expect(Array.from(search.querySelectorAll("kbd"), (key) => key.textContent)).toEqual(keys);
   });
 
   it("allows native window dragging while excluding the library controls", () => {
@@ -51,5 +66,56 @@ it("makes the sidebar toggle available without allowing native window dragging",
   (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
   render(<AtlasTitlebar path={[{ label: "Library" }]} theme="light" sidebarCollapsed onSidebar={toggle} onHome={vi.fn()} onSearch={vi.fn()} onCapture={vi.fn()} onTheme={vi.fn()} />);
   const button = screen.getByRole("button", { name: "Expand Gunther sidebar" });
+  expect(button).toHaveAttribute("aria-expanded", "false");
   fireEvent.mouseDown(button, { button: 0 }); await userEvent.click(button); expect(toggle).toHaveBeenCalledOnce(); expect(drag).not.toHaveBeenCalled();
+});
+
+function SidebarChrome() {
+  const sidebar = useSidebarLayout(false);
+  return <div className={`atlas-app-shell has-adaptive-sidebar ${sidebar.collapsed ? "is-sidebar-collapsed" : "is-sidebar-expanded"}`}>
+    <AtlasTitlebar path={[{ label: "Home" }]} theme="light" sidebarCollapsed={sidebar.collapsed} onSidebar={sidebar.toggle} onHome={vi.fn()} onSearch={vi.fn()} onCapture={vi.fn()} onTheme={vi.fn()} />
+    <AtlasRail active="home" inboxCount={0} bases={[makeBase({ title: "Test library" })]} onNavigate={vi.fn()} onOpenBase={vi.fn()} onSidebarAuto={sidebar.reset} sidebarAutomatic={sidebar.automatic} />
+  </div>;
+}
+
+describe("sidebar layout", () => {
+  const resetName = "Reset to automatic";
+
+  it.each([720, 900, 1080])("can pin and reset the compact sidebar at %i px", async (width) => {
+    vi.stubGlobal("innerWidth", width);
+    const user = userEvent.setup();
+    render(<SidebarChrome />);
+    expect(screen.queryByRole("button", { name: resetName })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Expand Gunther sidebar" }));
+    expect(screen.getByRole("button", { name: "Collapse Gunther sidebar" })).toHaveAttribute("aria-expanded", "true");
+    const rail = screen.getByRole("complementary", { name: "Primary navigation" });
+    expect(rail.closest(".has-adaptive-sidebar")).toHaveClass("is-sidebar-expanded");
+    expect(within(rail).getByRole("button", { name: "Test library" })).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: resetName }));
+    expect(screen.getByRole("button", { name: "Expand Gunther sidebar" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("button", { name: resetName })).not.toBeInTheDocument();
+  });
+
+  it("keeps a manual collapse at wide widths after resize and remount", async () => {
+    vi.stubGlobal("innerWidth", 1440);
+    const user = userEvent.setup();
+    const firstMount = render(<SidebarChrome />);
+    expect(screen.queryByRole("button", { name: resetName })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Collapse Gunther sidebar" }));
+
+    vi.stubGlobal("innerWidth", 900);
+    fireEvent(window, new Event("resize"));
+    vi.stubGlobal("innerWidth", 1440);
+    fireEvent(window, new Event("resize"));
+    expect(screen.getByRole("button", { name: "Expand Gunther sidebar" })).toHaveAttribute("aria-expanded", "false");
+
+    firstMount.unmount();
+    render(<SidebarChrome />);
+    expect(screen.getByRole("button", { name: "Expand Gunther sidebar" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: resetName }));
+    expect(screen.getByRole("button", { name: "Collapse Gunther sidebar" })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.queryByRole("button", { name: resetName })).not.toBeInTheDocument();
+  });
 });

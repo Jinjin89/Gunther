@@ -1,7 +1,8 @@
 import { Download, Maximize2, Minimize2, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useEscape } from "../shortcuts/shortcuts";
+import { useModalFocusTrap } from "../shortcuts/useModalFocusTrap";
 
 interface ImageLightboxProps {
   url: string;
@@ -13,17 +14,14 @@ interface ImageLightboxProps {
 
 export function ImageLightbox({ url, title, onClose, filename, imageClassName }: ImageLightboxProps) {
   const [actualSize, setActualSize] = useState(false);
+  const dialog = useRef<HTMLDivElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
+  useModalFocusTrap(dialog, true, closeButton);
   useEscape(onClose);
-  useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null;
-    closeButton.current?.focus();
-    return () => previous?.focus?.();
-  }, []);
   const zoomLabel = actualSize ? "Fit to window" : "Actual size";
   const toggleSize = () => setActualSize((value) => !value);
   return createPortal(
-    <div className="gx-lightbox" role="dialog" aria-modal="true" aria-label={title}
+    <div ref={dialog} className="gx-lightbox" role="dialog" aria-modal="true" aria-label={title} tabIndex={-1}
       onClick={(event) => event.stopPropagation()}
       onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <div className="gx-lightbox-bar">

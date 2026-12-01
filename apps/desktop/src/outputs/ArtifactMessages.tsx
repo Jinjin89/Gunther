@@ -137,7 +137,11 @@ export function ArtifactMessageList({ messages, pending, history = [], citations
     <div className="aw-messages" role="log" aria-label="Artifact messages">{shown.map((message) => {
     if (message.role === "user") {
       const about = aboutOf(message.payload, unitLabel(kind));
-      return <div key={message.id} className="aw-message is-user"><div><small>You</small><p>{userWords(message, messages)}</p>{about && <small className="artifact-about">About {about}</small>}</div></div>;
+      return <div key={message.id} className="aw-message is-user">
+        <small className="aw-author">You</small>
+        <p>{userWords(message, messages)}</p>
+        {about && <small className="artifact-about">About {about}</small>}
+      </div>;
     }
     const steps = stepsOf(message.payload);
     const version = message.artifactId ? history.find((item) => item.id === message.artifactId) ?? null : null;
@@ -150,7 +154,9 @@ export function ArtifactMessageList({ messages, pending, history = [], citations
       ? messages.find((entry) => entry.id === message.payload.to)
       : message.clientRequestId ? messages.find((entry) => entry.role === "user" && entry.clientRequestId === message.clientRequestId) : null;
     const planning = request && (request.kind === "plan" || request.kind === "approve" || isRecord(request.payload.answer));
-    return <div key={message.id} className="aw-message is-assistant"><span className="aw-agent-mark"><BrandMark size={17} /></span><div className="artifact-reply">
+    return <div key={message.id} className="aw-message is-assistant">
+      <small className="aw-author"><span className="aw-agent-mark"><BrandMark size={17} /></span>Gunther</small>
+      <div className="artifact-reply">
       <FoldedSteps steps={steps} />
       {message.kind === "answer"
         ? <AnswerBody content={message.text} numbers={citationNumbers(citations)} {...(onCite ? { onCitation: onCite } : {})} />

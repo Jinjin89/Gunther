@@ -18,7 +18,7 @@ export const TEXT_SIZES: Array<{ id: TextSize; label: string; scale: number }> =
 ];
 
 export const FONTS: Array<{ id: FontChoice; label: string; detail: string }> = [
-  { id: "system", label: "System", detail: "Your computer's own interface font" },
+  { id: "system", label: "Default", detail: "Inter for controls, Source Serif 4 for reading" },
   { id: "serif", label: "Serif", detail: "A bookish face, easy on long reading" },
   { id: "rounded", label: "Rounded", detail: "Soft letter shapes, friendly at small sizes" },
 ];

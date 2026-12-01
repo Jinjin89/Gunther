@@ -4,7 +4,7 @@
  * operate (tables, code labels, checkboxes), ink for structure, no tints.
  */
 .gx-prose {
-  --gx-prose-size: 16px;
+  --gx-prose-size: calc(16px * var(--gx-fs, 1));
   --gx-prose-leading: 1.72;
   min-width: 0;
   color: var(--gx-ink);
@@ -41,6 +41,7 @@
 }
 .gx-prose strong { font-weight: 650; }
 .gx-prose em { font-style: italic; }
+.gx-prose sup { color: var(--gx-ink); font-variant-numeric: tabular-nums; }
 .gx-prose del { color: var(--gx-faint); text-decoration-thickness: 1px; }
 .gx-prose a {
   color: var(--gx-ink);
@@ -48,9 +49,9 @@
   text-decoration-color: var(--gx-line-3);
   text-decoration-thickness: 1px;
   text-underline-offset: 3px;
-  transition: text-decoration-color var(--gx-dur-fast) var(--gx-ease);
+  transition: color var(--gx-dur-fast) var(--gx-ease), text-decoration-color var(--gx-dur-fast) var(--gx-ease);
 }
-.gx-prose a:hover { text-decoration-color: currentColor; }
+.gx-prose a:hover { color: var(--gx-muted); text-decoration-color: currentColor; }
 .gx-prose .gx-md-unsafe-link { text-decoration: underline dotted var(--gx-line-3); text-underline-offset: 3px; }
 .gx-prose hr { height: 1px; margin: 2em 0; border: 0; background: var(--gx-line-2); }
 
@@ -178,7 +179,6 @@ button.gx-md-task:active { transform: scale(0.88); }
 .gx-md-math-display > span { display: block; width: max-content; min-width: 100%; }
 .gx-md-math-display > code { display: block; width: max-content; white-space: pre; }
 .gx-md-math-display .katex-display { margin: 0; }
-.gx-md-math-display:focus-visible { outline-offset: 2px; }
 .gx-md-picture {
   min-width: 0;
   margin: 1.1em 0 1.3em;
@@ -212,7 +212,7 @@ button.gx-md-task:active { transform: scale(0.88); }
 .gx-md-picture-switch button:not(:disabled):hover { background: var(--gx-hover); color: var(--gx-ink); }
 .gx-md-picture-switch button:disabled { color: var(--gx-faint); }
 .gx-md-picture:hover .gx-md-picture-actions button:disabled { opacity: 0.4; }
-.gx-md-picture-canvas { padding: 14px; display: flex; justify-content: center; align-items: center; background: #fff; }
+.gx-md-picture-canvas { padding: 14px; display: flex; justify-content: center; align-items: center; background: var(--gx-media-paper); }
 .gx-md-picture-canvas img {
   display: block;
   min-width: 0;
@@ -223,6 +223,10 @@ button.gx-md-task:active { transform: scale(0.88); }
 .gx-md-picture-status { padding: 8px 14px 0; color: var(--gx-muted); font: var(--gx-text-xs)/1.5 var(--gx-font-sans); }
 .gx-md-picture > .gx-md-code { margin: 0; border: 0; border-radius: 0; }
 .gx-md-image { max-width: 100%; height: auto; border-radius: var(--gx-radius-md); border: 1px solid var(--gx-line); }
+@media screen {
+  :root[data-theme="dark"] .gx-md-picture-canvas { margin: 6px; border-radius: var(--gx-radius-sm); box-shadow: 0 0 0 1px var(--gx-line-2); }
+  :root[data-theme="dark"] .gx-md-image { border-color: var(--gx-line-3); }
+}
 .gx-md-image-link {
   padding: 1px 7px;
   display: inline-flex;
@@ -247,7 +251,6 @@ button.gx-md-task:active { transform: scale(0.88); }
   border: 1px solid var(--gx-line-2);
   border-radius: var(--gx-radius-md);
 }
-.gx-md-table:focus-visible { outline-offset: 2px; }
 .gx-md-table table { min-width: 100%; border-collapse: collapse; font-family: var(--gx-font-sans); font-size: calc(13px * var(--gx-fs, 1)); line-height: 1.45; font-variant-numeric: tabular-nums; }
 .gx-md-table th,
 .gx-md-table td { padding: 8px 12px; border-bottom: 1px solid var(--gx-line); text-align: left; vertical-align: top; }
@@ -256,7 +259,7 @@ button.gx-md-task:active { transform: scale(0.88); }
 .gx-md-table tbody tr:hover td { background: var(--gx-surface-2); }
 
 /* Compact and sans variants for side panels and cards. */
-.gx-prose.is-compact { --gx-prose-size: 14.5px; --gx-prose-leading: 1.62; }
+.gx-prose.is-compact { --gx-prose-size: calc(14.5px * var(--gx-fs, 1)); --gx-prose-leading: 1.62; }
 .gx-prose.is-sans { font-family: var(--gx-font-sans); letter-spacing: -0.003em; }
 .gx-prose.is-sans :is(h1, h2, h3) { font-family: var(--gx-font-sans); font-weight: 650; letter-spacing: -0.01em; }
 
@@ -301,10 +304,7 @@ button.gx-md-task:active { transform: scale(0.88); }
 .gx-md-toolbar-end { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; }
 .gx-md-toolbar button:disabled { opacity: 0.4; }
 .gx-md-surface { min-width: 0; }
-/* A writing surface shows its caret, not a focus ring. */
-.atlas-app-shell .gx-md-surface .cm-editor:focus-visible,
-.atlas-app-shell .gx-md-surface .cm-content:focus-visible,
-.atlas-app-shell .gx-md-surface .cm-scroller:focus-visible { outline: 0; }
+.gx-md-surface .cm-content:focus-visible { outline: 2px solid var(--gx-ink); outline-offset: -2px; }
 .gx-md-surface .cm-editor { font-feature-settings: "kern", "liga", "calt"; }
 .gx-md-placeholder-text {
   min-height: var(--gx-md-editor-min, 220px);

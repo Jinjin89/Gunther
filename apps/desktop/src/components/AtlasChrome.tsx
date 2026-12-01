@@ -4,6 +4,7 @@ import { ChevronRight, Home, Inbox, Library, Moon, PanelLeft, PanelLeftClose, Pa
 import type { KnowledgeBase } from "../atlas";
 import { BrandMark } from "../design/BrandMark";
 import { LibraryGlyph } from "../design/LibraryGlyph";
+import { comboKeys, formatCombo } from "../shortcuts/shortcuts";
 
 export type AtlasView = "home" | "library" | "base" | "notebook" | "inbox" | "settings" | "account" | "item" | "trash";
 
@@ -30,6 +31,7 @@ interface AtlasTitlebarProps {
 
 export function AtlasTitlebar({ path, theme, status = null, navigation = null, showSearch = true, sidebarCollapsed = false, onSidebar, onHome, onSearch, onCapture, onTheme }: AtlasTitlebarProps) {
   const inLibrary = navigation !== null;
+  const searchLabel = `Search ${formatCombo("mod+k")}`;
   useLayoutEffect(() => {
     // Portalled pickers and dialogs also need the titlebar's actual height.
     document.documentElement.dataset.libraryWorkspace = String(inLibrary);
@@ -66,10 +68,10 @@ export function AtlasTitlebar({ path, theme, status = null, navigation = null, s
       {navigation}
       <div className="gx-titlebar-fill" data-tauri-drag-region />
       {showSearch && (
-        <button type="button" className="gx-search-trigger" onClick={onSearch} aria-label="Search ⌘K" title="Search ⌘K" data-no-drag>
+        <button type="button" className="gx-search-trigger" onClick={onSearch} aria-label={searchLabel} title={searchLabel} data-no-drag>
           <Search size={14} />
-          <span>Search</span>
-          <kbd>⌘K</kbd>
+          <span className="gx-search-label">Search</span>
+          <span className="gx-combo" aria-hidden="true">{comboKeys("mod+k").map((key) => <kbd key={key}>{key}</kbd>)}</span>
         </button>
       )}
       {status}
@@ -178,7 +180,11 @@ export function AtlasRail({ active, inboxCount, bases = [], basesReady = true, a
           <span className="gx-nav-label">{displayName}</span>
         </button>
       </nav>
-      {onSidebarAuto && <button type="button" className="gx-sidebar-auto" aria-label="Use automatic sidebar layout" aria-pressed={sidebarAutomatic} title="Automatic: expand for browsing, collapse in Artifacts" onClick={onSidebarAuto}><PanelLeft size={14} /><span>{sidebarAutomatic ? "Auto layout" : "Reset to auto"}</span></button>}
+      {onSidebarAuto && sidebarAutomatic === false && (
+        <button type="button" className="gx-sidebar-auto" aria-label="Reset to automatic" title="Reset to automatic" onClick={onSidebarAuto}>
+          <PanelLeft size={14} /><span>Reset to automatic</span>
+        </button>
+      )}
     </aside>
   );
 }
