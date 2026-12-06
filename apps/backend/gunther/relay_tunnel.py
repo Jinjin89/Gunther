@@ -66,13 +66,18 @@ def find_chisel_binary() -> Path | None:
     binary_name = "chisel.exe" if sys.platform == "win32" else "chisel"
     if getattr(sys, "frozen", False):
         helper_dir = Path(sys.executable).parent
-        folder = helper_dir if sys.platform == "darwin" else helper_dir / "_internal"
-        manifest_path = folder / "chisel-manifest.json"
+        if sys.platform == "darwin":
+            binary_dir = helper_dir
+            manifest_dir = helper_dir.parent / "Resources"
+        else:
+            binary_dir = helper_dir / "_internal"
+            manifest_dir = binary_dir
+        manifest_path = manifest_dir / "chisel-manifest.json"
         if not manifest_path.exists():
             raise ChiselTunnelError(
                 "This build of Gunther does not include the Chisel relay client."
             )
-        binary = folder / binary_name
+        binary = binary_dir / binary_name
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             if not isinstance(manifest, dict) or manifest.get("executable") != binary_name:

@@ -128,11 +128,23 @@ Connection address: https://knowledge.example/api/
 Pairing ID: pair_0123456789abcdef01234567
 Pairing code: abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ''',
     );
-    await tester.scrollUntilVisible(
-      find.byKey(const Key('pair-workspace')),
-      360,
-      scrollable: find.byType(Scrollable).first,
-    );
+    await tester.pump();
+    final sheetScrollable = find
+        .descendant(
+          of: find.byKey(const Key('connection-settings-sheet')),
+          matching: find.byType(Scrollable),
+        )
+        .first;
+    final position = tester.state<ScrollableState>(sheetScrollable).position;
+    for (var i = 0; i < 5; i++) {
+      if (find.byKey(const Key('pair-workspace')).evaluate().isNotEmpty) {
+        break;
+      }
+      position.jumpTo(position.maxScrollExtent);
+      await tester.pumpAndSettle();
+    }
+    await tester.ensureVisible(find.byKey(const Key('pair-workspace')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('pair-workspace')));
     await tester.pumpAndSettle();
 

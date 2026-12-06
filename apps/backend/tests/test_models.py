@@ -16,6 +16,7 @@ from gunther.llm import ModelError, Turn
 from gunther.main import create_app
 from gunther.mobile_gateway_runtime import MobileGatewayRuntime
 from gunther.model_profiles import DIALECTS, profile_for
+from gunther.pairing_exchange_guard import PairingExchangeGuard
 from gunther.service_settings import ServiceSettingsStore
 
 SIDECAR_TOKEN = "sidecar-token-with-at-least-256-bits-000000000000000000000000"
@@ -420,12 +421,16 @@ def test_a_provider_without_a_key_is_listed_but_not_offered(tmp_path: Path) -> N
 def test_a_paired_phone_may_list_models_but_never_set_them_up(tmp_path: Path) -> None:
     settings = settings_for(tmp_path, deepseek_api_key=KEY)
     store = ServiceSettingsStore(settings.service_settings_file)
-    sidecar_app = create_app(settings, service_settings=store)
+    guard = PairingExchangeGuard()
+    sidecar_app = create_app(
+        settings, service_settings=store, pairing_exchange_guard=guard
+    )
     gateway_app = create_app(
         settings,
         allow_sidecar_auth=False,
         mobile_gateway=MobileGatewayRuntime(enabled=False),
         service_settings=store,
+        pairing_exchange_guard=guard,
     )
     with TestClient(sidecar_app) as sidecar, TestClient(gateway_app) as phone_app:
         pairing = sidecar.post(

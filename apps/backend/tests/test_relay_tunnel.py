@@ -94,15 +94,21 @@ def test_dev_chisel_discovery_prefers_override_then_cache_then_path(tmp_path, mo
 
 
 @pytest.mark.parametrize(
-    ("platform", "helper_dir", "client_dir", "binary_name"),
+    ("platform", "helper_dir", "client_dir", "manifest_dir", "binary_name"),
     [
-        ("darwin", "Gunther.app/Contents/MacOS", "Gunther.app/Contents/MacOS", "chisel"),
-        ("linux", "backend", "backend/_internal", "chisel"),
-        ("win32", "backend", "backend/_internal", "chisel.exe"),
+        (
+            "darwin",
+            "Gunther.app/Contents/MacOS",
+            "Gunther.app/Contents/MacOS",
+            "Gunther.app/Contents/Resources",
+            "chisel",
+        ),
+        ("linux", "backend", "backend/_internal", "backend/_internal", "chisel"),
+        ("win32", "backend", "backend/_internal", "backend/_internal", "chisel.exe"),
     ],
 )
 def test_frozen_chisel_requires_the_bundled_manifest(
-    tmp_path, monkeypatch, platform, helper_dir, client_dir, binary_name
+    tmp_path, monkeypatch, platform, helper_dir, client_dir, manifest_dir, binary_name
 ) -> None:
     monkeypatch.setattr(relay_tunnel.sys, "platform", platform)
     monkeypatch.setattr(relay_tunnel.sys, "frozen", True, raising=False)
@@ -120,7 +126,8 @@ def test_frozen_chisel_requires_the_bundled_manifest(
     with pytest.raises(ChiselTunnelError, match="does not include the Chisel relay client"):
         relay_tunnel.find_chisel_binary()
 
-    manifest = binary.with_name("chisel-manifest.json")
+    manifest = tmp_path / manifest_dir / "chisel-manifest.json"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
     manifest.write_text(json.dumps({
         "version": "1.12.0", "executable": binary_name,
         "sha256": sha256(binary.read_bytes()).hexdigest(),

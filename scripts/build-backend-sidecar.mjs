@@ -197,14 +197,17 @@ if (isMac) {
 
 if (chisel) {
   const binaryDir = join(completedOutput, isMac ? "Contents/MacOS" : "_internal");
+  // macOS codesign rejects non-code data files placed inside Contents/MacOS.
+  const manifestDir = join(completedOutput, isMac ? "Contents/Resources" : "_internal");
   const { version, executable } = chisel.manifest;
   const destination = join(binaryDir, executable);
   mkdirSync(binaryDir, { recursive: true });
+  mkdirSync(manifestDir, { recursive: true });
   writeFileSync(destination, chisel.binary);
   chmodSync(destination, 0o755);
   if (isMac) signMacBinary(destination);
   const sha256 = createHash("sha256").update(readFileSync(destination)).digest("hex");
-  writeFileSync(join(binaryDir, "chisel-manifest.json"), JSON.stringify({ version, executable, sha256 }, null, 2));
+  writeFileSync(join(manifestDir, "chisel-manifest.json"), JSON.stringify({ version, executable, sha256 }, null, 2));
 }
 
 // Chromium is an independent runtime: PyInstaller must not rewrite its dylib install
