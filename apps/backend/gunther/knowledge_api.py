@@ -26,9 +26,11 @@ from gunther.models import (
     utc_now,
 )
 from gunther.schemas import ApiModel
+from gunther.settings_api_common import require_desktop_owner
 from gunther.topics import TopicConflict, TopicService
 
 router = APIRouter()
+_PROCESSING_OWNER_ONLY = "Processing administration is only on the desktop"
 
 
 class TopicInput(ApiModel):
@@ -503,6 +505,7 @@ def processing_status(source_id: str, request: Request):
 
 @router.post("/sources/{source_id}/reprocess", status_code=202)
 def reprocess(source_id: str, request: Request):
+    require_desktop_owner(request, _PROCESSING_OWNER_ONLY)
     service = request.app.state.knowledge_service
     with session_scope(service.sessions) as session:
         session.connection().exec_driver_sql("BEGIN IMMEDIATE")
@@ -529,6 +532,7 @@ def reprocess(source_id: str, request: Request):
 
 @router.post("/sources/{source_id}/processing/cancel")
 def cancel_processing(source_id: str, request: Request):
+    require_desktop_owner(request, _PROCESSING_OWNER_ONLY)
     service = request.app.state.knowledge_service
     with session_scope(service.sessions) as session:
         if session.get(Source, source_id) is None:
@@ -546,6 +550,7 @@ def cancel_processing(source_id: str, request: Request):
 
 @router.get("/retrieval/status")
 def retrieval_status(request: Request):
+    require_desktop_owner(request, _PROCESSING_OWNER_ONLY)
     index = request.app.state.knowledge_service.index
     model = index.embedder.model_id if index.embedder else None
     with session_scope(index.sessions) as session:

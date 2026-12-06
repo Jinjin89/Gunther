@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from gunther.database import session_scope
@@ -109,6 +109,23 @@ class DeviceAuthService:
             if workspace is None:
                 raise DeviceAuthError("Workspace identity is missing")
             return _workspace_view(workspace)
+
+    def active_pairing_windows(self) -> list[tuple[str, datetime]]:
+        with session_scope(self.sessions) as session:
+            windows = session.execute(
+                select(DevicePairingSession.id, DevicePairingSession.expires_at).where(
+                    DevicePairingSession.used_at.is_(None),
+                    DevicePairingSession.expires_at > utc_now(),
+                )
+            )
+            return [(pairing_id, expires_at) for pairing_id, expires_at in windows]
+
+    def invalidate_active_pairing_sessions(self) -> int:
+        with session_scope(self.sessions) as session:
+            result = session.execute(
+                delete(DevicePairingSession).where(DevicePairingSession.used_at.is_(None))
+            )
+            return int(result.rowcount or 0)
 
     def create_pairing_session(
         self,

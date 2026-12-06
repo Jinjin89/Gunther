@@ -14,7 +14,7 @@ Paths in the table are relative to [apps/backend/gunther](../apps/backend/gunthe
 
 | Job | HTTP owners | Domain owners |
 | --- | --- | --- |
-| Workspace and pairing | `system_api.py`, `main.py` | `device_auth.py` and the `mobile_gateway*` modules handle device scope, pairing and the HTTPS connection. |
+| Workspace and pairing | `system_api.py`, `main.py` | `device_auth.py`, `pairing_exchange_guard.py`, `relay_tunnel.py`, and the `mobile_gateway*` modules handle device scope, active pairing windows, the device-only HTTPS gateway (LAN or self-hosted Chisel relay), and sidecar-only relay configuration. |
 | Capture, source reads and filing | `source_api.py`, `knowledge_api.py` | `source_service.py` handles registration, filing and assertion review. `asset_service.py` and `web_capture.py` preserve originals. The initial reader in `asset_service.py`, `document_parser.py` and `processing.py` read and publish revisions. |
 | Libraries, Contents and search | `library_api.py`, `knowledge_api.py`, `trash_api.py` | `library_service.py` handles library records and search. `topics.py` owns Contents, `library_folders.py` writes the file view, and `knowledge_index.py` and `vector_index.py` serve retrieval. |
 | Ask and saved knowledge | `ask_api.py`, `knowledge_units_api.py` | `ask_turns.py` manages sessions, briefs, replies and Retry. `agent.py` runs plan, gather and write. `ask_research.py` frames and grades research. `evidence.py`, `evidence_service.py`, `evidence_reader.py`, `citations.py` and `claim_checks.py` serve both Ask and Outputs. `knowledge_units.py` handles saving and removing knowledge. |

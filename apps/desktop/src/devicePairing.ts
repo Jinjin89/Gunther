@@ -41,11 +41,43 @@ export interface WorkspaceBootstrap {
 export interface MobileGatewayStatus {
   enabled: boolean;
   running: boolean;
+  mode?: "lan" | "relay";
   address: string | null;
   caFingerprint: string | null;
   caCertificatePem: string | null;
   protocolVersion: number;
   error: string | null;
+}
+
+export interface MobileRelaySettings {
+  enabled: boolean;
+  url: string | null;
+  publicUrl: string | null;
+  tokenSet: boolean;
+  error?: string | null;
+}
+
+export interface SaveMobileRelayInput {
+  url: string | null;
+  token?: string | null;
+  publicUrl?: string | null;
+}
+
+/** The canonical HTTPS origin used to bind a relay token draft. */
+export function normalizeRelayOrigin(raw: string): string | null {
+  const input = raw.trim();
+  // Check the spelling before URL can discard empty credentials or resolve a path.
+  const authority = /^https:\/\/([^/\\@?#\s\u0000-\u001f\u007f]+)\/?$/iu.exec(input)?.[1];
+  if (!authority || authority.endsWith(":")) return null;
+
+  try {
+    const url = new URL(input);
+    const hostname = url.hostname.replace(/\.$/, "");
+    if (!hostname || url.port === "0") return null;
+    return `https://${hostname}${url.port ? `:${url.port}` : ""}`;
+  } catch {
+    return null;
+  }
 }
 
 export interface MobileConnectionAddress {
@@ -207,7 +239,9 @@ export function mobileConnectionFromGateway(
     caFingerprint: normalizedFingerprint,
     caCertificatePem: status.caCertificatePem,
     protocolVersion: status.protocolVersion,
-    explanation: `TLS listener ready · keep both devices on the same network and allow Gunther in macOS Local Network settings · CA SHA-256 ${normalizedFingerprint}`,
+    explanation: status.mode === "relay"
+      ? `Remote relay ready · works from any network with end-to-end encryption · CA SHA-256 ${normalizedFingerprint}`
+      : `TLS listener ready · keep both devices on the same network. If macOS Firewall is on, allow GuntherBackend incoming connections · CA SHA-256 ${normalizedFingerprint}`,
   };
 }
 

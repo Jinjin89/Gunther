@@ -33,6 +33,8 @@ apps/backend/.pyinstaller/
 apps/backend/models/
 tools/document-parser/.build/
 tools/slide-browser/.cache/
+tools/chisel/.cache/
+deploy/relay/relay-token.txt
 apps/desktop/render-dist/
 coverage/
 .coverage

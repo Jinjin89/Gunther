@@ -1,16 +1,16 @@
-"""Persistent private PKI for Gunther's LAN-only mobile gateway.
+"""Persistent private PKI for Gunther's mobile gateway.
 
 The local CA is deliberately long lived: changing it would invalidate every
 device that trusted the workspace.  Leaf certificates are safe to renew or
-reissue whenever the host's LAN addresses change.
+reissue whenever the LAN addresses or relay DNS names change.
 """
 
 from __future__ import annotations
 
 import ipaddress
 import os
-import re
 import secrets
+import socket
 import ssl
 import stat
 from collections.abc import Iterable
@@ -18,7 +18,9 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
+import idna
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
@@ -35,7 +37,7 @@ _CA_LIFETIME = timedelta(days=3650)
 _SERVER_LIFETIME = timedelta(days=397)
 _SERVER_RENEWAL_WINDOW = timedelta(days=30)
 _CLOCK_SKEW = timedelta(minutes=5)
-_HOST_LABEL_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_COMMON_NAME_MAX_LENGTH = 64  # X.509 common-name limit. Longer names fit in SAN.
 
 
 class MobileGatewayPkiError(RuntimeError):
@@ -77,8 +79,9 @@ class MobileGatewayTlsMaterial:
 def ensure_mobile_gateway_pki(
     storage_dir: Path,
     *,
-    hostname: str,
-    private_ip_addresses: Iterable[str | ipaddress.IPv4Address | ipaddress.IPv6Address],
+    hostname: str | None = None,
+    private_ip_addresses: Iterable[str | ipaddress.IPv4Address | ipaddress.IPv6Address] = (),
+    extra_dns_names: Iterable[str] = (),
 ) -> MobileGatewayTlsMaterial:
     """Load or create the persistent CA and a leaf cert for the requested SANs.
 
@@ -89,10 +92,21 @@ def ensure_mobile_gateway_pki(
     CA, reusing its existing private key whenever that key is still readable.
     """
 
+    dns_names = _normalize_public_dns_names(extra_dns_names)
+    if hostname is None:
+        if not dns_names:
+            raise ValueError("A public DNS name is required for a relay certificate")
+        common_name = dns_names[0]
+    else:
+        common_name = _normalize_local_hostname(hostname)
+        dns_names = tuple(sorted({common_name, *dns_names}))
+    attributes = [x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Gunther")]
+    if len(common_name) <= _COMMON_NAME_MAX_LENGTH:
+        attributes.append(x509.NameAttribute(NameOID.COMMON_NAME, common_name))
+    subject = x509.Name(attributes)
+    normalized_addresses = _normalize_private_addresses(private_ip_addresses)
     directory = storage_dir.expanduser().resolve()
     _prepare_storage_directory(directory)
-    normalized_hostname = _normalize_local_hostname(hostname)
-    normalized_addresses = _normalize_private_addresses(private_ip_addresses)
 
     ca_certificate_path = directory / CA_CERTIFICATE_FILE_NAME
     ca_private_key_path = directory / CA_PRIVATE_KEY_FILE_NAME
@@ -117,15 +131,17 @@ def ensure_mobile_gateway_pki(
         server_certificate,
         server_private_key,
         ca_certificate,
-        normalized_hostname,
+        dns_names,
         normalized_addresses,
+        subject=subject,
     ):
         server_certificate = _create_server_certificate(
             server_private_key,
             ca_private_key,
             ca_certificate,
-            normalized_hostname,
+            dns_names,
             normalized_addresses,
+            subject=subject,
         )
         _atomic_write(
             server_certificate_path,
@@ -149,7 +165,7 @@ def ensure_mobile_gateway_pki(
         ),
         ca_sha256_fingerprint=_sha256_fingerprint(ca_certificate),
         server_sha256_fingerprint=_sha256_fingerprint(server_certificate),
-        dns_names=(normalized_hostname,),
+        dns_names=dns_names,
         ip_addresses=tuple(str(address) for address in normalized_addresses),
         server_not_after=server_certificate.not_valid_after_utc,
     )
@@ -162,21 +178,77 @@ def _prepare_storage_directory(directory: Path) -> None:
     _enforce_mode(directory, 0o700)
 
 
-def _normalize_local_hostname(hostname: str) -> str:
-    candidate = hostname.strip().rstrip(".")
+def _normalize_dns_name(hostname: str) -> str:
     try:
-        normalized = candidate.encode("idna").decode("ascii").lower()
-    except UnicodeError as error:
-        raise ValueError("Mobile gateway hostname is not a valid DNS name") from error
-    labels = normalized.split(".")
-    if (
-        len(labels) < 2
-        or labels[-1] != "local"
-        or len(normalized) > 253
-        or any(_HOST_LABEL_PATTERN.fullmatch(label) is None for label in labels)
-    ):
-        raise ValueError("Mobile gateway hostname must be a valid .local DNS name")
+        ascii_name = idna.encode(hostname, uts46=True, transitional=False)
+    except idna.IDNAError:
+        raise ValueError("Invalid DNS name") from None
+    normalized = ascii_name.decode("ascii").lower().removesuffix(".")
+    if "." not in normalized:
+        raise ValueError("Invalid DNS name")
     return normalized
+
+
+def _normalize_local_hostname(hostname: str) -> str:
+    try:
+        normalized = _normalize_dns_name(hostname.strip().rstrip("."))
+        if not normalized.endswith(".local"):
+            raise ValueError
+    except ValueError:
+        raise ValueError("Mobile gateway hostname must be a valid .local DNS name") from None
+    return normalized
+
+
+def normalize_public_dns_name(hostname: str) -> str:
+    """Normalize a hostname used in a relay origin or a public-facing SAN."""
+    try:
+        normalized = _normalize_dns_name(hostname.strip())
+        if normalized.endswith(".localhost"):
+            raise ValueError
+        # Also reject legacy IPv4 spellings that a system resolver can read as an IP.
+        with suppress(OSError):
+            socket.inet_aton(normalized)
+            raise ValueError
+    except ValueError:
+        raise ValueError("Mobile gateway hostname must be a valid public DNS name") from None
+    return normalized
+
+
+def normalize_public_https_origin(raw: str, label: str = "HTTPS origin") -> str:
+    """Return a canonical HTTPS origin with a public DNS hostname."""
+    if not isinstance(raw, str) or any(ord(char) < 32 or char == "\x7f" for char in raw):
+        raise ValueError(
+            f"{label} must be an HTTPS origin with a public DNS hostname and optional port"
+        )
+    origin = raw.strip(" ")
+    try:
+        parts = urlsplit(origin)
+        port = parts.port
+        if (
+            parts.scheme != "https"
+            or not parts.netloc
+            or parts.username is not None
+            or parts.path not in ("", "/")
+            or "?" in origin
+            or "#" in origin
+            or "[" in parts.netloc
+            or parts.netloc.endswith(":")
+            or port == 0
+            or any(char.isspace() for char in origin)
+        ):
+            raise ValueError
+        # Keep the host's case until UTS #46 has mapped it.
+        raw_host = parts.netloc.rsplit(":", 1)[0] if port is not None else parts.netloc
+        hostname = normalize_public_dns_name(raw_host)
+    except ValueError:
+        raise ValueError(
+            f"{label} must be an HTTPS origin with a public DNS hostname and optional port"
+        ) from None
+    return f"https://{hostname}" if port in (None, 443) else f"https://{hostname}:{port}"
+
+
+def _normalize_public_dns_names(names: Iterable[str]) -> tuple[str, ...]:
+    return tuple(sorted({normalize_public_dns_name(name) for name in names}))
 
 
 def _normalize_private_addresses(
@@ -325,20 +397,30 @@ def _load_server_certificate_or_none(path: Path) -> x509.Certificate | None:
         return None
 
 
+def leaf_needs_renewal(server_not_after: datetime | None) -> bool:
+    if server_not_after is None:
+        return True
+    if server_not_after.tzinfo is None:
+        server_not_after = server_not_after.replace(tzinfo=UTC)
+    return server_not_after <= datetime.now(UTC) + _SERVER_RENEWAL_WINDOW
+
+
 def _server_certificate_is_current(
     certificate: x509.Certificate | None,
     private_key: ec.EllipticCurvePrivateKey,
     ca_certificate: x509.Certificate,
-    hostname: str,
+    dns_names: tuple[str, ...],
     addresses: tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, ...],
+    *,
+    subject: x509.Name,
 ) -> bool:
     if certificate is None:
         return False
-    now = datetime.now(UTC)
     if (
-        certificate.not_valid_before_utc > now
-        or certificate.not_valid_after_utc <= now + _SERVER_RENEWAL_WINDOW
+        certificate.not_valid_before_utc > datetime.now(UTC)
+        or leaf_needs_renewal(certificate.not_valid_after_utc)
         or certificate.issuer != ca_certificate.subject
+        or certificate.subject != subject
         or _public_key_der(certificate.public_key()) != _public_key_der(private_key.public_key())
     ):
         return False
@@ -353,7 +435,7 @@ def _server_certificate_is_current(
         _verify_certificate_signature(certificate, ca_certificate)
     except (InvalidSignature, ValueError, x509.ExtensionNotFound):
         return False
-    actual_dns_names = tuple(sorted(san.get_values_for_type(x509.DNSName)))
+    actual_dns_names = tuple(sorted(name.lower() for name in san.get_values_for_type(x509.DNSName)))
     actual_addresses = tuple(
         sorted(
             san.get_values_for_type(x509.IPAddress),
@@ -363,7 +445,7 @@ def _server_certificate_is_current(
     return (
         not basic_constraints.ca
         and ExtendedKeyUsageOID.SERVER_AUTH in extended_key_usage
-        and actual_dns_names == (hostname,)
+        and actual_dns_names == dns_names
         and actual_addresses == addresses
     )
 
@@ -372,17 +454,13 @@ def _create_server_certificate(
     server_private_key: ec.EllipticCurvePrivateKey,
     ca_private_key: ec.EllipticCurvePrivateKey,
     ca_certificate: x509.Certificate,
-    hostname: str,
+    dns_names: tuple[str, ...],
     addresses: tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, ...],
+    *,
+    subject: x509.Name,
 ) -> x509.Certificate:
     now = datetime.now(UTC)
-    subject = x509.Name(
-        [
-            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Gunther"),
-            x509.NameAttribute(NameOID.COMMON_NAME, hostname),
-        ]
-    )
-    san_names: list[x509.GeneralName] = [x509.DNSName(hostname)]
+    san_names: list[x509.GeneralName] = [x509.DNSName(name) for name in dns_names]
     san_names.extend(x509.IPAddress(address) for address in addresses)
     return (
         x509.CertificateBuilder()

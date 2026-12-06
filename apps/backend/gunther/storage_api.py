@@ -7,8 +7,10 @@ from fastapi import APIRouter, HTTPException, Request
 
 from gunther.library_folders import LibraryFolders
 from gunther.schemas import ApiModel
+from gunther.settings_api_common import require_desktop_owner
 
 router = APIRouter()
+_OWNER_ONLY = "Storage settings are only on the desktop"
 
 
 class RevealOut(ApiModel):
@@ -48,6 +50,7 @@ def _folders(request: Request) -> LibraryFolders | None:
 
 @router.get("/storage", response_model=StorageStatusOut)
 def storage_status(request: Request) -> StorageStatusOut:
+    require_desktop_owner(request, _OWNER_ONLY)
     folders = _folders(request)
     configured = request.app.state.settings.library_root
     if folders is None:
@@ -71,6 +74,7 @@ def storage_status(request: Request) -> StorageStatusOut:
 
 @router.post("/storage/reveal", response_model=RevealOut)
 def reveal_library_root(request: Request) -> RevealOut:
+    require_desktop_owner(request, _OWNER_ONLY)
     folders = _folders(request)
     if folders is None:
         raise HTTPException(409, "No library folder is in use")

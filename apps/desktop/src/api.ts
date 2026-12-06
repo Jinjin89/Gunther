@@ -119,7 +119,9 @@ import type {
   CreateDevicePairingInput,
   DevicePairingSession,
   MobileGatewayStatus,
+  MobileRelaySettings,
   PairedDevice,
+  SaveMobileRelayInput,
   WorkspaceBootstrap,
 } from "./devicePairing";
 
@@ -532,11 +534,12 @@ interface RequestOptions {
   expectedWorkspaceId?: string | undefined;
   logErrors?: boolean;
   jsonHeader?: boolean;
+  errorDetails?: boolean;
 }
 
 async function requestResponse(
   path: string, init?: RequestInit,
-  { expectedWorkspaceId, logErrors = true, jsonHeader = true }: RequestOptions = {},
+  { expectedWorkspaceId, logErrors = true, jsonHeader = true, errorDetails = true }: RequestOptions = {},
 ): Promise<Response> {
   await waitForDesktopBackend();
   const headers = new Headers(init?.headers);
@@ -555,19 +558,22 @@ async function requestResponse(
   }
 
   if (!response.ok) {
+    const fallback = `Request failed with status ${response.status}`;
+    // Credential forms must not expose the body of a validation error, which may echo inputs.
+    if (!errorDetails) throw new ApiRequestError(fallback, response.status);
     const body: unknown = await response.json().catch((reason: unknown) => {
       if (init?.signal?.aborted) throw reason;
       return null;
     });
-    const error = apiError(body, response.status, `Request failed with status ${response.status}`);
+    const error = apiError(body, response.status, fallback);
     if (logErrors) logFailure(init, path, `${response.status} ${error.message}`);
     throw error;
   }
   return response;
 }
 
-async function request<T>(path: string, init?: RequestInit, expectedWorkspaceId?: string): Promise<T> {
-  const response = await requestResponse(path, init, { expectedWorkspaceId });
+async function request<T>(path: string, init?: RequestInit, options?: string | RequestOptions): Promise<T> {
+  const response = await requestResponse(path, init, typeof options === "string" ? { expectedWorkspaceId: options } : options);
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
@@ -599,6 +605,11 @@ async function startRun<Result, Progress>(
 export const knowledgeApi = {
   health: () => request<Health>("/health"),
   mobileGatewayStatus: () => request<MobileGatewayStatus>("/mobile-gateway/status"),
+  refreshMobileGateway: () => request<MobileGatewayStatus>("/mobile-gateway/refresh", { method: "POST" }),
+  mobileRelaySettings: () => request<MobileRelaySettings>("/mobile-gateway/relay"),
+  saveMobileRelaySettings: (payload: SaveMobileRelayInput) =>
+    request<MobileRelaySettings>("/mobile-gateway/relay", { method: "PUT", body: JSON.stringify(payload) }, { errorDetails: false, logErrors: false }),
+  clearMobileRelaySettings: () => request<MobileRelaySettings>("/mobile-gateway/relay", { method: "DELETE" }),
   workspaceBootstrap: () => request<WorkspaceBootstrap>("/workspace/bootstrap"),
   createDevicePairing: (payload: CreateDevicePairingInput) =>
     request<DevicePairingSession>("/pairing/sessions", {

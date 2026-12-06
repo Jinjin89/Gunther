@@ -49,18 +49,10 @@ void verifyPinnedCaFingerprint({
   required String certificatePem,
   required String expectedSha256,
 }) {
-  final certificates = _pemCertificates(certificatePem);
-  if (certificates.length != 1) {
-    throw const FormatException(
-      'A pinned workspace must provide exactly one CA certificate.',
-    );
-  }
-  final actual = sha256.convert(certificates.single.der).toString();
-  if (actual != expectedSha256.toLowerCase()) {
-    throw const FormatException(
-      'The workspace CA certificate does not match its saved fingerprint.',
-    );
-  }
+  _verifiedPinnedCaDer(
+    certificatePem: certificatePem,
+    expectedSha256: expectedSha256,
+  );
 }
 
 String _verifiedPinnedCertificate({
@@ -74,19 +66,50 @@ String _verifiedPinnedCertificate({
       'The pinned workspace is missing its CA certificate.',
     );
   }
-  verifyPinnedCaFingerprint(
+  final der = _verifiedPinnedCaDer(
     certificatePem: certificate,
     expectedSha256: fingerprint,
   );
-  return certificate;
+  return _encodePemCertificate(der);
 }
 
-List<({String pem, Uint8List der})> _pemCertificates(String bundle) {
+Uint8List _verifiedPinnedCaDer({
+  required String certificatePem,
+  required String expectedSha256,
+}) {
+  final certificates = _pemCertificates(certificatePem);
+  if (certificates.length != 1) {
+    throw const FormatException(
+      'A pinned workspace must provide exactly one CA certificate.',
+    );
+  }
+  final der = certificates.single;
+  final actual = sha256.convert(der).toString();
+  if (actual != expectedSha256.replaceAll(':', '').toLowerCase()) {
+    throw const FormatException(
+      'The workspace CA certificate does not match its saved fingerprint.',
+    );
+  }
+  return der;
+}
+
+String _encodePemCertificate(Uint8List der) {
+  final encoded = base64Encode(der);
+  final lines = <String>['-----BEGIN CERTIFICATE-----'];
+  for (var offset = 0; offset < encoded.length; offset += 64) {
+    final end = offset + 64 < encoded.length ? offset + 64 : encoded.length;
+    lines.add(encoded.substring(offset, end));
+  }
+  lines.add('-----END CERTIFICATE-----');
+  return '${lines.join('\n')}\n';
+}
+
+List<Uint8List> _pemCertificates(String bundle) {
   final matches = RegExp(
     r'-----BEGIN CERTIFICATE-----\s*([A-Za-z0-9+/=\s]+?)\s*-----END CERTIFICATE-----',
     multiLine: true,
   ).allMatches(bundle);
-  final certificates = <({String pem, Uint8List der})>[];
+  final certificates = <Uint8List>[];
   var consumed = 0;
   for (final match in matches) {
     if (bundle.substring(consumed, match.start).trim().isNotEmpty) {
@@ -98,7 +121,7 @@ List<({String pem, Uint8List der})> _pemCertificates(String bundle) {
     try {
       final der = base64Decode(encoded);
       if (der.isEmpty) throw const FormatException('empty certificate');
-      certificates.add((pem: match.group(0)!, der: der));
+      certificates.add(der);
     } on FormatException {
       throw const FormatException('The workspace CA certificate is invalid.');
     }

@@ -83,9 +83,9 @@ class WorkspacePairingService {
       request.headers.contentType = ContentType.json;
       request.write(
         jsonEncode(<String, Object>{
-          'pairing_id': normalizedPairingId,
-          'pairing_code': normalizedPairingCode,
-          'device_name': normalizedDeviceName,
+          'pairingId': normalizedPairingId,
+          'pairingCode': normalizedPairingCode,
+          'deviceName': normalizedDeviceName,
           'platform': normalizedPlatform,
         }),
       );
@@ -132,7 +132,7 @@ class WorkspacePairingService {
       }
     } on PairingException {
       rethrow;
-    } on HandshakeException {
+    } on TlsException {
       throw const PairingException(
         PairingFailure.certificateChanged,
         'The workspace certificate could not be verified.',
@@ -166,28 +166,28 @@ class WorkspacePairingService {
     String? caCertificatePem,
     String? caFingerprint,
   ) {
-    final token = _requiredString(payload, 'access_token');
-    if (payload['token_type'] != 'Bearer' ||
+    final token = _requiredString(payload, 'accessToken');
+    if (payload['tokenType'] != 'Bearer' ||
         !RegExp(r'^gdt_[A-Za-z0-9_-]{43}$').hasMatch(token)) {
       throw const FormatException(
         'The workspace returned an invalid credential.',
       );
     }
-    final protocolVersion = _requiredInt(payload, 'protocol_version');
+    final protocolVersion = _requiredInt(payload, 'protocolVersion');
     if (protocolVersion != supportedWorkspaceProtocolVersion) {
       throw const PairingException(
         PairingFailure.incompatible,
         'This workspace uses an unsupported connection protocol.',
       );
     }
-    final workspaceId = _requiredString(payload, 'workspace_id');
-    final workspaceName = _requiredString(payload, 'workspace_name').trim();
+    final workspaceId = _requiredString(payload, 'workspaceId');
+    final workspaceName = _requiredString(payload, 'workspaceName').trim();
     final rawDevice = payload['device'];
     if (rawDevice is! Map<String, Object?>) {
       throw const FormatException('The workspace returned an invalid device.');
     }
     final deviceId = _requiredString(rawDevice, 'id');
-    if (_requiredString(rawDevice, 'workspace_id') != workspaceId) {
+    if (_requiredString(rawDevice, 'workspaceId') != workspaceId) {
       throw const FormatException(
         'The paired device belongs to another workspace.',
       );
@@ -268,14 +268,14 @@ class WorkspaceConnectionProbe implements ConnectionProbe {
         );
       }
 
-      final workspaceId = _requiredString(payload, 'workspace_id');
-      final protocolVersion = _requiredInt(payload, 'protocol_version');
+      final workspaceId = _requiredString(payload, 'workspaceId');
+      final protocolVersion = _requiredInt(payload, 'protocolVersion');
       final minimumProtocolVersion = _requiredInt(
         payload,
-        'minimum_protocol_version',
+        'minimumProtocolVersion',
       );
-      final authKind = _requiredString(payload, 'auth_kind');
-      final deviceId = payload['device_id'];
+      final authKind = _requiredString(payload, 'authKind');
+      final deviceId = payload['deviceId'];
       if (authKind != 'device' || deviceId != profile.deviceId) {
         return const ConnectionProbeResult(
           outcome: ConnectionProbeOutcome.authExpired,
@@ -294,7 +294,7 @@ class WorkspaceConnectionProbe implements ConnectionProbe {
         workspaceId: workspaceId,
         protocolVersion: protocolVersion,
       );
-    } on HandshakeException {
+    } on TlsException {
       return const ConnectionProbeResult(
         outcome: ConnectionProbeOutcome.certificateChanged,
       );

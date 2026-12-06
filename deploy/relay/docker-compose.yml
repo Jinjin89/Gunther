@@ -1,0 +1,48 @@
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - chisel
+    environment:
+      RELAY_DOMAIN: "${RELAY_DOMAIN:?Set RELAY_DOMAIN in .env}"
+    ports:
+      - "${CADDY_HTTP_BIND:-80}:80"
+      - "${CADDY_HTTPS_BIND:-443}:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+  chisel:
+    # The upstream binary is shipped in a scratch image. This wrapper prepares auth and drops root.
+    build:
+      dockerfile_inline: |
+        FROM jpillora/chisel:1.12.0 AS upstream
+        FROM alpine:3.23
+        RUN apk add --no-cache jq su-exec
+        COPY --from=upstream /ko-app/chisel /usr/local/bin/chisel
+    restart: unless-stopped
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    cap_add: ["SETUID", "SETGID", "CHOWN", "DAC_OVERRIDE"]
+    entrypoint: ["/bin/sh", "/entrypoint-chisel.sh"]
+    environment:
+      PHONE_PORT: "${PHONE_PORT:-6100}"
+    secrets:
+      - relay_token
+    ports:
+      - "${PHONE_BIND:-0.0.0.0}:${PHONE_PORT:-6100}:${PHONE_PORT:-6100}/tcp"
+    volumes:
+      - ./entrypoint-chisel.sh:/entrypoint-chisel.sh:ro
+    tmpfs:
+      - /tmp:mode=0700,noexec,nosuid,nodev
+
+secrets:
+  relay_token:
+    file: ./relay-token.txt
+
+volumes:
+  caddy-data:
+  caddy-config:

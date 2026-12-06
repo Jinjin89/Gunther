@@ -1,20 +1,275 @@
 import json
 import os
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Event, local
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import event
+from sqlalchemy.exc import OperationalError
 
 from gunther import service_settings
 from gunther.config import Settings
 from gunther.main import create_app
 from gunther.mobile_gateway_runtime import MobileGatewayRuntime
-from gunther.service_settings import ServiceSettingsStore
+from gunther.pairing_exchange_guard import PairingExchangeGuard
+from gunther.service_settings import ServiceSettingsError, ServiceSettingsStore
 
 SIDECAR_TOKEN = "sidecar-token-with-at-least-256-bits-000000000000000000000000"
 SIDECAR = {"X-Gunther-Token": SIDECAR_TOKEN}
 KEY = "sk-test-0000000000001234"
+RELAY_TOKEN = "relay-token-for-tests-12345678"
+RELAY_ORIGIN = "https://relay.example.net"
+RELAY_DISABLED = {
+    "enabled": False, "url": None, "publicUrl": None, "tokenSet": False, "error": None,
+}
+INVALID_RELAY = "Saved relay settings are invalid. Re-enter or clear them in Settings → Devices."
+UNREADABLE_SETTINGS = (
+    "Saved settings could not be read. Re-enter or clear relay settings in Settings → Devices."
+)
+
+
+def test_relay_settings_persist_separately_and_keep_the_token_private(tmp_path: Path) -> None:
+    path = tmp_path / "service-settings.json"
+    store = ServiceSettingsStore(path)
+    notifications = []
+    store.subscribe(lambda: notifications.append(store.relay_public()))
+    assert store.relay() is None
+    assert store.relay_public() == RELAY_DISABLED
+
+    public = store.save_relay(
+        url="https://RELAY.Example.NET.:443/", token=RELAY_TOKEN,
+        public_url="https://Bücher.EXAMPLE.net:8443/",
+    )
+    assert public == {
+        "enabled": True, "url": RELAY_ORIGIN,
+        "publicUrl": "https://xn--bcher-kva.example.net:8443", "tokenSet": True, "error": None,
+    }
+    assert RELAY_TOKEN[-4:] not in json.dumps(public)
+    assert notifications == [public]
+    assert store.values() == {}
+    stored = json.loads(path.read_text())
+    assert stored["values"] == {}
+    assert stored["relay"] == {
+        "url": RELAY_ORIGIN, "token": RELAY_TOKEN, "publicUrl": public["publicUrl"],
+    }
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == 0o600
+
+    reopened = ServiceSettingsStore(path)
+    assert reopened.relay_public() == public
+    loaded = reopened.relay()
+    assert loaded == stored["relay"]
+    loaded["token"] = "modified copy"
+    assert reopened.relay() == stored["relay"]
+
+
+def test_relay_token_reuse_requires_the_same_normalized_origin(tmp_path: Path) -> None:
+    path = tmp_path / "service-settings.json"
+    store = ServiceSettingsStore(path)
+    store.save_relay(url=RELAY_ORIGIN, token=RELAY_TOKEN)
+    store = ServiceSettingsStore(path)
+    public = store.save_relay(
+        url="https://Relay.Example.NET:443/", token="", public_url="https://phone.example.net",
+    )
+    assert public["tokenSet"]
+    original = store.relay()
+    assert original["token"] == RELAY_TOKEN
+
+    for changed_origin in ("https://other.example.net", "https://relay.example.net:8443"):
+        with pytest.raises(
+            ServiceSettingsError, match="Enter the relay token for this server address"
+        ):
+            store.save_relay(url=changed_origin)
+        assert store.relay() == original
+    store.save_relay(url="https://other.example.net", token="a-different-relay-token")
+    assert store.relay() == {
+        "url": "https://other.example.net", "token": "a-different-relay-token", "publicUrl": None,
+    }
+
+
+def test_relay_token_reuse_distinguishes_nontransitional_idna_origins(tmp_path: Path) -> None:
+    path = tmp_path / "service-settings.json"
+    store = ServiceSettingsStore(path)
+    public = store.save_relay(url="https://faß.example", token=RELAY_TOKEN)
+    assert public["url"] == "https://xn--fa-hia.example"
+    store = ServiceSettingsStore(path)
+    assert store.save_relay(url="https://XN--FA-HIA.example:443/") == public
+    with pytest.raises(ServiceSettingsError, match="Enter the relay token for this server address"):
+        store.save_relay(url="https://fass.example")
+    assert store.relay()["token"] == RELAY_TOKEN
+
+
+@pytest.mark.parametrize(
+    ("url", "canonical"),
+    [
+        ("https://ΟΣ-1.example", "https://xn---1-ibcq.example"),
+        ("https://relay.ΕΛΛΑΣ", "https://relay.xn--mxahsa5b"),
+    ],
+)
+def test_relay_token_reuse_matches_original_case_idna(
+    tmp_path: Path, url: str, canonical: str,
+) -> None:
+    path = tmp_path / "service-settings.json"
+    store = ServiceSettingsStore(path)
+    public = store.save_relay(url=url, token=RELAY_TOKEN)
+    assert public["url"] == canonical
+
+    reopened = ServiceSettingsStore(path)
+    before = path.read_bytes()
+    notifications = []
+    reopened.subscribe(lambda: notifications.append(reopened.relay_public()))
+    reopened.validate_relay(url=canonical)
+    with pytest.raises(ServiceSettingsError, match="Enter the relay token for this server address"):
+        reopened.validate_relay(url=url.lower())
+    assert reopened.relay_public() == public
+    assert notifications == []
+    assert path.read_bytes() == before
+
+    assert reopened.save_relay(url=canonical) == public
+    assert reopened.relay()["token"] == RELAY_TOKEN
+
+
+@pytest.mark.parametrize(
+    ("url", "public_url", "field", "message"),
+    [
+        (
+            "https://Relay.EXAMPLE.net:443/", RELAY_ORIGIN, "publicUrl",
+            "Public phone URL must differ from the relay server address",
+        ),
+        (
+            "https://relay.example.net:6100", None, "url",
+            "Relay control URL cannot use the default phone port 6100 "
+            "without a separate public phone URL",
+        ),
+    ],
+    ids=["same-origin", "default-phone-port"],
+)
+def test_relay_control_and_phone_origins_must_differ(
+    tmp_path: Path, url: str, public_url: str | None, field: str, message: str,
+) -> None:
+    path = tmp_path / "service-settings.json"
+    store = ServiceSettingsStore(path)
+    with pytest.raises(ServiceSettingsError, match=message) as error:
+        store.save_relay(url=url, token=RELAY_TOKEN, public_url=public_url)
+    assert error.value.field == field
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("url", [None, " \t"])
+def test_clearing_relay_updates_disk_and_public_status(tmp_path: Path, url: str | None) -> None:
+    path = tmp_path / "service-settings.json"
+    store = ServiceSettingsStore(path)
+    store.save_relay(url=RELAY_ORIGIN, token=RELAY_TOKEN)
+    assert store.save_relay(url=url) == RELAY_DISABLED
+    assert store.relay() is None
+    assert json.loads(path.read_text())["relay"] is None
+    assert ServiceSettingsStore(path).relay_public() == RELAY_DISABLED
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://relay.example.net", "https://localhost", "https://relay.localhost",
+        "https://127.0.0.1", "https://0x7f.0x1", "https://[::1]", "https://*.example.net",
+        "https://relay_name.example.net", "https://relay.example.net/path",
+        "https://relay.example.net?q=1", "https://relay.example.net?", "https://relay.example.net#",
+        "https://user@relay.example.net", "https://relay.example.net:",
+        "https://relay.example.net:0", "https://relay.example.net:65536",
+        "https://relay.example\n.net", "\nhttps://relay.example.net",
+        "https://relay.example.net\r\n", "https://[v1.relay.example.net]",
+    ],
+)
+def test_relay_origins_validate_both_fields(tmp_path: Path, url: str) -> None:
+    path = tmp_path / "service-settings.json"
+    store = ServiceSettingsStore(path)
+    with pytest.raises(ServiceSettingsError, match="Relay server address must be an HTTPS origin"):
+        store.save_relay(url=url, token=RELAY_TOKEN)
+    with pytest.raises(
+        ServiceSettingsError, match="Public gateway address must be an HTTPS origin"
+    ):
+        store.save_relay(url=RELAY_ORIGIN, token=RELAY_TOKEN, public_url=url)
+    assert store.relay() is None
+    assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    "token",
+    ["too-short", "x" * 513, RELAY_TOKEN + " ", RELAY_TOKEN + "\0"],
+    ids=["too-short", "too-long", "whitespace", "nul"],
+)
+def test_relay_rejects_invalid_tokens(tmp_path: Path, token: str) -> None:
+    path = tmp_path / "service-settings.json"
+    store = ServiceSettingsStore(path)
+    with pytest.raises(ServiceSettingsError, match="16 to 512 characters"):
+        store.save_relay(url=RELAY_ORIGIN, token=token)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    "relay",
+    [RELAY_TOKEN, {"url": f"https://{RELAY_TOKEN}@relay.example.net"}, {"url": " "}],
+    ids=["wrong-type", "invalid-origin", "blank-origin"],
+)
+def test_invalid_saved_relay_stays_blocked_and_keeps_values_private(
+    tmp_path: Path, caplog, relay: object,
+) -> None:
+    path = tmp_path / "service-settings.json"
+    path.write_text(json.dumps({"relay": relay}))
+    store = ServiceSettingsStore(path)
+    public = {**RELAY_DISABLED, "error": INVALID_RELAY}
+    assert store.relay() is None
+    assert store.relay_error() == INVALID_RELAY
+    assert store.relay_public() == public
+    assert "Saved relay settings could not be used" in caplog.text
+    assert RELAY_TOKEN not in caplog.text
+
+    store.save_developer(traces=True)
+    assert json.loads(path.read_text())["relay"] == relay
+    assert ServiceSettingsStore(path).relay_public() == public
+
+
+@pytest.mark.parametrize("url", [RELAY_ORIGIN, None], ids=["replace", "clear"])
+def test_successful_save_clears_blocked_relay_state(tmp_path: Path, url: str | None) -> None:
+    path = tmp_path / "service-settings.json"
+    path.write_text(json.dumps({"relay": {"url": RELAY_ORIGIN}}))
+    store = ServiceSettingsStore(path)
+    assert store.relay_error() == INVALID_RELAY
+
+    saved = store.save_relay(url=url, token=RELAY_TOKEN)
+    assert saved["error"] is None
+    assert store.relay_error() is None
+    assert saved["enabled"] == (url is not None)
+    assert ServiceSettingsStore(path).relay_public() == saved
+
+
+def test_failed_relay_write_leaves_disk_memory_and_listeners_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "service-settings.json"
+    store = ServiceSettingsStore(path)
+    before_public = store.save_relay(url=RELAY_ORIGIN, token=RELAY_TOKEN)
+    before = path.read_bytes()
+    notifications = []
+    store.subscribe(lambda: notifications.append(store.relay_public()))
+
+    def fail_replace(*_args):
+        raise OSError("Disk is full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service_settings.os, "replace", fail_replace)
+        with pytest.raises(OSError, match="Disk is full"):
+            store.save_relay(url=None)
+
+    assert path.read_bytes() == before
+    assert store.relay_public() == before_public
+    assert store.relay()["token"] == RELAY_TOKEN
+    assert notifications == []
+    assert list(tmp_path.glob(".service-settings.*")) == []
 
 
 @pytest.mark.parametrize("kind", ["models", "speech", "tts"])
@@ -75,6 +330,154 @@ def settings_for(tmp_path: Path, **overrides: object) -> Settings:
         **overrides,
     }
     return Settings(**values)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        json.dumps({"url": RELAY_ORIGIN, "token": {"value": RELAY_TOKEN}}),
+        f'{{"token":"{RELAY_TOKEN}"',
+        json.dumps({"url": f"https://{RELAY_TOKEN}@relay.example.net", "token": RELAY_TOKEN}),
+    ],
+    ids=["invalid-token-type", "malformed-json", "credentials-in-address"],
+)
+def test_relay_api_validation_errors_do_not_echo_secrets(tmp_path: Path, caplog, body: str) -> None:
+    with TestClient(create_app(settings_for(tmp_path))) as client:
+        response = client.put(
+            "/api/mobile-gateway/relay", headers={**SIDECAR, "Content-Type": "application/json"},
+            content=body,
+        )
+    assert response.status_code == 422
+    assert RELAY_TOKEN not in response.text
+    assert RELAY_TOKEN not in caplog.text
+    assert not (tmp_path / "service-settings.json").exists()
+
+
+def test_relay_api_closes_pairing_windows_even_if_refresh_reloads_them(tmp_path: Path) -> None:
+    guard = PairingExchangeGuard()
+    runtime = MobileGatewayRuntime(enabled=True)
+    app = create_app(
+        settings_for(tmp_path), mobile_gateway=runtime, pairing_exchange_guard=guard,
+        background_tasks=False,
+    )
+
+    def refresh():
+        assert not guard.has_open_window()
+        guard.sync_active_sessions(app.state.device_auth.active_pairing_windows())
+        assert not guard.has_open_window()
+        return runtime.snapshot()
+
+    runtime.set_refresher(refresh)
+    path = "/api/mobile-gateway/relay"
+    with TestClient(app) as client:
+        client.post("/api/pairing/sessions", headers=SIDECAR, json={}).raise_for_status()
+        invalid = client.put(path, headers=SIDECAR, json={"url": RELAY_ORIGIN})
+        assert invalid.status_code == 422
+        assert guard.has_open_window()
+
+        saved = client.put(path, headers=SIDECAR, json={"url": RELAY_ORIGIN, "token": RELAY_TOKEN})
+        assert saved.status_code == 200
+        assert saved.json()["error"] is None
+        assert not guard.has_open_window()
+        assert client.post("/api/pairing/exchange", json={}).status_code == 410
+
+        client.post("/api/pairing/sessions", headers=SIDECAR, json={}).raise_for_status()
+        assert client.delete(path, headers=SIDECAR).json() == RELAY_DISABLED
+        assert not guard.has_open_window()
+
+
+def test_database_commit_failure_preserves_previous_relay_binding(tmp_path: Path) -> None:
+    settings = settings_for(tmp_path)
+    store = ServiceSettingsStore(settings.service_settings_file)
+    before = store.save_relay(url=RELAY_ORIGIN, token=RELAY_TOKEN)
+    saved_bytes = settings.service_settings_file.read_bytes()
+    guard = PairingExchangeGuard()
+    runtime = MobileGatewayRuntime(enabled=True)
+    runtime.set_refresher(lambda: pytest.fail("A failed relay save must leave the gateway alone"))
+    app = create_app(
+        settings, mobile_gateway=runtime, service_settings=store, pairing_exchange_guard=guard,
+        background_tasks=False,
+    )
+    engine = app.state.device_auth.sessions.kw["bind"]
+
+    def refuse_commit(_connection):
+        assert store.relay_public() == before
+        raise OperationalError(None, None, sqlite3.OperationalError("simulated commit failure"))
+
+    with TestClient(app) as client:
+        client.post("/api/pairing/sessions", headers=SIDECAR, json={}).raise_for_status()
+        windows = app.state.device_auth.active_pairing_windows()
+        event.listen(engine, "commit", refuse_commit)
+        try:
+            rejected = client.put(
+                "/api/mobile-gateway/relay", headers=SIDECAR,
+                json={"url": "https://new.example.net", "token": RELAY_TOKEN},
+            )
+        finally:
+            event.remove(engine, "commit", refuse_commit)
+
+        assert rejected.status_code == 503
+        assert rejected.json()["detail"] == "Existing pairing sessions could not be invalidated"
+        assert store.relay_public() == before
+        assert settings.service_settings_file.read_bytes() == saved_bytes
+        assert guard.has_open_window()
+        assert app.state.device_auth.active_pairing_windows() == windows
+
+
+def test_relay_save_serializes_with_pairing_issuance(tmp_path: Path, monkeypatch) -> None:
+    guard = PairingExchangeGuard()
+    app = create_app(settings_for(tmp_path), pairing_exchange_guard=guard, background_tasks=False)
+    auth = app.state.device_auth
+    row_committed = Event()
+    finish_issuance = Event()
+    save_waiting = Event()
+    worker = local()
+    transaction = guard.window_transaction
+    create_pairing = auth.create_pairing_session
+    open_window = guard.open_window
+
+    @contextmanager
+    def observe_transaction():
+        if row_committed.is_set():
+            save_waiting.set()
+        with transaction():
+            worker.in_transaction = True
+            try:
+                yield
+            finally:
+                worker.in_transaction = False
+
+    def pause_after_insert(*args):
+        assert getattr(worker, "in_transaction", False)
+        pairing = create_pairing(*args)
+        row_committed.set()
+        assert finish_issuance.wait(timeout=5)
+        return pairing
+
+    def check_window_opened_in_transaction(*args):
+        assert getattr(worker, "in_transaction", False)
+        return open_window(*args)
+
+    monkeypatch.setattr(guard, "window_transaction", observe_transaction)
+    monkeypatch.setattr(auth, "create_pairing_session", pause_after_insert)
+    monkeypatch.setattr(guard, "open_window", check_window_opened_in_transaction)
+
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=2) as workers:
+        issued = workers.submit(client.post, "/api/pairing/sessions", headers=SIDECAR, json={})
+        try:
+            assert row_committed.wait(timeout=5)
+            saved = workers.submit(
+                client.put, "/api/mobile-gateway/relay", headers=SIDECAR,
+                json={"url": RELAY_ORIGIN, "token": RELAY_TOKEN},
+            )
+            assert save_waiting.wait(timeout=5)
+        finally:
+            finish_issuance.set()
+        assert issued.result(timeout=5).status_code == 201
+        assert saved.result(timeout=5).status_code == 200
+
+    assert not guard.has_open_window()
+    assert auth.active_pairing_windows() == []
 
 
 def services(client: TestClient) -> dict[str, dict]:
@@ -285,12 +688,14 @@ def test_a_service_that_cannot_be_tested_says_so(tmp_path: Path) -> None:
 def test_a_paired_phone_cannot_read_or_change_service_settings(tmp_path: Path) -> None:
     settings = settings_for(tmp_path)
     store = ServiceSettingsStore(settings.service_settings_file)
-    sidecar_app = create_app(settings, service_settings=store)
+    guard = PairingExchangeGuard()
+    sidecar_app = create_app(settings, service_settings=store, pairing_exchange_guard=guard)
     gateway_app = create_app(
         settings,
         allow_sidecar_auth=False,
         mobile_gateway=MobileGatewayRuntime(enabled=False),
         service_settings=store,
+        pairing_exchange_guard=guard,
     )
     with TestClient(sidecar_app) as sidecar, TestClient(gateway_app) as gateway:
         pairing = sidecar.post(
@@ -323,10 +728,64 @@ def test_a_paired_phone_cannot_read_or_change_service_settings(tmp_path: Path) -
         assert gateway.app.state.settings.tavily_api_key == KEY
 
 
-def test_an_unreadable_or_outdated_file_falls_back_to_defaults(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("problem", "repair_url"),
+    [
+        ("truncated", RELAY_ORIGIN),
+        ("non-object", None),
+        ("read-error", None),
+        ("numeric-values", RELAY_ORIGIN),
+        ("array-checks", None),
+    ],
+    ids=["truncated", "non-object", "read-error", "numeric-values", "array-checks"],
+)
+def test_unreadable_settings_stay_protected_until_explicit_relay_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog, problem: str, repair_url: str | None,
+) -> None:
     path = tmp_path / "service-settings.json"
-    path.write_text("{not json")
-    assert ServiceSettingsStore(path).values() == {}
+    if problem == "truncated":
+        path.write_text(f'{{"relay": {{"token": "{RELAY_TOKEN}"')
+    elif problem == "non-object":
+        path.write_text(json.dumps([RELAY_TOKEN]))
+    elif problem == "numeric-values":
+        payload = {"values": 42, "relay": {"url": RELAY_ORIGIN, "token": RELAY_TOKEN}}
+        path.write_text(json.dumps(payload))
+    elif problem == "array-checks":
+        payload = {"checks": ["bad"], "relay": {"url": RELAY_ORIGIN, "token": RELAY_TOKEN}}
+        path.write_text(json.dumps(payload))
+    else:
+        path.write_text(json.dumps({"relay": {"url": RELAY_ORIGIN, "token": RELAY_TOKEN}}))
+    before = path.read_bytes()
+
+    def fail_read(*_args, **_kwargs):
+        raise OSError(f"synthetic read error containing {RELAY_TOKEN}")
+
+    with monkeypatch.context() as patch:
+        if problem == "read-error":
+            patch.setattr(Path, "read_text", fail_read)
+        store = ServiceSettingsStore(path)
+
+    assert store.relay() is None
+    assert store.values() == {}
+    assert store.relay_error() == UNREADABLE_SETTINGS
+    assert store.relay_public() == {**RELAY_DISABLED, "error": UNREADABLE_SETTINGS}
+    assert RELAY_TOKEN not in caplog.text
+    assert path.read_bytes() == before
+
+    with pytest.raises(OSError, match="Saved settings could not be read"):
+        store.save_developer(traces=True)
+    assert store.developer() == {"traces": False}
+    assert store.relay_error() == UNREADABLE_SETTINGS
+    assert path.read_bytes() == before
+
+    repaired = store.save_relay(url=repair_url, token=RELAY_TOKEN)
+    assert store.relay_error() is None
+    assert repaired["enabled"] == (repair_url is not None)
+    assert ServiceSettingsStore(path).relay_public() == repaired
+
+
+def test_an_outdated_file_loads_its_supported_settings(tmp_path: Path) -> None:
+    path = tmp_path / "service-settings.json"
     path.write_text(
         json.dumps(
             {
@@ -353,3 +812,21 @@ def test_deepseek_names_from_earlier_versions_still_configure_the_language_model
     assert Settings.model_fields["llm_model"].default == "deepseek-flash"
     monkeypatch.setenv("LLM_MODEL", "new-model")
     assert Settings().llm_model == "new-model"
+
+
+def test_closing_gateway_app_unsubscribes_its_settings_listener(tmp_path: Path) -> None:
+    settings = settings_for(tmp_path)
+    store = ServiceSettingsStore(settings.service_settings_file)
+    hits: list[int] = []
+    unsubscribe = store.subscribe(lambda: hits.append(1))
+    unsubscribe()
+    unsubscribe()  # idempotent
+
+    with TestClient(
+        create_app(settings, allow_sidecar_auth=False, service_settings=store)
+    ):
+        assert len(store._listeners) == 1
+
+    assert store._listeners == []
+    store.save_relay(url="https://relay.example.net", token=RELAY_TOKEN)
+    assert hits == []

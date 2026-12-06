@@ -147,7 +147,7 @@ def test_pairing_is_one_time_hashed_and_device_is_revocable(tmp_path: Path) -> N
                 "platform": "android",
             },
         )
-        assert reused.status_code == 409
+        assert reused.status_code in {409, 410}
         assert access_token not in reused.text
 
         bearer = {"Authorization": f"Bearer {access_token}"}

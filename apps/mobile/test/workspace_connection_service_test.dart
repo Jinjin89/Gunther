@@ -29,12 +29,12 @@ void main() {
         } else if (request.uri.path.endsWith('/workspace/bootstrap')) {
           request.response.write(
             jsonEncode(<String, Object?>{
-              'workspace_id': _workspaceId,
-              'workspace_name': 'Bioinformatics',
-              'protocol_version': 1,
-              'minimum_protocol_version': 1,
-              'auth_kind': 'device',
-              'device_id': _deviceId,
+              'workspaceId': _workspaceId,
+              'workspaceName': 'Bioinformatics',
+              'protocolVersion': 1,
+              'minimumProtocolVersion': 1,
+              'authKind': 'device',
+              'deviceId': _deviceId,
               'scopes': ['api:access', 'transcription:stream'],
               'capabilities': ['capture', 'live-transcription'],
             }),
@@ -74,9 +74,9 @@ void main() {
       expect(requests[0].authorization, isNull);
       expect(requests[0].query, isEmpty);
       expect(jsonDecode(requests[0].body), <String, Object>{
-        'pairing_id': _pairingId,
-        'pairing_code': _pairingCode,
-        'device_name': 'Keke phone',
+        'pairingId': _pairingId,
+        'pairingCode': _pairingCode,
+        'deviceName': 'Keke phone',
         'platform': 'android',
       });
       expect(requests[1].path, '/api/workspace/bootstrap');
@@ -153,12 +153,12 @@ void main() {
       } else {
         request.response.write(
           jsonEncode(<String, Object?>{
-            'workspace_id': 'wsp_${List<String>.filled(32, 'b').join()}',
-            'workspace_name': 'Another workspace',
-            'protocol_version': 1,
-            'minimum_protocol_version': 1,
-            'auth_kind': 'device',
-            'device_id': _deviceId,
+            'workspaceId': 'wsp_${List<String>.filled(32, 'b').join()}',
+            'workspaceName': 'Another workspace',
+            'protocolVersion': 1,
+            'minimumProtocolVersion': 1,
+            'authKind': 'device',
+            'deviceId': _deviceId,
             'scopes': ['api:access'],
             'capabilities': ['capture'],
           }),
@@ -200,19 +200,19 @@ const _deviceId = 'dev_0123456789abcdef01234567';
 const _deviceToken = 'gdt_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ';
 
 const _credentialPayload = <String, Object?>{
-  'access_token': _deviceToken,
-  'token_type': 'Bearer',
-  'protocol_version': 1,
-  'workspace_id': _workspaceId,
-  'workspace_name': 'Bioinformatics',
+  'accessToken': _deviceToken,
+  'tokenType': 'Bearer',
+  'protocolVersion': 1,
+  'workspaceId': _workspaceId,
+  'workspaceName': 'Bioinformatics',
   'device': <String, Object?>{
     'id': _deviceId,
-    'workspace_id': _workspaceId,
+    'workspaceId': _workspaceId,
     'name': 'Keke phone',
     'platform': 'android',
     'scopes': ['api:access', 'transcription:stream'],
-    'created_at': '2026-08-30T00:00:00Z',
-    'last_used_at': null,
-    'revoked_at': null,
+    'createdAt': '2026-08-30T00:00:00Z',
+    'lastUsedAt': null,
+    'revokedAt': null,
   },
 };

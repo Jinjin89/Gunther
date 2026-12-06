@@ -5,6 +5,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { runBuildStep } from "./build-step.mjs";
 import { parserManifestIsCurrent } from "./parser-inputs.mjs";
+import { readPreparedChisel } from "./prepare-chisel.mjs";
 
 // A folder, not --onefile: one-file helpers unpack ~200 MB on every launch.
 const root = resolve(import.meta.dirname, "..");
@@ -21,6 +22,14 @@ const withSlideBrowser = !process.argv.includes("--without-slide-browser")
 if (withSlideBrowser && !existsSync(join(slideBrowserDir, "manifest.json"))) {
   runBuildStep(process.execPath, [join(root, "scripts/prepare-slide-browser.mjs")], { cwd: root });
 }
+const chiselCacheDir = join(root, "tools/chisel/.cache");
+const withChisel = !process.argv.includes("--without-chisel")
+  && (!process.argv.includes("--if-missing") || existsSync(join(chiselCacheDir, "manifest.json")));
+if (withChisel && !existsSync(join(chiselCacheDir, "manifest.json"))) {
+  runBuildStep(process.execPath, [join(root, "scripts/prepare-chisel.mjs")], { cwd: root });
+}
+if (!withChisel) process.stderr.write("WARN: Building backend helper without bundled Chisel relay client.\n");
+const chisel = withChisel ? readPreparedChisel(chiselCacheDir) : null;
 const pyinstallerRoot = join(backendRoot, ".pyinstaller");
 const isMac = process.platform === "darwin";
 const frozenName = isMac ? "GuntherBackend" : "gunther-backend";
@@ -35,10 +44,14 @@ const parserDir = join(root, "tools", "document-parser", ".build", "bundle");
 const withParser = !process.argv.includes("--without-document-parser")
   && (!process.argv.includes("--if-missing") || existsSync(join(parserDir, "manifest.json")));
 const variantFile = join(pyinstallerRoot, "build-variant.json");
-const variant = JSON.stringify({ withParser, withSlideBrowser });
+const chiselSha256 = chisel?.manifest.sha256 ?? null;
+const variant = JSON.stringify({ withParser, withSlideBrowser, chiselSha256 });
 const helperEntitlements = join(root, "apps", "desktop", "src-tauri", "HelperEntitlements.plist");
 // Same variable Tauri reads to sign the outer app; notarization needs both signed alike.
 const signingIdentity = isMac ? process.env.APPLE_SIGNING_IDENTITY?.trim() : undefined;
+const signMacBinary = (path) => runBuildStep("codesign", ["--force", "--sign", signingIdentity || "-",
+  ...(signingIdentity ? ["--options", "runtime", "--timestamp", "--entitlements", helperEntitlements] : []),
+  path]);
 const uvEnv = { ...process.env, UV_CACHE_DIR: join(root, ".uv-cache") };
 
 const newestModifiedTime = (path) => {
@@ -62,6 +75,7 @@ const inputs = [
   fileURLToPath(import.meta.url),
   join(root, "scripts/build-step.mjs"),
   join(root, "scripts/parser-inputs.mjs"),
+  join(root, "scripts/prepare-chisel.mjs"),
 ];
 if (withParser && !existsSync(join(parserDir, "manifest.json"))) {
   process.stderr.write("Release builds require the pinned layout parser. Run uv run --frozen --project tools/document-parser scripts/build-document-parser.py first, or explicitly use --without-document-parser for a reduced build.\n");
@@ -172,6 +186,27 @@ runBuildStep("uv", [
   },
 });
 
+// Carry the same local-network usage description onto the nested macOS helper bundle.
+if (isMac) {
+  runBuildStep("plutil", [
+    "-replace", "NSLocalNetworkUsageDescription",
+    "-string", "Gunther uses your local network only when you choose to pair a nearby phone with this desktop workspace.",
+    join(completedOutput, "Contents/Info.plist"),
+  ], { cwd: root });
+}
+
+if (chisel) {
+  const binaryDir = join(completedOutput, isMac ? "Contents/MacOS" : "_internal");
+  const { version, executable } = chisel.manifest;
+  const destination = join(binaryDir, executable);
+  mkdirSync(binaryDir, { recursive: true });
+  writeFileSync(destination, chisel.binary);
+  chmodSync(destination, 0o755);
+  if (isMac) signMacBinary(destination);
+  const sha256 = createHash("sha256").update(readFileSync(destination)).digest("hex");
+  writeFileSync(join(binaryDir, "chisel-manifest.json"), JSON.stringify({ version, executable, sha256 }, null, 2));
+}
+
 // Chromium is an independent runtime: PyInstaller must not rewrite its dylib install
 // names/rpaths. Ship it as a separate resource and sign it in place after collection.
 if (withSlideBrowser) {
@@ -189,20 +224,14 @@ if (withSlideBrowser) {
         if (entry.isDirectory()) { signTree(path); continue; }
         const magic = readFileSync(path).subarray(0,4).toString("hex");
         if (!["cffaedfe", "cefaedfe", "cafebabe", "bebafeca"].includes(magic)) continue;
-        runBuildStep("codesign", ["--force", "--sign", signingIdentity || "-",
-          ...(signingIdentity ? ["--options", "runtime", "--timestamp", "--entitlements", helperEntitlements] : []),
-          path]);
+        signMacBinary(path);
       }
     };
     signTree(browserDestination);
   }
   manifest.sha256 = createHash("sha256").update(readFileSync(join(browserDestination, manifest.executable))).digest("hex");
   writeFileSync(join(browserDestination, "manifest.json"), JSON.stringify(manifest, null, 2));
-  if (isMac) {
-    runBuildStep("codesign", ["--force", "--sign", signingIdentity || "-",
-      ...(signingIdentity ? ["--options", "runtime", "--timestamp", "--entitlements", helperEntitlements] : []),
-      completedOutput]);
-  }
 }
+if (isMac) signMacBinary(completedOutput);
 writeFileSync(variantFile, variant);
 process.stdout.write(`Built Gunther backend helper: ${completedOutput}\n`);

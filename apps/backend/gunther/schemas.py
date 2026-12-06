@@ -460,6 +460,21 @@ class MobileGatewayStatusOut(ApiModel):
     ca_certificate_pem: str | None
     protocol_version: int
     error: str | None
+    mode: Literal["lan", "relay"] = "lan"
+
+
+class MobileRelaySettingsOut(ApiModel):
+    enabled: bool
+    url: str | None = None
+    public_url: str | None = None
+    token_set: bool = False
+    error: str | None = None
+
+
+class SaveMobileRelayInput(ApiModel):
+    url: str | None = None
+    token: str | None = Field(default=None, repr=False)
+    public_url: str | None = None
 
 
 class WebSearchSourceOut(ApiModel):

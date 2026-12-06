@@ -14,7 +14,7 @@ class ConnectionProfile {
     String? caFingerprint,
     this.lastConnectedAt,
   }) : baseUri = normalizeBaseUri(baseUri),
-       caFingerprint = caFingerprint?.toLowerCase() {
+       caFingerprint = caFingerprint?.replaceAll(':', '').toLowerCase() {
     _validateIdentifier(id, 'connection profile id');
     _validateIdentifier(workspaceId, 'workspace id');
     _validateIdentifier(deviceId, 'device id');

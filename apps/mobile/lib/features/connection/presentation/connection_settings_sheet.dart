@@ -57,6 +57,9 @@ class _ConnectionSettingsSheetState extends State<ConnectionSettingsSheet> {
 
   Future<void> _pair() async {
     if (_working) return;
+    if (_bundleController.text.trim().isNotEmpty && !_applyPairingBundle()) {
+      return;
+    }
     setState(() {
       _working = true;
       _feedback = null;
@@ -107,7 +110,7 @@ class _ConnectionSettingsSheetState extends State<ConnectionSettingsSheet> {
     }
   }
 
-  void _applyPairingBundle() {
+  bool _applyPairingBundle() {
     try {
       final bundle = PairingBundle.parse(_bundleController.text);
       _serverController.text = bundle.baseUri.toString();
@@ -122,11 +125,20 @@ class _ConnectionSettingsSheetState extends State<ConnectionSettingsSheet> {
         _feedback =
             'Pairing details verified on this device. Review the workspace address and device name, then connect.';
       });
+      return true;
+    } on FormatException catch (error) {
+      setState(() {
+        _feedback = error.message.isNotEmpty
+            ? error.message
+            : 'These pairing details could not be verified. Create a new bundle on the desktop.';
+      });
+      return false;
     } on Object {
       setState(() {
         _feedback =
             'These pairing details could not be verified. Create a new bundle on the desktop.';
       });
+      return false;
     }
   }
 
@@ -167,7 +179,12 @@ class _ConnectionSettingsSheetState extends State<ConnectionSettingsSheet> {
           final profile = widget.controller.activeProfile;
           return ListView(
             key: const Key('connection-settings-sheet'),
-            padding: const EdgeInsets.fromLTRB(20, 4, 20, 28),
+            padding: EdgeInsets.fromLTRB(
+              20,
+              4,
+              20,
+              28 + MediaQuery.viewInsetsOf(context).bottom,
+            ),
             children: [
               Text(
                 'Knowledge workspace',
@@ -250,7 +267,7 @@ class _ConnectionSettingsSheetState extends State<ConnectionSettingsSheet> {
                 const SizedBox(height: 8),
                 OutlinedButton.icon(
                   key: const Key('apply-pairing-bundle'),
-                  onPressed: _working ? null : _applyPairingBundle,
+                  onPressed: _working ? null : () => _applyPairingBundle(),
                   icon: const Icon(Icons.content_paste_go_outlined),
                   label: const Text('Verify and fill details'),
                 ),

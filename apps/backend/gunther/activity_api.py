@@ -4,8 +4,10 @@ from fastapi import APIRouter, HTTPException, Request, Response
 
 from gunther.activity import Activity
 from gunther.schemas import ApiModel
+from gunther.settings_api_common import require_desktop_owner
 
 router = APIRouter()
+_OWNER_ONLY = "Activity controls are only on the desktop"
 
 # How long a request that already has the latest version waits for something new.
 WAIT_SECONDS = 25.0
@@ -40,6 +42,7 @@ async def list_activity(request: Request, after: int | None = None) -> dict[str,
     """What is running and what finished lately; with ``after`` = the version you have, waits
     up to 25 seconds for something to change."""
 
+    require_desktop_owner(request, _OWNER_ONLY)
     activity = _activity(request)
     if after is not None and after == activity.snapshot()["version"]:
         return await activity.wait_for_change(after, WAIT_SECONDS)
@@ -48,6 +51,7 @@ async def list_activity(request: Request, after: int | None = None) -> dict[str,
 
 @router.post("/activity/clear", status_code=204)
 def clear_activity(request: Request) -> Response:
+    require_desktop_owner(request, _OWNER_ONLY)
     _activity(request).clear()
     return Response(status_code=204)
 
@@ -55,6 +59,7 @@ def clear_activity(request: Request) -> Response:
 # Async, so a stop runs on the event loop, where a Transcribe again task can be cancelled.
 @router.post("/activity/{activity_id}/stop", status_code=204)
 async def stop_activity(activity_id: str, request: Request) -> Response:
+    require_desktop_owner(request, _OWNER_ONLY)
     stopped = _activity(request).stop(activity_id)
     if stopped is None:
         raise HTTPException(status_code=404, detail="Nothing is running with this id.")
@@ -65,6 +70,7 @@ async def stop_activity(activity_id: str, request: Request) -> Response:
 
 @router.post("/activity/{activity_id}/dismiss", status_code=204)
 def dismiss_activity(activity_id: str, request: Request) -> Response:
+    require_desktop_owner(request, _OWNER_ONLY)
     dismissed = _activity(request).dismiss(activity_id)
     if dismissed is None:
         raise HTTPException(status_code=404, detail="Nothing finished has this id.")

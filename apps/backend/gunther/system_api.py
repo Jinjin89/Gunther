@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 
 from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import ValidationError
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
 from gunther import speech_registry
@@ -19,6 +20,7 @@ from gunther.device_auth import (
     PairingExpiredError,
     PairingNotFoundError,
 )
+from gunther.mobile_gateway_runtime import MobileGatewaySnapshot
 from gunther.pairing_exchange_guard import PairingExchangeRejected
 from gunther.schemas import (
     CreateDevicePairingInput,
@@ -27,9 +29,12 @@ from gunther.schemas import (
     ExchangeDevicePairingInput,
     HealthOut,
     MobileGatewayStatusOut,
+    MobileRelaySettingsOut,
     PairedDeviceOut,
+    SaveMobileRelayInput,
     WorkspaceBootstrapOut,
 )
+from gunther.service_settings import ServiceSettingsError
 from gunther.transcription import sensevoice_health
 
 router = APIRouter()
@@ -100,10 +105,7 @@ def _require_sidecar_admin(request: Request) -> None:
         raise HTTPException(status_code=403, detail="Sidecar administrator required")
 
 
-@router.get("/mobile-gateway/status", response_model=MobileGatewayStatusOut)
-def mobile_gateway_status(request: Request) -> MobileGatewayStatusOut:
-    _require_sidecar_admin(request)
-    snapshot = request.app.state.mobile_gateway.snapshot()
+def _gateway_status_out(snapshot: MobileGatewaySnapshot) -> MobileGatewayStatusOut:
     return MobileGatewayStatusOut(
         enabled=snapshot.enabled,
         running=snapshot.running,
@@ -112,7 +114,84 @@ def mobile_gateway_status(request: Request) -> MobileGatewayStatusOut:
         ca_certificate_pem=snapshot.ca_certificate_pem,
         protocol_version=snapshot.protocol_version,
         error=snapshot.error,
+        mode=snapshot.mode,
     )
+
+
+@router.get("/mobile-gateway/status", response_model=MobileGatewayStatusOut)
+def mobile_gateway_status(request: Request) -> MobileGatewayStatusOut:
+    _require_sidecar_admin(request)
+    return _gateway_status_out(request.app.state.mobile_gateway.snapshot())
+
+
+@router.post("/mobile-gateway/refresh", response_model=MobileGatewayStatusOut)
+async def refresh_mobile_gateway(request: Request) -> MobileGatewayStatusOut:
+    _require_sidecar_admin(request)
+    snapshot = await run_in_threadpool(request.app.state.mobile_gateway.refresh)
+    return _gateway_status_out(snapshot)
+
+
+async def _save_relay_and_refresh(
+    request: Request, **changes: str | None
+) -> MobileRelaySettingsOut:
+    state = request.app.state
+    guard = state.pairing_exchange_guard
+    store = state.service_settings
+
+    def commit_relay_change():
+        with guard.window_transaction():
+            # Another relay save may have changed the token binding since preflight.
+            store.validate_relay(**changes)
+            try:
+                state.device_auth.invalidate_active_pairing_sessions()
+            except (OSError, SQLAlchemyError):
+                raise HTTPException(
+                    status_code=503, detail="Existing pairing sessions could not be invalidated"
+                ) from None
+            guard.close_all_windows()
+            return store.save_relay(**changes)
+
+    try:
+        await run_in_threadpool(store.validate_relay, **changes)
+        settings = await run_in_threadpool(commit_relay_change)
+    except ServiceSettingsError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from None
+    except OSError:
+        raise HTTPException(status_code=503, detail="Relay settings could not be saved") from None
+
+    try:
+        await run_in_threadpool(state.mobile_gateway.refresh)
+    except OSError:
+        raise HTTPException(
+            status_code=503,
+            detail="Relay settings were saved, but the mobile gateway could not refresh",
+        ) from None
+    return MobileRelaySettingsOut.model_validate(settings)
+
+
+@router.get("/mobile-gateway/relay", response_model=MobileRelaySettingsOut)
+def mobile_relay_settings(request: Request) -> MobileRelaySettingsOut:
+    _require_sidecar_admin(request)
+    return MobileRelaySettingsOut.model_validate(request.app.state.service_settings.relay_public())
+
+
+@router.put("/mobile-gateway/relay", response_model=MobileRelaySettingsOut)
+async def save_mobile_relay_settings(request: Request) -> MobileRelaySettingsOut:
+    _require_sidecar_admin(request)
+    # FastAPI's default validation response includes the rejected input.
+    try:
+        payload = SaveMobileRelayInput.model_validate_json(await request.body())
+    except ValidationError:
+        raise HTTPException(status_code=422, detail="Invalid relay settings") from None
+    return await _save_relay_and_refresh(
+        request, url=payload.url, token=payload.token, public_url=payload.public_url
+    )
+
+
+@router.delete("/mobile-gateway/relay", response_model=MobileRelaySettingsOut)
+async def clear_mobile_relay_settings(request: Request) -> MobileRelaySettingsOut:
+    _require_sidecar_admin(request)
+    return await _save_relay_and_refresh(request, url=None)
 
 
 @router.post(
@@ -125,9 +204,13 @@ def create_device_pairing_session(
     request: Request,
 ) -> DevicePairingSessionOut:
     _require_sidecar_admin(request)
-    pairing = request.app.state.device_auth.create_pairing_session(
-        tuple(payload.scopes), payload.expires_in_seconds
-    )
+    state = request.app.state
+    guard = state.pairing_exchange_guard
+    with guard.window_transaction():
+        pairing = state.device_auth.create_pairing_session(
+            tuple(payload.scopes), payload.expires_in_seconds
+        )
+        guard.open_window(pairing.pairing_id, pairing.expires_at)
     return DevicePairingSessionOut(
         pairing_id=pairing.pairing_id,
         pairing_code=pairing.pairing_code,
@@ -146,9 +229,14 @@ def create_device_pairing_session(
     status_code=status.HTTP_201_CREATED,
 )
 async def exchange_device_pairing(request: Request) -> DeviceCredentialOut:
+    guard = request.app.state.pairing_exchange_guard
+    if not guard.has_open_window():
+        raise HTTPException(
+            status_code=410, detail="No active pairing code. Create a new code on the desktop."
+        )
     source = request.client.host if request.client is not None else "unknown"
     try:
-        with request.app.state.pairing_exchange_guard.acquire(source):
+        with guard.acquire(source):
             body = await _read_pairing_exchange_body(request)
             try:
                 payload = ExchangeDevicePairingInput.model_validate_json(body)
@@ -173,6 +261,7 @@ async def exchange_device_pairing(request: Request) -> DeviceCredentialOut:
                     status_code=409,
                     detail="Pairing code was already used",
                 ) from error
+            guard.close_window(payload.pairing_id)
     except PairingExchangeRejected as error:
         raise HTTPException(
             status_code=429,

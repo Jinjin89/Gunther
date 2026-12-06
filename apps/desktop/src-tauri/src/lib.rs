@@ -1,7 +1,11 @@
 use std::fs::OpenOptions;
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -24,9 +28,113 @@ mod tray_glyph;
 #[derive(Default)]
 struct BackendRuntime {
     child: Option<Child>,
+    #[cfg(windows)]
+    job: Option<windows_job::BackendJob>,
     launch_nonce: Option<String>,
     /// Why the service of this launch stopped on its own, once it has.
     exited: Option<String>,
+}
+
+#[cfg(windows)]
+mod windows_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    type Handle = *mut c_void;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            job: Handle,
+            class: u32,
+            info: *const c_void,
+            length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    pub struct BackendJob(Handle);
+
+    // SAFETY: Win32 job object handles are kernel objects safe to move across threads.
+    unsafe impl Send for BackendJob {}
+
+    impl BackendJob {
+        pub fn attach(child: &Child) -> Option<Self> {
+            unsafe {
+                let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if handle.is_null() {
+                    return None;
+                }
+                let job = Self(handle);
+                let mut info = JobObjectExtendedLimitInformation::default();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if SetInformationJobObject(
+                    job.0,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&raw const info).cast(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                ) == 0
+                {
+                    return None;
+                }
+                if AssignProcessToJobObject(job.0, child.as_raw_handle()) == 0 {
+                    return None;
+                }
+                Some(job)
+            }
+        }
+    }
+
+    impl Drop for BackendJob {
+        fn drop(&mut self) {
+            unsafe {
+                TerminateJobObject(self.0, 1);
+                CloseHandle(self.0);
+            }
+        }
+    }
 }
 
 struct BackendProcess(Mutex<BackendRuntime>);
@@ -40,6 +148,8 @@ const TOKEN_FILE_NAME: &str = "backend-auth-token";
 /// How long to wait for the service, in tenths of a second.
 const BACKEND_WAIT_TENTHS: u32 = 900;
 const READY_TOKEN_DIR_NAME: &str = "backend-ready";
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -204,12 +314,10 @@ fn start_backend(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error
     command.arg("--config-dir").arg(&storage.config);
     command.arg("--library-root").arg(&storage.library);
     command.arg("--legacy-data-dir").arg(&storage.legacy);
+    #[cfg(unix)]
+    command.process_group(0);
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    command.creation_flags(CREATE_NO_WINDOW);
     let child = command
         .arg("--data-dir")
         .arg(&data_dir)
@@ -227,10 +335,16 @@ fn start_backend(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Error
         .stderr(Stdio::from(stderr))
         .spawn()?;
     log::info!("The knowledge service is process {}", child.id());
+    #[cfg(windows)]
+    let job = windows_job::BackendJob::attach(&child);
 
     let state = app.state::<BackendProcess>();
     let mut runtime = state.0.lock().expect("backend lock poisoned");
     runtime.child = Some(child);
+    #[cfg(windows)]
+    {
+        runtime.job = job;
+    }
     runtime.launch_nonce = Some(launch_nonce.clone());
     runtime.exited = None;
     drop(runtime);
@@ -253,7 +367,7 @@ fn watch_backend(app: tauri::AppHandle, launch_nonce: String) {
         let Some(child) = runtime.child.as_mut() else {
             return;
         };
-        match child.try_wait() {
+        match try_wait_backend(child) {
             Ok(None) => {}
             Ok(Some(status)) => {
                 let reason = app_log::backend_stop_reason();
@@ -265,6 +379,10 @@ fn watch_backend(app: tauri::AppHandle, launch_nonce: String) {
                 };
                 log::error!("{message}");
                 runtime.child = None;
+                #[cfg(windows)]
+                {
+                    runtime.job = None;
+                }
                 runtime.exited = Some(message);
                 return;
             }
@@ -276,18 +394,101 @@ fn watch_backend(app: tauri::AppHandle, launch_nonce: String) {
     });
 }
 
+#[cfg(unix)]
+fn kill_backend_process_group(child: &Child) {
+    // The unreaped child reserves the PID that start_backend used as its group ID.
+    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+}
+
+#[cfg(unix)]
+fn try_wait_backend(child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
+    // Some platforms leave siginfo untouched if no child is waitable.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            break;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    if unsafe { info.si_pid() } == 0 {
+        return Ok(None);
+    }
+    kill_backend_process_group(child);
+    child.try_wait()
+}
+
+#[cfg(not(unix))]
+fn try_wait_backend(child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
+    child.try_wait()
+}
+
+fn kill_process_tree(child: &mut Child) {
+    #[cfg(unix)]
+    kill_backend_process_group(child);
+    #[cfg(windows)]
+    if let Some(system_root) = std::env::var_os("SystemRoot") {
+        let taskkill = PathBuf::from(system_root).join("System32/taskkill.exe");
+        let _ = Command::new(taskkill)
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn stop_child_gracefully(child: &mut Child, grace: Duration) {
+    drop(child.stdin.take());
+    let deadline = Instant::now() + grace;
+    loop {
+        if matches!(try_wait_backend(child), Ok(Some(_))) {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+    kill_process_tree(child);
+}
+
 /// Stop the bundled backend and forget its launch, e.g. before moving the libraries.
 fn stop_backend(app: &tauri::AppHandle) {
     let state = app.state::<BackendProcess>();
+    #[cfg(windows)]
+    let (child, _job, launch_nonce) = {
+        let mut runtime = state.0.lock().expect("backend lock poisoned");
+        (
+            runtime.child.take(),
+            runtime.job.take(),
+            runtime.launch_nonce.take(),
+        )
+    };
+    #[cfg(not(windows))]
     let (child, launch_nonce) = {
         let mut runtime = state.0.lock().expect("backend lock poisoned");
         (runtime.child.take(), runtime.launch_nonce.take())
     };
     if let Some(mut child) = child {
         log::info!("Stopping the knowledge service (process {})", child.id());
-        let _ = child.kill();
-        let _ = child.wait();
+        stop_child_gracefully(&mut child, Duration::from_secs(4));
     }
+    // On Windows, `_job` drops here and terminates any remaining descendant in the job object.
     if let (Ok(storage), Some(launch_nonce)) = (storage_paths::resolve(app), launch_nonce) {
         let _ = std::fs::remove_file(ready_token_path(&storage.data, &launch_nonce));
     }
@@ -646,6 +847,116 @@ pub fn run() {
 mod tests {
     use super::{generate_launch_nonce, parse_ready_token, ready_token_path};
     use std::path::Path;
+
+    #[cfg(unix)]
+    fn start_child_with_listener(script: &str) -> (super::Child, u16) {
+        use super::{Command, CommandExt, Stdio};
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener_script = r#"
+import socket
+import time
+
+with socket.socket() as listener:
+    listener.bind(('127.0.0.1', 0))
+    listener.listen()
+    print(listener.getsockname()[1], flush=True)
+    time.sleep(30)
+"#;
+        let mut child = Command::new("sh")
+            .args(["-c", script, "sh", listener_script])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start process group with a TCP listener");
+        let mut port = String::new();
+        BufReader::new(child.stdout.take().expect("listener readiness pipe"))
+            .read_line(&mut port)
+            .expect("read descendant's bound port");
+        let port = port.trim().parse().expect("valid TCP port");
+        assert_eq!(
+            TcpListener::bind(("127.0.0.1", port))
+                .expect_err("the descendant is holding the port")
+                .kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        (child, port)
+    }
+
+    #[cfg(unix)]
+    fn assert_listener_released(port: u16) {
+        use super::{Duration, Instant};
+        use std::net::TcpListener;
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(_) => return,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AddrInUse
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("descendant's TCP port was not released: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stop_child_gracefully_closes_stdin() {
+        use super::{stop_child_gracefully, Command, CommandExt, Duration, Stdio};
+
+        let mut child = Command::new("sh")
+            .args(["-c", "while IFS= read -r line; do :; done; exit 7"])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("start child that exits on EOF");
+
+        stop_child_gracefully(&mut child, Duration::from_secs(2));
+
+        assert_eq!(child.wait().expect("child reaped").code(), Some(7));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stop_child_gracefully_kills_after_timeout() {
+        use super::{stop_child_gracefully, Duration, Instant};
+        use std::os::unix::process::ExitStatusExt;
+
+        let (mut child, port) =
+            start_child_with_listener(r#"python3 -c "$1" </dev/null & exec 1>&-; wait"#);
+        let grace = Duration::from_millis(100);
+        let started = Instant::now();
+
+        stop_child_gracefully(&mut child, grace);
+
+        assert!(started.elapsed() >= grace);
+        assert_eq!(
+            child.wait().expect("child reaped").signal(),
+            Some(libc::SIGKILL)
+        );
+        assert_listener_released(port);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stop_child_gracefully_sweeps_descendants_when_leader_exits() {
+        use super::{stop_child_gracefully, Duration};
+
+        let (mut child, port) = start_child_with_listener(
+            r#"python3 -c "$1" </dev/null & exec 1>&-; while IFS= read -r line; do :; done; exit 7"#,
+        );
+
+        stop_child_gracefully(&mut child, Duration::from_secs(2));
+
+        assert_eq!(child.wait().expect("child reaped").code(), Some(7));
+        assert_listener_released(port);
+    }
 
     #[test]
     fn launch_nonces_are_unique_lowercase_hex() {

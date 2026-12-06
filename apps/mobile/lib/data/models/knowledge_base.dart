@@ -27,7 +27,7 @@ class KnowledgeBaseSummary {
       status: json['status']! as String,
       sourceCount: json['sourceCount']! as int,
       sessionCount: json['sessionCount']! as int,
-      pendingProposalCount: json['pendingProposalCount']! as int,
+      pendingProposalCount: json['pendingProposalCount'] as int? ?? 0,
       createdAt: DateTime.parse(json['createdAt']! as String),
       updatedAt: DateTime.parse(json['updatedAt']! as String),
     );

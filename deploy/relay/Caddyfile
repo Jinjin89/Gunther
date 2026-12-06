@@ -1,0 +1,3 @@
+{$RELAY_DOMAIN} {
+	reverse_proxy chisel:8080
+}

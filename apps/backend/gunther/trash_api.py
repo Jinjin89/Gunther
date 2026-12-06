@@ -2,9 +2,11 @@ from fastapi import APIRouter, HTTPException, Request
 
 from gunther.artifact_api_common import WorkspaceHeader
 from gunther.schemas import ApiModel, TrashItemKind, TrashItemOut
+from gunther.settings_api_common import require_desktop_owner
 from gunther.trash import TrashConflict, TrashService
 
 router = APIRouter()
+_OWNER_ONLY = "Permanent and bulk trash actions are only on the desktop"
 
 
 class EmptyTrashOut(ApiModel):
@@ -45,6 +47,7 @@ def trash_note(note_id: str, request: Request) -> TrashItemOut:
 
 @router.post("/knowledge-bases/{knowledge_base_id}/trash", response_model=TrashItemOut)
 def trash_library(knowledge_base_id: str, request: Request) -> TrashItemOut:
+    require_desktop_owner(request, _OWNER_ONLY)
     try:
         return _trash(request).trash_library(knowledge_base_id)
     except (LookupError, TrashConflict) as error:
@@ -57,6 +60,7 @@ def trash_library(knowledge_base_id: str, request: Request) -> TrashItemOut:
 def trash_artifact(
     library_id: str, artifact_id: str, request: Request, workspace_id: WorkspaceHeader,
 ) -> TrashItemOut:
+    require_desktop_owner(request, _OWNER_ONLY)
     try:
         return _trash(request).trash_output(workspace_id, library_id, artifact_id)
     except (LookupError, TrashConflict) as error:
@@ -70,6 +74,7 @@ def trash_artifact(
 def trash_artifact_conversation(
     library_id: str, conversation_id: str, request: Request, workspace_id: WorkspaceHeader,
 ) -> TrashItemOut:
+    require_desktop_owner(request, _OWNER_ONLY)
     try:
         return _trash(request).trash_output(
             workspace_id, library_id, conversation_id, conversation=True,
@@ -88,6 +93,7 @@ def restore_from_trash(kind: TrashItemKind, item_id: str, request: Request) -> T
 
 @router.delete("/trash/{kind}/{item_id}", response_model=TrashItemOut)
 def delete_forever(kind: TrashItemKind, item_id: str, request: Request) -> TrashItemOut:
+    require_desktop_owner(request, _OWNER_ONLY)
     try:
         return _trash(request).delete_forever(kind, item_id)
     except (LookupError, TrashConflict) as error:
@@ -96,4 +102,5 @@ def delete_forever(kind: TrashItemKind, item_id: str, request: Request) -> Trash
 
 @router.delete("/trash", response_model=EmptyTrashOut)
 def empty_trash(request: Request) -> EmptyTrashOut:
+    require_desktop_owner(request, _OWNER_ONLY)
     return EmptyTrashOut(deleted=_trash(request).empty())

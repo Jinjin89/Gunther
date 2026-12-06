@@ -253,7 +253,7 @@ def run(sidecar_url: str, token_file: Path) -> dict[str, Any]:
         payload=exchange_payload,
         context=tls_context,
     )
-    _expect(status_code == 409, "pairing code was reusable")
+    _expect(status_code in {409, 410}, "pairing code was reusable")
 
     raw_device = credential.get("device")
     if not isinstance(raw_device, dict):

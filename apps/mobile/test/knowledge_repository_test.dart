@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gunther_mobile/data/models/capture.dart';
 import 'package:gunther_mobile/data/models/capture_outbox.dart';
+import 'package:gunther_mobile/data/models/knowledge_base.dart';
 import 'package:gunther_mobile/data/repositories/knowledge_repository.dart';
 import 'package:gunther_mobile/data/services/capture_outbox_service.dart';
 import 'package:gunther_mobile/data/services/knowledge_api_service.dart';
@@ -399,6 +400,26 @@ void main() {
       expect(saved.recovery.checkpointedAt, isNull);
     },
   );
+
+  test('knowledge base summary defaults omitted pendingProposalCount to 0', () {
+    final library = KnowledgeBaseSummary.fromJson(<String, Object?>{
+      'id': 'kb_1',
+      'title': 'Bioinformatics',
+      'eyebrow': 'Field',
+      'subtitle': 'Genomics',
+      'question': 'How do variants map to phenotype?',
+      'description': 'Primary study notes.',
+      'color': 'green',
+      'status': 'Living',
+      'sourceCount': 3,
+      'sessionCount': 2,
+      'createdAt': '2026-01-01T00:00:00Z',
+      'updatedAt': '2026-01-02T00:00:00Z',
+    });
+
+    expect(library.id, 'kb_1');
+    expect(library.pendingProposalCount, 0);
+  });
 }
 
 Map<String, Object?> _recordingJson({

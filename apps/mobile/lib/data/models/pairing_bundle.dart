@@ -17,7 +17,8 @@ class PairingBundle {
         input.contains('\u0000')) {
       throw const FormatException('Pairing details are empty or too large.');
     }
-    final normalized = input.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+    final stripped = input.startsWith('\uFEFF') ? input.substring(1) : input;
+    final normalized = stripped.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
     final lines = normalized.split('\n');
     final firstContent = lines.indexWhere((line) => line.trim().isNotEmpty);
     if (firstContent < 0 ||
@@ -78,7 +79,7 @@ class PairingBundle {
       throw const FormatException('Pairing ID or one-time code is invalid.');
     }
 
-    final fingerprint = fields['CA SHA-256']?.toLowerCase();
+    final fingerprint = fields['CA SHA-256']?.replaceAll(':', '').toLowerCase();
     final certificate = certificateStart < 0
         ? null
         : lines.sublist(certificateStart).join('\n').trim();

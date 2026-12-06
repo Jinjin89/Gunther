@@ -6,8 +6,8 @@ and how to test a connection. The Settings page draws itself from these
 declarations, so a new service is a new entry in ``SERVICES``, not new UI.
 
 Values saved from the app live in one JSON file beside the database and win
-over ``.env`` and the environment. Secrets are written there but never sent back
-to the app: it sees only whether one is set, and its last four characters.
+over ``.env`` and the environment. Service secrets may show a last-four hint.
+The separate relay settings show only whether a relay token is set.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import re
 import tempfile
 import threading
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,6 +33,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from gunther import speech_registry
 from gunther.config import Settings
+from gunther.mobile_gateway_pki import normalize_public_https_origin
 from gunther.model_registry import LEGACY_KEYS, RegistryError, clean_provider, clean_roles
 from gunther.online_search import check_key as check_tavily_key
 
@@ -41,6 +43,13 @@ FieldKind = Literal["text", "secret", "url", "select", "toggle", "number"]
 StatusState = Literal["configured", "not_configured", "error", "off"]
 
 CHECK_TIMEOUT_SECONDS = 8.0
+DEFAULT_RELAY_REMOTE_PORT = 6100
+_INVALID_RELAY_MESSAGE = (
+    "Saved relay settings are invalid. Re-enter or clear them in Settings → Devices."
+)
+_UNREADABLE_SETTINGS_MESSAGE = (
+    "Saved settings could not be read. Re-enter or clear relay settings in Settings → Devices."
+)
 
 
 @dataclass(frozen=True)
@@ -242,9 +251,55 @@ class ServiceSettingsError(ValueError):
     """A value someone entered cannot be used. ``field`` names it."""
 
     def __init__(self, key: str, message: str) -> None:
-        super().__init__(f"{FIELD_BY_KEY[key].label}: {message}")
+        spec = FIELD_BY_KEY.get(key)
+        super().__init__(f"{spec.label}: {message}" if spec is not None else message)
         self.field = key
         self.reason = message
+
+
+def _checked_relay(
+    url: str | None,
+    token: str | None,
+    public_url: str | None,
+    previous: dict[str, str | None] | None = None,
+) -> dict[str, str | None] | None:
+    if url is None or (isinstance(url, str) and not url.strip()):
+        return None
+    try:
+        normalized_url = normalize_public_https_origin(url, "Relay server address")
+    except ValueError as error:
+        raise ServiceSettingsError("url", str(error)) from None
+    if isinstance(public_url, str) and not public_url.strip():
+        public_url = None
+    if public_url is not None:
+        try:
+            public_url = normalize_public_https_origin(public_url, "Public gateway address")
+        except ValueError as error:
+            raise ServiceSettingsError("publicUrl", str(error)) from None
+        if public_url == normalized_url:
+            raise ServiceSettingsError(
+                "publicUrl", "Public phone URL must differ from the relay server address"
+            )
+    elif urlsplit(normalized_url).port == DEFAULT_RELAY_REMOTE_PORT:
+        raise ServiceSettingsError(
+            "url",
+            f"Relay control URL cannot use the default phone port {DEFAULT_RELAY_REMOTE_PORT} "
+            "without a separate public phone URL",
+        )
+    if token in (None, ""):
+        if previous is None or previous["url"] != normalized_url:
+            raise ServiceSettingsError("token", "Enter the relay token for this server address")
+        token = previous["token"]
+    if (
+        not isinstance(token, str)
+        or not 16 <= len(token) <= 512
+        or "\0" in token  # The gateway passes the token in a child environment variable.
+        or any(char.isspace() for char in token)
+    ):
+        raise ServiceSettingsError(
+            "token", "Use a relay token of 16 to 512 characters without spaces"
+        )
+    return {"url": normalized_url, "token": token, "publicUrl": public_url}
 
 
 def validate_value(key: str, value: Any) -> Any:
@@ -336,6 +391,10 @@ class ServiceSettingsStore:
         # Read-aloud settings (see tts_service); None until someone saves them.
         self._tts: dict[str, Any] | None = None
         self._developer = {"traces": False}
+        self._relay: dict[str, str | None] | None = None
+        self._relay_error: str | None = None
+        self._invalid_relay: object = None
+        self._settings_unreadable = False
         self._listeners: list[Callable[[], None]] = []
         self._load()
 
@@ -344,14 +403,27 @@ class ServiceSettingsStore:
         return self.path is not None
 
     def _load(self) -> None:
-        if self.path is None or not self.path.exists():
+        if self.path is None:
             return
         try:
+            if not self.path.exists():
+                return
             payload = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError
+            raw_values = payload.get("values")
+            if raw_values is not None and not isinstance(raw_values, dict):
+                raise ValueError
+            raw_checks = payload.get("checks")
+            if raw_checks is not None and not isinstance(raw_checks, dict):
+                raise ValueError
         except (OSError, ValueError):
-            logger.warning("Saved service settings could not be read; using defaults")
+            self._relay = None
+            self._relay_error = _UNREADABLE_SETTINGS_MESSAGE
+            self._settings_unreadable = True
+            logger.warning("Saved service settings could not be read")
             return
-        for key, value in dict(payload.get("values") or {}).items():
+        for key, value in (raw_values or {}).items():
             if key in LEGACY_KEYS or key in speech_registry.LEGACY_KEYS:
                 # A language model saved by version 1, or the one transcription service
                 # before providers: each stands in until providers are saved (see
@@ -373,9 +445,20 @@ class ServiceSettingsStore:
         developer = payload.get("developer")
         if isinstance(developer, dict) and isinstance(developer.get("traces"), bool):
             self._developer["traces"] = developer["traces"]
-        checks = payload.get("checks") or {}
+        relay = payload.get("relay")
+        if relay is not None:
+            if isinstance(relay, dict):
+                with suppress(ServiceSettingsError):
+                    self._relay = _checked_relay(
+                        relay.get("url"), relay.get("token"), relay.get("publicUrl")
+                    )
+            if self._relay is None:
+                # Keep the relay blocked across unrelated saves and restarts.
+                self._invalid_relay = relay
+                self._relay_error = _INVALID_RELAY_MESSAGE
+                logger.warning("Saved relay settings could not be used")
         self._checks = {
-            key: dict(value) for key, value in checks.items() if isinstance(value, dict)
+            key: dict(value) for key, value in (raw_checks or {}).items() if isinstance(value, dict)
         }
         try:
             if payload.get("providers") is not None:
@@ -408,6 +491,8 @@ class ServiceSettingsStore:
         if self.path is None:
             return
         changes = changes or {}
+        if self._settings_unreadable and "_relay" not in changes:
+            raise OSError(_UNREADABLE_SETTINGS_MESSAGE)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "version": self.VERSION,
@@ -419,6 +504,9 @@ class ServiceSettingsStore:
             "speechRoles": changes.get("_speech_roles", self._speech_roles),
             "tts": changes.get("_tts", self._tts),
             "developer": changes.get("_developer", self._developer),
+            "relay": changes.get(
+                "_relay", self._invalid_relay if self._relay_error is not None else self._relay
+            ),
         }
         descriptor, temporary = tempfile.mkstemp(
             prefix=".service-settings.", suffix=".json", dir=self.path.parent
@@ -525,6 +613,52 @@ class ServiceSettingsStore:
 
         self._save_provider_settings({"_tts": config})
 
+    def relay(self) -> dict[str, str | None] | None:
+        """The relay settings for the local gateway controller."""
+        with self._lock:
+            return self._relay.copy() if self._relay is not None else None
+
+    def relay_error(self) -> str | None:
+        with self._lock:
+            return self._relay_error
+
+    def relay_public(self) -> dict[str, Any]:
+        """The public projection of the relay settings."""
+        with self._lock:
+            relay = self._relay
+            return {
+                "enabled": relay is not None,
+                "url": relay["url"] if relay is not None else None,
+                "publicUrl": relay["publicUrl"] if relay is not None else None,
+                "tokenSet": bool(relay and relay["token"]),
+                "error": self._relay_error,
+            }
+
+    def validate_relay(
+        self, *, url: str | None, token: str | None = None, public_url: str | None = None
+    ) -> None:
+        """Check a prospective relay change against the stored token binding."""
+        with self._lock:
+            _checked_relay(url, token, public_url, previous=self._relay)
+
+    def save_relay(
+        self, *, url: str | None, token: str | None = None, public_url: str | None = None
+    ) -> dict[str, Any]:
+        """Save the relay settings atomically, with the token bound to the normalized origin."""
+        with self._lock:
+            candidate = _checked_relay(url, token, public_url, self._relay)
+            listeners = self._commit_settings(
+                {
+                    "_relay": candidate,
+                    "_relay_error": None,
+                    "_invalid_relay": None,
+                    "_settings_unreadable": False,
+                }
+            )
+        for listener in listeners:
+            listener()
+        return self.relay_public()
+
     def developer(self) -> dict[str, Any]:
         """Settings → Developer: whether each answer keeps how it was made."""
 
@@ -562,9 +696,15 @@ class ServiceSettingsStore:
                 return {key: entry[key] for key in ("ok", "message", "warning", "checkedAt")}
         return None
 
-    def subscribe(self, listener: Callable[[], None]) -> None:
+    def subscribe(self, listener: Callable[[], None]) -> Callable[[], None]:
         with self._lock:
             self._listeners.append(listener)
+
+        def unsubscribe() -> None:
+            with self._lock, suppress(ValueError):
+                self._listeners.remove(listener)
+
+        return unsubscribe
 
     def record_check(
         self, service: Service, settings: Settings, result: CheckResult

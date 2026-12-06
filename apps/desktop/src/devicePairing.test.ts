@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { knowledgeApi } from "./api";
+import { log } from "./log";
 import {
   buildPairingCopyText,
   classifyMobileConnectionAddress,
@@ -8,6 +10,7 @@ import {
   formatPairingExpiry,
   isPairingExpired,
   mobileConnectionFromGateway,
+  normalizeRelayOrigin,
   sortPairedDevices,
   type DevicePairingSession,
   type PairedDevice,
@@ -54,6 +57,37 @@ const device = (overrides: Partial<PairedDevice>): PairedDevice => ({
   lastUsedAt: null,
   revokedAt: null,
   ...overrides,
+});
+
+describe("relay control origins", () => {
+  it.each([
+    [" https://RELAY.example.net:443/ ", "https://relay.example.net"],
+    ["https://faß.example", "https://xn--fa-hia.example"],
+    ["https://ΟΣ-1.example", "https://xn---1-ibcq.example"],
+    ["https://relay.ΕΛΛΑΣ", "https://relay.xn--mxahsa5b"],
+    ["https://relay.example.net.:8443", "https://relay.example.net:8443"],
+  ])("canonicalizes %s to %s", (input, expected) => {
+    expect(normalizeRelayOrigin(input)).toBe(expected);
+  });
+
+  it.each([
+    "",
+    "http://relay.example.net",
+    "https:relay.example.net",
+    "https://name:password@relay.example.net",
+    "https://@relay.example.net",
+    "https://relay.example.net/folder",
+    "https://relay.example.net/folder/..",
+    "https://relay.example.net?",
+    "https://relay.example.net#",
+    "https://relay.example.net?setting=on",
+    "https://relay.example.net#section",
+    "https://relay.exam\tple.net",
+    "https://relay.example.net:",
+    "https://relay.example.net:0",
+  ])("rejects %j as a relay origin", (input) => {
+    expect(normalizeRelayOrigin(input)).toBeNull();
+  });
 });
 
 describe("mobile connection address policy", () => {
@@ -106,6 +140,8 @@ describe("mobile connection address policy", () => {
     });
     const text = buildPairingCopyText(pairing, gateway);
 
+    expect(gateway.explanation).toContain("keep both devices on the same network");
+    expect(gateway.explanation).toContain("macOS Firewall");
     expect(text).toContain("Connection address: https://192.168.1.8:8788/api/");
     expect(text).toContain(`Pairing ID: ${pairing.pairingId}`);
     expect(text).toContain(`Pairing code: ${pairing.pairingCode}`);
@@ -114,6 +150,50 @@ describe("mobile connection address policy", () => {
     expect(text.endsWith(caCertificate.trim())).toBe(true);
     expect(text).not.toContain("sidecar-launch-token");
   });
+
+  it.each(["https://relay.example.net:6100/api/", "https://phone.relay.example.net/api/"])("offers the secure relay address %s in pairing details", (address) => {
+    const connection = mobileConnectionFromGateway({
+      enabled: true,
+      running: true,
+      mode: "relay",
+      address,
+      caFingerprint,
+      caCertificatePem: caCertificate,
+      protocolVersion: 1,
+      error: null,
+    });
+
+    expect(connection).toMatchObject({
+      kind: "secure",
+      displayValue: address,
+      explanation: `Remote relay ready · works from any network with end-to-end encryption · CA SHA-256 ${normalizedCaFingerprint}`,
+    });
+    const text = buildPairingCopyText(pairing, connection);
+    expect(text).toContain(`Connection address: ${address}`);
+    expect(text).toContain(`CA SHA-256: ${normalizedCaFingerprint}`);
+    expect(text).toContain(`Pairing code: ${pairing.pairingCode}`);
+    expect(text.endsWith(caCertificate.trim())).toBe(true);
+  });
+});
+
+it("sends the relay token in the settings body and drops validation details that could echo it", async () => {
+  const token = "test-only-relay-token";
+  const url = "https://relay.example.net";
+  const fetchSettings = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+    Response.json({ detail: [{ input: token, msg: "Invalid input" }] }, { status: 422 }),
+  );
+  const warn = vi.spyOn(log, "warn").mockImplementation(() => undefined);
+
+  await expect(knowledgeApi.saveMobileRelaySettings({ url, token })).rejects.toMatchObject({
+    status: 422,
+    message: "Request failed with status 422",
+    detail: undefined,
+  });
+  expect(fetchSettings).toHaveBeenCalledExactlyOnceWith("/api/mobile-gateway/relay", expect.objectContaining({
+    method: "PUT",
+    body: JSON.stringify({ url, token }),
+  }));
+  expect(warn).not.toHaveBeenCalled();
 });
 
 describe("pairing and device presentation", () => {

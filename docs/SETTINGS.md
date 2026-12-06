@@ -29,6 +29,10 @@ Use Listen below an Ask answer or turn on automatic reading for new answers. Con
 
 Usage shows requests and reported input, cached, output and reasoning tokens by local day, provider/model and job. Pick Today, 7 days, 30 days or All, inspect recent requests or clear the history. The service records requests through the shared model gateway. Providers that omit token counts leave those fields unavailable. Studio shares a stable material prefix, puts the task after it and warms the prefix before running parallel requests. [Usage API](../apps/backend/gunther/usage_api.py) · [Studio requests](../apps/backend/gunther/studio/requests.py)
 
+## Devices
+
+Open **Settings → Devices** to pair Gunther Mobile on local Wi-Fi or through a self-hosted VPS relay without a VPN. Enter the relay HTTPS URL and token (and an optional custom public phone URL when sharing port 443 via SNI) and choose **Save & connect**; Gunther persists the relay token in `service-settings.json`, reissues the gateway leaf certificate under the existing workspace CA with the public hostname SAN, binds the device-only HTTPS gateway to loopback, and supervises the Chisel reverse tunnel. Choose **Use local Wi-Fi** to clear the relay settings and return to local network binding. Generate a fresh pairing code after switching between local Wi-Fi and a remote relay so the phone receives the current address and pinned CA. [Self-hosted relay guide](../deploy/relay/README.md) · [Relay supervisor](../apps/backend/gunther/relay_tunnel.py)
+
 ## Developer
 
 Turn on Keep how answers are made to keep new Ask traces. Select an answer and open Trace to see steps and provider calls, including prompts, replies, timing and available usage. The service keeps the 200 most recent traces. Trace copy produces JSON, which can include private source text.

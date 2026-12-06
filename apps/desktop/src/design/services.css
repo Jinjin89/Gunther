@@ -304,6 +304,11 @@
 .developer-job-state.is-failed { color: var(--gx-danger); }
 
 /* Settings → Devices: the address is a plain white row, and an unavailable gateway is a status, not a button. */
+.mobile-relay-form { padding: 0 17px 14px; }
+.mobile-relay-form > fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.mobile-relay-form summary { width: fit-content; color: var(--gx-muted); font-size: var(--gx-text-xs); cursor: pointer; }
+.mobile-relay-form details[open] > summary { margin-bottom: 10px; }
+.mobile-relay-form .service-actions { flex-wrap: wrap; }
 .settings-pane .mobile-connection-overview { background: transparent; padding: 14px 17px; }
 .settings-pane .mobile-address-boundary > span { width: 32px; height: 32px; border: 1px solid var(--gx-line); background: var(--gx-surface); color: var(--gx-muted); }
 .settings-pane .mobile-address-boundary small { font-size: var(--gx-text-2xs); }

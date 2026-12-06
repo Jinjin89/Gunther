@@ -92,6 +92,54 @@ Pairing code: abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ''',
     expect(controller.activeSecrets, isNull);
     expect(await secretStore.read('workspace:workspace-test'), isNull);
   });
+
+  testWidgets('connects directly when a pairing bundle is pasted', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final profileStore = _MemoryProfileStore();
+    final secretStore = MemoryConnectionSecretStore();
+    final controller = ConnectionController(
+      profileStore: profileStore,
+      secretStore: secretStore,
+      probe: const _OnlineProbe(),
+    );
+    addTearDown(controller.dispose);
+    await controller.initialize();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ConnectionSettingsSheet(
+            controller: controller,
+            pairingService: const _FakePairingService(),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.byKey(const Key('pairing-bundle')),
+      '''Gunther device pairing
+Connection address: https://knowledge.example/api/
+Pairing ID: pair_0123456789abcdef01234567
+Pairing code: abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ''',
+    );
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('pair-workspace')),
+      360,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.tap(find.byKey(const Key('pair-workspace')));
+    await tester.pumpAndSettle();
+
+    expect(controller.status, WorkspaceConnectionStatus.online);
+    expect(controller.activeProfile?.workspaceId, 'workspace-test');
+    expect(controller.activeSecrets?.accessToken, 'paired-secret-token');
+  });
 }
 
 class _FakePairingService extends WorkspacePairingService {

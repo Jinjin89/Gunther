@@ -76,11 +76,6 @@ class InboxView extends StatelessWidget {
                     selected: viewModel.filter == 'needs_review',
                     onTap: () => viewModel.setFilter('needs_review'),
                   ),
-                  _FilterChip(
-                    label: 'Held',
-                    selected: viewModel.filter == 'held',
-                    onTap: () => viewModel.setFilter('held'),
-                  ),
                 ],
               ),
             ),

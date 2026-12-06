@@ -82,6 +82,24 @@ $_desktopGoldenCa
     expect(bundle.baseUri.toString(), 'https://192.168.1.12:8788/api/');
   });
 
+  test('normalizes a leading BOM and colon-separated CA SHA-256', () {
+    const fingerprint =
+        'e19ef71aa2305ccf5e6c41494bcceaaaad1d57cc07706025f2bd15f1a2196e27';
+    const colonFingerprint =
+        'E1:9E:F7:1A:A2:30:5C:CF:5E:6C:41:49:4B:CC:EA:AA:AD:1D:57:CC:07:70:60:25:F2:BD:15:F1:A2:19:6E:27';
+    final bundle = PairingBundle.parse('''\uFEFFGunther device pairing
+Connection address: https://192.168.1.12:8788/api/
+Pairing ID: pair_1234567890abcdef12345678
+Pairing code: pairing-code-that-is-long-enough-to-be-a-secret-value
+CA SHA-256: $colonFingerprint
+CA certificate:
+$_desktopGoldenCa
+''');
+
+    expect(bundle.caFingerprint, fingerprint);
+    expect(bundle.trustMode, ConnectionTrustMode.pinnedCertificate);
+  });
+
   test('rejects changed certificates, cleartext LAN, and leaked tokens', () {
     final cases = <String>[
       '''

@@ -102,13 +102,21 @@ mod process {
         !alive(pid)
     }
 
-    /// Ask it to stop, then make it.
+    /// Ask it to stop, then make it. If the leftover service leads its own dedicated
+    /// process group, sweep that group too so child helpers (such as Chisel) exit with it.
     pub fn stop(pid: i32) -> bool {
+        let owns_group = unsafe { libc::getpgid(pid) } == pid;
         signal(pid, libc::SIGTERM);
         if gone_within(pid, Duration::from_secs(3)) {
+            if owns_group {
+                signal(-pid, libc::SIGKILL);
+            }
             return true;
         }
         log::warn!("The leftover service {pid} did not stop when asked; stopping it now");
+        if owns_group {
+            signal(-pid, libc::SIGKILL);
+        }
         signal(pid, libc::SIGKILL);
         gone_within(pid, Duration::from_secs(2))
     }

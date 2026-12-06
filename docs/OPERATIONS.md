@@ -23,7 +23,7 @@ npm run restore:data -- /path/to/private-backups/gunther-backup-ID \
 
 For a default checkout without a library root, `npm run backup:data -- --output-dir /path/to/private-backups` uses `data/`. The tool makes a consistent SQLite snapshot, copies and hashes managed originals, verifies them and publishes the backup atomically. Verification checks the manifest, file sizes and hashes, SQLite and migration integrity, recording ledgers and saved version seals. Restore rechecks the copy before publishing it and requires a new destination. [Backup tool](../scripts/backup_gunther.py)
 
-The standard backup holds application data. Keep `.env`, private provider settings and mobile gateway identity in their own protected backup when needed. A launch token is issued fresh. Recovery without the gateway's private identity produces a new certificate.
+The standard backup holds application data. Keep `.env`, `service-settings.json` (private provider keys and relay token), and mobile gateway identity in their own protected backup when needed. A launch token is issued fresh. Recovery without the gateway's private identity produces a new certificate.
 
 ## Recovery
 

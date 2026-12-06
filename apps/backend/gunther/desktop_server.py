@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import errno
 import ipaddress
 import logging
@@ -16,18 +17,32 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
+from typing import Literal
 
 import uvicorn
 
 from gunther import app_log
 from gunther.config import Settings
-from gunther.mobile_gateway_pki import ensure_mobile_gateway_pki
-from gunther.mobile_gateway_runtime import MobileGatewayRuntime
-from gunther.service_settings import ServiceSettingsStore
+from gunther.mobile_gateway_pki import (
+    MobileGatewayTlsMaterial,
+    ensure_mobile_gateway_pki,
+    leaf_needs_renewal,
+)
+from gunther.mobile_gateway_runtime import MobileGatewayRuntime, MobileGatewaySnapshot
+from gunther.pairing_exchange_guard import PairingExchangeGuard
+from gunther.relay_tunnel import (
+    ChiselTunnel,
+    ChiselTunnelError,
+    RelayEndpoint,
+    derive_relay_endpoint,
+)
+from gunther.service_settings import DEFAULT_RELAY_REMOTE_PORT, ServiceSettingsStore
 
 TOKEN_FILE_NAME = "backend-auth-token"
 READY_TOKEN_DIR_NAME = "backend-ready"
@@ -37,11 +52,17 @@ INSTANCE_LOCK_FILE_NAME = "backend-instance.lock"
 OWNER_FILE_NAME = "backend-owner.json"
 # Once the app is gone, how long the service may take to finish politely, then at all.
 POLITE_STOP_SECONDS = 3
-FORCED_STOP_SECONDS = 5
+# Tauri closes stdin and waits four seconds. Leave time to reap Chisel first.
+FORCED_STOP_SECONDS = 3
+FORCED_TUNNEL_STOP_SECONDS = 0.5
 # API keys and service addresses set in the app's Settings; private like the database.
 SERVICE_SETTINGS_FILE_NAME = "service-settings.json"
 MOBILE_GATEWAY_PORT = 8788
 MOBILE_GATEWAY_PKI_DIR_NAME = "mobile-gateway-pki"
+# Allow for application and TLS setup, the 8-second relay handshake, and failure cleanup.
+MOBILE_GATEWAY_START_SECONDS = 15.0
+MOBILE_GATEWAY_RETRY_DELAYS = (5.0, 10.0, 30.0, 60.0)
+MOBILE_GATEWAY_RENEWAL_INTERVAL = 3600.0
 _LAUNCH_NONCE = re.compile(r"^[a-f0-9]{64}$")
 _AUTH_TOKEN = re.compile(r"^[A-Za-z0-9_-]{43}$")
 logger = logging.getLogger("gunther.desktop_server")
@@ -93,15 +114,62 @@ class MobileGatewayInterface:
     is_default_route: bool
 
 
+@dataclass(frozen=True, slots=True)
+class _GatewayBinding:
+    host: str
+    port: int
+    public_address: str
+    fingerprint: tuple[str, ...]
+    relay: RelayEndpoint | None = None
+    token: str | None = field(default=None, repr=False)
+
+    @property
+    def mode(self) -> Literal["lan", "relay"]:
+        return "relay" if self.relay is not None else "lan"
+
+
 class MobileGatewayHandle:
     """Own the isolated gateway thread without coupling it to loopback health."""
 
     def __init__(self, runtime: MobileGatewayRuntime) -> None:
         self._lock = threading.Lock()
+        self._settled = threading.Event()
         self._server: uvicorn.Server | None = None
         self._thread: threading.Thread | None = None
+        self._tunnel: ChiselTunnel | None = None
+        self._fingerprint: tuple[str, ...] | None = None
+        self._server_not_after: datetime | None = None
+        self._connection_error: str | None = None
+        self._terminal_error: str | None = None
+        self._started = False
         self._stopping = False
         self._runtime = runtime
+
+    def prepare(self, binding: _GatewayBinding, tls: MobileGatewayTlsMaterial) -> bool:
+        with self._lock:
+            if self._stopping:
+                return False
+            self._fingerprint = binding.fingerprint
+            self._server_not_after = tls.server_not_after
+            self._runtime.prepared(
+                address=binding.public_address,
+                ca_fingerprint=tls.ca_sha256_fingerprint,
+                ca_certificate_pem=tls.ca_certificate_pem,
+                mode=binding.mode,
+            )
+            return True
+
+    def is_current(self, fingerprint: tuple[str, ...]) -> bool:
+        with self._lock:
+            return (
+                not self._stopping
+                and self._started
+                and self._fingerprint == fingerprint
+                and self._thread is not None
+                and self._thread.is_alive()
+                and self._terminal_error is None
+                and not leaf_needs_renewal(self._server_not_after)
+            )
 
     def attach_thread(self, thread: threading.Thread) -> None:
         with self._lock:
@@ -113,30 +181,232 @@ class MobileGatewayHandle:
             if self._stopping:
                 server.should_exit = True
 
+    def attach_tunnel(self, tunnel: ChiselTunnel) -> bool:
+        with self._lock:
+            if self._stopping:
+                return False
+            self._tunnel = tunnel
+            return True
+
+    def tunnel_disconnected(self, reason: str) -> None:
+        with self._lock:
+            if self._stopping:
+                return
+            self._terminal_error = reason
+            if self._server is not None:
+                self._server.should_exit = True
+            self._runtime.stopped(reason)
+
+    def tunnel_state_changed(self, connected: bool, reason: str | None) -> None:
+        with self._lock:
+            if self._stopping or self._terminal_error is not None:
+                return
+            self._connection_error = reason
+            if self._started:
+                if connected:
+                    self._runtime.started()
+                else:
+                    self._runtime.stopped(reason)
+
     def is_stopping(self) -> bool:
         with self._lock:
             return self._stopping
 
+    def is_alive(self) -> bool:
+        with self._lock:
+            thread = self._thread
+        return thread is not None and thread.is_alive()
+
     def mark_started(self) -> bool:
         with self._lock:
-            if self._stopping:
+            if self._stopping or self._terminal_error is not None:
                 return False
-            self._runtime.started()
+            self._started = True
+            if self._tunnel is None or self._tunnel.is_running():
+                self._runtime.started()
+            else:
+                self._runtime.stopped(self._connection_error or "The relay is disconnected.")
+            self._settled.set()
             return True
 
+    def mark_finished(self, error: str | None) -> None:
+        with self._lock:
+            self._runtime.stopped(None if self._stopping else self._terminal_error or error)
+            self._settled.set()
+
+    def wait_settled(self, timeout: float = MOBILE_GATEWAY_START_SECONDS) -> bool:
+        return self._settled.wait(timeout=timeout)
+
     def stop(self, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
         with self._lock:
             self._stopping = True
             server = self._server
             thread = self._thread
+            tunnel = self._tunnel
         if server is not None:
             server.should_exit = True
+        if tunnel is not None:
+            tunnel.stop(timeout=min(timeout, POLITE_STOP_SECONDS))
         if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=timeout)
-        if thread is not None and thread.is_alive():
-            self._runtime.stopped("HTTPS mobile gateway shutdown timed out")
-        else:
-            self._runtime.stopped()
+            thread.join(timeout=max(0, deadline - time.monotonic()))
+        with self._lock:
+            if thread is not None and thread.is_alive():
+                self._runtime.stopped("HTTPS mobile gateway shutdown timed out")
+            else:
+                self._runtime.stopped()
+            self._settled.set()
+
+
+class MobileGatewayController:
+    """Own the mobile gateway while its network, relay settings, or certificate change."""
+
+    def __init__(
+        self,
+        data_dir: Path,
+        settings: Settings,
+        runtime: MobileGatewayRuntime,
+        port: int,
+        service_settings: ServiceSettingsStore | None = None,
+        pairing_exchange_guard: PairingExchangeGuard | None = None,
+        *,
+        retry_delays: tuple[float, ...] = MOBILE_GATEWAY_RETRY_DELAYS,
+        renewal_interval: float = MOBILE_GATEWAY_RENEWAL_INTERVAL,
+    ) -> None:
+        self._data_dir = data_dir
+        self._settings = settings
+        self._runtime = runtime
+        self._port = port
+        self._service_settings = service_settings
+        self._pairing_exchange_guard = pairing_exchange_guard
+        self._lock = threading.Lock()
+        # Shutdown must reach the active child even while refresh waits for startup.
+        self._handle_lock = threading.Lock()
+        self._handle: MobileGatewayHandle | None = None
+        self._stop_requested = threading.Event()
+        self._maintenance: threading.Thread | None = None
+        self._retry_delays = retry_delays
+        self._renewal_interval = renewal_interval
+        self._runtime.set_refresher(self.refresh)
+
+    def start(self) -> None:
+        with self._lock:
+            if self._stop_requested.is_set() or not self._runtime.snapshot().enabled:
+                return
+            if self._handle is None:
+                self._start_locked()
+            with self._handle_lock:
+                if self._maintenance is None and not self._stop_requested.is_set():
+                    self._maintenance = threading.Thread(
+                        target=self._maintain, name="gunther-gateway-maintenance", daemon=True
+                    )
+                    self._maintenance.start()
+
+    def _start_locked(self, binding: _GatewayBinding | None = None) -> MobileGatewayHandle | None:
+        with self._handle_lock:
+            if self._stop_requested.is_set():
+                return None
+            self._handle = _start_mobile_gateway(
+                self._data_dir,
+                self._settings,
+                self._runtime,
+                self._port,
+                self._service_settings,
+                binding=binding,
+                pairing_exchange_guard=self._pairing_exchange_guard,
+            )
+            return self._handle
+
+    def _maintain(self) -> None:
+        attempt = 0
+        renew_at = time.monotonic() + self._renewal_interval
+        while not self._stop_requested.is_set():
+            running = self._runtime.snapshot().running
+            delay = self._retry_delays[attempt]
+            if running:
+                attempt = 0
+                # Observe an unexpected stop promptly without checking the leaf each time.
+                delay = min(self._retry_delays[0], max(0, renew_at - time.monotonic()))
+            if self._stop_requested.wait(delay):
+                return
+            if self._runtime.snapshot().running and time.monotonic() < renew_at:
+                continue
+            try:
+                running = self.refresh().running
+            except Exception as error:
+                if self._stop_requested.is_set():
+                    return
+                failure = _gateway_error_message(error, self._port)
+                logger.warning("HTTPS mobile gateway refresh failed: %s", failure)
+                self._runtime.stopped(failure)
+                running = False
+            if running:
+                attempt = 0
+                renew_at = time.monotonic() + self._renewal_interval
+            else:
+                attempt = min(attempt + 1, len(self._retry_delays) - 1)
+
+    def refresh(self) -> MobileGatewaySnapshot:
+        with self._lock:
+            if self._stop_requested.is_set() or not self._runtime.snapshot().enabled:
+                return self._runtime.snapshot()
+            if self._handle is not None:
+                self._handle.wait_settled()
+            if self._stop_requested.is_set():
+                return self._runtime.snapshot()
+            try:
+                binding = _select_gateway_binding(
+                    self._settings, self._port, self._service_settings
+                )
+            except (MobileGatewayNetworkUnavailableError, ChiselTunnelError) as error:
+                if self._stop_current_locked() and not self._stop_requested.is_set():
+                    self._runtime.restarting(
+                        mode="relay" if isinstance(error, ChiselTunnelError) else "lan"
+                    )
+                    self._runtime.stopped(str(error))
+                return self._runtime.snapshot()
+
+            if self._handle is not None and self._handle.is_current(binding.fingerprint):
+                # A failed refresh can withdraw readiness while the listener remains healthy.
+                self._handle.mark_started()
+                return self._runtime.snapshot()
+
+            if not self._stop_current_locked():
+                return self._runtime.snapshot()
+            handle = self._start_locked(binding)
+            if handle is not None:
+                handle.wait_settled()
+            return self._runtime.snapshot()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
+        handle, maintenance = self._request_stop()
+        self._runtime.set_refresher(None)
+        if handle is not None:
+            handle.stop(timeout=timeout)
+        if maintenance is not None and maintenance is not threading.current_thread():
+            maintenance.join(timeout=max(0, deadline - time.monotonic()))
+
+    def force_stop(self) -> None:
+        handle, _ = self._request_stop()
+        if handle is not None:
+            handle.stop(timeout=FORCED_TUNNEL_STOP_SECONDS)
+
+    def _request_stop(self) -> tuple[MobileGatewayHandle | None, threading.Thread | None]:
+        with self._handle_lock:
+            self._stop_requested.set()
+            return self._handle, self._maintenance
+
+    def _stop_current_locked(self, timeout: float = 5.0) -> bool:
+        handle = self._handle
+        if handle is None:
+            return True
+        handle.stop(timeout=timeout)
+        if handle.is_alive():
+            return False
+        with self._handle_lock:
+            self._handle = None
+        return True
 
 
 def _private_open_flags(flags: int) -> int:
@@ -546,6 +816,9 @@ def _bind_gateway_socket(private_ipv4_address: str, port: int) -> socket.socket:
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         listener.bind((private_ipv4_address, port))
+        # Queue connections before publishing readiness so the phone never sees
+        # ECONNREFUSED in the gap before Server.run() begins accepting sockets.
+        listener.listen(socket.SOMAXCONN)
         listener.set_inheritable(False)
     except Exception:
         listener.close()
@@ -554,12 +827,72 @@ def _bind_gateway_socket(private_ipv4_address: str, port: int) -> socket.socket:
 
 
 def _gateway_error_message(error: BaseException, port: int) -> str:
-    if isinstance(error, MobileGatewayNetworkUnavailableError):
+    if isinstance(error, (MobileGatewayNetworkUnavailableError, ChiselTunnelError)):
         return str(error)
     if isinstance(error, OSError):
-        detail = error.strerror or "the address is unavailable"
+        detail = (
+            os.strerror(error.errno) if error.errno is not None else "the address is unavailable"
+        )
         return f"HTTPS mobile gateway could not bind port {port}: {detail}"
     return f"HTTPS mobile gateway could not start: {type(error).__name__}"
+
+
+def _select_gateway_binding(
+    settings: Settings,
+    lan_port: int,
+    service_settings: ServiceSettingsStore | None,
+) -> _GatewayBinding:
+    relay = None
+    if service_settings is not None:
+        relay_error = service_settings.relay_error()
+        if relay_error is not None:
+            raise ChiselTunnelError(relay_error)
+        relay = service_settings.relay()
+    if relay is None:
+        interface = _discover_mobile_gateway_interface()
+        host = interface.ipv4_address
+        return _GatewayBinding(
+            host=host,
+            port=lan_port,
+            public_address=_gateway_public_address(host, lan_port, settings.api_prefix),
+            fingerprint=("lan", host),
+        )
+
+    url, token = relay["url"], relay["token"]
+    if not url or not token:
+        raise ChiselTunnelError("Enter a relay server address and token in Settings.")
+    endpoint = derive_relay_endpoint(
+        url, relay["publicUrl"], settings.api_prefix, DEFAULT_RELAY_REMOTE_PORT
+    )
+    return _GatewayBinding(
+        host="127.0.0.1",
+        port=MOBILE_GATEWAY_PORT,
+        public_address=endpoint.public_address,
+        fingerprint=(
+            "relay",
+            endpoint.control_url,
+            endpoint.public_address,
+            sha256(token.encode("utf-8")).hexdigest(),
+        ),
+        relay=endpoint,
+        token=token,
+    )
+
+
+class _GatewayUvicornServer(uvicorn.Server):
+    def __init__(self, config: uvicorn.Config, on_started: Callable[[], Awaitable[None]]) -> None:
+        super().__init__(config)
+        self._on_started = on_started
+        self.startup_error: Exception | None = None
+
+    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        await super().startup(sockets=sockets)
+        if self.started and not self.should_exit:
+            try:
+                await self._on_started()
+            except Exception as error:
+                self.startup_error = error
+                self.should_exit = True
 
 
 def _run_mobile_gateway(
@@ -569,27 +902,32 @@ def _run_mobile_gateway(
     handle: MobileGatewayHandle,
     port: int,
     service_settings: ServiceSettingsStore | None = None,
+    *,
+    binding: _GatewayBinding | None = None,
+    pairing_exchange_guard: PairingExchangeGuard | None = None,
 ) -> None:
     listener: socket.socket | None = None
+    tunnel: ChiselTunnel | None = None
+    gateway_app = None
+    failure: str | None = None
     try:
-        hostname = _local_mdns_hostname()
-        network_interface = _discover_mobile_gateway_interface()
-        private_addresses = (network_interface.ipv4_address,)
-        address = _gateway_public_address(
-            network_interface.ipv4_address,
-            port,
-            settings.api_prefix,
+        binding = binding or _select_gateway_binding(settings, port, service_settings)
+        relay = binding.relay
+        port = binding.port
+        if handle.is_stopping():
+            return
+        runtime.restarting(mode=binding.mode)
+        listener = (
+            _bind_loopback_socket(port) if relay else _bind_gateway_socket(binding.host, port)
         )
         tls = ensure_mobile_gateway_pki(
             data_dir / MOBILE_GATEWAY_PKI_DIR_NAME,
-            hostname=hostname,
-            private_ip_addresses=private_addresses,
+            hostname=None if relay else _local_mdns_hostname(),
+            private_ip_addresses=() if relay else (binding.host,),
+            extra_dns_names=(relay.public_hostname,) if relay else (),
         )
-        runtime.prepared(
-            address=address,
-            ca_fingerprint=tls.ca_sha256_fingerprint,
-            ca_certificate_pem=tls.ca_certificate_pem,
-        )
+        if not handle.prepare(binding, tls):
+            return
 
         # Import lazily so the frozen entry point creates no development app.
         from gunther.main import create_app
@@ -599,11 +937,15 @@ def _run_mobile_gateway(
             allow_sidecar_auth=False,
             mobile_gateway=runtime,
             service_settings=service_settings,
+            pairing_exchange_guard=pairing_exchange_guard,
+            background_tasks=False,
         )
         config = uvicorn.Config(
             app_log.RequestLog(gateway_app),
-            host=network_interface.ipv4_address,
+            host=binding.host,
             port=port,
+            lifespan="on",
+            timeout_graceful_shutdown=POLITE_STOP_SECONDS,
             # Lines go to the app's log files (see app_log), not uvicorn's own handlers.
             log_config=None,
             log_level="info",
@@ -612,21 +954,50 @@ def _run_mobile_gateway(
             server_header=False,
             ssl_context_factory=lambda _config, _default: tls.create_server_ssl_context(),
         )
-        config.load()
-        listener = _bind_gateway_socket(network_interface.ipv4_address, port)
-        server = uvicorn.Server(config)
+
+        async def on_started() -> None:
+            nonlocal tunnel
+            if relay is not None:
+                assert binding.token is not None
+                tunnel = ChiselTunnel()
+                if not handle.attach_tunnel(tunnel):
+                    return
+                await asyncio.to_thread(
+                    tunnel.start,
+                    relay.control_url,
+                    binding.token,
+                    relay.remote_port,
+                    port,
+                    on_disconnect=handle.tunnel_disconnected,
+                    on_state_change=handle.tunnel_state_changed,
+                )
+            if handle.mark_started():
+                logger.info("HTTPS mobile gateway listening in %s mode", binding.mode)
+
+        server = _GatewayUvicornServer(config, on_started)
         handle.attach_server(server)
-        if not handle.mark_started():
-            return
         server.run(sockets=[listener])
-        runtime.stopped(
-            None if handle.is_stopping() else "HTTPS mobile gateway stopped unexpectedly"
-        )
+        if server.startup_error is not None:
+            raise server.startup_error
+        failure = "HTTPS mobile gateway stopped unexpectedly"
     except BaseException as error:
-        runtime.stopped(_gateway_error_message(error, port))
+        failure = _gateway_error_message(error, port)
+        if not handle.is_stopping():
+            if binding is None and isinstance(error, ChiselTunnelError):
+                runtime.restarting(mode="relay")
+            logger.warning("HTTPS mobile gateway stopped: %s", failure)
     finally:
-        if listener is not None:
-            listener.close()
+        try:
+            if tunnel is not None:
+                tunnel.stop()
+        finally:
+            try:
+                if gateway_app is not None:
+                    gateway_app.state.dispose_resources()
+            finally:
+                if listener is not None:
+                    listener.close()
+                handle.mark_finished(failure)
 
 
 def _start_mobile_gateway(
@@ -635,11 +1006,15 @@ def _start_mobile_gateway(
     runtime: MobileGatewayRuntime,
     port: int,
     service_settings: ServiceSettingsStore | None = None,
+    *,
+    binding: _GatewayBinding | None = None,
+    pairing_exchange_guard: PairingExchangeGuard | None = None,
 ) -> MobileGatewayHandle:
     handle = MobileGatewayHandle(runtime)
     thread = threading.Thread(
         target=_run_mobile_gateway,
         args=(data_dir, settings, runtime, handle, port, service_settings),
+        kwargs={"binding": binding, "pairing_exchange_guard": pairing_exchange_guard},
         name="gunther-mobile-gateway",
         daemon=True,
     )
@@ -656,6 +1031,7 @@ def _stop_when_app_is_gone(
     poll_seconds: float = 2.0,
     forced_after: float = FORCED_STOP_SECONDS,
     exit_now: Callable[[int], None] = os._exit,
+    on_force_stop: Callable[[], None] | None = None,
 ) -> None:
     """Stop once the app that started this service is gone, however it ended.
 
@@ -667,24 +1043,25 @@ def _stop_when_app_is_gone(
     """
 
     gone = threading.Event()
+    stop_lock = threading.Lock()
 
     def stop(reason: str) -> None:
-        if gone.is_set():
-            return
-        gone.set()
-        logger.info("%s; shutting down", reason)
+        with stop_lock:
+            if gone.is_set():
+                return
+            gone.set()
         server.should_exit = True
 
         def deadline() -> None:
             time.sleep(forced_after)
-            logger.warning(
-                "The service had not stopped %s s after the app closed; stopping it now",
-                forced_after,
-            )
-            logging.shutdown()
-            exit_now(0)
+            try:
+                if on_force_stop is not None:
+                    on_force_stop()
+            finally:
+                exit_now(0)
 
         threading.Thread(target=deadline, name="gunther-forced-stop", daemon=True).start()
+        logger.info("%s; shutting down", reason)
 
     def watch_stdin(descriptor: int) -> None:
         with suppress(OSError):
@@ -824,8 +1201,12 @@ def _serve(args: argparse.Namespace) -> None:
             gateway_runtime = MobileGatewayRuntime(enabled=not args.disable_mobile_gateway)
             # One store for both apps, so a change saved in Settings reaches the phone too.
             service_settings = ServiceSettingsStore(settings.service_settings_file)
+            pairing_exchange_guard = PairingExchangeGuard()
             sidecar_app = create_app(
-                settings, mobile_gateway=gateway_runtime, service_settings=service_settings
+                settings,
+                mobile_gateway=gateway_runtime,
+                service_settings=service_settings,
+                pairing_exchange_guard=pairing_exchange_guard,
             )
             if config_dir is not None:
                 from gunther.workspace_storage import backup_workspace_database
@@ -851,21 +1232,28 @@ def _serve(args: argparse.Namespace) -> None:
             config.load()
             _secure_data_tree(data_dir)
 
-            # Publish only after the listener, app, and database initialize.
-            _write_launch_token(data_dir, launch_nonce, auth_token, port)
-            ready_token_path = _ready_token_path(data_dir, launch_nonce)
-            logger.info("Ready for the app (%s)", since_start())
             if not args.disable_mobile_gateway:
-                gateway = _start_mobile_gateway(
+                gateway = MobileGatewayController(
                     data_dir,
                     settings,
                     gateway_runtime,
                     args.mobile_gateway_port,
-                    service_settings,
+                    service_settings=service_settings,
+                    pairing_exchange_guard=pairing_exchange_guard,
                 )
             server = uvicorn.Server(config)
             if args.exit_when_stdin_closes:
-                _stop_when_app_is_gone(server, parent_pid=os.getppid())
+                _stop_when_app_is_gone(
+                    server,
+                    parent_pid=os.getppid(),
+                    on_force_stop=gateway.force_stop if gateway is not None else None,
+                )
+            # Publish only after the listener, app, database, and parent watch are set up.
+            _write_launch_token(data_dir, launch_nonce, auth_token, port)
+            ready_token_path = _ready_token_path(data_dir, launch_nonce)
+            logger.info("Ready for the app (%s)", since_start())
+            if gateway is not None and not server.should_exit:
+                gateway.start()
             with suppress(KeyboardInterrupt):
                 server.run(sockets=[listener])
         finally:
