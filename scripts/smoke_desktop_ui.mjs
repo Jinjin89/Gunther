@@ -733,7 +733,7 @@ async function run() {
     if (!await cdp.evaluate(sourceActions)) throw new SmokeFailure("The source actions menu could not be opened");
     await waitForEvaluation(
       cdp,
-      `[...document.querySelectorAll(${JSON.stringify(`${sourceRow} [role="menuitem"]`)})].map((button) => button.textContent.trim()).join('|') === 'Rename|Move to…|Move to Trash'`,
+      `[...document.querySelectorAll(${JSON.stringify(`[role="menu"][aria-label=${JSON.stringify(`Actions for ${noteTitle}`)}] [role="menuitem"]`)})].map((button) => button.textContent.trim()).join('|') === 'Rename|Move to…|Move to Trash'`,
       "single-row menu for the unplaced note",
     );
     if (!await cdp.evaluate(sourceActions)) throw new SmokeFailure("The source actions menu could not be closed");
@@ -997,7 +997,7 @@ async function run() {
     }
     await waitForEvaluation(
       cdp,
-      `[...document.querySelectorAll('.conversation-header [role="menuitem"]')].map((button) => button.textContent.trim()).join('|') === 'New chat|Rename|Export Markdown|Archive'`,
+      `[...document.querySelectorAll('[role="menu"][aria-label="Chat actions"] [role="menuitem"]')].map((button) => button.textContent.trim()).join('|') === 'New chat|Rename|Export Markdown|Archive'`,
       "library Chat actions",
     );
     if (!await cdp.evaluate(clickExpression('[role="menuitem"]', "New chat"))) {
