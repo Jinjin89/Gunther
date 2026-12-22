@@ -88,14 +88,22 @@
 /* Undo lives in the toast for a few seconds after a move. */
 .atlas-toast .gx-toast-action {
   margin-left: 6px;
-  padding: 3px 8px;
+  min-height: 28px;
+  padding: 4px 10px;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
   border: 1px solid var(--gx-line-3);
-  border-radius: 6px;
-  background: transparent;
-  color: inherit;
+  border-radius: var(--gx-radius-xs);
+  background: var(--gx-surface);
+  color: var(--gx-ink);
+  box-shadow: var(--gx-shadow-xs);
   font: inherit;
   font-weight: 600;
+  white-space: nowrap;
+  pointer-events: auto;
   cursor: pointer;
+  transition: background-color var(--gx-dur-fast) var(--gx-ease), border-color var(--gx-dur-fast) var(--gx-ease);
 }
 .atlas-toast .gx-toast-action:hover { background: var(--gx-hover); }
 .atlas-toast .gx-toast-action kbd { margin-left: 6px; opacity: 0.6; font-family: inherit; font-size: calc(11px * var(--gx-fs, 1)); }

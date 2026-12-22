@@ -1,5 +1,5 @@
 import type { KnowledgeSearchResult, WebSearchResult } from "@gunther/contracts";
-import type { CSSProperties, KeyboardEvent } from "react";
+import type { KeyboardEvent } from "react";
 import { ArrowRight, ArrowUpRight, BookOpen, Bookmark, Check, ChevronRight, CircleAlert, FileText, Globe2, MessageSquareText, Sparkles, StickyNote, WifiOff } from "lucide-react";
 import type { KnowledgeBase } from "../../atlas";
 import { LibraryGlyph } from "../../design/LibraryGlyph";
@@ -76,7 +76,6 @@ export function SearchResults({
   const localCount = indexedResults.length + libraryMatches.length;
   const includesKnowledge = submitted.scope !== "web";
   const includesWeb = submitted.scope !== "knowledge";
-  let rowIndex = 0;
 
   return (
     <section className="gx-results" aria-label="Search results" aria-busy={searching} onKeyDown={(event) => moveFocus(event, onExit)}>
@@ -141,9 +140,8 @@ export function SearchResults({
           {indexedResults.map((result) => {
             const base = bases.find((item) => item.id === result.knowledgeBaseId);
             const Icon = kindIcon(result.kind);
-            const style = { "--i": rowIndex++ } as CSSProperties;
             return (
-              <button type="button" className="gx-result" data-result-item key={`indexed-${result.kind}-${result.id}`} style={style} onClick={() => onOpenResult(result)}>
+              <button type="button" className="gx-result" data-result-item key={`indexed-${result.kind}-${result.id}`} onClick={() => onOpenResult(result)}>
                 <span className="gx-result-icon"><Icon size={15} /></span>
                 <span className="gx-result-body">
                   <strong>{result.title}</strong>
@@ -158,15 +156,12 @@ export function SearchResults({
               </button>
             );
           })}
-          {libraryMatches.map((base) => {
-            const style = { "--i": rowIndex++ } as CSSProperties;
-            return (
+          {libraryMatches.map((base) => (
               <button
                 type="button"
                 className="gx-result"
                 data-result-item
                 key={`library-${base.id}`}
-                style={style}
                 onClick={() => onOpenBase(base.id)}
               >
                 <span className="gx-result-icon"><BookOpen size={15} /></span>
@@ -177,8 +172,7 @@ export function SearchResults({
                 </span>
                 <ChevronRight size={15} className="gx-result-chevron" />
               </button>
-            );
-          })}
+            ))}
           {!searching && localCount === 0 && (
             <div className="gx-results-empty">
               <strong>Nothing in {scopedBases.length === 1 ? scopedBases[0]!.title : "your knowledge"} matches yet.</strong>

@@ -573,6 +573,28 @@ async function run() {
       throw new SmokeFailure("New library was not clickable");
     }
     await waitForEvaluation(cdp, "document.querySelector('[role=dialog][aria-label=\"Create library\"]') !== null", "library dialog");
+    await resizeViewport(960, 640);
+    await waitForEvaluation(cdp, "window.innerWidth === 960 && window.innerHeight === 640", "short viewport for Create library");
+    const createSheetReachable = await cdp.evaluate(`(() => {
+      const sheet = document.querySelector('.create-base-sheet');
+      const header = sheet?.querySelector(':scope > header')?.getBoundingClientRect();
+      const cancel = [...(sheet?.querySelectorAll('button') ?? [])].find((button) => button.textContent.trim() === 'Cancel');
+      const create = [...(sheet?.querySelectorAll('button') ?? [])].find((button) => button.textContent.trim() === 'Create library');
+      if (!sheet || !header || !cancel || !create) return { ok: false, reason: 'missing controls' };
+      sheet.scrollTop = sheet.scrollHeight;
+      const cancelBox = cancel.getBoundingClientRect();
+      const createBox = create.getBoundingClientRect();
+      const ok = cancelBox.width > 0 && cancelBox.height > 0 && createBox.width > 0 && createBox.height > 0
+        && cancelBox.left >= 0 && createBox.left >= 0
+        && cancelBox.top >= header.bottom - 1 && createBox.top >= header.bottom - 1
+        && cancelBox.bottom <= innerHeight + 1 && createBox.bottom <= innerHeight + 1
+        && cancelBox.right <= innerWidth + 1 && createBox.right <= innerWidth + 1;
+      return { ok, headerBottom: header.bottom, cancel: [cancelBox.left, cancelBox.top, cancelBox.right, cancelBox.bottom], create: [createBox.left, createBox.top, createBox.right, createBox.bottom], innerWidth, innerHeight };
+    })()`);
+    if (!createSheetReachable.ok) {
+      throw new SmokeFailure(`Create library actions were not reachable at 960x640: ${JSON.stringify(createSheetReachable)}`);
+    }
+    await wideViewport();
     for (const [label, value] of [
       ["Name", libraryTitle],
       ["Guiding question", "How do computational methods explain biological systems?"],
@@ -793,16 +815,39 @@ async function run() {
     await resizeViewport(900, 640);
     const inspectorRailAt900 = `window.innerWidth === 900 && document.querySelector('.library-inspector button[aria-label="Expand Studio"]')?.getClientRects().length > 0`;
     await waitForEvaluation(cdp, inspectorRailAt900, "narrow Ask window with an Inspector rail");
-    const composerLayout = await cdp.evaluate(`(() => {
+    const readComposerLayout = () => cdp.evaluate(`(() => {
       const composer = document.querySelector('.composer').getBoundingClientRect();
-      const options = document.querySelector('.composer-options').getBoundingClientRect();
-      const actions = document.querySelector('.composer-actions').getBoundingClientRect();
       const mic = document.querySelector('.composer-actions .mic-button').getBoundingClientRect();
       const send = document.querySelector('.composer-actions .send-button').getBoundingClientRect();
-      return { right: composer.right, bottom: composer.bottom, optionsRight: options.right, actionsLeft: actions.left, micTop: mic.top, sendTop: send.top, micRight: mic.right, sendLeft: send.left,
-        hasSources: document.querySelector('.scope-chip')?.textContent.trim() === 'All sources', hasStyle: Boolean(document.querySelector('.composer [aria-label="Answer style"]')) };
+      const buttons = [...document.querySelectorAll('.composer-toolbar button')]
+        .map((button) => ({ label: button.getAttribute('aria-label') || button.textContent.trim(), box: button.getBoundingClientRect() }))
+        .filter(({ box }) => box.width > 0 && box.height > 0);
+      const overlaps = [];
+      for (let i = 0; i < buttons.length; i += 1) {
+        for (let j = i + 1; j < buttons.length; j += 1) {
+          const a = buttons[i].box; const b = buttons[j].box;
+          if (a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1) {
+            overlaps.push(buttons[i].label + '+' + buttons[j].label);
+          }
+        }
+      }
+      const outsideComposer = buttons
+        .filter(({ box }) => box.left < composer.left - 1 || box.right > composer.right + 1)
+        .map(({ label }) => label);
+      const modelChip = document.querySelector('.composer [data-chip="model"]');
+      const modelLabel = modelChip ? [...modelChip.querySelectorAll('span')].find((span) => !span.classList.contains('gx-model-chip-provider')) : null;
+      const modelTextWidth = modelLabel ? modelLabel.getBoundingClientRect().width : null;
+      const rows = [];
+      for (const { box } of buttons) {
+        const row = rows.find((entry) => box.top < entry.bottom - 1 && box.bottom > entry.top + 1);
+        if (row) { row.top = Math.min(row.top, box.top); row.bottom = Math.max(row.bottom, box.bottom); }
+        else rows.push({ top: box.top, bottom: box.bottom });
+      }
+      return { right: composer.right, bottom: composer.bottom, overlaps, outsideComposer, modelTextWidth, rowCount: rows.length, micTop: mic.top, sendTop: send.top, micRight: mic.right, sendLeft: send.left,
+        scopeText: document.querySelector('.scope-chip')?.textContent.trim(), hasStyle: Boolean(document.querySelector('.composer [aria-label="Answer style"]')) };
     })()`);
-    if (composerLayout.right > 900 || composerLayout.bottom > 640 || composerLayout.optionsRight > composerLayout.actionsLeft || Math.abs(composerLayout.micTop - composerLayout.sendTop) > 1 || composerLayout.micRight > composerLayout.sendLeft || !composerLayout.hasSources || composerLayout.hasStyle) {
+    const composerLayout = await readComposerLayout();
+    if (composerLayout.right > 900 || composerLayout.bottom > 640 || composerLayout.overlaps.length || composerLayout.outsideComposer.length || (composerLayout.modelTextWidth !== null && composerLayout.modelTextWidth <= 0) || composerLayout.rowCount > 2 || Math.abs(composerLayout.micTop - composerLayout.sendTop) > 1 || composerLayout.micRight > composerLayout.sendLeft || composerLayout.scopeText !== 'All sources' || composerLayout.hasStyle) {
       throw new SmokeFailure(`The narrow Ask layout is crowded: ${JSON.stringify(composerLayout)}`);
     }
     await screenshot("ask-900");
@@ -898,6 +943,13 @@ async function run() {
     if (!await cdp.evaluate(clickExpression("button", "Back to chat"))) {
       throw new SmokeFailure("Report Setup could not return to Chat");
     }
+    await resizeViewport(900, 640);
+    await waitForEvaluation(cdp, `${libraryChatOpen} && ${inspectorRailAt900}`, "narrow Ask window with selected sources");
+    const selectedLayout = await readComposerLayout();
+    if (selectedLayout.right > 900 || selectedLayout.bottom > 640 || selectedLayout.overlaps.length || selectedLayout.outsideComposer.length || (selectedLayout.modelTextWidth !== null && selectedLayout.modelTextWidth <= 0) || selectedLayout.rowCount > 2 || Math.abs(selectedLayout.micTop - selectedLayout.sendTop) > 1 || selectedLayout.micRight > selectedLayout.sendLeft || selectedLayout.scopeText !== `${sources.length} selected`) {
+      throw new SmokeFailure(`The selected-source narrow Ask layout collides: ${JSON.stringify(selectedLayout)}`);
+    }
+    await wideViewport();
 
     await waitForEvaluation(
       cdp,
@@ -1208,7 +1260,7 @@ async function run() {
 
     result = {
       status: "passed",
-      checks: 50,
+      checks: 53,
       browser: path.basename(chromeBinary),
       knowledgeBaseId: knowledgeBase.id,
       noteId: filedNote.id,
@@ -1219,6 +1271,7 @@ async function run() {
         "capture before organize",
         "Quick note persisted to Inbox",
         "library created through UI",
+        "Create library actions stayed reachable after scrolling at 960 × 640",
         "Add source opened Note capture for the open library",
         "Inbox item filed through UI",
         "filed source found from search-first Home",
@@ -1230,7 +1283,7 @@ async function run() {
         "Chats search reopened a saved answer",
         "grounded answer showed key results waiting for an Analysis model",
         "Report opened Setup and blocked Plan after the model was removed",
-        "Chat kept All sources and side-by-side voice/send actions at 900 × 640",
+        "Chat kept All sources or selected sources, ≤2 non-overlapping toolbar rows and side-by-side voice/send actions at 900 × 640",
         "Sources showed the total and fit at 900 × 640, with Studio available from its rail",
         "Library collapsed at 800 × 640 and reopened from its rail",
         "Workspace panels replaced the side rails below 568px and opened the Studio overlay",

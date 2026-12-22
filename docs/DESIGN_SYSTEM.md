@@ -15,19 +15,22 @@ Use neutral page surfaces and ink for actions, citations and keyboard focus. Gre
 
 | Token | Light | Dark | Use |
 | --- | --- | --- | --- |
-| `--gx-canvas` | `#ffffff` | `#1f1f1d` | Page |
-| `--gx-sidebar` | `#f9f9f7` | `#1a1a18` | Navigation |
-| `--gx-surface` | `#ffffff` | `#262624` | Cards and panels |
-| `--gx-surface-2` | `#fafaf8` | `#2a2a27` | Secondary surfaces, including the Library Inspector |
-| `--gx-ink` | `#1a1a18` | `#f3f2ee` | Text and primary actions |
-| `--gx-muted` / `--gx-faint` | `#5f5e5a` / `#6b6a65` | `#b9b7af` / `#a3a19a` | Secondary text |
+| `--gx-chrome` | `#edf1ee` | `#121514` | Continuous app frame behind the titlebar and sidebar |
+| `--gx-canvas` | `#fcfcfa` | `#1a1c1b` | Recessed writing and reading paper |
+| `--gx-sidebar` | `#f3f5f3` | `#161918` | Internal Library dock surface |
+| `--gx-surface` | `#ffffff` | `#222524` | Cards, elevated nav selection and panels |
+| `--gx-surface-2` | `#f5f7f5` | `#1f2221` | Secondary surfaces, including the Library Inspector |
+| `--gx-ink` | `#181a18` | `#f1f2ee` | Text and primary actions |
+| `--gx-muted` / `--gx-faint` | `#50554f` / `#5b605a` | `#bcc2bb` / `#aab1a9` | Secondary text |
+| `--gx-ghost` | `#646963` | `#9aa199` | Low-emphasis hints and placeholders (4.5:1+ on all paper and chrome surfaces) |
+| `--gx-warning` | `#835006` | `#e3b664` | Quiet warning text and status accents |
 | `--gx-brand` | `#16745c` | `#5fbf9f` | Brand mark and grounded or saved status |
 
-Choose tokens from the CSS when adding surfaces. Use `--gx-hover` and `--gx-active` for hover and selection, `--gx-ghost` for placeholders or disabled states, `--gx-danger` for errors and destructive actions, and `--gx-z-sticky`, `--gx-z-overlay`, `--gx-z-menu`, `--gx-z-modal` and `--gx-z-toast` for stacking layers. Keyboard focus uses a 2 px ink outline (`outline-offset: 2px`, or container ink border on composite inputs). Apply the selected Light, Dark or Match system appearance before paint. Reading prose scales with `--gx-fs`. Use tabular figures for counters, charts and times.
+Choose tokens from the CSS when adding surfaces. Radii use `--gx-radius-xs` (`6px`), `sm` (`9px`), `md` (`12px`), `lg` (`16px`), `xl` (`22px`) and `pill` (`999px`); size nested radii to their insets. Use `--gx-hover` and `--gx-active` for hover and selection, `--gx-card-shadow` for paper elevation with a fine top-left lit rim and subtle reflected mint edge, `--gx-danger` for errors and destructive actions, and `--gx-z-sticky`, `--gx-z-overlay`, `--gx-z-menu`, `--gx-z-modal` and `--gx-z-toast` for stacking layers. Optical glass uses `--gx-glass-bg`, `--gx-glass-border`, `--gx-glass-shadow` and paired `-webkit-backdrop-filter` / `backdrop-filter: var(--gx-glass-filter)` on floating menus, overlays, sticky bars and the activity panel (with `--gx-scrim-filter` on dimmed scrims). Defaults are opaque high-contrast fallbacks; translucency and blur turn on together only inside `@media screen` and `@supports`, and opt out under `prefers-reduced-transparency: reduce`, `forced-colors: active` and print. Avoid nesting backdrop filters or clipping fixed portals. Keyboard focus uses a 2 px ink outline (`outline-offset: 2px`, `-2px` inside scrollable tab strips and lists, or container ink border on composite inputs). Apply the selected Light, Dark or Match system appearance before paint. Reading prose scales with `--gx-fs`. Use tabular figures for counters, charts and times.
 
-The adaptive app sidebar collapses automatically at `<= 1080px` and in a library workspace; pinning it open shows full navigation labels and libraries, and **Reset to automatic** appears in the sidebar footer only after a manual override. The titlebar keeps the theme button visible at narrow widths and uses the shared shortcut registry for Search.
+The adaptive app sidebar collapses automatically at `<= 1080px` and in a library workspace; pinning it open shows full navigation labels and libraries, and **Reset to automatic** appears in the sidebar footer only after a manual override. The continuous chrome wraps titlebar and sidebar seamlessly around the curved top-left workspace corner (`--gx-radius-lg`) without consuming layout width or height. The titlebar lets its breadcrumb take free space and yield naturally to controls, keeps the theme button visible at narrow widths and uses the shared shortcut registry for Search.
 
-The Library workspace uses `--gx-sidebar` for Library, `--gx-canvas` for the middle, and `--gx-surface-2` with `--gx-surface` cards for Inspector. Their headers share a 44px minimum height and hairline, growing cleanly with text size. Library Chat shares Home's elevated composer surface, sans user question cards, serif answers on the canvas, neutral ink citations and ink focus treatments.
+The Library workspace uses `--gx-sidebar` for Library, `--gx-canvas` for the middle, and `--gx-surface-2` with `--gx-surface` cards for Inspector. Their headers share a 44px minimum height and hairline, growing cleanly with text size. Chats, Sources and Key Results headings share `--gx-text-2xs`, `0.06em` uppercase tracking and a 36px row rhythm. Library Chat shares Home's directional optical glass composer surface, keeping controls on one row at default desktop widths so the flexible model label shrinks before wrapping while effort, scope, web, mic and Send stay reachable. In compact or crowded states (such as selected sources with Clear and Stop and write), scope + Clear, model + effort and mic + Send stay grouped and wrap cleanly onto separate rows rather than overlapping or collapsing the model label; Chat hides the secondary provider label inside the chip to prioritize the model name (keeping full names in `aria-label`, `title` and the menu). In forced colors, focused shared composers show an explicit `Highlight` outline. Answers render serif text on the canvas with sans user question cards, neutral ink citations and ink focus treatments.
 
 Studio, Sources and Chats share one body-portaled action menu (`ArtifactMenu` / `PopMenu`) with edge flipping, arrow navigation and focus restoration. Studio tiles and output cards use paper surfaces with subtle elevation; rows use a 16 px catalog icon, a 14 px semibold title and 12 px details. Titles and details wrap as the Inspector resizes. The current row has a 2 px ink rule. Row menus appear on hover or keyboard focus and stay visible on touch. Empty Studio shows all ten creation tiles. From the first work card, **New output** opens the picker and choosing a type closes it. [Studio outputs](OUTPUTS.md#conversations-and-versions)
 
@@ -37,7 +40,7 @@ Source cards and citation details share the same compact kind mark. Coverage bar
 
 Lucide icons use a neutral stroke and the shared icon sizing. Use a library glyph with its colour and initial to label a library in lists, scope choices and results. Use the brand mark to indicate search or answer activity.
 
-Motion signals a change or work in progress. The fast, regular and slow tokens are 120, 180 and 280 ms. Use the common keyframes for entrances, menu popups, loading and the brand mark. Respect reduced motion.
+Motion signals a change or work in progress. The fast, regular and slow tokens are 120, 180 and 280 ms. Use the common keyframes for entrances, menu popups, loading and the brand mark, preferring `backwards` fill mode so elements do not leave lingering backdrop roots. Under `prefers-reduced-motion: reduce`, `tokens.css` zeroes animation and transition delays globally and cuts durations to 1 ms; `capture.css` keeps `.lp-changed`'s static 2-second dotted underline hold for edited live-capture words.
 
 **Show in answer** scrolls within Chat and fades a 2 px ink outline over 1.2 seconds. With reduced motion, the outline holds for the same duration and clears without animation.
 

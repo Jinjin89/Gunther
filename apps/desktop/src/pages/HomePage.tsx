@@ -13,7 +13,7 @@ import {
   Search,
   Table2,
 } from "lucide-react";
-import { useCallback, useEffect, useEffectEvent, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import type { AtlasMode, KnowledgeBase } from "../atlas";
 import { knowledgeApi } from "../api";
 import { HomeAsk, RecentQuestions } from "../components/search/HomeAsk";
@@ -375,13 +375,13 @@ export function HomePage({
         />}
         {!hasResults && !asking && (
           <div className="gx-capture-row" role="group" aria-label="Capture">
-            {captureActions.map(({ id, label, title, icon: Icon, tone }, index) => (
-              <button type="button" key={id} className={`gx-chip tone-${tone}`} style={{ "--i": index } as CSSProperties} onClick={() => onCapture(id)} title={title} aria-label={title.split(" — ")[0]}>
+            {captureActions.map(({ id, label, title, icon: Icon, tone }) => (
+              <button type="button" key={id} className={`gx-chip tone-${tone}`} onClick={() => onCapture(id)} title={title} aria-label={title.split(" — ")[0]}>
                 <Icon size={15} />
                 <span>{label}</span>
               </button>
             ))}
-            <button type="button" className="gx-chip gx-chip-icon" style={{ "--i": captureActions.length } as CSSProperties} onClick={() => onCapture()} aria-label="All capture options" title="All capture options">
+            <button type="button" className="gx-chip gx-chip-icon" onClick={() => onCapture()} aria-label="All capture options" title="All capture options">
               <MoreHorizontal size={15} />
             </button>
           </div>

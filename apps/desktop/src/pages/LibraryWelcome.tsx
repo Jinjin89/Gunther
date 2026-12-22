@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { knowledgeApi } from "../api";
 import type { KnowledgeBase } from "../atlas";
 import { openSettings } from "../components/SettingsLayout";
+import { LibraryGlyph } from "../design/LibraryGlyph";
 import { MODELS_CHANGED_EVENT } from "../models/askModel";
 
 const POLL_MS = 2_500;
@@ -56,10 +57,11 @@ export function LibraryWelcome({ base, visible, canAsk, onAsk }: {
   const problem = error || (overview?.state === "failed"
     ? overview.error || "The library overview could not be written."
     : "");
-  return <div className="chat-welcome">
+  return <div className="chat-welcome" data-tone={base.color}>
+    <div className="chat-welcome-mark"><LibraryGlyph base={base} size="lg" /></div>
     <h1>{base.title}</h1>
     {ready ? <>
-      <p>{overview.summary}</p>
+      <p className="chat-welcome-summary">{overview.summary}</p>
       {overview.suggestedQuestions.length > 0 && <ul className="chat-welcome-questions" aria-label="Suggested questions">
         {overview.suggestedQuestions.map((question) => <li key={question}>
           <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" disabled={!canAsk} onClick={() => onAsk(question)}>
@@ -68,19 +70,21 @@ export function LibraryWelcome({ base, visible, canAsk, onAsk }: {
         </li>)}
       </ul>}
     </> : <>
-      <p>{base.question}</p>
-      {base.description && <p>{base.description}</p>}
-      <small>{sourceCount.toLocaleString()} {sourceCount === 1 ? "source" : "sources"}</small>
-      {sourceCount === 0 && <p>Add a source to start exploring this library.</p>}
-      {overview?.state === "writing" && !problem && <small role="status">Writing library overview…</small>}
-      {overview?.state === "needs_model" && <small>
-        The library overview needs a model.{" "}
-        <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" onClick={() => openSettings("models")}>Open Models settings</button>
-      </small>}
-      {problem && <small role="alert">
-        {problem}{" "}
-        <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" onClick={() => setRefresh({ retry: true })}>Retry</button>
-      </small>}
+      <p className="chat-welcome-question">{base.question}</p>
+      {base.description && <p className="chat-welcome-description">{base.description}</p>}
+      <div className="chat-welcome-meta">
+        <small className="chat-welcome-count">{sourceCount.toLocaleString()} {sourceCount === 1 ? "source" : "sources"}</small>
+        {sourceCount === 0 && <p className="chat-welcome-empty">Add a source to start exploring this library.</p>}
+        {overview?.state === "writing" && !problem && <small className="chat-welcome-status" role="status">Writing library overview…</small>}
+        {overview?.state === "needs_model" && <small className="chat-welcome-status">
+          The library overview needs a model.{" "}
+          <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" onClick={() => openSettings("models")}>Open Models settings</button>
+        </small>}
+        {problem && <small className="chat-welcome-status" role="alert">
+          {problem}{" "}
+          <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" onClick={() => setRefresh({ retry: true })}>Retry</button>
+        </small>}
+      </div>
     </>}
   </div>;
 }

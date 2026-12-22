@@ -246,24 +246,28 @@ export const SearchComposer = forwardRef<SearchComposerHandle, SearchComposerPro
       </div>
 
       <div className="gx-composer-toolbar">
-        <button type="button" className="gx-tool" onClick={insertMention} title="Choose a library (@)" aria-label="Choose a library">
-          <AtSign size={15} />
-          <span>Library</span>
-        </button>
-        <SearchWebToggle web={web} onWebChange={onWebChange} />
-        {picker}
-        <span className="gx-composer-hint" id={hintId} role={dictation.error ? "alert" : undefined}>{dictation.error ?? (dictating ? <DictationStatus state={dictation.state} level={dictation.level} /> : hint)}</span>
-        <button type="button" className={`gx-tool gx-tool-icon gx-mic ${dictating ? "is-on" : ""} is-${dictation.state}`} onClick={dictation.toggle} aria-pressed={listening} aria-label={listening ? "Stop voice input" : "Voice input"} title={withShortcut(listening ? "Stop voice input" : "Speak instead of typing", "dictate")}>
-          <MicGlyph state={dictation.state} />
-        </button>
-        {(value || mentionIds.length > 0 || skill) && (
-          <button type="button" className="gx-tool gx-tool-icon" onClick={() => { onClear(); textarea.current?.focus(); }} aria-label="Clear search" title="Clear">
-            <X size={15} />
+        <div className="gx-composer-controls">
+          <button type="button" className="gx-tool" onClick={insertMention} title="Choose a library (@)" aria-label="Choose a library">
+            <AtSign size={15} />
+            <span>Library</span>
           </button>
-        )}
-        <button type="submit" className={`gx-send ${searching ? "is-busy" : ""}`} disabled={!canSubmit} aria-label={opensLibrary ? "Open library" : asks ? "Ask" : "Run search"} title={opensLibrary ? "Open library" : asks ? "Ask (↵)" : "Search (↵)"}>
-          {searching ? <span className="gx-spinner" aria-hidden="true" /> : opensLibrary ? <CornerDownLeft size={15} /> : <ArrowUp size={16} />}
-        </button>
+          <SearchWebToggle web={web} onWebChange={onWebChange} />
+          {picker}
+        </div>
+        <span className="gx-composer-hint" id={hintId} role={dictation.error ? "alert" : undefined}>{dictation.error ?? (dictating ? <DictationStatus state={dictation.state} level={dictation.level} /> : hint)}</span>
+        <div className="gx-composer-actions">
+          <button type="button" className={`gx-tool gx-tool-icon gx-mic ${dictating ? "is-on" : ""} is-${dictation.state}`} onClick={dictation.toggle} aria-pressed={listening} aria-label={listening ? "Stop voice input" : "Voice input"} title={withShortcut(listening ? "Stop voice input" : "Speak instead of typing", "dictate")}>
+            <MicGlyph state={dictation.state} />
+          </button>
+          {(value || mentionIds.length > 0 || skill) && (
+            <button type="button" className="gx-tool gx-tool-icon" onClick={() => { onClear(); textarea.current?.focus(); }} aria-label="Clear search" title="Clear">
+              <X size={15} />
+            </button>
+          )}
+          <button type="submit" className={`gx-send ${searching ? "is-busy" : ""}`} disabled={!canSubmit} aria-label={opensLibrary ? "Open library" : asks ? "Ask" : "Run search"} title={opensLibrary ? "Open library" : asks ? "Ask (↵)" : "Search (↵)"}>
+            {searching ? <span className="gx-spinner" aria-hidden="true" /> : opensLibrary ? <CornerDownLeft size={15} /> : <ArrowUp size={16} />}
+          </button>
+        </div>
       </div>
 
       <TriggerMenu
