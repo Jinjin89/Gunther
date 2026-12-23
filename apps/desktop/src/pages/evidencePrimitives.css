@@ -76,10 +76,9 @@
 }
 .evidence-filter button:hover { background: var(--gx-hover); color: var(--gx-ink); }
 .evidence-filter button[aria-pressed="true"] {
-  border-color: var(--gx-brand);
-  background: var(--gx-brand-wash);
+  border-color: var(--gx-control-border);
+  background: var(--gx-active);
   color: var(--gx-ink);
-  font-weight: 600;
 }
 .evidence-overview :is(.evidence-chips button, .evidence-citation-number) {
   min-width: 24px;
@@ -89,12 +88,12 @@
   border-radius: var(--gx-radius-pill);
   background: var(--gx-surface-2);
   font-size: var(--gx-text-2xs);
-  font-weight: 600;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
   line-height: 1.2;
 }
 .evidence-citation-number { display: inline-grid; place-items: center; flex: none; border-radius: var(--gx-radius-xs); }
-.evidence-overview .evidence-chips button:hover { background: var(--gx-brand-wash); border-color: var(--gx-brand); }
+.evidence-overview .evidence-chips button:hover { background: var(--gx-hover); border-color: var(--gx-line-3); }
 .evidence-cited-header > button { font-variant-numeric: tabular-nums; }
 
 .evidence-disclosure > summary, .evidence-coverage > summary { list-style: none; cursor: pointer; }

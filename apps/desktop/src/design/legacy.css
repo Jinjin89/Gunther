@@ -69,7 +69,7 @@
 }
 .create-base-sheet h2 {
   flex: 1;
-  font: 600 var(--gx-text-xl)/1.2 var(--gx-font-sans);
+  font: 500 var(--gx-text-xl)/1.2 var(--gx-font-sans);
   letter-spacing: -0.02em;
 }
 .create-base-fields {
@@ -248,13 +248,17 @@
 .gx-capture-kind.is-active {
   background: var(--gx-surface);
   color: var(--gx-ink);
-  box-shadow: var(--gx-shadow-xs), 0 0 0 1px var(--gx-line);
+  box-shadow: var(--gx-shadow-sm);
 }
 :root[data-theme="dark"] :is(.notebook-tabs button.is-active, .inspector-tabs button[aria-selected="true"], .service-segmented button.is-selected, .gx-capture-kind.is-active):not(:active) {
   background: color-mix(in srgb, var(--gx-ink) 7%, var(--gx-hover));
 }
+/* Underline selections when fills lose contrast. Outlines stay available for focus. */
 @media (prefers-contrast: more), (forced-colors: active) {
-  .notebook-tabs button.is-active, .inspector-tabs button[aria-selected="true"], .service-segmented button.is-selected {
+  .notebook-tabs button.is-active, .inspector-tabs button[aria-selected="true"], .service-segmented button.is-selected,
+  .settings-nav-item[aria-current="page"] .settings-nav-label,
+  .gx-capture-kind.is-active > span, .gx-capture-context button.is-active,
+  :is(.evidence-filter, .gx-evidence-passage-chips) button[aria-pressed="true"] {
     text-decoration: underline;
     text-underline-offset: 3px;
   }
@@ -267,7 +271,8 @@
 .notebook-tabs button:hover { color: var(--gx-ink) !important; }
 .notebook-tabs button.is-active { color: var(--gx-ink) !important; }
 .notebook-tabs button.is-active i { background: var(--gx-ink); color: var(--gx-on-ink); }
-.notebook-search:focus-within { outline: 2px solid var(--gx-focus); outline-offset: -2px; }
+.notebook-search { border-color: var(--gx-line-2); }
+.notebook-search input { color: var(--gx-ink); }
 .notebook-list > button { transition: background-color var(--gx-dur-fast) var(--gx-ease), border-color var(--gx-dur-fast) var(--gx-ease); }
 .notebook-list > button.is-active { background: var(--gx-active); border-color: transparent; box-shadow: none; }
 .notebook-list > button strong { font-family: var(--gx-font-sans); font-size: calc(13px * var(--gx-fs, 1)); }

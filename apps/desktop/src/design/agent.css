@@ -28,18 +28,16 @@
   background: transparent;
   color: var(--gx-muted) !important;
   font-size: var(--gx-text-xs);
-  font-weight: 550;
+  font-weight: 500;
   cursor: pointer;
   transition: background-color var(--gx-dur-fast) var(--gx-ease), color var(--gx-dur-fast) var(--gx-ease), transform var(--gx-dur) var(--gx-ease-spring);
 }
-.web-toggle svg { flex: none; color: var(--gx-faint); }
+.web-toggle svg { flex: none; color: currentColor; }
 .web-toggle:hover:not(:disabled, .is-on) { background: var(--gx-hover); color: var(--gx-ink) !important; }
 .web-toggle.is-on {
-  background: var(--gx-brand-wash);
+  background: var(--gx-active);
   color: var(--gx-ink) !important;
 }
-.web-toggle.is-on svg,
-.composer .web-toggle.is-on svg { color: var(--gx-brand); }
 .web-toggle:disabled { cursor: default; opacity: 1; color: var(--gx-ghost) !important; }
 
 .citation-card.is-web { text-decoration: none; }
@@ -154,8 +152,7 @@
 .mic-button.is-starting, .mic-button.is-finishing, .gx-mic.is-starting, .gx-mic.is-finishing { background: var(--gx-hover); }
 @keyframes gx-mic-ring { from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--gx-ink) 35%, transparent); } to { box-shadow: 0 0 0 9px transparent; } }
 .gx-composer.is-dictating, .composer.is-dictating, .gx-home-followup.is-dictating {
-  border-color: var(--gx-ink) !important;
-  box-shadow: 0 0 0 1px var(--gx-ink), 0 0 0 4px color-mix(in srgb, var(--gx-ink) 12%, transparent), var(--gx-shadow-md);
+  border-color: var(--gx-line-3);
 }
 @media (prefers-reduced-motion: reduce) {
   .mic-button.is-listening, .gx-mic.is-listening { animation: none; }

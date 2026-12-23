@@ -47,7 +47,7 @@
 }
 .plan-heading h1 {
   margin: 0;
-  font: 650 calc(clamp(23px, 4.5cqi, 28px) * var(--gx-fs, 1))/1.2 var(--outputs-sans);
+  font: 500 calc(clamp(23px, 4.5cqi, 28px) * var(--gx-fs, 1))/1.2 var(--outputs-sans);
   letter-spacing: -0.026em;
   text-wrap: balance;
 }
@@ -67,13 +67,13 @@
 }
 .plan-panel h2 {
   margin: 0;
-  font: 600 var(--gx-text-lg)/1.3 var(--outputs-sans);
+  font: 500 var(--gx-text-lg)/1.3 var(--outputs-sans);
   letter-spacing: -.015em;
 }
 .plan-panel :is(p, ol), .plan-disclosure-body :is(p, ol, ul) { line-height: 1.55; }
 .plan-summary, .plan-question, .plan-footer, .plan-progress { display: grid; gap: 10px; }
 .plan-summary, .plan-question { font: 400 var(--gx-text-lg)/1.55 var(--outputs-serif); }
-.plan-summary strong { font: 600 var(--gx-text-sm)/1.45 var(--outputs-sans); }
+.plan-summary strong { font: 500 var(--gx-text-sm)/1.45 var(--outputs-sans); }
 .plan-summary :is(ol, ul) { margin-block: 4px 0; padding-inline-start: 1.4em; }
 .plan-summary summary { cursor: pointer; }
 .plan-source-scope {
@@ -90,10 +90,9 @@
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  color: var(--gx-ink-2);
-  font: 600 var(--gx-text-sm)/1.45 var(--outputs-sans);
+  color: var(--gx-ink);
+  font: 500 var(--gx-text-sm)/1.45 var(--outputs-sans);
 }
-.plan-source-scope h2 svg { color: var(--gx-brand); }
 .plan-source-scope > button { margin-inline-start: auto; }
 .plan-more-options { min-inline-size: 0; }
 .plan-more-options > summary {
@@ -112,7 +111,7 @@
   transition: background-color var(--gx-dur-fast) var(--gx-ease), color var(--gx-dur-fast) var(--gx-ease);
 }
 .plan-more-options > summary::-webkit-details-marker { display: none; }
-.plan-more-options > summary svg { color: var(--gx-brand); transition: transform var(--gx-dur-fast) var(--gx-ease); }
+.plan-more-options > summary svg { transition: transform var(--gx-dur-fast) var(--gx-ease); }
 .plan-more-options[open] > summary svg { transform: rotate(90deg); }
 .plan-more-options > summary:is(:hover, :focus-visible) { background: var(--gx-hover); color: var(--gx-ink); }
 .plan-more-options > summary:active { background: var(--gx-active); }
@@ -141,7 +140,7 @@
   border-radius: var(--gx-radius-xs);
   background: var(--gx-surface-2);
   color: var(--gx-muted);
-  font: 600 var(--gx-text-xs)/1.4 var(--outputs-sans, var(--gx-font-sans));
+  font: 500 var(--gx-text-xs)/1.4 var(--outputs-sans, var(--gx-font-sans));
   font-variant-numeric: tabular-nums;
 }
 .plan-badge[data-plan-status="ready"] { background: var(--gx-surface-2); color: var(--gx-id-green); }
@@ -173,8 +172,8 @@
 
 .plan-fields label, .outputs-outline-fields label, .plan-lines h3, .plan-disclosure h3, .plan-problem h3 {
   margin: 0;
-  color: var(--gx-ink-2);
-  font: 600 var(--gx-text-sm)/1.4 var(--outputs-sans, var(--gx-font-sans));
+  color: var(--gx-ink);
+  font: 500 var(--gx-text-sm)/1.4 var(--outputs-sans, var(--gx-font-sans));
 }
 .plan-fields label, .outputs-outline-fields label {
   display: grid;

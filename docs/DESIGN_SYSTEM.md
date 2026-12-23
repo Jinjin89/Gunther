@@ -1,11 +1,11 @@
 # Gunther Design System
 
-Gunther separates the work from the controls around it. White content sits inside a pearl-grey window with graphite actions. Dark mode uses charcoal surfaces with light type and controls. Use orchid sparingly for focus and interactive emphasis. Small symbols carry identity and status. Preserve the library colour the user chose and the original colours in charts and documents.
+Margin gives Gunther a warm, near-white workspace, softly raised surfaces and dark ink for text and primary actions. Dark mode uses charcoal with light ink. Reserve clay for small points of emphasis and focus. Let symbols describe actions, tints identify libraries and status colours signal outcomes. Preserve the original colours in charts and documents.
 
 ## Composition and review
 
 - Start with the whole window. Find the subject, the current location and the next action at a glance. Give the reading or writing column the most room. Align its title, first line, fields and actions. Use tighter gaps within a group and more space before a new thought.
-- Use the Mac system face for interface titles and controls, with local Inter on other platforms. Use 400 for text, 500 for controls and 600 for headings. Keep Source Serif 4 for reading. Scale from `--gx-fs` and the available width. Respect the Serif and Rounded choices in Settings → Appearance.
+- Use the Mac system face for interface titles and controls, with local Inter on other platforms. Set everyday controls in regular weight and use medium weight with slightly tighter spacing for headings. Keep Source Serif 4 for extended reading. Scale from `--gx-fs` and respect the Serif and Rounded choices in Settings → Appearance.
 - Use spacing and surface changes to group related controls. Keep the toolbar slim and the sidebar distinct from the workspace. Show the current destination with a rounded fill. Give ordinary rows a quieter hover state and make keyboard focus visible in both states.
 - Read from the first heading through the next decision, then follow the same path with Tab. Keep the action, any reason it is unavailable and the way forward together. Check empty, loading, filled, failed and saved states. Watch what moves as a count changes, a title wraps, a menu opens or a task finishes.
 - Review adjacent pages and tabs together. Compare the full composition first, then inspect glyph centres, label baselines, chevrons, clipping, focus and scroll edges. Repeat with long names, a multi-digit Inbox, manual and automatic rails, narrow panes, 125% scale and the largest text setting. Check native WebKit as well as browser previews, both themes, keyboard navigation, forced colours and reduced motion and transparency.
@@ -24,26 +24,28 @@ Gunther separates the work from the controls around it. White content sits insid
 
 | Token | Light | Dark | Use |
 | --- | --- | --- | --- |
-| `--gx-chrome` | `#f1f1f3` | `#222224` | Toolbar and navigation frame |
-| `--gx-canvas` | `#ffffff` | `#19191b` | Main content |
-| `--gx-sidebar` | `#f6f6f8` | `#1e1e20` | Library dock |
-| `--gx-surface` | `#ffffff` | `#28282b` | Fields and raised surfaces |
-| `--gx-surface-2` | `#f7f7f8` | `#222224` | Secondary controls and Inspector |
-| `--gx-hover` / `--gx-active` | `#efeff1` / `#eee7f8` | `#343437` / `#3c304a` | Hover and selection |
-| `--gx-ink` / `--gx-on-ink` | `#202022` / `#ffffff` | `#f5f5f6` / `#19191b` | Main text, primary action fill and contrasting label |
-| `--gx-ink-2` / `--gx-muted` | `#39393d` / `#4e4e54` | `#e0e0e3` / `#ceced3` | Supporting labels and secondary text |
-| `--gx-faint` / `--gx-ghost` | `#5e5e64` | `#bcbcc2` | Metadata, placeholders and hints |
-| `--gx-brand` / `--gx-focus` | `#8735cb` / `#9136d2` | `#d69aff` / `#d3a1ff` | Orchid accents and keyboard focus |
-| `--gx-control-border` | `#85858a` | `#929298` | Editable field boundaries |
-| `--gx-id-green` / `--gx-danger` | `#007449` / `#c12431` | `#55da9b` / `#ff898e` | Success and destructive actions |
+| `--gx-chrome` | `#f3f2f0` | `#232323` | Toolbar and navigation frame |
+| `--gx-canvas` | `#fbfaf8` | `#1b1b1c` | Main content |
+| `--gx-sidebar` | `#f7f6f4` | `#202020` | Library dock |
+| `--gx-surface` | `#fffefd` | `#2b2a2a` | Fields and raised surfaces |
+| `--gx-surface-2` | `#f5f4f1` | `#242424` | Secondary controls and Inspector |
+| `--gx-hover` / `--gx-active` | `#eeece9` / `#e7e4e0` | `#343333` / `#3f3c3a` | Hover and selection |
+| `--gx-ink` / `--gx-on-ink` | `#26262a` / `#fffefd` | `#f4f2ef` / `#1b1b1c` | Main text, primary action fill and contrasting label |
+| `--gx-ink-2` / `--gx-muted` | `#424143` / `#595654` | `#dfddda` / `#ccc9c5` | Supporting labels and secondary text |
+| `--gx-faint` / `--gx-ghost` | `#676463` | `#bdb9b4` | Metadata, placeholders and hints |
+| `--gx-brand` / `--gx-focus` | `#85564a` / `#775247` | `#e2b3a3` / `#e9b9aa` | Clay accents and keyboard focus |
+| `--gx-control-border` | `#85817e` | `#94918e` | Text field lower edge |
+| `--gx-id-green` / `--gx-danger` | `#3d6651` / `#a23833` | `#9fc8af` / `#f0a39b` | Success and destructive actions |
 
 Apply Light, Dark or Match system before paint. Use [tokens.css](../apps/desktop/src/design/tokens.css) for colours, radii, motion and stacking order. Keep text contrast at least 4.5∶1 and functional cues and focus at least 3∶1 against adjacent surfaces. Check both themes over light and dark content. Text selection preserves the surrounding text colour.
 
-Reserve Liquid Glass for controls floating above work, including pickers, menus and contextual popovers. Set `background: var(--gx-glass-bg)` to paint a diagonal edge reflection over a 75% white or 81% charcoal tint. Combine it with `--gx-glass-border`, `--gx-glass-shadow` and both standard and WebKit backdrop filters using `--gx-glass-filter` for 18px blur and 180% saturation. Apply the material once to the outer floating surface. Keep the content and its surrounding frame clear of blur. Unsupported browsers, print, increased contrast, reduced transparency and forced colours get opaque surfaces.
+Use translucent material only on floating menus, pickers and contextual popovers. Apply `background: var(--gx-glass-bg)`, `--gx-glass-border` and `--gx-glass-shadow` once on the outer surface. Use `--gx-glass-filter` for both standard and WebKit backdrop filters. The subtle highlight and warm shadow lift the menu above the page. Unsupported browsers, print, increased contrast, reduced transparency and forced colours use opaque surfaces.
 
 Include each floating surface in the glass text rule in `tokens.css`. It strengthens secondary labels, accents and status colours locally. Check small menu text over black in light mode and over white in dark mode, including the brightest part of the reflection.
 
-[Primitives](../apps/desktop/src/design/primitives.css) keep native fields at a 36px minimum that grows with text. Single selects show a pair of chevrons and use the platform menu. Forced colours restore the native indicator. Use one 2px focus outline. Bordered actions hide their edge during keyboard focus, fields and clipped lists draw the outline inside, and composite inputs show focus on the group. Regular actions start at 32px and compact actions at 28px. Use tabular figures for counts, charts and times.
+[Primitives](../apps/desktop/src/design/primitives.css) keep native fields at a 36px minimum that grows with text. A darker lower edge identifies text fields at rest. Single selects use paired chevrons with a native menu. Forced colours restore the platform indicator. Standard fields and clipped lists draw a 2px focus outline inside. Bordered actions hide their edge during keyboard focus. Regular actions start at 32px and compact actions at 28px. Use tabular figures for counts, charts and times.
+
+Home and Chat composers keep their soft shadow and mark focus with an ink caret and a 1px lower edge in `--gx-control-border`. Compact searches and filters use a 2px inset line. Clear receives its own keyboard outline when focus leaves the input. Increased contrast and forced colours give focused fields a full inset outline.
 
 The Inbox and recording tabs share a compact segmented track. The active segment lifts inside the track and retains a visible marker in increased contrast. Keep the track scrollable when labels grow.
 
@@ -59,7 +61,7 @@ The Inspector uses segmented tabs and tabular Evidence counts. When an answer is
 
 Source cards and citation details share the same compact kind mark. Coverage bars and conclusion accents use the existing status colours. The citation header puts the number, source kind, title and locator together. Use passage chips for two to five passages and a select menu for larger lists. Evidence detail leads with a shorter saved quote when it occurs exactly once in the passage. **Show context** reveals the full passage with the quote marked in place. A long passage without a distinct quote starts with a verbatim preview and **Show full passage**.
 
-Use Lucide icons at the shared stroke weight. The same rounded-square library glyph appears in navigation, lists, scope choices and results. Its initial stays centred at all sizes and a library symbol stands in for a missing initial. Keep the full name accessible even on the compact rail.
+Lucide icons follow the label colour and shared stroke weight. Show each library with a centred ink initial on a rounded square tinted in its chosen colour. Use the library symbol for an absent initial. The selected library row takes a lighter wash of the same colour. Keep the full name accessible on the compact rail.
 
 Use `--gx-press` for 85ms press feedback. Hover, release and longer transitions use 110, 180 and 240ms. Change colour, shadow or scale without moving neighbouring controls. Let a second interaction interrupt the first. Reserve looping animations for work in progress. Reduced motion removes shared press scaling and shortens transitions and animations to 1ms. Edited live-capture words keep their static two-second underline.
 

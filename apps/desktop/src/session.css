@@ -56,8 +56,8 @@
 .chat-welcome h1 {
   max-width: 100%;
   margin: clamp(12px, 2.5cqi, 16px) 0 0;
-  font: 650 calc(clamp(24px, 5cqi, 32px) * var(--gx-fs, 1))/1.18 var(--gx-font-sans);
-  letter-spacing: -0.03em;
+  font: 600 calc(clamp(24px, 5cqi, 32px) * var(--gx-fs, 1))/1.18 var(--gx-font-sans);
+  letter-spacing: -0.026em;
   text-wrap: balance;
 }
 .chat-welcome > p {
@@ -140,9 +140,8 @@
   overflow-wrap: anywhere;
   transition: background-color var(--gx-dur-fast) var(--gx-ease), box-shadow var(--gx-dur) var(--gx-ease);
 }
-.chat-welcome-questions svg { flex: none; color: var(--gx-muted); }
+.chat-welcome-questions svg { flex: none; color: currentColor; }
 .chat-welcome-questions button:is(:hover, :focus-visible):enabled { background: var(--gx-surface); box-shadow: var(--gx-shadow-xs); color: var(--gx-ink); }
-.chat-welcome-questions button:is(:hover, :focus-visible):enabled svg { color: var(--gx-brand); }
 .chat-welcome-questions button:active:enabled { background: var(--gx-active); box-shadow: none; }
 @media (max-height: 700px) {
   .chat-welcome { padding-block: 16px; }
@@ -263,15 +262,14 @@
   background: transparent;
   color: var(--gx-muted);
   font-size: var(--gx-text-xs);
-  font-weight: 540;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
   cursor: pointer;
   transition: background-color var(--gx-dur-fast) var(--gx-ease), color var(--gx-dur-fast) var(--gx-ease);
 }
-.scope-chip:has(+ .scope-clear) { padding-inline-end: 8px; border-radius: var(--gx-radius-pill) 0 0 var(--gx-radius-pill); }
+.scope-chip:has(+ .scope-clear) { padding-inline-end: 8px; border-radius: var(--gx-radius-pill) 0 0 var(--gx-radius-pill); color: var(--gx-ink); }
 .scope-chip:hover { background: var(--gx-hover); color: var(--gx-ink); }
 .scope-chip-group:has(.scope-clear) { border-color: transparent; background: var(--gx-active); }
-.scope-chip:has(+ .scope-clear) svg { color: var(--gx-brand); }
 .scope-clear {
   min-height: 28px;
   padding: 2px 9px 2px 7px;
@@ -281,7 +279,7 @@
   background: transparent;
   color: var(--gx-muted);
   font-size: var(--gx-text-xs);
-  font-weight: 540;
+  font-weight: 500;
   cursor: pointer;
   transition: background-color var(--gx-dur-fast) var(--gx-ease), color var(--gx-dur-fast) var(--gx-ease);
 }

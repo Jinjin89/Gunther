@@ -36,10 +36,10 @@
   cursor: pointer;
 }
 .library-chat-open > span:first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.library-chat-open svg { flex: none; color: var(--gx-faint); }
+.library-chat-open svg { flex: none; }
 .library-chat-open time { flex: none; color: var(--gx-faint); font-size: var(--gx-text-2xs); font-variant-numeric: tabular-nums; }
 .library-chat-branch { flex: none; display: grid; place-items: center; color: var(--gx-faint); }
-.library-chat-row.is-active .library-chat-open { color: var(--gx-ink); font-weight: 550; }
+.library-chat-row.is-active .library-chat-open { color: var(--gx-ink); font-weight: 500; }
 .library-chat-row.is-active .library-chat-open time { color: var(--gx-muted); font-weight: 400; }
 .library-chat-pin { flex: none; color: var(--gx-muted); pointer-events: none; }
 .library-chat-more.gx-icon-button { width: 24px; height: 24px; padding: 0; border-radius: var(--gx-radius-xs); }
@@ -47,7 +47,7 @@
   .library-chat-row:not(:hover, :focus-within) .library-chat-more:not([aria-expanded="true"]) { opacity: 0; }
 }
 .library-chat-row.is-editing { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; padding: 2px 4px; }
-.library-chat-row.is-editing input { grid-column: 1 / -1; min-width: 0; min-height: var(--gx-control-h); padding: 4px 7px; border: 1px solid var(--gx-control-border); border-radius: var(--gx-radius-xs); background-color: var(--gx-control-bg); color: var(--gx-ink); font: inherit; font-size: var(--gx-text-xs); }
+.library-chat-row.is-editing input { grid-column: 1 / -1; min-width: 0; min-height: var(--gx-control-h); padding: 4px 7px; border: 1px solid var(--gx-line-2); border-bottom-color: var(--gx-control-border); border-radius: var(--gx-radius-xs); background-color: var(--gx-control-bg); color: var(--gx-ink); font: inherit; font-size: var(--gx-text-xs); }
 .library-chat-row.is-editing button { min-height: 26px; padding: 2px 7px; border: 0; border-radius: var(--gx-radius-xs); background: var(--gx-active); color: var(--gx-ink); font: inherit; font-size: var(--gx-text-xs); cursor: pointer; }
 .library-chat-row.is-editing button:hover { background: var(--gx-line-2); }
 .library-chats-disclosure { min-height: 26px; display: flex; align-items: center; padding: 2px 10px; border: 0; border-radius: var(--gx-radius-xs); background: transparent; color: var(--gx-muted); font: inherit; font-size: var(--gx-text-xs); font-variant-numeric: tabular-nums; text-align: left; cursor: pointer; }

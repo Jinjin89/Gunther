@@ -1,44 +1,44 @@
-/* Neutral workspace and graphite controls. Orchid marks focus and interaction. */
+/* Margin uses ink for actions, warm neutrals for surfaces and clay for emphasis. */
 :root {
-  --gx-canvas: #ffffff;
-  --gx-chrome: #f1f1f3;
-  --gx-sidebar: #f6f6f8;
-  --gx-surface: #ffffff;
-  --gx-surface-2: #f7f7f8;
+  --gx-canvas: #fbfaf8;
+  --gx-chrome: #f3f2f0;
+  --gx-sidebar: #f7f6f4;
+  --gx-surface: #fffefd;
+  --gx-surface-2: #f5f4f1;
   --gx-media-paper: #ffffff;
-  --gx-hover: #efeff1;
-  --gx-active: #eee7f8;
-  --gx-overlay: rgba(18, 18, 21, 0.28);
+  --gx-hover: #eeece9;
+  --gx-active: #e7e4e0;
+  --gx-overlay: rgba(35, 31, 29, 0.27);
 
-  --gx-ink: #202022;
-  --gx-ink-2: #39393d;
-  --gx-muted: #4e4e54;
-  --gx-faint: #5e5e64;
+  --gx-ink: #26262a;
+  --gx-ink-2: #424143;
+  --gx-muted: #595654;
+  --gx-faint: #676463;
   --gx-ghost: var(--gx-faint);
-  --gx-on-ink: #ffffff;
+  --gx-on-ink: #fffefd;
 
-  --gx-line: rgba(24, 24, 27, 0.085);
-  --gx-line-2: rgba(24, 24, 27, 0.14);
-  --gx-line-3: rgba(24, 24, 27, 0.24);
+  --gx-line: rgba(42, 38, 35, 0.085);
+  --gx-line-2: rgba(42, 38, 35, 0.14);
+  --gx-line-3: rgba(42, 38, 35, 0.24);
   --gx-control-bg: var(--gx-surface);
-  --gx-control-border: #85858a;
+  --gx-control-border: #85817e;
   /* A single line of scaled text plus padding and border, with a 36px floor. */
   --gx-control-h: max(36px, calc(20px * var(--gx-fs, 1) + 14px));
-  --gx-focus: #9136d2;
+  --gx-focus: #775247;
 
-  --gx-brand: #8735cb;
-  --gx-brand-wash: rgba(135, 53, 203, 0.095);
-  --gx-id-green: #007449;
-  --gx-id-blue: #1561c0;
-  --gx-id-clay: #bc372a;
-  --gx-id-violet: #7934c8;
-  --gx-id-amber: #ac4600;
-  --gx-id-rose: #c01c5b;
-  --gx-danger: #c12431;
-  --gx-danger-wash: rgba(211, 36, 55, 0.075);
-  --gx-warning: #a34208;
-  --gx-warning-wash: rgba(236, 96, 12, 0.09);
-  --gx-selection: rgba(155, 77, 226, 0.2);
+  --gx-brand: #85564a;
+  --gx-brand-wash: rgba(133, 86, 74, 0.09);
+  --gx-id-green: #3d6651;
+  --gx-id-blue: #405f7b;
+  --gx-id-clay: #905044;
+  --gx-id-violet: #6f527f;
+  --gx-id-amber: #805520;
+  --gx-id-rose: #8a465f;
+  --gx-danger: #a23833;
+  --gx-danger-wash: rgba(162, 56, 51, 0.08);
+  --gx-warning: #874b16;
+  --gx-warning-wash: rgba(160, 93, 35, 0.09);
+  --gx-selection: rgba(146, 100, 83, 0.21);
 
   /* Type */
   --gx-font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI Variable Text", "Segoe UI", "Noto Sans", "Helvetica Neue", Arial, "PingFang SC", "Hiragino Sans", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
@@ -61,10 +61,10 @@
   --gx-radius-xl: 22px;
   --gx-radius-pill: 999px;
 
-  --gx-shadow-xs: 0 1px 2px rgba(16, 16, 21, 0.07);
-  --gx-shadow-sm: var(--gx-shadow-xs), 0 4px 12px -5px rgba(16, 16, 21, 0.12);
-  --gx-shadow-md: 0 2px 5px rgba(16, 16, 21, 0.05), 0 12px 30px -10px rgba(16, 16, 21, 0.13);
-  --gx-shadow-lg: 0 4px 12px rgba(16, 16, 21, 0.09), 0 28px 72px -20px rgba(16, 16, 21, 0.24);
+  --gx-shadow-xs: 0 1px 2px rgba(44, 35, 28, 0.055);
+  --gx-shadow-sm: var(--gx-shadow-xs), 0 4px 12px -5px rgba(44, 35, 28, 0.09);
+  --gx-shadow-md: 0 2px 5px rgba(44, 35, 28, 0.05), 0 12px 30px -10px rgba(44, 35, 28, 0.12);
+  --gx-shadow-lg: 0 4px 12px rgba(44, 35, 28, 0.09), 0 28px 72px -20px rgba(44, 35, 28, 0.19);
   --gx-card-shadow: var(--gx-shadow-xs);
 
   /* Floating controls are solid until both the display and browser support glass. */
@@ -93,40 +93,40 @@
 }
 
 :root[data-theme="dark"] {
-  --gx-canvas: #19191b;
-  --gx-chrome: #222224;
-  --gx-sidebar: #1e1e20;
-  --gx-surface: #28282b;
-  --gx-surface-2: #222224;
-  --gx-hover: #343437;
-  --gx-active: #3c304a;
+  --gx-canvas: #1b1b1c;
+  --gx-chrome: #232323;
+  --gx-sidebar: #202020;
+  --gx-surface: #2b2a2a;
+  --gx-surface-2: #242424;
+  --gx-hover: #343333;
+  --gx-active: #3f3c3a;
   --gx-overlay: rgba(0, 0, 0, 0.56);
 
-  --gx-ink: #f5f5f6;
-  --gx-ink-2: #e0e0e3;
-  --gx-muted: #ceced3;
-  --gx-faint: #bcbcc2;
-  --gx-on-ink: #19191b;
+  --gx-ink: #f4f2ef;
+  --gx-ink-2: #dfddda;
+  --gx-muted: #ccc9c5;
+  --gx-faint: #bdb9b4;
+  --gx-on-ink: #1b1b1c;
 
   --gx-line: rgba(255, 255, 255, 0.09);
   --gx-line-2: rgba(255, 255, 255, 0.15);
   --gx-line-3: rgba(255, 255, 255, 0.26);
-  --gx-control-border: #929298;
-  --gx-focus: #d3a1ff;
+  --gx-control-border: #94918e;
+  --gx-focus: #e9b9aa;
 
-  --gx-brand: #d69aff;
-  --gx-brand-wash: rgba(206, 143, 255, 0.15);
-  --gx-id-green: #55da9b;
-  --gx-id-blue: #78b6ff;
-  --gx-id-clay: #ff9881;
-  --gx-id-violet: #cbaaff;
-  --gx-id-amber: #ffaa59;
-  --gx-id-rose: #ff96be;
-  --gx-danger: #ff898e;
-  --gx-danger-wash: rgba(255, 90, 105, 0.14);
-  --gx-warning: #ffac73;
-  --gx-warning-wash: rgba(255, 148, 64, 0.13);
-  --gx-selection: rgba(195, 122, 255, 0.25);
+  --gx-brand: #e2b3a3;
+  --gx-brand-wash: rgba(226, 179, 163, 0.12);
+  --gx-id-green: #9fc8af;
+  --gx-id-blue: #a2bfdc;
+  --gx-id-clay: #e1afa1;
+  --gx-id-violet: #c6b3dc;
+  --gx-id-amber: #e0bf8e;
+  --gx-id-rose: #dfabbc;
+  --gx-danger: #f0a39b;
+  --gx-danger-wash: rgba(240, 128, 118, 0.12);
+  --gx-warning: #eac08f;
+  --gx-warning-wash: rgba(235, 170, 100, 0.12);
+  --gx-selection: rgba(226, 179, 163, 0.24);
 
   --gx-shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.22);
   --gx-shadow-sm: var(--gx-shadow-xs), 0 4px 12px -5px rgba(0, 0, 0, 0.28);
@@ -140,26 +140,26 @@
   /* Keep the reflection near the edges so colour comes through the centre. */
   @supports ((backdrop-filter: blur(18px)) or (-webkit-backdrop-filter: blur(18px))) {
     :root {
-      --gx-glass-bg: linear-gradient(150deg, rgba(255, 255, 255, 0.38), transparent 32% 72%, rgba(255, 255, 255, 0.14)),
-        rgba(255, 255, 255, 0.75);
-      --gx-glass-border: rgba(31, 29, 38, 0.16);
-      --gx-glass-filter: blur(18px) saturate(1.8);
-      --gx-glass-shadow: inset 1px 1px 0 rgba(255, 255, 255, 0.96), inset -1px -1px 0 rgba(255, 255, 255, 0.48),
-        0 2px 5px rgba(20, 18, 26, 0.08), 0 16px 40px -10px rgba(20, 18, 26, 0.22);
+      --gx-glass-bg: linear-gradient(150deg, rgba(255, 255, 255, 0.3), transparent 32% 72%, rgba(255, 255, 255, 0.1)),
+        rgba(255, 254, 253, 0.8);
+      --gx-glass-border: rgba(42, 38, 35, 0.13);
+      --gx-glass-filter: blur(18px) saturate(1.1);
+      --gx-glass-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65),
+        0 2px 5px rgba(44, 35, 28, 0.06), 0 14px 34px -9px rgba(44, 35, 28, 0.19);
       --gx-glass-secondary: color-mix(in srgb, var(--gx-ink-2) 70%, var(--gx-faint));
-      --gx-glass-accent: #612196;
-      --gx-glass-danger: #891423;
-      --gx-glass-warning: #763006;
+      --gx-glass-accent: #6b4035;
+      --gx-glass-danger: #892d29;
+      --gx-glass-warning: #713b10;
     }
     :root[data-theme="dark"] {
       --gx-glass-bg: linear-gradient(150deg, rgba(255, 255, 255, 0.03), transparent 32% 72%, rgba(255, 255, 255, 0.015)),
-        rgba(30, 30, 33, 0.81);
-      --gx-glass-border: rgba(255, 255, 255, 0.18);
-      --gx-glass-shadow: inset 1px 1px 0 rgba(255, 255, 255, 0.2), inset -1px -1px 0 rgba(255, 255, 255, 0.065),
-        0 2px 5px rgba(0, 0, 0, 0.28), 0 16px 40px -10px rgba(0, 0, 0, 0.58);
-      --gx-glass-accent: #ebcaff;
-      --gx-glass-danger: #ffc7c9;
-      --gx-glass-warning: #ffce99;
+        rgba(36, 35, 35, 0.84);
+      --gx-glass-border: rgba(255, 255, 255, 0.14);
+      --gx-glass-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.075),
+        0 2px 5px rgba(0, 0, 0, 0.22), 0 14px 34px -9px rgba(0, 0, 0, 0.48);
+      --gx-glass-accent: #f2ccbf;
+      --gx-glass-danger: #ffc4ba;
+      --gx-glass-warning: #f3cda1;
     }
     /* Keep small labels legible even over black in light mode and white in dark mode. */
     :where(.gx-choice-menu, .gx-model-menu, .gx-activity-panel, .atlas-toast, .gx-citation-preview,
@@ -212,7 +212,7 @@
 :root {
   color: var(--gx-ink);
   background: var(--gx-canvas);
-  accent-color: var(--gx-brand);
+  accent-color: var(--gx-ink);
   font-family: var(--gx-font-sans);
 
   --atlas-ink: var(--gx-ink);

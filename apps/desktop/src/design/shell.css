@@ -1,4 +1,4 @@
-/* The toolbar and sidebar share one silver frame around the content. */
+/* The toolbar and sidebar share a neutral frame around the content. */
 .atlas-app-shell {
   font-size: var(--gx-text-md);
   line-height: 1.5;
@@ -12,7 +12,7 @@
   overflow: auto;
   border-top-left-radius: var(--gx-radius-lg);
   background: var(--gx-canvas);
-  box-shadow: 0 0 0 1px var(--gx-line), -2px 0 10px -6px var(--gx-line-2);
+  box-shadow: 0 0 0 1px var(--gx-line);
   scroll-behavior: smooth;
 }
 
@@ -57,7 +57,7 @@
   color: var(--gx-ink) !important;
   font-family: var(--gx-font-sans);
   font-size: calc(15px * var(--gx-fs, 1));
-  font-weight: 600;
+  font-weight: 550;
   letter-spacing: -0.025em;
 }
 .gx-breadcrumb {
@@ -104,16 +104,16 @@
   align-items: center;
   gap: 8px;
   flex: none;
-  border: 1px solid transparent;
+  border: 1px solid var(--gx-line);
   border-radius: var(--gx-radius-pill);
-  background: color-mix(in srgb, var(--gx-ink) 5.5%, var(--gx-chrome));
+  background: var(--gx-canvas);
   color: var(--gx-muted) !important;
   text-align: left;
 }
-.gx-search-trigger .gx-combo kbd { min-width: 16px; height: 19px; padding: 0 3px; background: transparent; border: 0; box-shadow: none; }
+.gx-search-trigger .gx-combo kbd { min-width: 16px; height: 19px; padding: 0 3px; background: transparent; color: inherit; border: 0; box-shadow: none; }
 .gx-search-label { flex: 1; min-width: 0; overflow: hidden; font-size: var(--gx-text-sm); text-overflow: ellipsis; white-space: nowrap; }
 .gx-search-trigger:hover {
-  border-color: var(--gx-line);
+  border-color: var(--gx-line-2);
   background: var(--gx-surface);
   color: var(--gx-ink) !important;
   box-shadow: var(--gx-shadow-xs);
@@ -127,7 +127,7 @@
   color: var(--gx-faint);
   font-size: var(--gx-text-xs);
 }
-.gx-save-state i { width: 6px; height: 6px; border-radius: 50%; background: var(--gx-id-green); box-shadow: 0 0 0 3px color-mix(in srgb, var(--gx-id-green) 12%, transparent); }
+.gx-save-state i { width: 6px; height: 6px; border-radius: 50%; background: var(--gx-id-green); }
 .gx-theme-icon { display: grid; place-items: center; animation: gx-theme-swap var(--gx-dur-slow) var(--gx-ease-spring) both; }
 @keyframes gx-theme-swap { from { opacity: 0; transform: rotate(-70deg) scale(0.6); } to { opacity: 1; transform: none; } }
 
@@ -170,19 +170,14 @@
   font-size: var(--gx-text-sm);
   text-align: start;
 }
-.gx-nav-item { font-weight: 500; }
+.gx-nav-item { font-weight: 400; }
 .gx-nav-icon, .gx-avatar {
   display: grid;
   place-items: center;
   flex: none;
   width: 24px;
   height: 24px;
-  color: var(--gx-muted);
 }
-.gx-nav-icon { color: var(--gx-brand); }
-.gx-nav-icon .lucide-library { color: var(--gx-id-violet); }
-.gx-nav-icon .lucide-inbox { color: var(--gx-id-rose); }
-.gx-nav-footer .gx-nav-icon { color: var(--gx-muted); }
 .gx-avatar {
   border-radius: 50%;
   background: var(--gx-ink-2);
@@ -200,20 +195,23 @@
 }
 .gx-sidebar :is(.gx-nav-item, .gx-sidebar-library, .gx-sidebar-auto, .gx-sidebar-more):hover,
 .gx-sidebar-section-actions button:hover {
-  background: color-mix(in srgb, var(--gx-ink) 6%, transparent);
+  background: var(--gx-surface);
   color: var(--gx-ink);
 }
 .gx-sidebar :is(.gx-nav-item, .gx-sidebar-library).is-active {
-  background: color-mix(in srgb, var(--gx-brand) 12%, var(--gx-chrome));
+  background: var(--gx-active);
   color: var(--gx-ink);
-  font-weight: 600;
+  font-weight: 550;
+}
+.gx-sidebar-library.is-active {
+  --gx-active: color-mix(in srgb, var(--gx-glyph-color) 13%, var(--gx-chrome));
+  --gx-glyph-tint: 32%;
 }
 .gx-sidebar :is(.gx-nav-item, .gx-sidebar-library).is-active:hover {
-  background: color-mix(in srgb, var(--gx-brand) 16%, var(--gx-chrome));
+  background: color-mix(in srgb, var(--gx-ink) 5%, var(--gx-active));
 }
 .gx-sidebar .is-active .gx-nav-icon svg {
-  color: var(--gx-brand);
-  fill: var(--gx-brand-wash);
+  fill: color-mix(in srgb, currentColor 10%, transparent);
   stroke-width: 2;
 }
 .gx-nav-count {
@@ -222,7 +220,7 @@
   padding: 1px 6px;
   flex: none;
   border-radius: var(--gx-radius-pill);
-  background: var(--gx-id-rose);
+  background: var(--gx-ink);
   color: var(--gx-on-ink);
   font-size: var(--gx-text-2xs);
   font-style: normal;
@@ -245,7 +243,7 @@
   justify-content: space-between;
   color: var(--gx-muted);
   font-size: var(--gx-text-xs);
-  font-weight: 600;
+  font-weight: 500;
 }
 .gx-sidebar-section-actions { display: inline-flex; gap: 2px; }
 .gx-sidebar-section-actions button {
@@ -338,8 +336,8 @@
   color: var(--gx-ink);
   font-family: var(--gx-font-sans);
   font-size: clamp(calc(22px * var(--gx-fs, 1)), calc(2vw * var(--gx-fs, 1)), var(--gx-text-2xl));
-  font-weight: 600;
-  letter-spacing: -0.03em;
+  font-weight: 550;
+  letter-spacing: -0.025em;
   line-height: 1.15;
 }
 .gx-page-header p { max-width: 60ch; margin: 5px 0 0; color: var(--gx-muted); font-size: var(--gx-text-sm); line-height: 1.55; }
@@ -347,7 +345,7 @@
 
 
 .gx-save-state.is-offline { color: var(--gx-warning); }
-.gx-save-state.is-offline i { background: var(--gx-warning); box-shadow: 0 0 0 3px var(--gx-warning-wash); }
+.gx-save-state.is-offline i { background: currentColor; }
 
 @media (max-width: 1080px) {
   .atlas-app-shell:not(.is-sidebar-expanded) { --gx-sidebar-w: 62px; }

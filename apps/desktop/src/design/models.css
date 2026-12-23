@@ -24,10 +24,9 @@
   transition: background-color var(--gx-dur-fast) var(--gx-ease), color var(--gx-dur-fast) var(--gx-ease), transform var(--gx-dur) var(--gx-ease-spring);
 }
 .gx-model-chip > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.gx-model-chip svg { flex: none; color: var(--gx-faint); }
+.gx-model-chip svg { flex: none; color: currentColor; }
 .gx-model-chip:hover:enabled:not(.is-open) { background: var(--gx-hover); color: var(--gx-ink) !important; }
 .gx-model-chip.is-open { background: var(--gx-active); color: var(--gx-ink) !important; }
-.gx-model-chip.is-open svg { color: var(--gx-brand); }
 .gx-model-chip:disabled { cursor: default; }
 .gx-model-chip.is-fixed { color: var(--gx-ghost) !important; opacity: 1; }
 .gx-model-chip.is-empty { border-color: var(--gx-line); background: var(--gx-surface-2); color: var(--gx-ink) !important; }
@@ -81,11 +80,11 @@
 }
 .gx-model-option > span { min-width: 0; flex: 1; overflow-wrap: anywhere; }
 .gx-model-option svg { flex: none; color: var(--gx-faint); }
-.gx-model-option small { flex: none; color: var(--gx-faint); font-size: var(--gx-text-2xs); }
+.gx-model-option small { flex: none; color: var(--gx-faint); font-size: var(--gx-text-2xs); font-weight: 400; }
 .gx-model-option:is(:hover, :focus-visible) { outline-offset: -2px; background: var(--gx-hover); }
 .gx-model-option:active { background: var(--gx-active); transition-duration: var(--gx-press); }
 .gx-model-option[aria-checked="true"] { font-weight: 600; }
-.gx-model-option .gx-model-check { color: var(--gx-brand); }
+.gx-model-option .gx-model-check { color: currentColor; }
 .gx-model-option.is-mapped > span { color: var(--gx-muted); }
 
 /* Who answered */

@@ -25,8 +25,8 @@
   animation: gx-pop var(--gx-dur) var(--gx-ease) backwards;
 }
 .gx-shortcut-sheet > header { padding: 18px 18px 16px 24px; display: flex; align-items: center; gap: 11px; border-bottom: 1px solid var(--gx-line-2); }
-.gx-shortcut-sheet > header h2 { margin: 0; flex: 1; font: 600 var(--gx-text-xl)/1.25 var(--gx-font-sans); letter-spacing: -0.02em; }
-.gx-shortcut-icon { display: grid; place-items: center; color: var(--gx-brand); }
+.gx-shortcut-sheet > header h2 { margin: 0; flex: 1; font: 500 var(--gx-text-xl)/1.25 var(--gx-font-sans); letter-spacing: -0.02em; }
+.gx-shortcut-icon { display: grid; place-items: center; }
 .gx-shortcut-groups {
   padding: 0 24px 24px;
   overflow-y: auto;
