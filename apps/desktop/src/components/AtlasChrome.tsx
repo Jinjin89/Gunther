@@ -51,7 +51,7 @@ export function AtlasTitlebar({ path, theme, status = null, navigation = null, s
         <span className="gx-traffic-space" data-tauri-drag-region />
         {onSidebar && <button type="button" className="gx-icon-button" aria-label={sidebarCollapsed ? "Expand Gunther sidebar" : "Collapse Gunther sidebar"} aria-expanded={!sidebarCollapsed} onClick={onSidebar} data-no-drag>{sidebarCollapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}</button>}
         <button type="button" className="gx-wordmark" onClick={onHome} aria-label="Gunther home" data-no-drag>
-          <BrandMark size={18} />
+          <BrandMark size={20} />
           <span>Gunther</span>
         </button>
       </div>
@@ -121,13 +121,19 @@ export function AtlasRail({ active, inboxCount, bases = [], basesReady = true, a
   );
   const visibleBases = bases.slice(0, MAX_SIDEBAR_LIBRARIES);
   const displayName = profileName.trim() || "Your workspace";
+  const waiting = inboxCount > 0 && (
+    <i className="gx-nav-count" title={`${inboxCount} waiting`}>
+      <span id="gx-inbox-count">{inboxCount}</span>
+      {inboxCount > 99 && <span aria-hidden="true">99+</span>}
+    </i>
+  );
 
   return (
     <aside className="gx-sidebar" aria-label="Primary navigation">
       <nav className="gx-nav" aria-label="Main">
-        {item("home", "Home", <Home size={16} />)}
-        {item("library", "Libraries", <Library size={16} />, undefined, active === "library")}
-        {item("inbox", "Inbox", <Inbox size={16} />, inboxCount > 0 ? <i className="gx-nav-count" id="gx-inbox-count" title={`${inboxCount} waiting`}>{inboxCount}</i> : undefined, active === "inbox", inboxCount > 0 ? "gx-inbox-count" : undefined)}
+        {item("home", "Home", <Home size={18} />)}
+        {item("library", "Libraries", <Library size={18} />)}
+        {item("inbox", "Inbox", <Inbox size={18} />, waiting, active === "inbox", waiting ? "gx-inbox-count" : undefined)}
       </nav>
 
       {onOpenBase && (
@@ -146,10 +152,11 @@ export function AtlasRail({ active, inboxCount, bases = [], basesReady = true, a
                 key={base.id}
                 className={`gx-sidebar-library ${active === "base" && activeBaseId === base.id ? "is-active" : ""}`}
                 onClick={() => onOpenBase(base.id)}
+                aria-label={base.title}
                 aria-current={active === "base" && activeBaseId === base.id ? "page" : undefined}
                 title={base.title}
               >
-                <LibraryGlyph base={base} size="xs" />
+                <LibraryGlyph base={base} size="sm" />
                 <span>{base.title}</span>
               </button>
             ))}
@@ -166,8 +173,8 @@ export function AtlasRail({ active, inboxCount, bases = [], basesReady = true, a
 
       <div className="gx-sidebar-spacer" />
       <nav className="gx-nav gx-nav-footer" aria-label="Workspace">
-        {item("trash", "Trash", <Trash2 size={16} />)}
-        {item("settings", "Settings", <Settings size={16} />)}
+        {item("trash", "Trash", <Trash2 size={17} />)}
+        {item("settings", "Settings", <Settings size={17} />)}
         <button
           type="button"
           className={`gx-nav-item gx-account ${active === "account" ? "is-active" : ""}`}
@@ -176,7 +183,7 @@ export function AtlasRail({ active, inboxCount, bases = [], basesReady = true, a
           aria-label="Account"
           title="Account"
         >
-          <span className="gx-avatar" aria-hidden="true">{profileName.trim() ? initialsOf(profileName) : <UserRound size={13} />}</span>
+          <span className="gx-avatar" aria-hidden="true">{profileName.trim() ? initialsOf(profileName) : <UserRound size={15} />}</span>
           <span className="gx-nav-label">{displayName}</span>
         </button>
       </nav>

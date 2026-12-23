@@ -54,6 +54,14 @@
 .answer-markdown ul, .answer-markdown ol { margin: 0.5em 0 0; padding-left: 1.4em; }
 .answer-markdown li + li { margin-top: 0.3em; }
 .answer-markdown h1, .answer-markdown h2, .answer-markdown h3 { margin: 1em 0 0.35em; font-size: 1em; font-weight: 650; }
+.conversation-message .answer-markdown :is(h1, h2, h3) {
+  margin-block: 1.25em .45em;
+  font: 500 1.25em/1.3 var(--gx-font-display);
+  letter-spacing: -.015em;
+  text-wrap: balance;
+}
+.conversation-message .answer-markdown :is(h1, h2, h3):first-child { margin-block-start: 0; }
+.conversation-message .answer-markdown h3 { font-size: 1.1em; }
 .answer-markdown a { color: var(--gx-ink); text-decoration: underline; text-decoration-color: var(--gx-line-3); text-underline-offset: 3px; transition: text-decoration-color var(--gx-dur-fast) var(--gx-ease); }
 .answer-markdown a:hover { text-decoration-color: currentColor; }
 .answer-markdown blockquote { margin: 0.7em 0; padding-left: 0.9em; border-left: 2px solid var(--gx-line-3); color: var(--gx-muted); }
@@ -95,7 +103,6 @@
 /* The skill chosen with /, before the text; its menu opens above the box. */
 .composer-skill { padding: 10px 14px 0; display: flex; }
 .composer .gx-mention-menu { top: auto; bottom: calc(100% + 8px); transform-origin: bottom left; }
-.composer textarea:focus, .composer textarea:focus-visible { outline: 0; box-shadow: none; }
 
 /* Voice input beside Send, in the library Ask box. */
 .composer-actions { display: flex; align-items: center; gap: 4px; }
@@ -182,17 +189,7 @@
 
 /* Settings → Read aloud: the voice of a job sits under its model, like transcription's language. */
 .tts-role-options { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding-top: 4px; }
-.tts-option { display: inline-flex; align-items: center; gap: 6px; color: var(--gx-muted); font-size: var(--gx-text-xs); }
-.tts-option select,
-.tts-option input {
-  height: 30px;
-  padding: 0 8px;
-  border: 1px solid var(--gx-line-2);
-  border-radius: 7px;
-  background: var(--gx-surface);
-  color: var(--gx-ink);
-  font-size: var(--gx-text-xs);
-}
+.tts-option { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; color: var(--gx-muted); font-size: var(--gx-text-sm); }
 .tts-option input { width: 120px; }
 
 /* Conversation → Trace: how an answer was made. A quiet timeline; open a step for its exact text. */

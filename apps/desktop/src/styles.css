@@ -19,7 +19,6 @@
 :root[data-theme="dark"] .knowledge-pulse { background: rgba(22,26,27,.94); }
 :root[data-theme="dark"] .capture-controls,
 :root[data-theme="dark"] .profile-form-footer { background: var(--panel-deep); }
-:root[data-theme="dark"] .capture-composer > textarea::placeholder { color: #59635f; }
 :root[data-theme="dark"] .graph-explorer::before { background-image: radial-gradient(circle, rgba(255,255,255,.12) .65px, transparent .8px); }
 :root[data-theme="dark"] .graph-nodes circle { fill: #19382f; }
 :root[data-theme="dark"] .graph-nodes .node-gene circle { fill: #1b303a; }
@@ -268,7 +267,8 @@ kbd { min-width: 20px; padding: 2px 5px; border: 1px solid var(--stroke-soft); b
   transition: border-color 160ms ease, box-shadow 160ms ease;
 }
 .capture-hero { margin-top: 21px; }
-.capture-composer:focus-within { border-color: var(--gx-ink); }
+.capture-composer:focus-within,
+.profile-fields label > div:focus-within { outline: 2px solid var(--gx-focus); outline-offset: -2px; }
 .capture-heading { min-height: 50px; padding: 11px 13px 8px; display: flex; align-items: center; gap: 9px; }
 .capture-heading .capture-icon { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 8px; background: var(--accent-soft); color: var(--accent); }
 .capture-heading > div { display: flex; flex: 1; flex-direction: column; gap: 2px; }
@@ -292,7 +292,6 @@ kbd { min-width: 20px; padding: 2px 5px; border: 1px solid var(--stroke-soft); b
   line-height: 1.55;
 }
 .capture-panel > textarea { min-height: 220px; font-size: calc(15px * var(--gx-fs, 1)); }
-.capture-composer > textarea::placeholder { color: #9aa39f; }
 .capture-controls { min-height: 52px; padding: 9px 11px; display: grid; grid-template-columns: minmax(150px, 1fr) auto auto; align-items: center; gap: 7px; border-top: 1px solid var(--stroke-soft); background: #fafcfb; }
 .capture-controls > input {
   min-width: 0;
@@ -304,7 +303,6 @@ kbd { min-width: 20px; padding: 2px 5px; border: 1px solid var(--stroke-soft); b
   color: var(--text);
   font-size: calc(9px * var(--gx-fs, 1));
 }
-.capture-controls > input::placeholder { color: var(--dim); }
 .kind-select { height: 32px; padding: 0 5px 0 8px; display: flex; align-items: center; gap: 4px; border: 1px solid var(--stroke-soft); border-radius: 8px; background: var(--panel-deep); color: var(--muted); }
 .kind-select select { height: 100%; border: 0; outline: 0; background: transparent; color: inherit; font-size: calc(9px * var(--gx-fs, 1)); }
 .kind-select select option { background: var(--panel); color: var(--text); }
@@ -463,7 +461,6 @@ kbd { min-width: 20px; padding: 2px 5px; border: 1px solid var(--stroke-soft); b
 @keyframes command-in { from { opacity: 0; transform: translateY(-7px) scale(.985); } }
 .command-search { height: 52px; padding: 0 13px; display: flex; align-items: center; gap: 9px; border-bottom: 1px solid var(--stroke-soft); color: var(--dim); }
 .command-search input { flex: 1; height: 100%; border: 0; outline: 0; background: transparent; color: var(--text); font-size: calc(12px * var(--gx-fs, 1)); }
-.command-search input::placeholder { color: var(--dim); }
 .command-results { max-height: min(430px, 56vh); padding: 7px; overflow-y: auto; }
 .command-group-label { padding: 6px 7px 5px; display: block; color: var(--dim); font-size: calc(8px * var(--gx-fs, 1)); font-weight: 750; letter-spacing: .11em; text-transform: uppercase; }
 .command-results > button { width: 100%; min-height: 48px; padding: 6px 8px; display: grid; grid-template-columns: 31px 1fr auto; align-items: center; gap: 9px; border: 0; border-radius: 8px; background: transparent; text-align: left; }
@@ -549,7 +546,6 @@ kbd { min-width: 20px; padding: 2px 5px; border: 1px solid var(--stroke-soft); b
 .profile-fields label > div { height: 38px; padding: 0 10px; display: flex; align-items: center; gap: 7px; border: 1px solid var(--stroke); border-radius: 8px; background: var(--panel-deep); color: var(--dim); }
 .profile-fields input { flex: 1; height: 100%; border: 0; outline: 0; background: transparent; color: var(--text); font-size: calc(9px * var(--gx-fs, 1)); }
 .profile-fields textarea { min-height: 100px; padding: 10px; border: 1px solid var(--stroke); border-radius: 8px; resize: vertical; background: var(--panel-deep); color: var(--text); font-size: calc(9px * var(--gx-fs, 1)); line-height: 1.55; }
-.profile-fields label > div:focus-within { border-color: var(--gx-ink); }
 .profile-form-footer { min-height: 57px; padding: 10px 17px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--stroke-soft); background: var(--panel-deep); }
 .profile-form-footer > span { color: var(--dim); font-size: calc(8px * var(--gx-fs, 1)); }
 

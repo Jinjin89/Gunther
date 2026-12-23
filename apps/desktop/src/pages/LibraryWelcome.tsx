@@ -1,4 +1,5 @@
 import type { LibraryOverview } from "@gunther/contracts";
+import { ArrowRight, Library } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { knowledgeApi } from "../api";
 import type { KnowledgeBase } from "../atlas";
@@ -57,15 +58,15 @@ export function LibraryWelcome({ base, visible, canAsk, onAsk }: {
   const problem = error || (overview?.state === "failed"
     ? overview.error || "The library overview could not be written."
     : "");
-  return <div className="chat-welcome" data-tone={base.color}>
-    <div className="chat-welcome-mark"><LibraryGlyph base={base} size="lg" /></div>
+  return <div className="chat-welcome">
+    <LibraryGlyph base={base} size="lg" />
     <h1>{base.title}</h1>
     {ready ? <>
       <p className="chat-welcome-summary">{overview.summary}</p>
       {overview.suggestedQuestions.length > 0 && <ul className="chat-welcome-questions" aria-label="Suggested questions">
         {overview.suggestedQuestions.map((question) => <li key={question}>
-          <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" disabled={!canAsk} onClick={() => onAsk(question)}>
-            {question}
+          <button type="button" disabled={!canAsk} onClick={() => onAsk(question)}>
+            <span>{question}</span><ArrowRight size={15} aria-hidden="true" />
           </button>
         </li>)}
       </ul>}
@@ -73,7 +74,9 @@ export function LibraryWelcome({ base, visible, canAsk, onAsk }: {
       <p className="chat-welcome-question">{base.question}</p>
       {base.description && <p className="chat-welcome-description">{base.description}</p>}
       <div className="chat-welcome-meta">
-        <small className="chat-welcome-count">{sourceCount.toLocaleString()} {sourceCount === 1 ? "source" : "sources"}</small>
+        <small className="chat-welcome-count">
+          <Library size={15} aria-hidden="true" />{sourceCount.toLocaleString()} {sourceCount === 1 ? "source" : "sources"}
+        </small>
         {sourceCount === 0 && <p className="chat-welcome-empty">Add a source to start exploring this library.</p>}
         {overview?.state === "writing" && !problem && <small className="chat-welcome-status" role="status">Writing library overview…</small>}
         {overview?.state === "needs_model" && <small className="chat-welcome-status">

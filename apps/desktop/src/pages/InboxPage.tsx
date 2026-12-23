@@ -15,7 +15,7 @@ import {
   Table2,
   Trash2,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { knowledgeApi } from "../api";
 import type { KnowledgeBase } from "../atlas";
 import { LibraryGlyph } from "../design/LibraryGlyph";
@@ -225,7 +225,7 @@ export function InboxPageV3({ bases, onOpenBase, onOpenNote, onOpenItem, focusIt
     <header className="gx-page-header">
       <div>
         <h1>Inbox</h1>
-        <p>Captures without a home, and AI suggestions waiting for your decision. Nothing here is trusted until you say so.</p>
+        <p>File new captures and review AI suggestions before you trust them.</p>
       </div>
       <div className="gx-page-actions">
         <button type="button" className="gx-btn gx-btn-quiet" onClick={onCapture}><Plus size={15} />Capture</button>
@@ -246,7 +246,7 @@ export function InboxPageV3({ bases, onOpenBase, onOpenNote, onOpenItem, focusIt
         const copy = stateCopy(item);
         const preview = inboxPreview(item);
         const isWorking = workingId === item.id;
-        return <article key={`${item.itemType}-${item.id}`} className={`gx-inbox-item state-${item.state} ${isWorking ? "is-working" : ""}`} style={{ "--i": index } as CSSProperties}>
+        return <article key={`${item.itemType}-${item.id}`} className={`gx-inbox-item state-${item.state} ${isWorking ? "is-working" : ""}`}>
           <span className={`gx-kind-tile tone-${kind.tone}`} aria-hidden="true"><Icon size={15} /></span>
           <div className="gx-inbox-body">
             <header>
@@ -255,19 +255,25 @@ export function InboxPageV3({ bases, onOpenBase, onOpenNote, onOpenItem, focusIt
               {preview.detail && <span className="gx-inbox-detail">{preview.detail}</span>}
               {item.knowledgeBases.map((base) => {
                 const known = bases.find((candidate) => candidate.id === base.id);
-                return <button type="button" key={base.id} className="gx-library-pill" onClick={() => onOpenBase(base.id)}>{known && <LibraryGlyph base={known} size="xs" />}{base.title}<ChevronRight size={11} /></button>;
+                return <button type="button" key={base.id} className="gx-library-pill" onClick={() => onOpenBase(base.id)}>{known && <LibraryGlyph base={known} size="xs" />}<span>{base.title}</span><ChevronRight size={11} /></button>;
               })}
+              <span className="gx-inbox-go" aria-hidden="true">Open<ChevronRight size={13} /></span>
             </header>
             <h2><button type="button" className="gx-inbox-open" onClick={() => open(item)} aria-describedby={`inbox-state-${item.id}`}>{item.title}</button></h2>
             {preview.text ? <p>{preview.text}</p> : <p className="is-empty">{item.itemType === "quick_note" ? "An empty note, ready for a thought." : "Open it to read the preserved original."}</p>}
-            <div className="gx-inbox-state" id={`inbox-state-${item.id}`}><i /><strong>{copy.label}</strong><span>{copy.description}</span></div>
+            <div className="gx-inbox-state" id={`inbox-state-${item.id}`}><strong>{copy.label}</strong><span>{copy.description}</span></div>
           </div>
-          <span className="gx-inbox-go" aria-hidden="true">Open<ChevronRight size={13} /></span>
           <footer>
             {trashTarget(item) && <button type="button" className="gx-icon-button gx-inbox-trash" disabled={isWorking} onClick={() => void trashItem(item)} aria-label={`Move “${item.title}” to Trash`} title={withShortcut("Move to Trash", "item-trash")}><Trash2 size={14} /></button>}
             {item.state === "unfiled" && <>
               <span className="gx-footer-spacer" />
-              {bases.length > 0 && <div className="gx-inbox-picker"><LibraryPicker bases={bases} value={selectedTarget(item)} onChange={(id) => setTargets((current) => ({ ...current, [item.id]: id }))} onCreate={onCreateBase} disabled={isWorking} label="File to library" placement={index > 2 && index === visible.length - 1 ? "above" : "below"} /></div>}
+              {bases.length > 0 ? (
+                <div className="gx-inbox-picker">
+                  <LibraryPicker bases={bases} value={selectedTarget(item)} onChange={(id) => setTargets((current) => ({ ...current, [item.id]: id }))} onCreate={onCreateBase} disabled={isWorking} label="File to library" placement={index > 2 && index === visible.length - 1 ? "above" : "below"} />
+                </div>
+              ) : onCreateBase && (
+                <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" disabled={isWorking} onClick={onCreateBase}><Plus size={14} />New library</button>
+              )}
               <button type="button" className="gx-btn gx-btn-primary gx-btn-sm" disabled={isWorking || bases.length === 0} onClick={() => void fileItem(item)}>{isWorking ? <LoaderCircle className="spin" size={13} /> : <FolderInput size={13} />}File source</button>
             </>}
             {item.state === "needs_review" && item.itemType === "source" && <>

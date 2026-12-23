@@ -21,7 +21,6 @@ import { SearchComposer, SearchWebToggle, type SearchComposerHandle } from "../c
 import { useAskSkills, type SkillBudget } from "../components/search/skills";
 import { SearchResults } from "../components/search/SearchResults";
 import { useKnowledgeSearch } from "../components/search/useKnowledgeSearch";
-import { BrandMark } from "../design/BrandMark";
 import { LibraryGlyph } from "../design/LibraryGlyph";
 import { refFromSearch, type ItemRef } from "../items/itemRef";
 import { readAnswerStyle, usableChoice, useDeviceChoice, useModelMenu, WEB_PREFERENCE_KEY } from "../models/askModel";
@@ -330,7 +329,8 @@ export function HomePage({
   const [resultsWhileAsking, setResultsWhileAsking] = useState(false);
   useEffect(() => { if (!asking) setResultsWhileAsking(false); }, [asking]);
   const firstName = profileName.trim().split(/\s+/)[0] ?? "";
-  const greeting = `${greetingFor(new Date())}${firstName ? `, ${firstName}` : ""}`;
+  const today = new Date();
+  const greeting = `${greetingFor(today)}${firstName ? `, ${firstName}` : ""}`;
   const recentBases = bases.slice(0, 3);
   const scopedLibraries = bases.filter((base) => mentionIds.includes(base.id));
   const scopeSummary = scopedLibraries.length <= 1 ? scopedLibraries[0]?.title ?? "All libraries" : `${scopedLibraries.length} libraries`;
@@ -339,10 +339,14 @@ export function HomePage({
   return (
     <div className={`gx-home ${hasResults || asking ? "has-results" : "is-idle"} ${asking ? "is-asking" : ""}`}>
       <section className="gx-home-hero">
-        <h1 className="gx-greeting" aria-hidden={hasResults || asking}>
-          <BrandMark size={30} animated busy={search.searching} className="gx-greeting-mark" />
-          <span>{greeting}</span>
-        </h1>
+        {!hasResults && !asking && (
+          <header className="gx-home-masthead">
+            <div>
+              <time dateTime={today.toISOString()}>{today.toLocaleDateString(undefined, { dateStyle: "full" })}</time>
+              <h1 className="gx-greeting">{greeting}</h1>
+            </div>
+          </header>
+        )}
         {asking ? (
           <div className="gx-home-ask-context" role="group" aria-label="Ask settings">
             <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" onClick={restoreSearch} title={withShortcut("Search", "search")}>
@@ -434,7 +438,7 @@ export function HomePage({
               : <span className="gx-inbox-check"><Check size={13} /></span>}
             <span className="gx-inbox-copy">
               <strong>{inboxCount ? `${plural(inboxCount, "item")} waiting in Inbox` : "Inbox is clear"}</strong>
-              <span>{inboxCount ? "Nothing becomes trusted knowledge without your decision." : "New captures wait there until you choose a home."}</span>
+              <span>{inboxCount ? "Review captures and decide what to trust." : "New captures wait here until you file them."}</span>
             </span>
             <ArrowRight size={14} className="gx-nudge" />
           </button>
@@ -445,7 +449,7 @@ export function HomePage({
             <div className="gx-home-column">
               <header>
                 <h2>Libraries</h2>
-                <button type="button" className="gx-link" onClick={onOpenLibraries}>View all</button>
+                <button type="button" className="gx-link" onClick={onOpenLibraries}>View all <ArrowRight size={13} /></button>
               </header>
               {recentBases.map((base) => (
                 <button type="button" className="gx-row" key={base.id} onClick={() => onOpenBase(base.id)}>
@@ -460,7 +464,7 @@ export function HomePage({
               {!basesReady && <RowSkeletons />}
               {basesReady && recentBases.length === 0 && (
                 <div className="gx-empty-inline">
-                  <span><strong>No libraries yet.</strong> Give a subject a home once it becomes clear — captures can wait in Inbox.</span>
+                  <span><strong>No libraries yet.</strong> Start one to keep your sources and questions together.</span>
                   <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" onClick={onCreateBase}><Plus size={13} />New library</button>
                 </div>
               )}
@@ -485,7 +489,7 @@ export function HomePage({
               })}
               {!sourcesReady && <RowSkeletons />}
               {sourcesReady && recentSources.length === 0 && (
-                <div className="gx-empty-inline"><span>Notes, files, pages and recordings you capture show up here first.</span></div>
+                <div className="gx-empty-inline"><span>Your latest notes, files, web pages and recordings will appear here.</span></div>
               )}
             </div>
           </div>

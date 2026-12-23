@@ -81,6 +81,17 @@ function SidebarChrome() {
 describe("sidebar layout", () => {
   const resetName = "Reset to automatic";
 
+  it("keeps the exact Inbox count accessible when the rail abbreviates it", () => {
+    const { rerender } = render(<AtlasRail active="home" inboxCount={1234} onNavigate={vi.fn()} />);
+    const inbox = screen.getByRole("button", { name: "Inbox" });
+    expect(inbox).toHaveAccessibleDescription("1234");
+    expect(within(inbox).getByText("99+")).toHaveAttribute("aria-hidden", "true");
+
+    rerender(<AtlasRail active="inbox" inboxCount={0} onNavigate={vi.fn()} />);
+    expect(inbox).not.toHaveAttribute("aria-describedby");
+    expect(inbox).toHaveAttribute("aria-current", "page");
+  });
+
   it.each([720, 900, 1080])("can pin and reset the compact sidebar at %i px", async (width) => {
     vi.stubGlobal("innerWidth", width);
     const user = userEvent.setup();

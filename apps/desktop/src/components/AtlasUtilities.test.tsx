@@ -1,11 +1,46 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { createKnowledgeBaseSchema } from "@gunther/contracts";
 import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiRequestError, knowledgeApi } from "../api";
 import type { MobileGatewayStatus, MobileRelaySettings } from "../devicePairing";
 import * as recordingSpool from "../services/recordingSpool";
-import { CaptureSheet, SettingsPageV2 } from "./AtlasUtilities";
+import { CaptureSheet, CreateKnowledgeBaseSheet, SettingsPageV2 } from "./AtlasUtilities";
+
+it("explains missing library details and saves the chosen accent with the trimmed fields", async () => {
+  const user = userEvent.setup();
+  const onSave = vi.fn().mockResolvedValue(undefined);
+  render(<CreateKnowledgeBaseSheet open onClose={vi.fn()} onSave={onSave} />);
+  const dialog = within(screen.getByRole("dialog", { name: "Create library" }));
+  const save = dialog.getByRole("button", { name: "Create library" });
+  expect(save).toBeDisabled();
+  expect(save).toHaveAccessibleDescription(/name/);
+  await user.type(dialog.getByRole("textbox", { name: "Name" }), " Archive ");
+  await user.type(dialog.getByRole("textbox", { name: "Guiding question" }), "How did it change?");
+  expect(save).toHaveAccessibleDescription(/description/);
+  await user.type(dialog.getByRole("textbox", { name: "Description" }), "Field notes");
+  const blue = dialog.getByRole("button", { name: "Use blue accent" });
+  await user.click(blue);
+  expect(blue).toHaveAttribute("aria-pressed", "true");
+  await user.click(save);
+  expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+    title: "Archive", question: "How did it change?", description: "Field notes", color: "blue",
+  }));
+});
+
+it("keeps a 1,000-unit guiding question and ends its subtitle before a split emoji", async () => {
+  const onSave = vi.fn().mockResolvedValue(undefined);
+  render(<CreateKnowledgeBaseSheet open onClose={vi.fn()} onSave={onSave} />);
+  const dialog = within(screen.getByRole("dialog", { name: "Create library" }));
+  const prefix = "a".repeat(236);
+  const question = `${prefix}👩‍🔬`.padEnd(1000, "b");
+  fireEvent.change(dialog.getByLabelText("Name"), { target: { value: "Research" } });
+  fireEvent.change(dialog.getByLabelText("Guiding question"), { target: { value: question } });
+  fireEvent.change(dialog.getByLabelText("Description"), { target: { value: "Field notes" } });
+  await userEvent.click(dialog.getByRole("button", { name: "Create library" }));
+  expect(createKnowledgeBaseSchema.parse(onSave.mock.calls[0]?.[0])).toMatchObject({ question, subtitle: prefix });
+});
 
 const menuBar = vi.hoisted(() => ({
   getMenuBarMode: vi.fn(),

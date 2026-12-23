@@ -1,6 +1,6 @@
 import type { SourceKind, TrashItem } from "@gunther/contracts";
 import { AudioLines, Camera, CircleAlert, FileText, Globe, LoaderCircle, NotebookPen, RotateCcw, Table2, Trash2, type LucideIcon } from "lucide-react";
-import { useCallback, useEffect, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { knowledgeApi } from "../api";
 import { LibraryGlyph } from "../design/LibraryGlyph";
 import { SOURCE_KIND_LABEL } from "../items/itemRef";
@@ -135,11 +135,11 @@ export function TrashPage({ onNotify, onRestored }: TrashPageProps) {
     {loading && <div className="gx-trash-list is-loading" aria-label="Opening Trash">{[0, 1, 2].map((index) => <div className="gx-inbox-skeleton" key={index} aria-hidden="true"><i /><span><b /><b /></span></div>)}</div>}
 
     {!loading && !error && entries.length > 0 && <ul className="gx-trash-list" aria-label="Items in Trash">
-      {entries.map((entry, index) => {
+      {entries.map((entry) => {
         const key = keyOf(entry);
         const working = workingId === key;
         const left = daysLeft(entry);
-        return <li key={key} className={`gx-trash-row ${working ? "is-working" : ""}`} style={{ "--i": index } as CSSProperties}>
+        return <li key={key} className={`gx-trash-row ${working ? "is-working" : ""}`}>
           <EntryIcon entry={entry} />
           <div className="gx-trash-body">
             <strong>{entry.title}</strong>

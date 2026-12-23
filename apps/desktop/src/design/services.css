@@ -87,28 +87,11 @@
 .service-control > small:empty { display: none; }
 .service-control > small.is-problem { color: var(--gx-danger); }
 
-.service-control input[type="text"],
-.service-control input[type="url"],
-.service-control input[type="number"],
-.service-control input[type="password"] {
-  width: 100%;
-  max-width: 440px;
-  height: 32px;
-  padding: 0 10px;
-  border: 1px solid var(--gx-line-2);
-  border-radius: var(--gx-radius-sm);
-  background: var(--gx-surface);
-  color: var(--gx-ink);
-  font: inherit;
-  font-size: var(--gx-text-sm);
-  transition: border-color var(--gx-dur-fast) var(--gx-ease), box-shadow var(--gx-dur-fast) var(--gx-ease);
-}
+.service-control input:not([type="checkbox"]) { width: 100%; max-width: 440px; }
 .service-control input[type="number"] { max-width: 120px; font-variant-numeric: tabular-nums; }
 .service-control input.is-mono,
 .service-control input[type="password"],
 .service-secret-input input { font-family: var(--gx-font-mono); font-size: calc(12.5px * var(--gx-fs, 1)); }
-.service-control input::placeholder { color: var(--gx-ghost); }
-.service-control input:hover { border-color: var(--gx-line-3); }
 .service-field.has-problem input { border-color: color-mix(in srgb, var(--gx-danger) 55%, transparent); }
 
 .service-segmented {
@@ -161,9 +144,13 @@
 .service-switch input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
 .service-switch i { position: absolute; inset: 0; border-radius: 10px; background: var(--gx-line-3); transition: background-color var(--gx-dur) var(--gx-ease); }
 .service-switch i::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--gx-ink); box-shadow: var(--gx-shadow-xs); transition: transform var(--gx-dur) var(--gx-ease-spring); }
-.service-switch input:checked + i { background: var(--gx-ink); }
+.service-switch input:checked + i { background: var(--gx-brand); }
 .service-switch input:checked + i::after { background: var(--gx-on-ink); transform: translateX(14px); }
-.service-switch input:focus-visible + i { outline: 2px solid var(--gx-ink); outline-offset: 2px; }
+.service-switch input:focus-visible + i { outline: 2px solid var(--gx-focus); outline-offset: 2px; }
+@media (forced-colors: active) {
+  .service-switch input { opacity: 1; }
+  .service-switch i { display: none; }
+}
 
 .service-editor-footer {
   margin-top: 16px;
@@ -210,7 +197,7 @@
   gap: 2px;
 }
 .settings-nav-item {
-  height: 34px;
+  min-height: var(--gx-control-h);
   padding: 0 10px;
   display: flex;
   align-items: center;
@@ -225,22 +212,21 @@
   transition: background-color var(--gx-dur-fast) var(--gx-ease), color var(--gx-dur-fast) var(--gx-ease);
 }
 .settings-nav-item:hover { background: var(--gx-hover); color: var(--gx-ink); }
-.settings-nav-item[aria-current="page"] { background: var(--gx-hover); color: var(--gx-ink); font-weight: 600; }
+.settings-nav-item[aria-current="page"] { background: var(--gx-brand-wash); color: var(--gx-ink); font-weight: 600; }
 .settings-nav-icon { display: inline-flex; color: var(--gx-faint); }
-.settings-nav-item[aria-current="page"] .settings-nav-icon { color: var(--gx-ink); }
+.settings-nav-item[aria-current="page"] .settings-nav-icon { color: var(--gx-brand); }
 .settings-nav-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .settings-nav-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--gx-danger); }
 
 .settings-pane { min-width: 0; }
 .settings-pane-header { margin: 0 0 18px; }
-.settings-pane-header h2 { margin: 0; font-family: var(--gx-font-display); font-size: var(--gx-text-2xl); font-weight: 500; letter-spacing: -0.015em; line-height: 1.15; color: var(--gx-ink); }
+.settings-pane-header h2 { margin: 0; font-family: var(--gx-font-display); font-size: var(--gx-text-xl); font-weight: 500; letter-spacing: -0.015em; line-height: 1.15; color: var(--gx-ink); }
 .settings-pane-header p { margin: 6px 0 0; color: var(--gx-muted); font-size: var(--gx-text-sm); }
-/* Every block of a topic is one card; the first sits right under the heading. */
 .settings-pane > section {
-  margin-top: 16px;
+  margin-top: 24px;
   overflow: hidden;
-  border: 1px solid var(--gx-line-2);
-  border-radius: var(--gx-radius-lg);
+  border: 1px solid var(--gx-line);
+  border-radius: var(--gx-radius-md);
   background: var(--gx-surface);
 }
 .settings-pane > header + section { margin-top: 0; }
@@ -256,23 +242,26 @@
 .settings-pane > section > .setting-heading > span { gap: 3px; }
 .settings-pane > section > .setting-heading strong { font-family: var(--gx-font-display); font-size: var(--gx-text-lg); font-weight: 500; letter-spacing: -0.005em; }
 .settings-pane > section > .setting-heading small { font-size: var(--gx-text-xs); line-height: 1.45; }
-.settings-pane .setting-row { min-height: 60px; }
+.settings-pane .setting-row { min-height: 64px; }
+.settings-pane .setting-row:has(> select) { flex-wrap: wrap; gap: 8px 16px; }
+.settings-pane .setting-row:has(> select) > span:first-child { flex: 1 1 16em; min-width: 0; }
+.settings-pane .setting-row > select { min-inline-size: min(100%, 12em); }
 .settings-pane .setting-row > span:first-child { gap: 2px; }
 .settings-pane .setting-row strong { font-size: var(--gx-text-sm); font-weight: 600; }
 .settings-pane .setting-row small { font-size: var(--gx-text-xs); line-height: 1.45; }
 .settings-pane .setting-row.is-problem { background: var(--gx-danger-wash); }
-.settings-pane .gx-menu-label { padding-top: 14px; font-size: var(--gx-text-2xs); text-transform: uppercase; letter-spacing: 0.07em; }
+.settings-pane .gx-menu-label { padding-top: 14px; font-size: var(--gx-text-xs); letter-spacing: normal; }
 .model-roles-alert { margin-left: 8px; padding: 1px 7px; border-radius: var(--gx-radius-pill); background: var(--gx-danger-wash); color: var(--gx-danger); font-size: var(--gx-text-2xs); font-weight: 600; letter-spacing: 0; text-transform: none; }
 
 @media (max-width: 900px) {
   .settings-layout { grid-template-columns: 1fr; gap: 14px; }
   .settings-nav { position: static; display: flex; gap: 4px; overflow-x: auto; padding-bottom: 2px; }
-  .settings-nav-item { flex: none; }
+  .settings-nav-item { flex: none; outline-offset: -2px; }
 }
 
 /* Settings → Developer: recent log lines and background jobs, dense and neutral. */
-.developer-heading .setting-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; }
-.developer-heading select { height: 28px; padding: 0 6px; border: 1px solid var(--gx-line-2); border-radius: 7px; background: var(--gx-surface); color: var(--gx-ink); font-size: var(--gx-text-xs); }
+.settings-pane > section > .developer-heading { flex-wrap: wrap; }
+.developer-heading .setting-actions { margin-left: auto; min-width: 0; max-width: 100%; flex-wrap: wrap; }
 .developer-log, .developer-jobs { margin: 0; padding: 0; list-style: none; max-height: 360px; overflow: auto; }
 .developer-log li {
   display: grid;

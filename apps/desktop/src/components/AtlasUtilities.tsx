@@ -1,6 +1,6 @@
 import { persistentStorage } from "../persistentStorage";
 import { flushPersistentStorage } from "../persistentStorage";
-import type { CreateKnowledgeBaseInput, RecordingSession } from "@gunther/contracts";
+import { createKnowledgeBaseSchema, type CreateKnowledgeBaseInput, type RecordingSession } from "@gunther/contracts";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
 import {
@@ -14,7 +14,6 @@ import {
   NotebookPen,
   Search,
   Trash2,
-  BookOpen,
   Camera,
   Check,
   ChevronRight,
@@ -37,6 +36,7 @@ import {
 } from "lucide-react";
 import type { KnowledgeBase } from "../atlas";
 import { ApiRequestError, knowledgeApi } from "../api";
+import { LibraryGlyph } from "../design/LibraryGlyph";
 import type { ThemePreference } from "../design/theme";
 import { appendStoredCapture } from "../localCaptureQueue";
 import {
@@ -796,6 +796,22 @@ export function CaptureSheet({ open, bases, workspaceId = null, resolveWorkspace
   </>;
 }
 
+function librarySubtitle(question: string) {
+  const limit = createKnowledgeBaseSchema.shape.subtitle.unwrap().maxLength;
+  if (limit === null || question.length <= limit) return question;
+
+  // The schema counts UTF-16 units. Stop before the grapheme crossing that boundary.
+  let end = limit;
+  if (typeof Intl.Segmenter === "function") {
+    const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(question);
+    end = graphemes.containing(limit)?.index ?? limit;
+  } else if ((question.codePointAt(limit - 1) ?? 0) > 0xffff) {
+    // Older webviews can still preserve surrogate pairs.
+    end -= 1;
+  }
+  return question.slice(0, end).trimEnd() || "…";
+}
+
 export function CreateKnowledgeBaseSheet({ open, base, onClose, onSave, onTrash }: { open: boolean; base?: KnowledgeBase | undefined; onClose: () => void; onSave: (payload: CreateKnowledgeBaseInput) => Promise<void>; /** Editing only: move the library, and the sources only it holds, to Trash. */ onTrash?: () => void }) {
   const [title, setTitle] = useState("");
   const [eyebrow, setEyebrow] = useState("Personal knowledge");
@@ -806,6 +822,7 @@ export function CreateKnowledgeBaseSheet({ open, base, onClose, onSave, onTrash 
   const [error, setError] = useState<string | null>(null);
   const dialog = useRef<HTMLElement>(null);
   const titleField = useRef<HTMLInputElement>(null);
+  const hintId = useId();
   useModalFocusTrap(dialog, open, titleField);
   useEscape(onClose, open);
   useEffect(() => {
@@ -819,17 +836,23 @@ export function CreateKnowledgeBaseSheet({ open, base, onClose, onSave, onTrash 
   }, [base, open]);
   if (!open) return null;
 
+  const hint = !title.trim() ? "Enter a library name."
+    : question.trim().length < 3 ? "Write a guiding question of at least 3 characters."
+    : description.trim().length < 3 ? "Add a description of at least 3 characters."
+    : "";
+
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!title.trim() || !question.trim() || !description.trim()) return;
+    if (hint || working) return;
+    const guidingQuestion = question.trim();
     setWorking(true);
     setError(null);
     try {
       await onSave({
         title: title.trim(),
         eyebrow: eyebrow.trim() || "Personal knowledge",
-        subtitle: question.trim(),
-        question: question.trim(),
+        subtitle: librarySubtitle(guidingQuestion),
+        question: guidingQuestion,
         description: description.trim(),
         color,
       });
@@ -837,21 +860,64 @@ export function CreateKnowledgeBaseSheet({ open, base, onClose, onSave, onTrash 
       setQuestion("");
       setDescription("");
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not create the library");
+      setError(reason instanceof Error ? reason.message : "Could not save the library");
     } finally {
       setWorking(false);
     }
   };
 
-  return <section ref={dialog} className="atlas-overlay" onMouseDown={onClose} role="dialog" aria-modal="true" aria-label={base ? "Edit library" : "Create library"} tabIndex={-1}><form className="create-base-sheet" onMouseDown={(event) => event.stopPropagation()} onSubmit={(event) => void submit(event)}>
-    <header role="none"><span><small>{base ? "Library settings" : "New library"}</small><strong>{base ? "Edit library" : "Start a library"}</strong></span><button type="button" onClick={onClose} aria-label="Close library details"><X size={17} /></button></header>
-    <div className="create-base-intro"><span><BookOpen size={18} /></span><div><h2>{base ? "Keep the field boundary explicit." : "Create a lasting home for this subject."}</h2><p>{base ? "Changes update the library’s identity without rewriting its sessions, sources, or accepted revisions." : "A library is a durable home for one subject — for example, Bioinformatics. Capture first, then file documents, notes, photos, links, recordings and data here once they belong together."}</p></div></div>
-    {!base && <div className="create-base-path" aria-label="Library setup path"><span><i>1</i><strong>Name the subject</strong><small>Create its boundary</small></span><em /><span><i>2</i><strong>Bring sources</strong><small>Any captured material</small></span><em /><span><i>3</i><strong>Build knowledge</strong><small>Review and connect</small></span></div>}
-    <div className="create-base-fields"><label><span>Name</span><input ref={titleField} value={title} onChange={(event) => setTitle(event.target.value)} placeholder="e.g. Decision Science" maxLength={160} /></label><label><span>Field label</span><input value={eyebrow} onChange={(event) => setEyebrow(event.target.value)} placeholder="e.g. Applied reasoning" maxLength={80} /></label><label className="is-wide"><span>Guiding question</span><textarea value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="What do you want this library to help you understand?" rows={2} maxLength={1000} /></label><label className="is-wide"><span>Description</span><textarea value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Describe its scope, boundaries, and intended use." rows={3} maxLength={2000} /></label></div>
-    <fieldset className="create-base-color"><legend>Accent</legend>{(["green", "blue", "clay"] as const).map((item) => <button type="button" key={item} className={`color-${item} ${color === item ? "is-active" : ""}`} onClick={() => setColor(item)} aria-label={`Use ${item} accent`}><i />{item}{color === item && <Check size={12} />}</button>)}</fieldset>
-    {error && <p className="create-base-error" role="alert"><CircleAlert size={13} />{error}</p>}
-    <footer>{base && onTrash ? <button type="button" className="quiet-button gx-sheet-trash" onClick={onTrash}><Trash2 size={13} />Move library to Trash</button> : <span>{base ? "Session history and accepted knowledge stay unchanged." : "Inbox sources can be filed here at any time."}</span>}<div><button type="button" className="quiet-button" onClick={onClose}>Cancel</button><button className="primary-button" disabled={working || !title.trim() || question.trim().length < 3 || description.trim().length < 3}>{working ? "Saving…" : base ? "Save details" : "Create library"}<ArrowRight size={14} /></button></div></footer>
-  </form></section>;
+  return (
+    <section ref={dialog} className="atlas-overlay" onMouseDown={onClose} role="dialog"
+      aria-modal="true" aria-label={base ? "Edit library" : "Create library"} tabIndex={-1}>
+      <form className="create-base-sheet" onMouseDown={(event) => event.stopPropagation()} onSubmit={(event) => void submit(event)}>
+        <header>
+          <LibraryGlyph base={{ title, color }} size="lg" />
+          <h2>{base ? "Edit library" : "New library"}</h2>
+          <button type="button" className="gx-icon-button" onClick={onClose} aria-label="Close library details"><X size={17} /></button>
+        </header>
+        <div className="create-base-fields">
+          <label>Name
+            <input ref={titleField} value={title} onChange={(event) => setTitle(event.target.value)} maxLength={160} required />
+          </label>
+          <label>Field label
+            <input value={eyebrow} onChange={(event) => setEyebrow(event.target.value)} maxLength={80} />
+          </label>
+          <label className="is-wide">Guiding question
+            <textarea value={question} onChange={(event) => setQuestion(event.target.value)}
+              placeholder="What do you want to understand?" rows={2} maxLength={1000} required />
+          </label>
+          <label className="is-wide">Description
+            <textarea value={description} onChange={(event) => setDescription(event.target.value)}
+              placeholder="What belongs in this library?" rows={3} maxLength={2000} required />
+          </label>
+          <fieldset className="create-base-color is-wide">
+            <legend>Accent</legend>
+            {(["green", "blue", "clay"] as const).map((item) => (
+              <button type="button" key={item} className={`color-${item}`} aria-pressed={color === item}
+                onClick={() => setColor(item)} aria-label={`Use ${item} accent`}>
+                <i>{color === item && <Check size={12} />}</i>{item}
+              </button>
+            ))}
+          </fieldset>
+          {base && onTrash && (
+            <button type="button" className="gx-btn gx-btn-ghost gx-sheet-trash is-wide" onClick={onTrash}>
+              <Trash2 size={14} />Move library to Trash
+            </button>
+          )}
+        </div>
+        <footer>
+          {error && <p className="create-base-error" role="alert"><CircleAlert size={15} />{error}</p>}
+          <span role="status" id={hintId}>{hint}</span>
+          <div>
+            <button type="button" className="gx-btn gx-btn-ghost" onClick={onClose}>Cancel</button>
+            <button type="submit" className="gx-btn gx-btn-primary" disabled={working || !!hint} aria-describedby={hint ? hintId : undefined}>
+              {working ? "Saving…" : base ? "Save details" : "Create library"}
+            </button>
+          </div>
+        </footer>
+      </form>
+    </section>
+  );
 }
 
 async function writeClipboard(value: string): Promise<void> {

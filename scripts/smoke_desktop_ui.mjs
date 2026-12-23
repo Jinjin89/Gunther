@@ -362,12 +362,10 @@ const setAriaValueExpression = (ariaLabel, value) => `(() => {
 })()`;
 
 const setLabeledValueExpression = (labelText, value) => `(() => {
-  const label = [...document.querySelectorAll('label')].find((candidate) => {
-    const heading = candidate.querySelector(':scope > span');
-    return heading && heading.textContent.trim() === ${JSON.stringify(labelText)};
-  });
-  const element = label && label.querySelector('input, textarea');
-  if (!element) return false;
+  const label = [...document.querySelectorAll('[role="dialog"][aria-label="Create library"] label')]
+    .find((candidate) => candidate.textContent.trim() === ${JSON.stringify(labelText)});
+  const element = label?.control;
+  if (!(element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) || element.disabled) return false;
   const prototype = element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
   Object.getOwnPropertyDescriptor(prototype, 'value').set.call(element, ${JSON.stringify(value)});
   element.dispatchEvent(new Event('input', { bubbles: true }));
@@ -520,7 +518,8 @@ async function run() {
     const resizeViewport = (width, height) => cdp.send("Emulation.setDeviceMetricsOverride", {
       width, height, deviceScaleFactor: 1, mobile: false,
     });
-    const wideViewport = () => resizeViewport(1280, 820);
+    const desktopWidth = 1280;
+    const wideViewport = () => resizeViewport(desktopWidth, 820);
     await wideViewport();
     await cdp.send("Page.navigate", { url: uiOrigin });
     await waitForEvaluation(
@@ -543,6 +542,7 @@ async function run() {
       throw new SmokeFailure("All capture options was not clickable");
     }
     await waitForEvaluation(cdp, "document.querySelector('[role=dialog][aria-label=\"Capture something\"]') !== null", "Capture dialog");
+    await screenshot("capture");
     // Capture opens ready to write a note; the type bar still selects it explicitly.
     if (!await cdp.evaluate(clickExpression("[role=tab]", "Note"))) {
       throw new SmokeFailure("The Note capture type was not selectable");
@@ -569,7 +569,41 @@ async function run() {
       throw new SmokeFailure("Library navigation was not clickable");
     }
     await waitForEvaluation(cdp, "document.querySelector('.gx-libraries h1')?.textContent.trim() === 'Libraries'", "Libraries view");
-    if (!await cdp.evaluate(clickExpression("button", "New library"))) {
+
+    // Exercise both ways of reaching the rail while Inbox still has the captured note.
+    const automaticDesktop = `innerWidth === ${desktopWidth}
+      && document.querySelector('button[aria-label="Collapse Gunther sidebar"][aria-expanded="true"]')
+      && !document.querySelector('button[aria-label="Reset to automatic"]')`;
+    const checkRail = (manual) => waitForEvaluation(cdp, `(() => {
+      const sidebar = document.querySelector('aside[aria-label="Primary navigation"]');
+      if (!sidebar || !document.querySelector('button[aria-label="Expand Gunther sidebar"][aria-expanded="false"]')
+        || Boolean(sidebar.querySelector('button[aria-label="Reset to automatic"]')) !== ${manual}) return false;
+      const inbox = sidebar.querySelector('button[aria-label="Inbox"]');
+      const count = document.getElementById(inbox?.getAttribute('aria-describedby'));
+      if (!count || !inbox.contains(count) || count.textContent.trim() !== '1'
+        || count.closest('[aria-hidden="true"]') || !count.getClientRects().length) return false;
+      const rail = sidebar.getBoundingClientRect();
+      return ['Home', 'Libraries', 'Inbox', 'Trash', 'Settings', 'Account'].every((name) => {
+        const button = sidebar.querySelector('nav button[aria-label="' + name + '"]');
+        const icon = button?.querySelector('svg, .gx-avatar')?.getBoundingClientRect();
+        if (!icon?.width || !icon.height) return false;
+        const row = button.getBoundingClientRect();
+        const center = icon.left + icon.width / 2;
+        return Math.abs(center - (rail.left + rail.width / 2)) <= 1
+          && Math.abs(center - (row.left + row.width / 2)) <= 1
+          && Math.abs(icon.top + icon.height / 2 - (row.top + row.height / 2)) <= 1;
+      });
+    })()`, `centered navigation icons and linked Inbox count on the ${manual ? "manual" : "automatic"} rail`);
+    await waitForEvaluation(cdp, clickExpression("button", "Collapse Gunther sidebar"), "manual sidebar collapse");
+    await checkRail(true);
+    await waitForEvaluation(cdp, clickExpression("button", "Reset to automatic"), "reset sidebar preference");
+    await waitForEvaluation(cdp, automaticDesktop, "automatic desktop sidebar after reset");
+    await resizeViewport(960, 640);
+    await checkRail(false);
+    await wideViewport();
+    await waitForEvaluation(cdp, automaticDesktop, "automatic desktop sidebar after widening");
+
+    if (!await cdp.evaluate(clickExpression(".gx-libraries button", "New library"))) {
       throw new SmokeFailure("New library was not clickable");
     }
     await waitForEvaluation(cdp, "document.querySelector('[role=dialog][aria-label=\"Create library\"]') !== null", "library dialog");
@@ -578,13 +612,15 @@ async function run() {
     const createSheetReachable = await cdp.evaluate(`(() => {
       const sheet = document.querySelector('.create-base-sheet');
       const header = sheet?.querySelector(':scope > header')?.getBoundingClientRect();
+      const fields = sheet?.querySelector('.create-base-fields');
       const cancel = [...(sheet?.querySelectorAll('button') ?? [])].find((button) => button.textContent.trim() === 'Cancel');
       const create = [...(sheet?.querySelectorAll('button') ?? [])].find((button) => button.textContent.trim() === 'Create library');
-      if (!sheet || !header || !cancel || !create) return { ok: false, reason: 'missing controls' };
-      sheet.scrollTop = sheet.scrollHeight;
+      if (!fields || !header || !cancel || !create) return { ok: false, reason: 'missing controls' };
+      fields.scrollTop = fields.scrollHeight;
       const cancelBox = cancel.getBoundingClientRect();
       const createBox = create.getBoundingClientRect();
-      const ok = cancelBox.width > 0 && cancelBox.height > 0 && createBox.width > 0 && createBox.height > 0
+      const ok = fields.clientHeight > 0 && fields.scrollTop + fields.clientHeight >= fields.scrollHeight - 1
+        && cancelBox.width > 0 && cancelBox.height > 0 && createBox.width > 0 && createBox.height > 0
         && cancelBox.left >= 0 && createBox.left >= 0
         && cancelBox.top >= header.bottom - 1 && createBox.top >= header.bottom - 1
         && cancelBox.bottom <= innerHeight + 1 && createBox.bottom <= innerHeight + 1
@@ -594,6 +630,7 @@ async function run() {
     if (!createSheetReachable.ok) {
       throw new SmokeFailure(`Create library actions were not reachable at 960x640: ${JSON.stringify(createSheetReachable)}`);
     }
+    await screenshot("create-library");
     await wideViewport();
     for (const [label, value] of [
       ["Name", libraryTitle],
@@ -739,9 +776,8 @@ async function run() {
       throw new SmokeFailure("Library navigation was not clickable after filing");
     }
     await waitForEvaluation(cdp, "document.querySelector('.gx-libraries h1')?.textContent.trim() === 'Libraries'", "Libraries view after filing");
-    if (!await cdp.evaluate(clickExpression("button", libraryTitle))) {
-      throw new SmokeFailure("The created knowledge base was not clickable");
-    }
+    const openCreatedLibrary = clickExpression(".gx-libraries button", libraryTitle);
+    await waitForEvaluation(cdp, openCreatedLibrary, "created library card after filing");
     await waitForEvaluation(cdp, libraryWelcome, "reopened library with Chat in the middle");
 
     const sourceRow = `.contents[aria-label="Sources"] [data-row=${JSON.stringify(`source:${source.id}`)}]`;
@@ -940,10 +976,28 @@ async function run() {
         && document.querySelector('${planning} .plan-source-scope p')?.textContent.trim() === ${JSON.stringify(`Using ${sources.length} ${sourceNoun}`)}`,
       "Report Setup enables Plan with the current source selection",
     );
+    // Compare the native Audience and Length menus to Title, allowing a CSS pixel for rounding.
+    const reportFieldsFit = `(() => {
+      const options = document.querySelector('${planning} [data-stage="setup"] [aria-label="Output options"]');
+      const title = options?.querySelector('.plan-title input');
+      const selects = options?.querySelectorAll('select');
+      if (!title || selects.length !== 2) return false;
+      const pane = options.closest('.library-middle-page');
+      const height = title.getBoundingClientRect().height;
+      return pane.scrollWidth <= pane.clientWidth + 1 && [title, ...selects].every((field) => {
+        const box = field.getBoundingClientRect();
+        const bounds = field.labels[0].getBoundingClientRect();
+        return !field.disabled && box.height >= 36 && Math.abs(box.height - height) <= 1
+          && box.width > 0 && box.left >= bounds.left - 1 && box.right <= bounds.right + 1;
+      });
+    })()`;
+    await waitForEvaluation(cdp, `innerWidth === ${desktopWidth} && ${reportFieldsFit}`, "Report field sizing on desktop");
+    await screenshot("report-setup");
+    await resizeViewport(900, 640);
+    await waitForEvaluation(cdp, `${inspectorRailAt900} && ${reportFieldsFit}`, "Report field sizing with the Inspector rail");
     if (!await cdp.evaluate(clickExpression("button", "Back to chat"))) {
       throw new SmokeFailure("Report Setup could not return to Chat");
     }
-    await resizeViewport(900, 640);
     await waitForEvaluation(cdp, `${libraryChatOpen} && ${inspectorRailAt900}`, "narrow Ask window with selected sources");
     const selectedLayout = await readComposerLayout();
     if (selectedLayout.right > 900 || selectedLayout.bottom > 640 || selectedLayout.overlaps.length || selectedLayout.outsideComposer.length || (selectedLayout.modelTextWidth !== null && selectedLayout.modelTextWidth <= 0) || selectedLayout.rowCount > 2 || Math.abs(selectedLayout.micTop - selectedLayout.sendTop) > 1 || selectedLayout.micRight > selectedLayout.sendLeft || selectedLayout.scopeText !== `${sources.length} selected`) {
@@ -1105,9 +1159,7 @@ async function run() {
       throw new SmokeFailure("Library navigation was not clickable before checking Studio");
     }
     await waitForEvaluation(cdp, "document.querySelector('.gx-libraries h1')?.textContent.trim() === 'Libraries'", "Libraries view before checking Studio");
-    if (!await cdp.evaluate(clickExpression("button", libraryTitle))) {
-      throw new SmokeFailure("The created knowledge base could not be reopened");
-    }
+    await waitForEvaluation(cdp, openCreatedLibrary, "created library card after model removal");
     await waitForEvaluation(cdp, `${libraryChatOpen} && ${courseSelection(true)}`, "shared source selection persists after reopening the library");
     await waitForEvaluation(
       cdp,
@@ -1260,7 +1312,7 @@ async function run() {
 
     result = {
       status: "passed",
-      checks: 53,
+      checks: 57,
       browser: path.basename(chromeBinary),
       knowledgeBaseId: knowledgeBase.id,
       noteId: filedNote.id,
@@ -1270,6 +1322,8 @@ async function run() {
         "production bundle rendered in real Chrome",
         "capture before organize",
         "Quick note persisted to Inbox",
+        "Manual desktop collapse centered the navigation icons and linked the pending count to Inbox",
+        "Automatic narrow navigation centered the icons, kept the Inbox count and expanded again on desktop",
         "library created through UI",
         "Create library actions stayed reachable after scrolling at 960 × 640",
         "Add source opened Note capture for the open library",
@@ -1282,6 +1336,8 @@ async function run() {
         "grounded Chat answer persisted with a cited passage, Brief and Trace in the wider Evidence Inspector",
         "Chats search reopened a saved answer",
         "grounded answer showed key results waiting for an Analysis model",
+        "Report Audience and Length matched Title height and fit the desktop form",
+        "Report fields kept their usable height and fit at 900 × 640",
         "Report opened Setup and blocked Plan after the model was removed",
         "Chat kept All sources or selected sources, ≤2 non-overlapping toolbar rows and side-by-side voice/send actions at 900 × 640",
         "Sources showed the total and fit at 900 × 640, with Studio available from its rail",

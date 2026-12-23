@@ -3,6 +3,7 @@ import {
   type CreationTurn, type OutputScope, type OutputType, type PlanAnswer, type PlanCount, type PlanCountEdit,
   type PlanLine, type PlanOptions, type PlanPart, type PlanPreferences, type PlanSetup, type WorkPlan, type WorkPlanPatch,
 } from "@gunther/contracts";
+import { ArrowRight, ChevronRight, Library } from "lucide-react";
 import { createContext, useContext, useId, useLayoutEffect, useRef, useState, type FocusEvent, type ReactNode } from "react";
 import { ApiRequestError, OutputStoppedError } from "../api";
 import { resolveEffort } from "../models/askModel";
@@ -699,7 +700,7 @@ function PlanSettings({ type, value, preferences, entries, marks, optionsChanged
     optionsChanged({ model: ref, effort: resolveEffort(effort, selected.levels)?.id ?? null }, true);
   };
   const advanced = <div className="plan-advanced">
-    <div className="plan-fields">
+    <div className="plan-fields plan-options">
       {options.includes("language") && <label>Language
         <input value={value.language ?? ""} disabled={disabled} maxLength={100} placeholder="Automatic" onKeyDown={finishLineEdit}
           onChange={(event) => optionsChanged({ language: event.currentTarget.value })} />
@@ -711,7 +712,7 @@ function PlanSettings({ type, value, preferences, entries, marks, optionsChanged
           {THEMES.map((theme) => <option key={theme} value={theme}>{capitalize(theme)}</option>)}
         </select>
       </label>}
-      {options.includes("voices") && <div className="plan-fields" data-plan-field="voices">
+      {options.includes("voices") && <div className="plan-fields plan-options" data-plan-field="voices">
         {type.voices ? <VoiceFields options={type.voices} value={value.voices ?? null}
           disabled={disabled} onChange={(voices) => optionsChanged({ voices }, !type.voices?.allowCustom)} /> :
           <small className="plan-hint">Set up a voice provider to choose voices.</small>}
@@ -721,7 +722,7 @@ function PlanSettings({ type, value, preferences, entries, marks, optionsChanged
           onChange={(web) => optionsChanged({ web }, true)} showHint allowTurnOff />
       </div>
     </div>
-    {modelMenu && modelMenu.models.length > 0 && <div className="plan-fields" aria-label="Model settings">
+    {modelMenu && modelMenu.models.length > 0 && <div className="plan-fields plan-options" aria-label="Model settings">
       <label data-plan-field="model">Model
         <select value={value.model ?? ""} disabled={disabled} aria-invalid={modelError?.field === "model" || undefined}
           onChange={(event) => chooseModel(event.currentTarget.value || defaultModel?.ref || "")}>
@@ -746,19 +747,19 @@ function PlanSettings({ type, value, preferences, entries, marks, optionsChanged
 
   return <section ref={settings} className="plan-settings plan-panel" aria-label="Plan settings" onBlur={onBlur}>
     <div className="plan-source-scope" data-plan-field="scope">
-      <h2>Sources</h2>
+      <h2><Library size={16} aria-hidden="true" />Sources</h2>
       <p>Using {scopeLabel(value.scope)}</p>
       {!sameScope(value.scope, currentScope) && <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm"
         disabled={disabled || currentSourceState !== "ready"} onClick={() => optionsChanged({ scope: currentScope }, true)}>
         Use current selection
       </button>}
     </div>
-    <div className="plan-fields" aria-label="Output options">
-      {options.includes("focus") && <label>Focus
-        <textarea value={value.focus ?? ""} disabled={disabled} rows={3} maxLength={2_000}
+    <div className="plan-fields plan-options" aria-label="Output options">
+      {options.includes("focus") && <label className="plan-focus">Focus
+        <textarea value={value.focus ?? ""} placeholder="What should this cover?" disabled={disabled} rows={2} maxLength={2_000}
           onChange={(event) => optionsChanged({ focus: event.currentTarget.value })} />
       </label>}
-      {(stage === "setup" || title !== undefined) && <label>Title
+      {(stage === "setup" || title !== undefined) && <label className="plan-title">Title
         <input value={value.title ?? ""} placeholder={title ?? "Automatic"} maxLength={160} disabled={disabled} onKeyDown={finishLineEdit}
           onChange={(event) => optionsChanged({ title: event.currentTarget.value })} />
       </label>}
@@ -783,7 +784,7 @@ function PlanSettings({ type, value, preferences, entries, marks, optionsChanged
       </label>}
     </div>
     {stage === "setup" ? <details className="plan-more-options">
-      <summary>More options</summary>
+      <summary><ChevronRight size={16} aria-hidden="true" />More options</summary>
       {advanced}
     </details> : advanced}
   </section>;
@@ -1016,7 +1017,10 @@ function Setup({ local, props, running, turn, problem }: {
     </div>
     <PlanFooter>
       {running ? <Progress stage={stage} generating={false} onStop={onStop} /> :
-        <div className="plan-actions"><button type="button" className="gx-btn gx-btn-primary" disabled={Boolean(blocker)} onClick={plan}>Plan</button>
+        <div className="plan-actions">
+          <button type="button" className="gx-btn gx-btn-primary" disabled={Boolean(blocker)} onClick={plan}>
+            Plan<ArrowRight size={16} aria-hidden="true" />
+          </button>
           {blocker && <BlockerHint blocker={blocker} />}
         </div>}
       {problem && <p className="plan-problem" role="alert">{problem}</p>}
@@ -1217,7 +1221,9 @@ function PersistedPlan({ props, detail, work, sending, turn, problem }: {
           onClick={() => void act("approve")}>{approveLabel}</button>}
         {!question && <button type={showFeedback ? "submit" : "button"} form={showFeedback ? feedbackId : undefined}
           className={canApprove || needsFeedback ? "gx-btn gx-btn-quiet" : "gx-btn gx-btn-primary"}
-          disabled={!canPlan} onClick={showFeedback ? undefined : submitPlan}>{planLabel}</button>}
+          disabled={!canPlan} onClick={showFeedback ? undefined : submitPlan}>
+          {planLabel}{!reviewing && <ArrowRight size={16} aria-hidden="true" />}
+        </button>}
         {!reviewing && planBlocker && <BlockerHint blocker={planBlocker} invalid={!availability} />}
       </div>
       <SaveStatus draft={draft} />

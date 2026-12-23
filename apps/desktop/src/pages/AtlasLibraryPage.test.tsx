@@ -76,6 +76,7 @@ describe("AtlasLibraryPage", () => {
     );
 
     await user.type(screen.getByRole("textbox", { name: "Filter libraries" }), "planning");
+    expect(screen.getByRole("status")).toHaveTextContent("1 of 4 libraries");
     expect(screen.getByRole("button", { name: /Project Management/ })).toBeVisible();
     expect(screen.queryByRole("button", { name: /Bioinformatics/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Start a new library/ })).not.toBeInTheDocument();
@@ -83,5 +84,9 @@ describe("AtlasLibraryPage", () => {
     await user.clear(screen.getByRole("textbox", { name: "Filter libraries" }));
     await user.type(screen.getByRole("textbox", { name: "Filter libraries" }), "zzz");
     expect(screen.getByText("No library matches “zzz”.")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent("0 of 4 libraries");
+    await user.click(screen.getByRole("button", { name: "Clear filter" }));
+    expect(screen.getByRole("status")).toHaveTextContent("4 libraries");
+    expect(screen.getByRole("button", { name: /Start a new library/ })).toBeVisible();
   });
 });

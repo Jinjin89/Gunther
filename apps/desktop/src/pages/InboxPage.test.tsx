@@ -120,6 +120,15 @@ describe("InboxPageV3", () => {
     );
   });
 
+  it("opens library creation from an unfiled capture without filing it", async () => {
+    const onCreateBase = vi.fn();
+    renderInbox({ bases: [], onCreateBase });
+
+    await userEvent.click(await screen.findByRole("button", { name: "New library" }));
+    expect(onCreateBase).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button", { name: "File source" })).toBeDisabled();
+  });
+
   it("moves between rows with J and K and opens the focused row with Enter", async () => {
     const user = userEvent.setup();
     const onOpenItem = vi.fn();

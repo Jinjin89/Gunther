@@ -1,42 +1,48 @@
 /* Keyboard shortcut reference sheet and key combos. */
 .gx-combo { display: inline-flex; align-items: center; gap: 3px; }
-.gx-combo kbd { min-width: 21px; height: 21px; padding: 0 6px; font-size: calc(11px * var(--gx-fs, 1)); }
+.gx-shortcut-sheet .gx-combo kbd { min-width: 22px; min-height: 22px; height: auto; padding: 3px 6px; font-size: var(--gx-text-2xs); }
 .gx-sheet-scrim {
   position: fixed;
   inset: 0;
   z-index: 250;
   display: grid;
   place-items: center;
-  padding: 32px;
+  padding: clamp(12px, 4vw, 32px);
   background: var(--gx-overlay);
   -webkit-backdrop-filter: var(--gx-scrim-filter);
   backdrop-filter: var(--gx-scrim-filter);
   animation: gx-fade var(--gx-dur) var(--gx-ease) backwards;
 }
 .gx-shortcut-sheet {
-  width: min(760px, 100%);
+  width: min(var(--gx-content-w), 100%);
+  min-width: 0;
   max-height: min(680px, calc(100vh - 64px));
   display: flex;
   flex-direction: column;
   overflow: hidden;
   border: 1px solid var(--gx-glass-border);
-  border-radius: var(--gx-radius-xl);
-  background: var(--gx-surface);
-  box-shadow: var(--gx-glass-shadow);
+  border-radius: var(--gx-radius-lg);
+  background: var(--gx-canvas);
+  box-shadow: var(--gx-shadow-lg);
   animation: gx-pop var(--gx-dur-slow) var(--gx-ease) backwards;
 }
-.gx-shortcut-sheet > header { padding: 16px 14px 14px 20px; display: flex; align-items: center; gap: 11px; border-bottom: 1px solid var(--gx-line); }
-.gx-shortcut-sheet > header h2 { margin: 0; flex: 1; font-family: var(--gx-font-display); font-size: calc(21px * var(--gx-fs, 1)); font-weight: 500; letter-spacing: -0.012em; }
-.gx-shortcut-icon { width: 30px; height: 30px; display: grid; place-items: center; border: 1px solid var(--gx-line-2); border-radius: var(--gx-radius-sm); background: var(--gx-surface-2); color: var(--gx-muted); }
-.gx-shortcut-groups { padding: 8px 20px 18px; overflow-y: auto; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 36px; }
-.gx-shortcut-groups section { padding-top: 14px; break-inside: avoid; }
-.gx-shortcut-groups h3 { margin: 0 0 6px; color: var(--gx-faint); font-size: calc(11px * var(--gx-fs, 1)); font-weight: 650; letter-spacing: 0.05em; text-transform: uppercase; }
+.gx-shortcut-sheet > header { padding: 18px 18px 16px 24px; display: flex; align-items: center; gap: 11px; border-bottom: 1px solid var(--gx-line-2); }
+.gx-shortcut-sheet > header h2 { margin: 0; flex: 1; font: 500 calc(23px * var(--gx-fs, 1))/1.25 var(--gx-font-display); letter-spacing: -0.02em; }
+.gx-shortcut-icon { display: grid; place-items: center; color: var(--gx-brand); }
+.gx-shortcut-groups {
+  padding: 0 24px 24px;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 19em), 1fr));
+  column-gap: 36px;
+}
+.gx-shortcut-groups section { padding-top: 22px; }
+.gx-shortcut-groups h3 { margin: 0 0 8px; color: var(--gx-brand); font-size: var(--gx-text-2xs); font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
 .gx-shortcut-groups dl { margin: 0; }
-.gx-shortcut-groups dl > div { min-height: 34px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--gx-line); }
+.gx-shortcut-groups dl > div { min-height: 36px; padding-block: 6px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; border-bottom: 1px solid var(--gx-line); }
 .gx-shortcut-groups dl > div:last-child { border-bottom: 0; }
 .gx-shortcut-groups dt { color: var(--gx-ink-2); font-size: var(--gx-text-sm); }
-.gx-shortcut-groups dd { margin: 0; display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.gx-shortcut-groups dd { margin: 0; display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .gx-shortcut-groups dd > span { display: inline-flex; align-items: center; gap: 6px; }
 .gx-shortcut-groups dd em { color: var(--gx-faint); font-size: calc(11px * var(--gx-fs, 1)); font-style: normal; }
 .gx-shortcut-sheet > footer { padding: 11px 20px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; border-top: 1px solid var(--gx-line); background: var(--gx-surface-2); color: var(--gx-faint); font-size: var(--gx-text-xs); }
-@media (max-width: 640px) { .gx-shortcut-groups { grid-template-columns: 1fr; } }

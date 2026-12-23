@@ -229,6 +229,8 @@ describe("PlanningWorkspace", () => {
     const more = summary.closest("details")!;
     expect(more).not.toHaveAttribute("open");
     for (const name of ["Title", "Focus"]) expect(text(name)).toBeVisible();
+    expect(text("Title")).toHaveAttribute("placeholder", "Automatic");
+    expect(text("Title")).toHaveValue("");
     for (const name of ["Audience", "Length", "Use"]) expect(screen.getByRole("combobox", { name })).toBeVisible();
     for (const name of ["Model", "Effort", "Language", "Search the web", "New item for What to emphasize"]) {
       expect(within(more).getByLabelText(name, { exact: true })).not.toBeVisible();
@@ -246,6 +248,16 @@ describe("PlanningWorkspace", () => {
     await user.selectOptions(model, "studio");
     expect(screen.getByRole("button", { name: "Plan" })).toBeEnabled();
     expect(app.turn).not.toHaveBeenCalled();
+  });
+
+  it("keeps the generated title as a hint until the author supplies a title", () => {
+    const plan = planFor(flashcards);
+    mount({ initial: detailFor(flashcards, plan) });
+    expect(text("Title")).toHaveAttribute("placeholder", plan.proposal!.title);
+    expect(text("Title")).toHaveValue("");
+    change("Title", "A new title");
+    expect(text("Title")).toHaveValue("A new title");
+    expect(screen.getByRole("heading", { name: "A new title" })).toBeVisible();
   });
 
   it("shows reviewed web status in the proposal and keeps the options editable in review", () => {
