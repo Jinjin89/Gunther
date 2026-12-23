@@ -63,6 +63,7 @@ export function useSkillMenu(text: string, caret: number, skills: AskSkill[], on
   const menu = <TriggerMenu
     open={state.open}
     listId={state.listId}
+    activeId={state.activeId}
     label="Skills"
     announce={`${state.options.length} ${state.options.length === 1 ? "skill" : "skills"} available`}
     empty={state.options.length === 0 ? <div className="gx-mention-empty">{skills.length ? `No skill matches “${query}”` : "No skills yet."}</div> : undefined}
@@ -76,8 +77,8 @@ export function useSkillMenu(text: string, caret: number, skills: AskSkill[], on
         aria-selected={state.active?.command === skill.command}
         className={`gx-mention-option ${state.active?.command === skill.command ? "is-active" : ""}`}
         title={skill.description}
-        onMouseDown={(event) => { event.preventDefault(); if (state.trigger) onPick(skill, state.trigger); }}
-        onMouseEnter={() => state.setActiveIndex(index)}
+        onMouseMove={() => { if (state.active !== skill) state.setActiveIndex(index); }}
+        onClick={() => { if (state.trigger) onPick(skill, state.trigger); }}
       >
         <span className="gx-mention-title"><MatchedTitle title={skill.title} query={query} /></span>
         <small>/{skill.command}</small>
@@ -87,7 +88,6 @@ export function useSkillMenu(text: string, caret: number, skills: AskSkill[], on
   return {
     ...state,
     menu,
-    activeId: state.active ? state.optionId(state.active.command) : undefined,
     keyDown: (event: Parameters<typeof state.onKeyDown>[0]) => state.onKeyDown(event, (skill, trigger) => onPick(skill, trigger)),
   };
 }

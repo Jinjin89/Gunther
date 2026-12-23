@@ -39,7 +39,7 @@
 .conversation-error span { flex: 1; }
 .conversation-error > button:not(.gx-btn) { width: 22px; height: 22px; display: grid; place-items: center; border: 0; border-radius: var(--gx-radius-xs); background: transparent; color: inherit; cursor: pointer; }
 
-/* The welcome is the title page of the library. */
+/* Keep the library identity and starter questions together. */
 .chat-welcome {
   container-type: inline-size;
   width: min(100%, 660px);
@@ -55,8 +55,8 @@
 }
 .chat-welcome h1 {
   max-width: 100%;
-  margin: clamp(16px, 3.5cqi, 24px) 0 0;
-  font: 500 calc(clamp(30px, 7cqi, 46px) * var(--gx-fs, 1))/1.1 var(--gx-font-display);
+  margin: clamp(12px, 2.5cqi, 16px) 0 0;
+  font: 650 calc(clamp(24px, 5cqi, 32px) * var(--gx-fs, 1))/1.18 var(--gx-font-sans);
   letter-spacing: -0.03em;
   text-wrap: balance;
 }
@@ -67,9 +67,9 @@
 }
 .chat-welcome > p:empty { display: none; }
 .chat-welcome > .chat-welcome-question {
-  margin-top: 16px;
+  margin-top: 12px;
   color: var(--gx-ink-2);
-  font: 400 var(--gx-text-xl)/1.4 var(--gx-font-display);
+  font: 500 var(--gx-text-lg)/1.45 var(--gx-font-sans);
   text-wrap: balance;
 }
 .chat-welcome > .chat-welcome-description {
@@ -78,9 +78,9 @@
   font: 400 var(--gx-text-md)/1.55 var(--gx-font-sans);
 }
 .chat-welcome > .chat-welcome-summary {
-  margin-top: 20px;
+  margin-top: 14px;
   color: var(--gx-ink-2);
-  font: 400 var(--gx-text-lg)/1.6 var(--gx-font-display);
+  font: 400 var(--gx-text-md)/1.55 var(--gx-font-sans);
 }
 .chat-welcome-meta {
   display: flex;
@@ -89,9 +89,7 @@
   justify-content: center;
   gap: 8px 16px;
   max-width: 100%;
-  margin-top: clamp(20px, 5cqi, 32px);
-  padding-top: 16px;
-  border-top: 1px solid var(--gx-line);
+  margin-top: clamp(16px, 3cqi, 22px);
   color: var(--gx-muted);
   font: 400 var(--gx-text-sm)/1.5 var(--gx-font-sans);
 }
@@ -99,7 +97,10 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  color: var(--gx-brand);
+  padding: 4px 10px;
+  background: var(--gx-surface-2);
+  border-radius: var(--gx-radius-pill);
+  color: var(--gx-ink-2);
   font-size: inherit;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
@@ -117,41 +118,42 @@
 .chat-welcome-status[role="alert"] { color: var(--gx-danger); }
 .chat-welcome-questions {
   width: min(100%, 34rem);
-  margin: 26px 0 0;
-  padding: 0;
+  margin: 18px 0 0;
+  padding: 4px;
   list-style: none;
-  border-bottom: 1px solid var(--gx-line);
+  border-radius: var(--gx-radius-lg);
+  background: var(--gx-surface-2);
 }
-.chat-welcome-questions li { border-top: 1px solid var(--gx-line); }
 .chat-welcome-questions button {
   display: flex;
   width: 100%;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 12px 10px;
+  padding: 11px 12px;
   border: 0;
+  border-radius: var(--gx-radius-md);
   background: transparent;
   color: var(--gx-ink-2);
   font: 500 var(--gx-text-sm)/1.5 var(--gx-font-sans);
   text-align: start;
   overflow-wrap: anywhere;
+  transition: background-color var(--gx-dur-fast) var(--gx-ease), box-shadow var(--gx-dur) var(--gx-ease);
 }
-.chat-welcome-questions svg { flex: none; color: var(--gx-brand); }
-.chat-welcome-questions button:is(:hover, :focus-visible):enabled { background: var(--gx-hover); color: var(--gx-ink); }
-@media (prefers-reduced-motion: no-preference) {
-  .chat-welcome { animation: gx-rise var(--gx-dur-slow) var(--gx-ease) backwards; }
-}
+.chat-welcome-questions svg { flex: none; color: var(--gx-muted); }
+.chat-welcome-questions button:is(:hover, :focus-visible):enabled { background: var(--gx-surface); box-shadow: var(--gx-shadow-xs); color: var(--gx-ink); }
+.chat-welcome-questions button:is(:hover, :focus-visible):enabled svg { color: var(--gx-brand); }
+.chat-welcome-questions button:active:enabled { background: var(--gx-active); box-shadow: none; }
 @media (max-height: 700px) {
   .chat-welcome { padding-block: 16px; }
-  .chat-welcome-meta { margin-top: 16px; padding-top: 12px; }
+  .chat-welcome-meta { margin-top: 12px; }
 }
 
 .conversation-message { max-width: 760px; margin-inline: auto; position: relative; }
 .conversation-message.role-user {
-  margin-top: 26px;
-  padding: 14px 18px;
-  border-radius: var(--gx-radius-md);
+  margin-top: 20px;
+  padding: 12px 16px;
+  border-radius: var(--gx-radius-lg);
   background: var(--gx-surface-2);
 }
 .conversation-message.role-assistant { margin-block: 24px 32px; }
@@ -177,12 +179,10 @@
 .message-body {
   padding-top: 8px;
   color: var(--gx-ink);
-  font-family: var(--gx-font-display);
-  font-size: var(--gx-text-lg);
-  line-height: 1.7;
+  font: calc(15px * var(--gx-fs, 1))/1.65 var(--gx-font-sans);
   overflow-wrap: anywhere;
 }
-.conversation-message.role-user .message-body { font-family: var(--gx-font-sans); font-size: var(--gx-text-md); line-height: 1.6; }
+.conversation-message.role-user .message-body { font-size: var(--gx-text-md); line-height: 1.6; }
 .message-body p { margin: 0; }
 .message-body p + p { margin-top: 0.65em; }
 .message-body strong { font-weight: 600; }
@@ -269,7 +269,9 @@
   transition: background-color var(--gx-dur-fast) var(--gx-ease), color var(--gx-dur-fast) var(--gx-ease);
 }
 .scope-chip:has(+ .scope-clear) { padding-inline-end: 8px; border-radius: var(--gx-radius-pill) 0 0 var(--gx-radius-pill); }
-.scope-chip:hover { background: var(--gx-active); color: var(--gx-ink); }
+.scope-chip:hover { background: var(--gx-hover); color: var(--gx-ink); }
+.scope-chip-group:has(.scope-clear) { border-color: transparent; background: var(--gx-active); }
+.scope-chip:has(+ .scope-clear) svg { color: var(--gx-brand); }
 .scope-clear {
   min-height: 28px;
   padding: 2px 9px 2px 7px;
@@ -284,13 +286,7 @@
   transition: background-color var(--gx-dur-fast) var(--gx-ease), color var(--gx-dur-fast) var(--gx-ease);
 }
 .scope-clear:hover { background: var(--gx-hover); color: var(--gx-ink); }
-.composer .gx-model-chip {
-  height: 30px;
-  padding: 0 9px;
-  border: 1px solid transparent;
-  border-radius: var(--gx-radius-pill);
-}
-.composer .gx-model-chip.is-open { border-color: var(--gx-line-2); background: var(--gx-active); color: var(--gx-ink) !important; }
+.composer .gx-model-chip { padding-inline: 9px; }
 .composer .web-toggle {
   height: 30px;
   padding: 0 9px 0 8px;

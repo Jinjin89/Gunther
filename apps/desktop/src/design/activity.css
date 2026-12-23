@@ -40,7 +40,7 @@
 .gx-activity-pill.is-failed { color: var(--gx-warning); }
 .gx-activity-pill.is-failed .gx-activity-icon { color: var(--gx-warning); }
 .gx-activity-pill.is-busy .gx-activity-text { color: var(--gx-muted); }
-.gx-activity-pill.is-done .gx-activity-icon { color: var(--gx-brand); }
+.gx-activity-pill.is-done .gx-activity-icon { color: var(--gx-id-green); }
 .gx-activity-pill i.is-recording,
 .gx-activity-dot.is-recording { background: var(--gx-danger); box-shadow: 0 0 0 3px var(--gx-danger-wash); animation: gx-activity-breathe 2s ease-in-out infinite; }
 .gx-activity-pill i.is-grey,
@@ -52,11 +52,11 @@
 .gx-ring-track { stroke: var(--gx-line-3); }
 .gx-ring-arc { stroke: currentColor; transition: stroke-dashoffset 400ms var(--gx-ease); }
 .gx-ring.is-turning { animation: gx-spin 1.1s linear infinite; }
-.gx-ring.is-done { color: var(--gx-brand); }
+.gx-ring.is-done { color: var(--gx-id-green); }
 .gx-ring.is-done .gx-ring-arc { animation: gx-activity-fill 400ms var(--gx-ease) both; }
-.gx-ring-check { stroke: var(--gx-brand); stroke-dasharray: 1; stroke-dashoffset: 1; animation: gx-draw 280ms var(--gx-ease) 380ms forwards; }
+.gx-ring-check { stroke: var(--gx-id-green); stroke-dasharray: 1; stroke-dashoffset: 1; animation: gx-draw 280ms var(--gx-ease) 380ms forwards; }
 .gx-activity-pill .gx-ring { color: var(--gx-muted); }
-.gx-activity-pill.is-done .gx-ring { color: var(--gx-brand); }
+.gx-activity-pill.is-done .gx-ring { color: var(--gx-id-green); }
 
 /* The panel */
 .gx-activity-panel {
@@ -66,9 +66,10 @@
   max-width: calc(100vw - 16px);
   max-height: min(70vh, 520px);
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 8px;
   border: 1px solid var(--gx-glass-border);
-  border-radius: var(--gx-radius-md);
+  border-radius: var(--gx-radius-lg);
   background: var(--gx-glass-bg);
   box-shadow: var(--gx-glass-shadow);
   -webkit-backdrop-filter: var(--gx-glass-filter);
@@ -84,7 +85,7 @@
   justify-content: space-between;
   margin: 0;
   padding: 8px 8px 6px;
-  font: 500 calc(17px * var(--gx-fs, 1))/1.25 var(--gx-font-display);
+  font: 600 var(--gx-text-md)/1.3 var(--gx-font-sans);
 }
 .gx-activity-group ul { margin: 0; padding: 0; list-style: none; }
 .gx-activity-group button.gx-activity-clear { padding: 4px; border: 0; background: none; color: var(--gx-brand); font: 500 var(--gx-text-xs)/1.4 var(--gx-font-sans); cursor: pointer; }
@@ -100,17 +101,18 @@
   gap: 10px;
   padding: 9px 8px;
   border: 0;
-  border-radius: var(--gx-radius-xs);
+  border-radius: var(--gx-radius-sm);
   background: none;
   color: inherit;
   font: inherit;
   text-align: left;
 }
 button.gx-activity-row-main { cursor: pointer; transition: background-color var(--gx-dur-fast) var(--gx-ease); }
-button.gx-activity-row-main:hover { background: var(--gx-hover); }
+button.gx-activity-row-main:is(:hover, :focus-visible) { background: var(--gx-hover); }
+button.gx-activity-row-main:active { background: var(--gx-active); }
 .gx-activity-row-icon { display: grid; flex: none; place-items: center; width: 16px; height: 20px; color: var(--gx-faint); }
 .gx-activity-row-icon .gx-ring { color: var(--gx-muted); }
-.gx-activity-done { color: var(--gx-brand); }
+.gx-activity-done { color: var(--gx-id-green); }
 .gx-activity-failed { color: var(--gx-warning); }
 .gx-activity-row-text { display: grid; flex: 1; min-width: 0; gap: 2px; }
 .gx-activity-row-text strong { overflow: hidden; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; line-height: 1.4; }

@@ -1,0 +1,129 @@
+/* The trigger catches light on the same edge as the opening menu. */
+.gx-choice-trigger, .gx-option-list { --gx-choice-light: var(--gx-surface); }
+:root[data-theme="dark"] :is(.gx-choice-trigger, .gx-option-list) { --gx-choice-light: var(--gx-line-2); }
+.gx-choice-trigger {
+  position: relative;
+  isolation: isolate;
+  transition: background-color var(--gx-dur-fast) var(--gx-ease), box-shadow var(--gx-dur) var(--gx-ease), transform var(--gx-dur) var(--gx-ease);
+}
+.gx-choice-trigger::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  border-radius: inherit;
+  background: radial-gradient(ellipse 85% 105% at 32% 0, var(--gx-choice-light), transparent);
+  opacity: 0;
+  transition: opacity var(--gx-dur) var(--gx-ease);
+}
+.gx-choice-trigger:enabled:is(:hover, :focus-visible)::before { opacity: .85; }
+.gx-choice-trigger:enabled[aria-expanded="true"] { background: var(--gx-active); }
+.gx-choice-trigger:enabled[aria-expanded="true"]::before { opacity: .5; }
+.gx-choice-chevron { flex: none; vertical-align: middle; color: var(--gx-faint); transition: transform var(--gx-dur) var(--gx-ease); }
+.gx-choice-trigger[aria-expanded="true"] .gx-choice-chevron { color: var(--gx-brand); transform: rotate(180deg); }
+
+.gx-choice-menu {
+  --gx-choice-gap: 8px;
+  --gx-choice-origin: center;
+  position: absolute;
+  z-index: var(--gx-z-menu);
+  top: calc(100% + var(--gx-choice-gap));
+  left: 0;
+  max-height: var(--gx-choice-room, 100vh);
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--gx-glass-border);
+  border-radius: var(--gx-radius-lg);
+  background: var(--gx-glass-bg);
+  box-shadow: var(--gx-glass-shadow);
+  -webkit-backdrop-filter: var(--gx-glass-filter);
+  backdrop-filter: var(--gx-glass-filter);
+  transform-origin: var(--gx-choice-origin) top;
+  font: 400 var(--gx-text-sm)/1.35 var(--gx-font-sans);
+  text-align: left;
+}
+.opens-above > .gx-picker-menu,
+.gx-choice-menu[data-side="above"] {
+  top: auto;
+  bottom: calc(100% + var(--gx-choice-gap));
+  transform-origin: var(--gx-choice-origin) bottom;
+}
+.gx-choice-menu.gx-mention-menu[data-side="below"],
+.gx-picker-menu[data-side="below"] {
+  top: calc(100% + var(--gx-choice-gap));
+  bottom: auto;
+  transform-origin: var(--gx-choice-origin) top;
+}
+.gx-mention-menu { --gx-choice-origin: left; width: min(380px, calc(100% - 24px)); left: 12px; }
+.gx-mention-menu .gx-menu-label, .gx-choice-hints { flex: none; }
+.gx-choice-hints { overflow: hidden; }
+.gx-choice-menu[data-hide-hints] .gx-choice-hints { height: 0; visibility: hidden; }
+.gx-mention-menu .gx-menu-footer { flex-wrap: wrap; }
+
+/* One highlight moves in the list's coordinate space, even as the list scrolls. */
+.gx-option-list {
+  position: relative;
+  isolation: isolate;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+  scrollbar-width: thin;
+}
+.gx-option-list[aria-activedescendant]::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: -1;
+  height: var(--gx-choice-height, 0);
+  transform: translateY(var(--gx-choice-y));
+  border-radius: calc(var(--gx-radius-lg) - 5px);
+  background: var(--gx-active);
+  background-image: linear-gradient(155deg, color-mix(in srgb, var(--gx-choice-light) 42%, transparent), transparent 58%, var(--gx-brand-wash));
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--gx-choice-light) 60%, transparent), inset 0 -1px 0 var(--gx-line);
+  pointer-events: none;
+}
+@media (forced-colors: active), (prefers-contrast: more), (prefers-reduced-transparency: reduce) {
+  .gx-option-list[aria-activedescendant]::before { background-image: none; box-shadow: none; }
+}
+.gx-option-list [role="option"] {
+  min-height: 36px;
+  padding: 6px 9px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  border-radius: calc(var(--gx-radius-lg) - 5px);
+  color: var(--gx-ink-2);
+  cursor: pointer;
+  user-select: none;
+}
+.gx-option-list [role="option"].is-active { color: var(--gx-ink); }
+.gx-option-list [role="option"]:active { background: var(--gx-brand-wash); }
+.gx-option-list[aria-activedescendant]:focus-visible { outline: 0; }
+.gx-option-list:focus-visible .is-active { outline: 2px solid var(--gx-focus); outline-offset: -2px; }
+.gx-mention-title { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gx-mention-title b { color: var(--gx-ink); font-weight: 650; }
+.gx-option-list small { color: var(--gx-faint); font-size: var(--gx-text-2xs); font-variant-numeric: tabular-nums; }
+.gx-mention-option small { max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gx-mention-empty, .gx-picker-none { margin: 0; padding: 10px; color: var(--gx-faint); overflow-wrap: anywhere; }
+
+@keyframes gx-choice-open {
+  from { transform: scale(.96); opacity: 0; }
+  to { transform: none; opacity: 1; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .gx-choice-menu { animation: gx-choice-open var(--gx-dur) var(--gx-ease) backwards; }
+  .gx-choice-trigger:enabled:active { transform: scale(.97); transition-duration: var(--gx-press); }
+  .gx-option-list::before { transition: transform var(--gx-dur-fast) var(--gx-ease); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .gx-choice-chevron { transition: none; }
+}
+@media (forced-colors: active), (prefers-contrast: more) {
+  .gx-option-list .is-active { outline: 2px solid var(--gx-focus); outline-offset: -2px; }
+  .gx-choice-trigger::before { display: none; }
+}

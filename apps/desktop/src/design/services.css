@@ -61,8 +61,8 @@
   white-space: nowrap;
 }
 .service-badge i { width: 6px; height: 6px; border-radius: 50%; background: var(--gx-ghost); }
-.service-badge.is-configured { color: var(--gx-brand); }
-.service-badge.is-configured i { background: var(--gx-brand); }
+.service-badge.is-configured { color: var(--gx-id-green); }
+.service-badge.is-configured i { background: var(--gx-id-green); }
 .service-badge.is-error { border-color: color-mix(in srgb, var(--gx-danger) 26%, transparent); background: var(--gx-danger-wash); color: var(--gx-danger); }
 .service-badge.is-error i { background: var(--gx-danger); }
 
@@ -117,8 +117,8 @@
   cursor: pointer;
   transition: background-color var(--gx-dur-fast) var(--gx-ease), color var(--gx-dur-fast) var(--gx-ease), box-shadow var(--gx-dur-fast) var(--gx-ease);
 }
-.service-segmented button:hover { color: var(--gx-ink); }
-.service-segmented button.is-selected { background: var(--gx-active); color: var(--gx-ink); box-shadow: 0 0 0 1px var(--gx-control-border); }
+.service-segmented button:where(:hover) { background: var(--gx-hover); color: var(--gx-ink); }
+.service-segmented button:active { background: var(--gx-active); box-shadow: none; }
 
 .service-secret-input { max-width: 440px; display: flex; align-items: center; gap: 6px; }
 .service-secret-input input { flex: 1; }
@@ -145,7 +145,7 @@
 .service-switch i { position: absolute; inset: 0; border-radius: 10px; background: var(--gx-surface-2); transition: background-color var(--gx-dur) var(--gx-ease); }
 .service-switch input:not(:checked) + i { box-shadow: inset 0 0 0 1px var(--gx-control-border); }
 .service-switch i::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--gx-ink); transition: transform var(--gx-dur) var(--gx-ease-spring); }
-.service-switch input:checked + i { background: var(--gx-brand); }
+.service-switch input:checked + i { background: var(--gx-id-green); }
 .service-switch input:checked + i::after { background: var(--gx-on-ink); transform: translateX(14px); }
 .service-switch input:focus-visible + i { outline: 2px solid var(--gx-focus); outline-offset: 2px; }
 @media (forced-colors: active) {
@@ -168,7 +168,7 @@
 .service-outcome > svg, .service-outcome > .gx-spinner { flex: none; margin-top: 1px; }
 .service-outcome span { display: grid; gap: 2px; }
 .service-outcome small { color: var(--gx-faint); font-size: var(--gx-text-2xs); }
-.service-outcome.is-ok { color: var(--gx-brand); }
+.service-outcome.is-ok { color: var(--gx-id-green); }
 .service-outcome.is-warning > svg { color: var(--gx-warning); }
 .service-outcome.is-warning { color: var(--gx-ink-2); }
 .service-outcome.is-error { color: var(--gx-danger); }
@@ -221,27 +221,23 @@
 
 .settings-pane { min-width: 0; }
 .settings-pane-header { margin: 0 0 18px; }
-.settings-pane-header h2 { margin: 0; font-family: var(--gx-font-display); font-size: var(--gx-text-xl); font-weight: 500; letter-spacing: -0.015em; line-height: 1.15; color: var(--gx-ink); }
+.settings-pane-header h2 { margin: 0; font: 600 var(--gx-text-xl)/1.2 var(--gx-font-sans); letter-spacing: -0.02em; color: var(--gx-ink); }
 .settings-pane-header p { margin: 6px 0 0; color: var(--gx-muted); font-size: var(--gx-text-sm); }
 .settings-pane > section {
-  margin-top: 24px;
+  margin-top: 18px;
   overflow: hidden;
   border: 1px solid var(--gx-line);
-  border-radius: var(--gx-radius-md);
+  border-radius: var(--gx-radius-lg);
   background: var(--gx-surface);
 }
 .settings-pane > header + section { margin-top: 0; }
 .settings-pane > section > .setting-row:last-child { border-bottom: 0; }
 
-/*
- * Hierarchy inside a topic: the pane title is the serif, each card's title is the
- * quieter serif under it, a row's label is the bold sans, its help text is faint.
- * The icon sits on the first line of the title, not centred against a long description.
- */
-.settings-pane > section > .setting-heading { min-height: 0; padding: 16px 17px 14px; align-items: flex-start; gap: 10px; }
+/* Align the symbol with the title even when the description wraps. */
+.settings-pane > section > .setting-heading { min-height: 0; padding: 14px 17px; align-items: flex-start; gap: 10px; background: var(--gx-surface-2); }
 .settings-pane > section > .setting-heading > svg { flex: none; margin-top: 3px; color: var(--gx-muted); }
 .settings-pane > section > .setting-heading > span { gap: 3px; }
-.settings-pane > section > .setting-heading strong { font-family: var(--gx-font-display); font-size: var(--gx-text-lg); font-weight: 500; letter-spacing: -0.005em; }
+.settings-pane > section > .setting-heading strong { font-family: var(--gx-font-sans); font-size: var(--gx-text-md); font-weight: 600; letter-spacing: -0.01em; }
 .settings-pane > section > .setting-heading small { font-size: var(--gx-text-xs); line-height: 1.45; }
 .settings-pane .setting-row { min-height: 64px; }
 .settings-pane .setting-row:has(> select) { flex-wrap: wrap; gap: 8px 16px; }
@@ -274,7 +270,7 @@
   font-size: var(--gx-text-2xs);
 }
 .developer-log time, .developer-jobs time { color: var(--gx-faint); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.developer-log em { font-style: normal; color: var(--gx-muted); text-transform: uppercase; letter-spacing: 0.03em; }
+.developer-log em { font-style: normal; color: var(--gx-muted); }
 .developer-log li.is-warning em, .developer-log li.is-error em, .developer-log li.is-critical em { color: var(--gx-danger); }
 .developer-log code { color: var(--gx-muted); font-family: var(--gx-font-mono); }
 .developer-log p { margin: 0; color: var(--gx-ink); white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--gx-font-mono); }

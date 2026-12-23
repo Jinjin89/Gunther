@@ -14,7 +14,7 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   list-style: none;
-  border-top: 1px solid var(--gx-line-2);
+  gap: 2px;
 }
 
 .gx-trash-row {
@@ -24,7 +24,7 @@
   grid-template-columns: 32px minmax(0, 1fr) auto auto;
   align-items: center;
   column-gap: 14px;
-  border-bottom: 1px solid var(--gx-line);
+  border-radius: var(--gx-radius-md);
   transition: background-color var(--gx-dur-fast) var(--gx-ease);
 }
 .gx-trash-row:is(.is-working, :hover, :focus-within) { background: var(--gx-surface-2); }
@@ -34,7 +34,7 @@
 .gx-trash-body strong {
   overflow: hidden;
   color: var(--gx-ink);
-  font: 500 calc(18px * var(--gx-fs, 1))/1.25 var(--gx-font-display);
+  font: 600 var(--gx-text-md)/1.35 var(--gx-font-sans);
   text-overflow: ellipsis;
   white-space: nowrap;
 }

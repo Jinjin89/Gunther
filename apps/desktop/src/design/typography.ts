@@ -18,9 +18,9 @@ export const TEXT_SIZES: Array<{ id: TextSize; label: string; scale: number }> =
 ];
 
 export const FONTS: Array<{ id: FontChoice; label: string; detail: string }> = [
-  { id: "system", label: "Default", detail: "Inter for controls, Source Serif 4 for reading" },
-  { id: "serif", label: "Serif", detail: "A bookish face, easy on long reading" },
-  { id: "rounded", label: "Rounded", detail: "Soft letter shapes, friendly at small sizes" },
+  { id: "system", label: "Default", detail: "System sans on Mac, Inter elsewhere and Source Serif 4 for reading" },
+  { id: "serif", label: "Serif", detail: "Source Serif 4 for controls and reading" },
+  { id: "rounded", label: "Rounded", detail: "Rounded controls where supported, with Source Serif 4 for reading" },
 ];
 
 const read = <T extends string>(key: string, allowed: readonly T[], fallback: T): T => {

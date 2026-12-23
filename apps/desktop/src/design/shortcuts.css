@@ -19,13 +19,13 @@
   flex-direction: column;
   overflow: hidden;
   border: 1px solid var(--gx-line-2);
-  border-radius: var(--gx-radius-lg);
+  border-radius: var(--gx-radius-xl);
   background: var(--gx-canvas);
   box-shadow: var(--gx-shadow-lg);
-  animation: gx-pop var(--gx-dur-slow) var(--gx-ease) backwards;
+  animation: gx-pop var(--gx-dur) var(--gx-ease) backwards;
 }
 .gx-shortcut-sheet > header { padding: 18px 18px 16px 24px; display: flex; align-items: center; gap: 11px; border-bottom: 1px solid var(--gx-line-2); }
-.gx-shortcut-sheet > header h2 { margin: 0; flex: 1; font: 500 calc(23px * var(--gx-fs, 1))/1.25 var(--gx-font-display); letter-spacing: -0.02em; }
+.gx-shortcut-sheet > header h2 { margin: 0; flex: 1; font: 600 var(--gx-text-xl)/1.25 var(--gx-font-sans); letter-spacing: -0.02em; }
 .gx-shortcut-icon { display: grid; place-items: center; color: var(--gx-brand); }
 .gx-shortcut-groups {
   padding: 0 24px 24px;
@@ -35,7 +35,7 @@
   column-gap: 36px;
 }
 .gx-shortcut-groups section { padding-top: 22px; }
-.gx-shortcut-groups h3 { margin: 0 0 8px; color: var(--gx-brand); font-size: var(--gx-text-2xs); font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
+.gx-shortcut-groups h3 { margin: 0 0 8px; color: var(--gx-ink); font-size: var(--gx-text-sm); font-weight: 600; }
 .gx-shortcut-groups dl { margin: 0; }
 .gx-shortcut-groups dl > div { min-height: 36px; padding-block: 6px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; border-bottom: 1px solid var(--gx-line); }
 .gx-shortcut-groups dl > div:last-child { border-bottom: 0; }

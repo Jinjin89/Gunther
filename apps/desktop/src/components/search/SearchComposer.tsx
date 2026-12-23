@@ -1,4 +1,4 @@
-import { ArrowUp, AtSign, CornerDownLeft, Globe2, X } from "lucide-react";
+import { ArrowUp, AtSign, ChevronDown, CornerDownLeft, Globe2, X } from "lucide-react";
 import { forwardRef, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import type { KnowledgeBase } from "../../atlas";
 import { LibraryGlyph } from "../../design/LibraryGlyph";
@@ -98,19 +98,22 @@ export const SearchComposer = forwardRef<SearchComposerHandle, SearchComposerPro
 }, ref) {
   const textarea = useRef<HTMLTextAreaElement>(null);
   const [caret, setCaret] = useState(0);
-  const pendingCaret = useRef<number | null>(null);
+  // The Library button previews a trigger until the user actually edits the field.
+  const [insertion, setInsertion] = useState<{ text?: string; at: number; end: number } | null>(null);
+  const fieldValue = insertion?.text ?? value;
+  const pendingCaret = useRef<[number, number] | null>(null);
   const hintId = useId();
   const skills = useAskSkills();
 
-  const dictation = useDictatedField(value, onValueChange, { onAppended: (next) => { pendingCaret.current = next.length; } });
+  const dictation = useDictatedField(value, onValueChange, { onAppended: (next) => { setInsertion(null); pendingCaret.current = [next.length, next.length]; } });
   const { listening, dictating } = dictation;
 
   useImperativeHandle(ref, () => ({ focus: () => textarea.current?.focus() }), []);
 
   const mentioned = useMemo(() => mentionIds.map((id) => bases.find((base) => base.id === id)).filter((base): base is KnowledgeBase => Boolean(base)), [bases, mentionIds]);
-  const libraries = useTriggerMenu({ text: value, caret, char: "@", options: (query) => matchLibraries(bases, mentionIds, query) });
+  const libraries = useTriggerMenu({ text: fieldValue, caret, char: "@", options: (query) => matchLibraries(bases, mentionIds, query) });
   const { trigger, options, open: librariesOpen, active: activeOption } = libraries;
-  const slash = useSkillMenu(value, caret, skills, (chosen, at) => selectSkill(chosen.command, at), Boolean(onSkillChange) && !skill);
+  const slash = useSkillMenu(fieldValue, caret, skills, (chosen, at) => selectSkill(chosen.command, at), Boolean(onSkillChange) && !skill);
   const menuOpen = librariesOpen || slash.open;
   const opensLibrary = !value.trim() && mentioned.length === 1;
   const canSubmit = !dictating && (Boolean(value.trim()) || opensLibrary);
@@ -124,24 +127,48 @@ export const SearchComposer = forwardRef<SearchComposerHandle, SearchComposerPro
     element.style.height = `${Math.min(element.scrollHeight, MAX_TEXTAREA_HEIGHT)}px`;
     // Restore the caret once React has written an edited value into the field.
     if (pendingCaret.current !== null) {
-      const position = Math.min(pendingCaret.current, element.value.length);
+      element.setSelectionRange(...pendingCaret.current);
       pendingCaret.current = null;
-      element.setSelectionRange(position, position);
-      setCaret(position);
+      setCaret(element.selectionStart);
     }
-  }, [value, mentionIds]);
+  }, [fieldValue, insertion, mentionIds]);
 
   const placeCaret = (position: number) => {
-    pendingCaret.current = position;
+    pendingCaret.current = [position, position];
     textarea.current?.focus();
+  };
+
+  const discardInsertion = () => {
+    if (!insertion) return;
+    pendingCaret.current = [insertion.at, insertion.end];
+    setInsertion(null);
+  };
+
+  const trackSelection = (field: HTMLTextAreaElement) => {
+    const { selectionStart, selectionEnd } = field;
+    if (insertion?.text === field.value) {
+      const width = field.value.length - value.length;
+      if (selectionStart !== insertion.at + width || selectionEnd !== selectionStart) {
+        // Remove the preview before an edit elsewhere, retaining the original range for Escape.
+        const inDraft = (offset: number) => offset <= insertion.at ? offset : Math.max(insertion.at, offset - width);
+        pendingCaret.current = [inDraft(selectionStart), inDraft(selectionEnd)];
+        setInsertion({ at: insertion.at, end: insertion.end });
+        return;
+      }
+    }
+    setCaret(selectionStart);
   };
 
   const selectLibrary = (base: KnowledgeBase) => {
     if (!trigger) return;
-    onValueChange(withoutTrigger(value, trigger, textarea.current?.selectionStart ?? caret));
+    if (insertion?.text) discardInsertion();
+    else {
+      setInsertion(null);
+      onValueChange(withoutTrigger(value, trigger, textarea.current?.selectionStart ?? caret));
+      placeCaret(trigger.start);
+    }
     onMentionsChange([...mentionIds, base.id]);
     libraries.reset();
-    placeCaret(trigger.start);
   };
 
   const selectSkill = (command: string, at: { start: number; query: string }) => {
@@ -153,10 +180,16 @@ export const SearchComposer = forwardRef<SearchComposerHandle, SearchComposerPro
 
   const insertMention = () => {
     const element = textarea.current;
+    if (insertion || librariesOpen) { discardInsertion(); libraries.dismiss(); return; }
+    if (libraries.available) {
+      libraries.reset();
+      element?.focus();
+      return;
+    }
     const position = element?.selectionStart ?? value.length;
     const before = value.slice(0, position);
     const spacer = before && !/\s$/.test(before) ? " " : "";
-    onValueChange(`${before}${spacer}@${value.slice(position)}`);
+    setInsertion({ text: `${before}${spacer}@${value.slice(position)}`, at: position, end: element?.selectionEnd ?? position });
     libraries.reset();
     placeCaret(position + spacer.length + 1);
   };
@@ -164,6 +197,12 @@ export const SearchComposer = forwardRef<SearchComposerHandle, SearchComposerPro
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.nativeEvent.isComposing) return;
     if (event.key === "Enter" && !event.shiftKey && dictating) { event.preventDefault(); return; }
+    if (event.key === "Escape" && insertion) {
+      event.preventDefault();
+      event.stopPropagation();
+      discardInsertion();
+      return;
+    }
     if (slash.keyDown(event) || libraries.onKeyDown(event, (base) => selectLibrary(base))) return;
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
       event.preventDefault();
@@ -228,28 +267,30 @@ export const SearchComposer = forwardRef<SearchComposerHandle, SearchComposerPro
         <textarea
           ref={textarea}
           rows={1}
-          value={value}
+          value={fieldValue}
           autoFocus
           spellCheck={false}
           placeholder={mentioned.length ? `Search in ${mentioned.length === 1 ? mentioned[0]!.title : "these libraries"}…` : placeholder}
           aria-label="Search your knowledge or the web"
           aria-autocomplete="list"
           aria-controls={librariesOpen ? libraries.listId : slash.open ? slash.listId : undefined}
-          aria-activedescendant={activeOption ? libraries.optionId(activeOption.id) : slash.activeId}
+          aria-activedescendant={libraries.activeId ?? slash.activeId}
           aria-describedby={hintId}
-          onChange={(event) => { onValueChange(event.target.value); setCaret(event.target.selectionStart ?? event.target.value.length); }}
-          onSelect={(event) => setCaret(event.currentTarget.selectionStart ?? 0)}
+          onChange={(event) => { setInsertion(null); onValueChange(event.target.value); setCaret(event.target.selectionStart ?? event.target.value.length); }}
+          onSelect={(event) => trackSelection(event.currentTarget)}
           onKeyDown={handleKeyDown}
-          onBlur={() => { libraries.dismiss(); slash.dismiss(); }}
+          onBlur={() => { discardInsertion(); libraries.dismiss(); slash.dismiss(); }}
           onFocus={() => { dictation.claim(); libraries.reset(); slash.reset(); }}
         />
       </div>
 
       <div className="gx-composer-toolbar">
         <div className="gx-composer-controls">
-          <button type="button" className="gx-tool" onClick={insertMention} title="Choose a library (@)" aria-label="Choose a library">
+          <button type="button" className="gx-tool gx-choice-trigger" onClick={insertMention} title="Choose a library (@)" aria-label="Choose a library"
+            onMouseDown={(event) => event.preventDefault()}
+            aria-haspopup="listbox" aria-expanded={librariesOpen} aria-controls={librariesOpen ? libraries.listId : undefined}>
             <AtSign size={15} />
-            <span>Library</span>
+            <span>Library <ChevronDown size={12} className="gx-choice-chevron" aria-hidden="true" /></span>
           </button>
           <SearchWebToggle web={web} onWebChange={onWebChange} />
           {picker}
@@ -273,6 +314,7 @@ export const SearchComposer = forwardRef<SearchComposerHandle, SearchComposerPro
       <TriggerMenu
         open={librariesOpen}
         listId={libraries.listId}
+        activeId={libraries.activeId}
         label="Libraries"
         announce={`${options.length} ${options.length === 1 ? "library" : "libraries"} available`}
         empty={options.length === 0 ? <div className="gx-mention-empty">{bases.length ? `No library matches “${trigger?.query}”` : "No libraries yet. Create one from Libraries."}</div> : undefined}
@@ -285,8 +327,8 @@ export const SearchComposer = forwardRef<SearchComposerHandle, SearchComposerPro
             aria-label={`${base.title}, ${sourceCount(base)}`}
             aria-selected={activeOption?.id === base.id}
             className={`gx-mention-option ${activeOption?.id === base.id ? "is-active" : ""}`}
-            onMouseDown={(event) => { event.preventDefault(); selectLibrary(base); }}
-            onMouseEnter={() => libraries.setActiveIndex(index)}
+            onMouseMove={() => { if (activeOption !== base) libraries.setActiveIndex(index); }}
+            onClick={() => selectLibrary(base)}
           >
             <LibraryGlyph base={base} size="sm" />
             <span className="gx-mention-title"><MatchedTitle title={base.title} query={trigger?.query ?? ""} /></span>

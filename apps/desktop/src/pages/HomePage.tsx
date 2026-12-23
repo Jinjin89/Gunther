@@ -341,10 +341,8 @@ export function HomePage({
       <section className="gx-home-hero">
         {!hasResults && !asking && (
           <header className="gx-home-masthead">
-            <div>
-              <time dateTime={today.toISOString()}>{today.toLocaleDateString(undefined, { dateStyle: "full" })}</time>
-              <h1 className="gx-greeting">{greeting}</h1>
-            </div>
+            <time dateTime={today.toISOString()}>{today.toLocaleDateString(undefined, { dateStyle: "full" })}</time>
+            <h1 className="gx-greeting">{greeting}</h1>
           </header>
         )}
         {asking ? (

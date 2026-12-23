@@ -1,12 +1,12 @@
 # Gunther Design System
 
-Treat the desktop as one research volume. Set walnut type on ivory paper inside a linen frame. Deep olive marks primary actions, the current page and focus. Use clay and brass sparingly. At night, use warm graphite with ivory text and light sage. Preserve the colours people choose for their libraries, including muted blue, and the colours in charts and source material.
+Gunther separates the work from the controls around it. White content sits inside a pearl-grey window with graphite actions. Dark mode uses charcoal surfaces with light type and controls. Use orchid sparingly for focus and interactive emphasis. Small symbols carry identity and status. Preserve the library colour the user chose and the original colours in charts and documents.
 
 ## Composition and review
 
 - Start with the whole window. Find the subject, the current location and the next action at a glance. Give the reading or writing column the most room. Align its title, first line, fields and actions. Use tighter gaps within a group and more space before a new thought.
-- Set titles and reading in local Source Serif 4. Use 500 for display headings, with a 28px base for working titles. Use local Inter at 400 for text, 500 for controls and 600 for emphasis. Scale from `--gx-fs` and the available width. Respect the typeface choice in Settings → Appearance.
-- Group related content on continuous paper. Introduce an edge where it identifies a control, a change in surface or a scroll boundary. Reserve shadows for depth. Keep the frame, docks, forms, dialogs and scrims matte. A quiet row, a bookplate or a tab needs no surrounding card.
+- Use the Mac system face for interface titles and controls, with local Inter on other platforms. Use 400 for text, 500 for controls and 600 for headings. Keep Source Serif 4 for reading. Scale from `--gx-fs` and the available width. Respect the Serif and Rounded choices in Settings → Appearance.
+- Use spacing and surface changes to group related controls. Keep the toolbar slim and the sidebar distinct from the workspace. Show the current destination with a rounded fill. Give ordinary rows a quieter hover state and make keyboard focus visible in both states.
 - Read from the first heading through the next decision, then follow the same path with Tab. Keep the action, any reason it is unavailable and the way forward together. Check empty, loading, filled, failed and saved states. Watch what moves as a count changes, a title wraps, a menu opens or a task finishes.
 - Review adjacent pages and tabs together. Compare the full composition first, then inspect glyph centres, label baselines, chevrons, clipping, focus and scroll edges. Repeat with long names, a multi-digit Inbox, manual and automatic rails, narrow panes, 125% scale and the largest text setting. Check native WebKit as well as browser previews, both themes, keyboard navigation, forced colours and reduced motion and transparency.
 
@@ -15,49 +15,55 @@ Treat the desktop as one research volume. Set walnut type on ivory paper inside 
 | Files under [design](../apps/desktop/src/design/) | Own |
 | --- | --- |
 | `tokens.css` | Colours, typography, radius, motion and light/dark tokens |
-| `primitives.css` | Native fields, buttons, tabs, bookplates, menus, banners, loading and empty states |
+| `primitives.css` | Native fields, buttons, segmented tabs, library glyphs, menus, banners, loading and empty states |
 | `shell.css`, `home.css`, `pages.css` | Navigation, the Home composer and library and Inbox pages |
+| `choices.css` | Library picker and composer suggestion menus |
 | `legacy.css`, `services.css`, `typography.css` | Library details, Notebook, Settings, Account and typeface choices |
 | `prose.css`, `item.css`, `capture.css` | Reading and editing, detail pages and capture surfaces |
 | `shortcuts.css`, `BrandMark.tsx`, `LibraryGlyph.tsx` | Shortcut sheet, brand mark and library identity |
 
 | Token | Light | Dark | Use |
 | --- | --- | --- | --- |
-| `--gx-chrome` | `#efebe3` | `#191714` | Titlebar and navigation frame |
-| `--gx-canvas` | `#fcfbf7` | `#211f1c` | Reading and writing paper |
-| `--gx-sidebar` | `#f5f2eb` | `#1e1c19` | Library dock |
-| `--gx-surface` | `#fffefb` | `#2a2723` | Fields, composer and raised paper |
-| `--gx-surface-2` | `#f8f6f0` | `#25231f` | Secondary surfaces and Inspector |
-| `--gx-hover` / `--gx-active` | `#f0ede5` / `#e6e8da` | `#343029` / `#3b4031` | Hover and selected rows |
-| `--gx-ink` / `--gx-ink-2` | `#2d2823` / `#493f36` | `#f4eddf` / `#ded5c6` | Main text and supporting labels |
-| `--gx-muted` | `#584f46` | `#d0c5b6` | Secondary text |
-| `--gx-faint` / `--gx-ghost` | `#6a6157` | `#b6ac9e` | Metadata, placeholders and hints |
-| `--gx-brand` | `#4b5b31` | `#bccc98` | Primary actions, current location and saved status |
-| `--gx-focus` | `#53672b` | `#cbdc97` | Keyboard focus |
-| `--gx-control-border` | `#887c6e` | `#9a9082` | Interactive boundaries |
-| `--gx-warning` / `--gx-danger` | `#80510d` / `#a43c2d` | `#e5bb72` / `#f39b91` | Warnings, errors and destructive actions |
+| `--gx-chrome` | `#f1f1f3` | `#222224` | Toolbar and navigation frame |
+| `--gx-canvas` | `#ffffff` | `#19191b` | Main content |
+| `--gx-sidebar` | `#f6f6f8` | `#1e1e20` | Library dock |
+| `--gx-surface` | `#ffffff` | `#28282b` | Fields and raised surfaces |
+| `--gx-surface-2` | `#f7f7f8` | `#222224` | Secondary controls and Inspector |
+| `--gx-hover` / `--gx-active` | `#efeff1` / `#eee7f8` | `#343437` / `#3c304a` | Hover and selection |
+| `--gx-ink` / `--gx-on-ink` | `#202022` / `#ffffff` | `#f5f5f6` / `#19191b` | Main text, primary action fill and contrasting label |
+| `--gx-ink-2` / `--gx-muted` | `#39393d` / `#4e4e54` | `#e0e0e3` / `#ceced3` | Supporting labels and secondary text |
+| `--gx-faint` / `--gx-ghost` | `#5e5e64` | `#bcbcc2` | Metadata, placeholders and hints |
+| `--gx-brand` / `--gx-focus` | `#8735cb` / `#9136d2` | `#d69aff` / `#d3a1ff` | Orchid accents and keyboard focus |
+| `--gx-control-border` | `#85858a` | `#929298` | Editable field boundaries |
+| `--gx-id-green` / `--gx-danger` | `#007449` / `#c12431` | `#55da9b` / `#ff898e` | Success and destructive actions |
 
-Apply Light, Dark or Match system before paint. Use [tokens.css](../apps/desktop/src/design/tokens.css) for colours, radii, motion and stacking order. Size nested radii to their insets and use tabular figures for counts, charts and times. Maintain at least 4.5∶1 contrast for text and 3∶1 for interactive boundaries and focus against adjacent surfaces. Text selection preserves the surrounding text colour.
+Apply Light, Dark or Match system before paint. Use [tokens.css](../apps/desktop/src/design/tokens.css) for colours, radii, motion and stacking order. Keep text contrast at least 4.5∶1 and functional cues and focus at least 3∶1 against adjacent surfaces. Check both themes over light and dark content. Text selection preserves the surrounding text colour.
 
-Reserve glass for small floating menus, pickers and brief contextual popovers. Use `--gx-glass-bg`, one `--gx-glass-border` edge, `--gx-glass-shadow` and both prefixed and standard backdrop filters with `--gx-glass-filter`. Keep the surface opaque for unsupported browsers, print, increased contrast, reduced transparency and forced colours. Avoid nested filters and clipping fixed portals.
+Reserve Liquid Glass for controls floating above work, including pickers, menus and contextual popovers. Set `background: var(--gx-glass-bg)` to paint a diagonal edge reflection over a 75% white or 81% charcoal tint. Combine it with `--gx-glass-border`, `--gx-glass-shadow` and both standard and WebKit backdrop filters using `--gx-glass-filter` for 18px blur and 180% saturation. Apply the material once to the outer floating surface. Keep the content and its surrounding frame clear of blur. Unsupported browsers, print, increased contrast, reduced transparency and forced colours get opaque surfaces.
 
-[Primitives](../apps/desktop/src/design/primitives.css) own the native fields. Single-line fields and regular buttons share `--gx-control-h`, a 36px minimum that grows with the text. Give fields `--gx-control-bg` and `--gx-control-border`. Native single selects reserve space for one CSS chevron and use the platform menu. Keep layout rules local and avoid resetting the background or padding. Forced colours retain the system arrow. Use one 2px `--gx-focus` outline, offset 2px outside buttons or 2px inside fields and clipped lists. Composite inputs show focus on the group. Keep real values distinct from placeholders.
+Include each floating surface in the glass text rule in `tokens.css`. It strengthens secondary labels, accents and status colours locally. Check small menu text over black in light mode and over white in dark mode, including the brightest part of the reflection.
 
-The app sidebar collapses automatically at 1080px and below or inside a library. Pinning it open shows names and library actions. **Reset to automatic** appears only after a manual override. Both collapse paths share one rail layout. Centre the icon, avatar or bookplate on the rail and position counts independently. Above 99, the rail shows **99+** and Inbox keeps its exact accessible count. Preserve the native drag region, the theme button and the shortcut registry’s Search label as the breadcrumb yields space.
+[Primitives](../apps/desktop/src/design/primitives.css) keep native fields at a 36px minimum that grows with text. Single selects show a pair of chevrons and use the platform menu. Forced colours restore the native indicator. Use one 2px focus outline. Bordered actions hide their edge during keyboard focus, fields and clipped lists draw the outline inside, and composite inputs show focus on the group. Regular actions start at 32px and compact actions at 28px. Use tabular figures for counts, charts and times.
 
-The library dialog opens on Name and previews the initial and accent on its bookplate. Keep the guiding question and description in the same form and put any missing requirement by the save action. The same sheet edits existing details.
+The Inbox and recording tabs share a compact segmented track. The active segment lifts inside the track and retains a visible marker in increased contrast. Keep the track scrollable when labels grow.
 
-The Library workspace uses `--gx-sidebar` for Library, `--gx-canvas` for the middle, and `--gx-surface-2` for Inspector. Their headers share a 44px minimum height and hairline, growing with text size. Chats, Sources and Key Results share a compact group heading. Library Chat shares Home's paper composer, keeping controls on one row at default desktop widths so the flexible model label shrinks before wrapping while effort, scope, web, mic and Send stay reachable. In compact or crowded states (such as selected sources with Clear and Stop and write), scope + Clear, model + effort and mic + Send stay grouped and wrap cleanly onto separate rows rather than overlapping or collapsing the model label; Chat hides the secondary provider label inside the chip to prioritize the model name (keeping full names in `aria-label`, `title` and the menu). In forced colors, focused shared composers show an explicit `Highlight` outline. Answers render serif text on the canvas with sans user question cards, ink citations and olive or sage focus.
+The app sidebar collapses automatically at 1080px and below or inside a library. Pinning it open shows names and library actions. **Reset to automatic** appears only after a manual override. Both collapse paths share one rail layout. Centre the icon, avatar or library glyph on the rail and position counts independently. Above 99, the rail shows **99+** and Inbox keeps its exact accessible count. Preserve the native drag region, the theme button and the shortcut registry’s Search label as the breadcrumb yields space.
 
-Studio, Sources and Chats share one body-portaled action menu (`ArtifactMenu` / `PopMenu`) with edge flipping, arrow navigation and focus restoration. Studio tiles and output rows pair a catalog icon with a title and details that wrap as the Inspector resizes. Current rows use a short rule in the brand colour. Row menus appear on hover or keyboard focus and stay visible on touch. Empty Studio shows all ten creation tiles. From the first work card, **New output** opens the picker and choosing a type closes it. [Studio outputs](OUTPUTS.md#conversations-and-versions)
+The library dialog opens on Name and previews the initial and colour on its library glyph. Keep the guiding question and description in the same form and put any missing requirement by the save action. The same sheet edits existing details.
 
-The Inspector uses underlined tabs and tabular Evidence counts. When an answer is selected, Evidence opens with **Answer check**, then **Cited sources**, then the collapsible **Brief**; clicking an answer's source count opens Evidence and focuses the **Cited sources** heading. With no answer selected, **Scope** precedes **Brief**. Supporting provenance uses foldable rows. The Brief uses serif for the goal, selectable text for reading, and inline fields in edit mode. [Conversation Brief](ASK.md#conversation-brief)
+The Library workspace uses `--gx-sidebar` for Library, `--gx-canvas` for the middle, and `--gx-surface-2` for Inspector. Their headers share a 44px minimum height and hairline, growing with text size. Chats, Sources and Key Results share a compact group heading. Library Chat shares Home's composer, keeping controls on one row at default desktop widths so the flexible model label shrinks before wrapping while effort, scope, web, mic and Send stay reachable. In compact or crowded states (such as selected sources with Clear and Stop and write), scope + Clear, model + effort and mic + Send stay grouped and wrap cleanly onto separate rows rather than overlapping or collapsing the model label; Chat hides the secondary provider label inside the chip to prioritize the model name (keeping full names in `aria-label`, `title` and the menu). In forced colors, focused shared composers show an explicit `Highlight` outline. Answers render serif text on the canvas with sans user question cards, ink citations and orchid focus.
+
+Studio, Sources and Chats share one body-portaled action menu (`ArtifactMenu` / `PopMenu`) with edge flipping, arrow navigation and focus restoration. Studio tiles and output rows pair a catalog icon with a title and details that wrap as the Inspector resizes. Current rows use a rounded selection fill. Row menus appear on hover or keyboard focus and stay visible on touch. Empty Studio shows all ten creation tiles. From the first work card, **New output** opens the picker and choosing a type closes it. [Studio outputs](OUTPUTS.md#conversations-and-versions)
+
+The Inspector uses segmented tabs and tabular Evidence counts. When an answer is selected, Evidence opens with **Answer check**, then **Cited sources**, then the collapsible **Brief**; clicking an answer's source count opens Evidence and focuses the **Cited sources** heading. With no answer selected, **Scope** precedes **Brief**. Supporting provenance uses foldable rows. The Brief uses serif for the goal, selectable text for reading, and inline fields in edit mode. [Conversation Brief](ASK.md#conversation-brief)
 
 Source cards and citation details share the same compact kind mark. Coverage bars and conclusion accents use the existing status colours. The citation header puts the number, source kind, title and locator together. Use passage chips for two to five passages and a select menu for larger lists. Evidence detail leads with a shorter saved quote when it occurs exactly once in the passage. **Show context** reveals the full passage with the quote marked in place. A long passage without a distinct quote starts with a verbatim preview and **Show full passage**.
 
-Lucide icons use a neutral stroke and the shared icon sizing. Use the shared library bookplate in navigation, lists, scope choices and results. Its binding and serif initial carry the library colour. Keep the full name accessible at every size. Use the brand mark to indicate search or answer activity.
+Use Lucide icons at the shared stroke weight. The same rounded-square library glyph appears in navigation, lists, scope choices and results. Its initial stays centred at all sizes and a library symbol stands in for a missing initial. Keep the full name accessible even on the compact rail.
 
-Motion signals a change or work in progress. The fast, regular and slow tokens are 120, 180 and 280 ms. Use the common keyframes for entrances, menu popups, loading and the brand mark, preferring `backwards` fill mode so elements do not leave lingering backdrop roots. Under `prefers-reduced-motion: reduce`, `tokens.css` zeroes animation and transition delays globally and cuts durations to 1 ms; `capture.css` keeps `.lp-changed`'s static 2-second dotted underline hold for edited live-capture words.
+Use `--gx-press` for 85ms press feedback. Hover, release and longer transitions use 110, 180 and 240ms. Change colour, shadow or scale without moving neighbouring controls. Let a second interaction interrupt the first. Reserve looping animations for work in progress. Reduced motion removes shared press scaling and shortens transitions and animations to 1ms. Edited live-capture words keep their static two-second underline.
+
+Use `backwards` fill for page and popover entrance animations. This releases the animated opacity and transform when the entrance ends. A retained page layer can leave text sharply visible through a child popover in Chromium by limiting the backdrop available to blur.
 
 **Show in answer** scrolls within Chat and fades a 2 px ink outline over 1.2 seconds. With reduced motion, the outline holds for the same duration and clears without animation.
 
@@ -81,7 +87,7 @@ Studio centers its sections at up to `45rem`. The tile grid uses `repeat(auto-fi
 
 ## Output reader widths
 
-`.library-middle-page` owns scrolling and the `library-reader` inline-size container. The `article.output-reader` uses the middle pane's full width and an inline gutter of `clamp(16px, 2.5cqi, 32px)`. Each `.reader-track` is centered and capped by the available width inside that gutter. `data-kind` identifies the output shape, and `data-mode` identifies read, edit or plan. Reading uses local Source Serif 4 and controls use Inter with the appearance setting's overrides. Citation numbers retain a visible keyboard focus indicator.
+`.library-middle-page` owns scrolling and the `library-reader` inline-size container. The `article.output-reader` uses the middle pane's full width and an inline gutter of `clamp(16px, 2.5cqi, 32px)`. Each `.reader-track` is centered and capped by the available width inside that gutter. `data-kind` identifies the output shape, and `data-mode` identifies read, edit or plan. Reading uses local Source Serif 4 and controls follow the interface typeface. Citation numbers retain a visible keyboard focus indicator.
 
 | `data-track` | Width and behavior |
 | --- | --- |

@@ -1,6 +1,7 @@
-import { Check, ChevronsUpDown, Inbox, Plus, Search } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { Check, ChevronDown, Inbox, Plus, Search } from "lucide-react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { KnowledgeBase } from "../atlas";
+import { OptionList } from "../components/OptionList";
 import { LibraryGlyph } from "../design/LibraryGlyph";
 import { useEscape } from "../shortcuts/shortcuts";
 
@@ -21,11 +22,9 @@ interface LibraryPickerProps {
 export function LibraryPicker({ bases, value, onChange, onCreate, disabled = false, label = "Library", placement = "below", noneLabel }: LibraryPickerProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [active, setActive] = useState(0);
+  const [activeIndex, setActiveIndex] = useState(0);
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
-  const filterInput = useRef<HTMLInputElement>(null);
-  const list = useRef<HTMLDivElement>(null);
   const listId = useId();
   const selected = bases.find((base) => base.id === value) ?? null;
   const filtered = useMemo(() => {
@@ -36,28 +35,36 @@ export function LibraryPicker({ bases, value, onChange, onCreate, disabled = fal
   }, [bases, noneLabel, query]);
   const options = onCreate ? filtered.length + 1 : filtered.length;
   const showFilter = bases.length > 6;
+  const active = Math.min(activeIndex, options - 1);
+  const optionId = (index: number) => `${listId}-option-${index}`;
+  const activeId = active >= 0 ? optionId(active) : undefined;
 
+  const show = () => {
+    setActiveIndex(Math.max(0, filtered.findIndex((base) => (base?.id ?? "") === value)));
+    setOpen(true);
+  };
   const close = (refocus = true) => {
     setOpen(false);
     setQuery("");
-    if (refocus) trigger.current?.focus();
+    if (refocus) trigger.current?.focus({ preventScroll: true });
   };
   useEscape(() => close(), open);
 
+  useLayoutEffect(() => {
+    if (open) root.current?.querySelector<HTMLElement>('input, [role="listbox"]')?.focus({ preventScroll: true });
+  }, [open, showFilter]);
+
   useEffect(() => {
     if (!open) return undefined;
-    setActive(Math.max(0, filtered.findIndex((base) => (base?.id ?? "") === value)));
-    // Focus moves into the menu so arrow keys and screen readers follow the active option.
-    window.requestAnimationFrame(() => (showFilter ? filterInput.current : list.current)?.focus());
     const onPointer = (event: PointerEvent) => {
       if (!root.current?.contains(event.target as Node)) close(false);
     };
-    window.addEventListener("pointerdown", onPointer);
-    return () => window.removeEventListener("pointerdown", onPointer);
-    // Only when the menu opens.
+    document.addEventListener("pointerdown", onPointer);
+    return () => document.removeEventListener("pointerdown", onPointer);
   }, [open]);
 
   const choose = (index: number) => {
+    if (index < 0 || index >= options) return;
     if (index < filtered.length) {
       onChange(filtered[index]?.id ?? "");
       close();
@@ -68,19 +75,18 @@ export function LibraryPicker({ bases, value, onChange, onCreate, disabled = fal
   };
 
   const onKeyDown = (event: KeyboardEvent) => {
+    if (event.nativeEvent.isComposing) return;
     if (!open) {
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
-        setOpen(true);
+        show();
       }
       return;
     }
-    if (event.key === "ArrowDown") {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      setActive((current) => (current + 1) % Math.max(1, options));
-    } else if (event.key === "ArrowUp") {
-      event.preventDefault();
-      setActive((current) => (current - 1 + Math.max(1, options)) % Math.max(1, options));
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      if (options) setActiveIndex((active + step + options) % options);
     } else if (event.key === "Enter") {
       event.preventDefault();
       choose(active);
@@ -89,57 +95,56 @@ export function LibraryPicker({ bases, value, onChange, onCreate, disabled = fal
     }
   };
 
-  const optionId = (index: number) => `${listId}-option-${index}`;
-
   return (
     <div className={`gx-picker ${open ? "is-open" : ""} opens-${placement}`} ref={root} onKeyDown={onKeyDown}>
       <button
         ref={trigger}
         type="button"
-        className="gx-picker-trigger"
+        className="gx-picker-trigger gx-choice-trigger"
         aria-haspopup="listbox"
         aria-expanded={open}
+        aria-controls={open ? listId : undefined}
         aria-label={`${label}: ${selected?.title ?? noneLabel ?? "none"}`}
         disabled={disabled || (!bases.length && !onCreate && !noneLabel)}
-        onClick={() => setOpen((current) => !current)}
+        onClick={() => open ? close() : show()}
       >
         {selected ? <LibraryGlyph base={selected} size="sm" /> : noneLabel ? <span className="gx-picker-inbox"><Inbox size={12} /></span> : <span className="gx-picker-empty-glyph" />}
-        <span className="gx-picker-value">{selected?.title ?? noneLabel ?? (bases.length ? "Choose a library" : "No libraries yet")}</span>
-        <ChevronsUpDown size={14} className="gx-picker-chevron" />
+        <span className="gx-picker-value" key={value}>{selected?.title ?? noneLabel ?? (bases.length ? "Choose a library" : "No libraries yet")}</span>
+        <ChevronDown size={13} className="gx-choice-chevron" aria-hidden="true" />
       </button>
       {open && (
-        <div className="gx-picker-menu" role="presentation">
+        <div className="gx-picker-menu gx-choice-menu" role="presentation">
           {showFilter && (
             <label className="gx-picker-filter">
               <Search size={13} />
               <input
-                ref={filterInput}
                 value={query}
-                onChange={(event) => { setQuery(event.target.value); setActive(0); }}
+                onChange={(event) => { setQuery(event.target.value); setActiveIndex(0); }}
                 placeholder="Find a library"
                 aria-label="Find a library"
                 aria-controls={listId}
-                aria-activedescendant={options ? optionId(active) : undefined}
+                aria-autocomplete="list"
+                aria-activedescendant={activeId}
               />
             </label>
           )}
-          <div ref={list} className="gx-picker-list" role="listbox" id={listId} aria-label={label} tabIndex={showFilter ? -1 : 0} aria-activedescendant={options ? optionId(active) : undefined}>
+          <OptionList id={listId} label={label} tabIndex={showFilter ? -1 : 0} activeId={activeId}>
             {filtered.map((base, index) => (
               <div
-                key={base?.id ?? "none"}
+                key={base?.id ?? ""}
                 id={optionId(index)}
                 role="option"
                 aria-selected={(base?.id ?? "") === value}
                 className={`gx-picker-option ${index === active ? "is-active" : ""}`}
-                onMouseEnter={() => setActive(index)}
+                onMouseMove={() => { if (index !== active) setActiveIndex(index); }}
                 onClick={() => choose(index)}
               >
                 {base ? <LibraryGlyph base={base} size="sm" /> : <span className="gx-picker-inbox"><Inbox size={12} /></span>}
-                <span>
+                <span className="gx-picker-copy">
                   <strong>{base?.title ?? noneLabel}</strong>
                   <small>{base ? `${base.sourceCount} source${base.sourceCount === 1 ? "" : "s"}` : "Decide where it belongs later"}</small>
                 </span>
-                {(base?.id ?? "") === value && <Check size={14} className="gx-picker-check" />}
+                {(base?.id ?? "") === value && <Check size={15} className="gx-picker-check" aria-hidden="true" />}
               </div>
             ))}
             {!filtered.length && <p className="gx-picker-none">No library matches “{query}”.</p>}
@@ -149,14 +154,14 @@ export function LibraryPicker({ bases, value, onChange, onCreate, disabled = fal
                 role="option"
                 aria-selected={false}
                 className={`gx-picker-option is-create ${active === filtered.length ? "is-active" : ""}`}
-                onMouseEnter={() => setActive(filtered.length)}
+                onMouseMove={() => { if (active !== filtered.length) setActiveIndex(filtered.length); }}
                 onClick={() => choose(filtered.length)}
               >
                 <span className="gx-picker-plus"><Plus size={13} /></span>
-                <span><strong>New library…</strong></span>
+                <strong>New library…</strong>
               </div>
             )}
-          </div>
+          </OptionList>
         </div>
       )}
     </div>

@@ -194,65 +194,70 @@ input.gx-item-title.is-editable { display: block; border: 0; background: transpa
 .gx-details .gx-library-link { height: 22px; font-size: calc(12px * var(--gx-fs, 1)); }
 
 /* Library picker */
-.gx-picker { position: relative; }
+.gx-picker { position: relative; min-width: 0; }
 .gx-picker-trigger {
   width: 100%;
-  height: 38px;
-  padding: 0 10px 0 8px;
+  min-height: var(--gx-control-h);
+  padding: 5px 10px 5px 7px;
   display: flex;
   align-items: center;
-  gap: 9px;
-  border: 1px solid var(--gx-control-border);
-  border-radius: var(--gx-radius-sm);
-  background: var(--gx-control-bg);
+  gap: 8px;
+  border: 1px solid var(--gx-line-2);
+  border-radius: var(--gx-radius-md);
+  background: var(--gx-surface-2);
   color: var(--gx-ink) !important;
   text-align: left;
-  transition: border-color var(--gx-dur-fast) var(--gx-ease);
 }
-.gx-picker-trigger:hover:not(:disabled) { border-color: var(--gx-muted); }
-.gx-picker.is-open .gx-picker-trigger { border-color: var(--gx-focus); }
-.gx-picker-trigger:disabled { border-color: var(--gx-line-2); background: var(--gx-surface-2); color: var(--gx-muted) !important; opacity: 1; }
-.gx-picker-value { min-width: 0; flex: 1; overflow: hidden; font-size: calc(13.5px * var(--gx-fs, 1)); font-weight: 540; text-overflow: ellipsis; white-space: nowrap; }
-.gx-picker-chevron { flex: none; color: var(--gx-faint); }
-.gx-picker-inbox { width: 20px; height: 20px; display: grid; place-items: center; flex: none; border: 1px solid var(--gx-line-2); border-radius: 5.5px; background: var(--gx-surface-2); color: var(--gx-muted); }
-.gx-picker-empty-glyph { width: 20px; height: 20px; flex: none; border: 1.5px dashed var(--gx-line-3); border-radius: 5.5px; }
-.gx-picker-menu {
-  max-height: 320px;
-  padding: 4px;
-  overflow-y: auto;
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: calc(100% + 6px);
-  z-index: 40;
-  border: 1px solid var(--gx-glass-border);
-  border-radius: var(--gx-radius-md);
-  background: var(--gx-glass-bg);
-  -webkit-backdrop-filter: var(--gx-glass-filter);
-  backdrop-filter: var(--gx-glass-filter);
-  box-shadow: var(--gx-glass-shadow);
-  animation: gx-pop var(--gx-dur) var(--gx-ease) backwards;
-  transform-origin: top center;
+.gx-picker-trigger:hover:enabled { background: var(--gx-hover); box-shadow: var(--gx-shadow-xs); }
+.gx-picker-trigger[aria-expanded="true"] { box-shadow: var(--gx-shadow-sm); }
+.gx-picker-trigger:disabled { color: var(--gx-muted) !important; cursor: default; }
+.gx-picker-value {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  font-size: var(--gx-text-sm);
+  font-weight: 540;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.gx-picker.opens-above .gx-picker-menu { top: auto; bottom: calc(100% + 6px); transform-origin: bottom center; }
-.gx-picker-filter { height: 34px; margin: 0 0 4px; padding: 0 8px; display: flex; align-items: center; gap: 7px; border-bottom: 1px solid var(--gx-line); color: var(--gx-faint); }
+@media (prefers-reduced-motion: no-preference) {
+  .gx-picker-value { animation: gx-fade var(--gx-dur-fast) var(--gx-ease); }
+}
+.gx-picker-inbox, .gx-picker-empty-glyph, .gx-picker-plus {
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  border-radius: var(--gx-radius-xs);
+  background: var(--gx-hover);
+  color: var(--gx-muted);
+}
+.gx-picker-empty-glyph { border: 1px dashed var(--gx-line-3); background: transparent; }
+.gx-picker-plus { color: var(--gx-brand); background: var(--gx-brand-wash); }
+.gx-picker-menu { right: 0; max-height: min(320px, var(--gx-choice-room, 100vh)); }
+.gx-picker-filter {
+  min-height: 32px;
+  margin-bottom: 4px;
+  padding: 5px 9px;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 7px;
+  border-radius: var(--gx-radius-sm);
+  background: var(--gx-surface-2);
+  color: var(--gx-faint);
+  cursor: text;
+}
 .gx-picker-filter:focus-within,
-.gx-find:has(input:focus-visible),
-.gx-picker-list:focus-visible .gx-picker-option.is-active { outline: 2px solid var(--gx-focus); outline-offset: -2px; }
-.gx-picker-filter input { min-width: 0; flex: 1; border: 0; outline: 0; background: transparent; color: var(--gx-ink); font-size: var(--gx-text-sm); }
-.gx-picker-list:focus-visible:has(.gx-picker-option.is-active) { outline: 0; }
-.gx-picker-option { padding: 7px 8px; display: flex; align-items: center; gap: 10px; border-radius: calc(var(--gx-radius-md) - 4px); cursor: pointer; transition: background-color var(--gx-dur-fast) var(--gx-ease); }
-.gx-picker-option:is(.is-active, :active) { background: var(--gx-active); }
-@media (forced-colors: active) {
-  .gx-picker-option.is-active { outline: 2px solid Highlight; outline-offset: -2px; }
-}
-.gx-picker-option > span:not(.gx-glyph):not(.gx-picker-plus) { min-width: 0; flex: 1; display: grid; }
-.gx-picker-option strong { overflow: hidden; color: var(--gx-ink); font-size: var(--gx-text-sm); font-weight: 560; text-overflow: ellipsis; white-space: nowrap; }
-.gx-picker-option small { color: var(--gx-faint); font-size: calc(11.5px * var(--gx-fs, 1)); font-variant-numeric: tabular-nums; }
+.gx-find:has(input:focus-visible) { outline: 2px solid var(--gx-focus); outline-offset: -2px; }
+.gx-picker-filter input { min-width: 0; flex: 1; padding: 0; border: 0; outline: 0; background: transparent; color: var(--gx-ink); font: inherit; }
+.gx-picker-copy { min-width: 0; flex: 1; display: grid; gap: 1px; }
+.gx-picker-option strong { overflow: hidden; font-weight: 550; text-overflow: ellipsis; white-space: nowrap; }
+.gx-picker-option small { overflow-wrap: anywhere; }
 .gx-picker-check { flex: none; color: var(--gx-brand); }
-.gx-picker-option.is-create { margin-top: 4px; border-top: 1px solid var(--gx-line); border-radius: 0 0 calc(var(--gx-radius-md) - 4px) calc(var(--gx-radius-md) - 4px); }
-.gx-picker-plus { width: 20px; height: 20px; display: grid; place-items: center; flex: none; border: 1px dashed var(--gx-line-3); border-radius: 5.5px; color: var(--gx-muted); }
-.gx-picker-none { margin: 0; padding: 10px; color: var(--gx-faint); font-size: var(--gx-text-xs); }
+.gx-picker-option.is-create { margin-top: 6px; position: relative; }
+.gx-picker-option.is-create::before { content: ""; position: absolute; inset: -3px 8px auto; border-top: 1px solid var(--gx-line); }
 
 /* Claims */
 .gx-claims { display: grid; gap: 8px; }

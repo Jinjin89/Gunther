@@ -30,18 +30,17 @@
   font-size: var(--gx-text-xs);
   font-weight: 550;
   cursor: pointer;
-  transition: background-color var(--gx-dur-fast) var(--gx-ease), color var(--gx-dur-fast) var(--gx-ease), border-color var(--gx-dur-fast) var(--gx-ease);
+  transition: background-color var(--gx-dur-fast) var(--gx-ease), color var(--gx-dur-fast) var(--gx-ease), transform var(--gx-dur) var(--gx-ease-spring);
 }
 .web-toggle svg { flex: none; color: var(--gx-faint); }
-.web-toggle:hover:not(:disabled) { background: var(--gx-hover); color: var(--gx-ink) !important; }
+.web-toggle:hover:not(:disabled, .is-on) { background: var(--gx-hover); color: var(--gx-ink) !important; }
 .web-toggle.is-on {
-  border-color: color-mix(in srgb, var(--gx-brand) 28%, transparent);
   background: var(--gx-brand-wash);
   color: var(--gx-ink) !important;
 }
 .web-toggle.is-on svg,
 .composer .web-toggle.is-on svg { color: var(--gx-brand); }
-.web-toggle:disabled { cursor: default; opacity: 0.55; }
+.web-toggle:disabled { cursor: default; opacity: 1; color: var(--gx-ghost) !important; }
 
 .citation-card.is-web { text-decoration: none; }
 .citation-card.is-web > header strong { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -56,7 +55,7 @@
 .answer-markdown h1, .answer-markdown h2, .answer-markdown h3 { margin: 1em 0 0.35em; font-size: 1em; font-weight: 650; }
 .conversation-message .answer-markdown :is(h1, h2, h3) {
   margin-block: 1.25em .45em;
-  font: 500 1.25em/1.3 var(--gx-font-display);
+  font: 600 1.15em/1.35 var(--gx-font-sans);
   letter-spacing: -.015em;
   text-wrap: balance;
 }
@@ -88,7 +87,7 @@
 .live-wait i:nth-child(2) { animation-delay: 0.18s; }
 .live-wait i:nth-child(3) { animation-delay: 0.36s; }
 
-/* Home Ask shared helpers (layout and editorial thread live in home.css). */
+/* Home Ask shared helpers. The conversation layout lives in home.css. */
 .gx-home-answer .message-steps, .gx-home-live .message-steps { margin-left: 0; }
 .gx-home-live .message-author { display: none; }
 .gx-home-live .message-body, .gx-home-live .live-wait { margin-left: 0; padding-left: 0; }
@@ -98,7 +97,6 @@
 .gx-home-sources a, .gx-home-sources button { min-width: 0; display: inline-flex; align-items: center; gap: 5px; padding: 0; border: 0; background: transparent; color: var(--gx-ink); font: inherit; text-decoration: none; cursor: pointer; }
 .gx-home-sources span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
 .gx-home-sources small { color: var(--gx-faint); }
-.gx-home-recent-questions { margin-bottom: 20px; }
 
 /* The skill chosen with /, before the text; its menu opens above the box. */
 .composer-skill { padding: 10px 14px 0; display: flex; }
@@ -115,10 +113,10 @@
   border: 1px solid transparent;
   border-radius: var(--gx-radius-pill);
   color: var(--gx-muted);
-  transition: background-color var(--gx-dur-fast) var(--gx-ease), color var(--gx-dur-fast) var(--gx-ease);
+  transition: background-color var(--gx-dur-fast) var(--gx-ease), color var(--gx-dur-fast) var(--gx-ease), transform var(--gx-dur) var(--gx-ease-spring);
 }
 .mic-button:hover:not(:disabled) { background: var(--gx-hover); color: var(--gx-ink); }
-.mic-button:disabled { opacity: .3; }
+.mic-button:disabled { color: var(--gx-ghost); opacity: 1; }
 .mic-button.is-on { background: var(--gx-hover); color: var(--gx-ink); }
 .mic-button.is-on svg { animation: gx-mic-pulse 1.2s ease-in-out infinite; }
 @media (prefers-reduced-motion: reduce) { .mic-button.is-on svg { animation: none; } }

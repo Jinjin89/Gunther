@@ -69,8 +69,8 @@
 }
 .create-base-sheet h2 {
   flex: 1;
-  font: 500 var(--gx-text-2xl)/1.15 var(--gx-font-display);
-  letter-spacing: -0.015em;
+  font: 600 var(--gx-text-xl)/1.2 var(--gx-font-sans);
+  letter-spacing: -0.02em;
 }
 .create-base-fields {
   min-height: 0;
@@ -108,10 +108,12 @@
   border: 1px solid transparent;
   background: transparent;
   text-transform: capitalize;
-  font-weight: 400;
+  font-weight: 500;
+  transition: background-color var(--gx-dur-fast) var(--gx-ease), border-color var(--gx-dur-fast) var(--gx-ease);
 }
 .create-base-color button:hover { background: var(--gx-hover); }
-.create-base-color button[aria-pressed="true"] { border-color: var(--gx-control-border); background: var(--gx-active); }
+.create-base-color button[aria-pressed="true"] { border-color: var(--gx-line); background: var(--gx-active); }
+.create-base-color button:active { border-color: var(--gx-line-2); background: var(--gx-hover); }
 .create-base-color i {
   width: 16px;
   height: 16px;
@@ -148,8 +150,9 @@
 .capture-submit,
 .button-primary,
 .startup-error button {
-  border-color: var(--gx-brand) !important;
-  background: var(--gx-brand) !important;
+  border-color: transparent !important;
+  border-radius: var(--gx-radius-pill);
+  background: var(--gx-ink) !important;
   color: var(--gx-on-ink) !important;
   box-shadow: var(--gx-shadow-xs) !important;
 }
@@ -157,13 +160,13 @@
 .file-note-button:hover:not(:disabled),
 .recording-dock-controls .is-save:hover:not(:disabled),
 .capture-submit:hover,
-.button-primary:hover { background: color-mix(in srgb, var(--gx-brand) 72%, var(--gx-ink)) !important; transform: none; }
+.button-primary:hover { background: color-mix(in srgb, var(--gx-ink) 89%, var(--gx-canvas)) !important; transform: none; }
 .studio-generate:disabled,
 .recording-dock-controls .is-save:disabled,
 .file-note-button:disabled {
-  border-color: var(--gx-active) !important;
-  background: var(--gx-active) !important;
-  color: var(--gx-muted) !important;
+  border-color: transparent !important;
+  background: var(--gx-hover) !important;
+  color: var(--gx-faint) !important;
   box-shadow: none !important;
   opacity: 1;
 }
@@ -190,7 +193,7 @@
 }
 .welcome-eyebrow svg { color: var(--gx-brand); }
 
-/* Headlines: calm display type */
+/* Utility pages share their title with the page header in the shell. */
 .base-overview-hero h1,
 .materials-intro h1,
 .studio-intro h1,
@@ -198,13 +201,14 @@
 .utility-page > header h1,
 .map-view-header h1,
 .chapter-reader-header h1 {
-  font-family: var(--gx-font-display) !important;
-  font-size: var(--gx-text-2xl) !important;
-  font-weight: 500 !important;
-  letter-spacing: -0.015em !important;
+  font-family: var(--gx-font-sans) !important;
+  font-size: clamp(calc(22px * var(--gx-fs, 1)), calc(2vw * var(--gx-fs, 1)), var(--gx-text-2xl)) !important;
+  font-weight: 600 !important;
+  letter-spacing: -0.03em !important;
   line-height: 1.15 !important;
 }
-.utility-page > header { margin-bottom: 28px; }
+.utility-page > header { margin-bottom: 22px; }
+.utility-page > header h1 { margin: 0; }
 .utility-page > header p,
 .notebook-header p,
 .materials-intro p,
@@ -237,16 +241,35 @@
 .overview-question,
 .guiding-question { border-left-color: var(--gx-ink) !important; }
 
+/* Keep the selected segment raised against the track in both appearances. */
+.notebook-tabs button.is-active,
+.inspector-tabs button[aria-selected="true"],
+.service-segmented button.is-selected,
+.gx-capture-kind.is-active {
+  background: var(--gx-surface);
+  color: var(--gx-ink);
+  box-shadow: var(--gx-shadow-xs), 0 0 0 1px var(--gx-line);
+}
+:root[data-theme="dark"] :is(.notebook-tabs button.is-active, .inspector-tabs button[aria-selected="true"], .service-segmented button.is-selected, .gx-capture-kind.is-active):not(:active) {
+  background: color-mix(in srgb, var(--gx-ink) 7%, var(--gx-hover));
+}
+@media (prefers-contrast: more), (forced-colors: active) {
+  .notebook-tabs button.is-active, .inspector-tabs button[aria-selected="true"], .service-segmented button.is-selected {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+}
+
 /* Notebook */
 .notebook-workspace { border-color: var(--gx-line-2); border-radius: var(--gx-radius-lg); box-shadow: var(--gx-shadow-sm); }
 .notebook-index { background: var(--gx-surface-2); }
 .notebook-tabs button { border-radius: 7px; transition: color var(--gx-dur-fast) var(--gx-ease), background-color var(--gx-dur-fast) var(--gx-ease); }
 .notebook-tabs button:hover { color: var(--gx-ink) !important; }
-.notebook-tabs button.is-active { background: var(--gx-active); color: var(--gx-ink) !important; box-shadow: none; }
-.notebook-tabs button.is-active i { background: var(--gx-brand); color: var(--gx-on-ink); }
+.notebook-tabs button.is-active { color: var(--gx-ink) !important; }
+.notebook-tabs button.is-active i { background: var(--gx-ink); color: var(--gx-on-ink); }
 .notebook-search:focus-within { outline: 2px solid var(--gx-focus); outline-offset: -2px; }
 .notebook-list > button { transition: background-color var(--gx-dur-fast) var(--gx-ease), border-color var(--gx-dur-fast) var(--gx-ease); }
-.notebook-list > button.is-active { background: var(--gx-active); border-color: var(--gx-line-2); box-shadow: none; }
+.notebook-list > button.is-active { background: var(--gx-active); border-color: transparent; box-shadow: none; }
 .notebook-list > button strong { font-family: var(--gx-font-sans); font-size: calc(13px * var(--gx-fs, 1)); }
 .note-title { font-family: var(--gx-font-display); font-weight: 500; letter-spacing: -0.02em; }
 .note-body { font-family: var(--gx-font-sans); font-size: calc(15.5px * var(--gx-fs, 1)); line-height: 1.75; }
@@ -275,7 +298,7 @@
 .setting-row.is-problem strong { display: inline-flex; align-items: center; gap: 6px; color: var(--gx-danger); }
 .profile-avatar-v2 { background: var(--gx-ink); color: var(--gx-on-ink); font-family: var(--gx-font-sans); font-size: calc(20px * var(--gx-fs, 1)); font-weight: 600; }
 .profile-card-v2 h2,
-.profile-stats-v2 strong { font-family: var(--gx-font-display); font-weight: 500; }
+.profile-stats-v2 strong { font-family: var(--gx-font-sans); font-weight: 600; }
 .gateway-ca-fingerprint,
 .pairing-field.is-code code { color: var(--gx-ink); }
 
@@ -309,12 +332,12 @@
 
 
 /* Startup failure screen */
-.startup-error h1 { font-family: var(--gx-font-display); font-weight: 500; letter-spacing: -0.015em; }
+.startup-error h1 { font-family: var(--gx-font-sans); font-weight: 600; letter-spacing: -0.02em; }
 .startup-error code { font-size: 0.92em; overflow-wrap: anywhere; }
 .startup-error-actions { display: flex; gap: 8px; }
 .startup-error button.is-quiet { background: transparent !important; color: var(--gx-ink) !important; box-shadow: none !important; }
 
-/* Serif is for reading and display; interface labels, inputs and numbers are sans. */
+/* Interface labels, inputs and numbers use the system face. */
 .material-action-grid strong,
 .material-collection > header strong,
 .recording-dock-summary strong,
