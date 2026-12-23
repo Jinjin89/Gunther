@@ -326,7 +326,15 @@ describe("Sources tree", () => {
       fireEvent.pointerMove(row, end);
       await waitFor(() => expect(destination).toHaveClass("is-drop-on"));
     } finally {
-      fireEvent.pointerUp(row, end);
+      // dnd-kit defers removing its document click blocker until after the drop.
+      // Finish that cleanup here so it cannot swallow the next test's first click.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        fireEvent.pointerUp(row, end);
+        act(() => { vi.runOnlyPendingTimers(); });
+      } finally {
+        vi.useRealTimers();
+      }
     }
     expect(move).toHaveBeenCalledExactlyOnceWith("lib", {
       items: [{ kind: "source", id: "rec2" }], parentId: "b", index: null,
