@@ -72,8 +72,8 @@ export function ArtifactMenu({ label, items, trigger, triggerLabel, triggerClass
       event.stopPropagation();
       close();
     };
-    const scroll = (event: Event) => {
-      if (!menu.current?.contains(event.target as Node)) close();
+    const scroll = ({ target }: Event) => {
+      if (target instanceof Node && target !== button.current && target.contains(button.current)) close();
     };
     document.addEventListener("pointerdown", outside);
     document.addEventListener("keydown", escape, true);

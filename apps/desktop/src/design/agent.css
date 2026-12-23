@@ -124,7 +124,7 @@
 @media (prefers-reduced-motion: reduce) { .mic-button.is-on svg { animation: none; } }
 
 /* A question with no answer: still in the history, plainly marked. */
-.gx-interrupted { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 6px 0 2px; font-size: var(--gx-text-sm, 13px); color: var(--gx-ink-3, #6b6b66); }
+.gx-interrupted { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 6px 0 2px; font-size: var(--gx-text-sm, 13px); color: var(--gx-muted); }
 .gx-interrupted-label { display: inline-flex; align-items: center; gap: 6px; }
 .gx-interrupted-actions { display: inline-flex; gap: 4px; }
 .gx-interrupted-actions button { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 6px; color: var(--gx-ink-2, inherit); }

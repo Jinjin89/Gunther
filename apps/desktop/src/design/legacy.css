@@ -4,8 +4,6 @@
 .atlas-overlay {
   inset: var(--gx-titlebar-h) 0 0 0;
   background: var(--gx-overlay);
-  -webkit-backdrop-filter: var(--gx-scrim-filter);
-  backdrop-filter: var(--gx-scrim-filter);
   animation: gx-fade 160ms var(--gx-ease) backwards;
 }
 .capture-sheet {
@@ -113,7 +111,7 @@
   font-weight: 400;
 }
 .create-base-color button:hover { background: var(--gx-hover); }
-.create-base-color button[aria-pressed="true"] { border-color: var(--gx-control-border); background: var(--gx-control-bg); }
+.create-base-color button[aria-pressed="true"] { border-color: var(--gx-control-border); background: var(--gx-active); }
 .create-base-color i {
   width: 16px;
   height: 16px;
@@ -147,33 +145,31 @@
 .studio-generate,
 .file-note-button,
 .recording-dock-controls .is-save,
-.lecture-controls .record-start,
 .capture-submit,
 .button-primary,
 .startup-error button {
-  border-color: var(--gx-ink) !important;
-  background: var(--gx-ink) !important;
+  border-color: var(--gx-brand) !important;
+  background: var(--gx-brand) !important;
   color: var(--gx-on-ink) !important;
   box-shadow: var(--gx-shadow-xs) !important;
 }
 .studio-generate:hover:not(:disabled),
 .file-note-button:hover:not(:disabled),
-.recording-dock-controls .is-save:hover,
-.lecture-controls .record-start:hover,
+.recording-dock-controls .is-save:hover:not(:disabled),
 .capture-submit:hover,
-.button-primary:hover { background: color-mix(in srgb, var(--gx-ink) 86%, var(--gx-canvas)) !important; transform: none; }
+.button-primary:hover { background: color-mix(in srgb, var(--gx-brand) 72%, var(--gx-ink)) !important; transform: none; }
 .studio-generate:disabled,
+.recording-dock-controls .is-save:disabled,
 .file-note-button:disabled {
   border-color: var(--gx-active) !important;
   background: var(--gx-active) !important;
-  color: var(--gx-ghost) !important;
+  color: var(--gx-muted) !important;
   box-shadow: none !important;
   opacity: 1;
 }
 .text-button { color: var(--gx-ink) !important; }
 .text-button:hover { text-decoration: underline; text-underline-offset: 3px; }
-.notebook-header kbd { border-color: rgba(255, 255, 255, 0.24); background: transparent; color: inherit; opacity: 0.7; }
-:root[data-theme="dark"] .notebook-header kbd { border-color: rgba(0, 0, 0, 0.2); }
+.notebook-header kbd { border-color: color-mix(in srgb, currentColor 38%, transparent); background: transparent; color: inherit; }
 .base-export:hover,
 .base-edit:hover { border-color: var(--gx-line-3); color: var(--gx-ink) !important; background: var(--gx-surface-2); }
 
@@ -246,11 +242,11 @@
 .notebook-index { background: var(--gx-surface-2); }
 .notebook-tabs button { border-radius: 7px; transition: color var(--gx-dur-fast) var(--gx-ease), background-color var(--gx-dur-fast) var(--gx-ease); }
 .notebook-tabs button:hover { color: var(--gx-ink) !important; }
-.notebook-tabs button.is-active { background: var(--gx-surface); color: var(--gx-ink) !important; box-shadow: var(--gx-shadow-sm); }
-.notebook-tabs button.is-active i { background: var(--gx-ink); color: var(--gx-on-ink); }
+.notebook-tabs button.is-active { background: var(--gx-active); color: var(--gx-ink) !important; box-shadow: none; }
+.notebook-tabs button.is-active i { background: var(--gx-brand); color: var(--gx-on-ink); }
 .notebook-search:focus-within { outline: 2px solid var(--gx-focus); outline-offset: -2px; }
 .notebook-list > button { transition: background-color var(--gx-dur-fast) var(--gx-ease), border-color var(--gx-dur-fast) var(--gx-ease); }
-.notebook-list > button.is-active { box-shadow: var(--gx-shadow-sm); }
+.notebook-list > button.is-active { background: var(--gx-active); border-color: var(--gx-line-2); box-shadow: none; }
 .notebook-list > button strong { font-family: var(--gx-font-sans); font-size: calc(13px * var(--gx-fs, 1)); }
 .note-title { font-family: var(--gx-font-display); font-weight: 500; letter-spacing: -0.02em; }
 .note-body { font-family: var(--gx-font-sans); font-size: calc(15.5px * var(--gx-fs, 1)); line-height: 1.75; }
@@ -306,8 +302,9 @@
 @keyframes gx-toast-in { from { opacity: 0; transform: translateY(10px) scale(0.96); } to { opacity: 1; transform: none; } }
 
 /* Recording dock */
-.recording-session-dock { border-color: var(--gx-line-2); border-radius: var(--gx-radius-lg); box-shadow: var(--gx-shadow-lg); }
+.recording-session-dock { border-color: var(--gx-line-2); border-radius: var(--gx-radius-lg); box-shadow: var(--gx-shadow-md); }
 .recording-dock-pulse { border: 1px solid var(--gx-line); background: var(--gx-surface-2); }
+.recording-dock-pulse.is-live { background: var(--gx-danger-wash); color: var(--gx-id-rose); box-shadow: none; }
 .recording-dock-summary small { color: var(--gx-muted); }
 
 

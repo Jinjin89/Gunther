@@ -31,11 +31,9 @@
 .library-column-panel { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; }
 .library-sources.is-overlay:not(.is-collapsed) > .library-column-panel {
   position: absolute; inset: 0 auto 0 0; z-index: 40; width: min(300px, 85vw, 100cqi);
-  border-inline-end: 1px solid var(--gx-glass-border);
-  background: var(--gx-glass-bg);
-  box-shadow: var(--gx-glass-shadow);
-  -webkit-backdrop-filter: var(--gx-glass-filter);
-  backdrop-filter: var(--gx-glass-filter);
+  border-inline-end: 1px solid var(--gx-line-2);
+  background: var(--gx-sidebar);
+  box-shadow: var(--gx-shadow-lg);
 }
 .library-sources { border-right: 1px solid var(--gx-line); background: var(--gx-sidebar); }
 .library-inspector { border-left: 1px solid var(--gx-line); background: var(--gx-surface-2); }
@@ -89,9 +87,9 @@
   min-width: 0;
   min-height: var(--gx-control-h);
   padding: 6px 10px;
-  border: 1px solid var(--gx-line-2);
+  border: 1px solid var(--gx-control-border);
   border-radius: var(--gx-radius-sm);
-  background-color: var(--gx-canvas);
+  background-color: var(--gx-control-bg);
   color: var(--gx-ink);
   font: 400 var(--gx-text-sm)/1.4 var(--gx-font-sans);
 }
@@ -137,13 +135,9 @@
 .inspector-panel { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; background: var(--gx-surface-2); }
 .library-inspector.is-overlay:not(.is-collapsed) > .inspector-panel {
   position: absolute; inset: 0 0 0 auto; z-index: 40; width: min(380px, 85vw, 100cqi);
-  border-inline-start: 1px solid var(--gx-glass-border);
-  background: var(--gx-glass-bg);
-  box-shadow: var(--gx-glass-shadow);
-  -webkit-backdrop-filter: var(--gx-glass-filter);
-  backdrop-filter: var(--gx-glass-filter);
+  border-inline-start: 1px solid var(--gx-line-2);
+  box-shadow: var(--gx-shadow-lg);
 }
-.library-inspector.is-overlay > .inspector-panel .evidence-overview.evidence-bands { background: transparent; }
 .inspector-heading { gap: 4px; padding-inline: 10px 8px; }
 .inspector-tabs { display: flex; flex: 1; flex-wrap: wrap; align-self: stretch; gap: 0 10px; min-width: 0; }
 .inspector-tabs > button[role="tab"] {

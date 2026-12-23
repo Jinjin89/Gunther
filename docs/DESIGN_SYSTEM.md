@@ -1,12 +1,12 @@
 # Gunther Design System
 
-Treat the desktop as one research volume. Warm paper holds the work, stone frames it, and dark petrol ink carries the words. Jade locates the current page, keyboard focus and saved work. At night the paper becomes a soft blue charcoal and the type becomes warm ivory. Keep the same reading order and visual weight in both themes.
+Treat the desktop as one research volume. Set walnut type on ivory paper inside a linen frame. Deep olive marks primary actions, the current page and focus. Use clay and brass sparingly. At night, use warm graphite with ivory text and light sage. Preserve the colours people choose for their libraries, including muted blue, and the colours in charts and source material.
 
 ## Composition and review
 
 - Start with the whole window. Find the subject, the current location and the next action at a glance. Give the reading or writing column the most room. Align its title, first line, fields and actions. Use tighter gaps within a group and more space before a new thought.
 - Set titles and reading in local Source Serif 4. Use 500 for display headings, with a 28px base for working titles. Use local Inter at 400 for text, 500 for controls and 600 for emphasis. Scale from `--gx-fs` and the available width. Respect the typeface choice in Settings → Appearance.
-- Group related content on continuous paper. Introduce an edge where it identifies a control, a change in surface or a scroll boundary. Reserve shadows for depth and glass for floating work. A quiet row, a bookplate or a tab needs no surrounding card.
+- Group related content on continuous paper. Introduce an edge where it identifies a control, a change in surface or a scroll boundary. Reserve shadows for depth. Keep the frame, docks, forms, dialogs and scrims matte. A quiet row, a bookplate or a tab needs no surrounding card.
 - Read from the first heading through the next decision, then follow the same path with Tab. Keep the action, any reason it is unavailable and the way forward together. Check empty, loading, filled, failed and saved states. Watch what moves as a count changes, a title wraps, a menu opens or a task finishes.
 - Review adjacent pages and tabs together. Compare the full composition first, then inspect glyph centres, label baselines, chevrons, clipping, focus and scroll edges. Repeat with long names, a multi-digit Inbox, manual and automatic rails, narrow panes, 125% scale and the largest text setting. Check native WebKit as well as browser previews, both themes, keyboard navigation, forced colours and reduced motion and transparency.
 
@@ -23,20 +23,23 @@ Treat the desktop as one research volume. Warm paper holds the work, stone frame
 
 | Token | Light | Dark | Use |
 | --- | --- | --- | --- |
-| `--gx-chrome` | `#eeece5` | `#141e20` | Continuous frame behind titlebar and navigation |
-| `--gx-canvas` | `#fdfcf8` | `#1c282b` | Reading and writing paper |
-| `--gx-sidebar` | `#f4f2ec` | `#182325` | Library dock |
-| `--gx-surface` | `#fffefa` | `#253336` | Fields, composer and raised paper |
-| `--gx-surface-2` | `#f6f5f0` | `#202e31` | Secondary surfaces and Inspector |
-| `--gx-ink` / `--gx-ink-2` | `#15363b` / `#30494b` | `#f2f0e8` / `#d8e1dc` | Main text, actions and supporting labels |
-| `--gx-muted` / `--gx-faint` | `#4b5d5c` / `#586764` | `#bfccc7` / `#aebfbb` | Secondary text and metadata |
-| `--gx-ghost` | `#606b68` | `#a3b5b1` | Placeholders and hints |
-| `--gx-brand` | `#146953` | `#78cab0` | Identity, current location and saved status |
-| `--gx-focus` | `#08765d` | `#83d9be` | Keyboard focus |
-| `--gx-control-border` | `#838d89` | `#819491` | Editable field boundary |
-| `--gx-warning` / `--gx-danger` | `#80510d` / `#a93c35` | `#e5bb72` / `#f49489` | Warnings, errors and destructive actions |
+| `--gx-chrome` | `#efebe3` | `#191714` | Titlebar and navigation frame |
+| `--gx-canvas` | `#fcfbf7` | `#211f1c` | Reading and writing paper |
+| `--gx-sidebar` | `#f5f2eb` | `#1e1c19` | Library dock |
+| `--gx-surface` | `#fffefb` | `#2a2723` | Fields, composer and raised paper |
+| `--gx-surface-2` | `#f8f6f0` | `#25231f` | Secondary surfaces and Inspector |
+| `--gx-hover` / `--gx-active` | `#f0ede5` / `#e6e8da` | `#343029` / `#3b4031` | Hover and selected rows |
+| `--gx-ink` / `--gx-ink-2` | `#2d2823` / `#493f36` | `#f4eddf` / `#ded5c6` | Main text and supporting labels |
+| `--gx-muted` | `#584f46` | `#d0c5b6` | Secondary text |
+| `--gx-faint` / `--gx-ghost` | `#6a6157` | `#b6ac9e` | Metadata, placeholders and hints |
+| `--gx-brand` | `#4b5b31` | `#bccc98` | Primary actions, current location and saved status |
+| `--gx-focus` | `#53672b` | `#cbdc97` | Keyboard focus |
+| `--gx-control-border` | `#887c6e` | `#9a9082` | Interactive boundaries |
+| `--gx-warning` / `--gx-danger` | `#80510d` / `#a43c2d` | `#e5bb72` / `#f39b91` | Warnings, errors and destructive actions |
 
-Apply Light, Dark or Match system before paint. Use [tokens.css](../apps/desktop/src/design/tokens.css) for colours, radii, motion and stacking order. Size nested radii to their insets. Use `--gx-hover` and `--gx-active` for interaction states and tabular figures for counts, charts and times. The card shadow is a fine contact shadow. Floating menus and panels use `--gx-glass-bg`, `--gx-glass-border`, `--gx-glass-shadow` and both prefixed and standard backdrop filters with `--gx-glass-filter`. Scrims use `--gx-scrim-filter`. Keep the opaque fallback for print, reduced transparency and forced colours. Avoid nested filters and clipping fixed portals.
+Apply Light, Dark or Match system before paint. Use [tokens.css](../apps/desktop/src/design/tokens.css) for colours, radii, motion and stacking order. Size nested radii to their insets and use tabular figures for counts, charts and times. Maintain at least 4.5∶1 contrast for text and 3∶1 for interactive boundaries and focus against adjacent surfaces. Text selection preserves the surrounding text colour.
+
+Reserve glass for small floating menus, pickers and brief contextual popovers. Use `--gx-glass-bg`, one `--gx-glass-border` edge, `--gx-glass-shadow` and both prefixed and standard backdrop filters with `--gx-glass-filter`. Keep the surface opaque for unsupported browsers, print, increased contrast, reduced transparency and forced colours. Avoid nested filters and clipping fixed portals.
 
 [Primitives](../apps/desktop/src/design/primitives.css) own the native fields. Single-line fields and regular buttons share `--gx-control-h`, a 36px minimum that grows with the text. Give fields `--gx-control-bg` and `--gx-control-border`. Native single selects reserve space for one CSS chevron and use the platform menu. Keep layout rules local and avoid resetting the background or padding. Forced colours retain the system arrow. Use one 2px `--gx-focus` outline, offset 2px outside buttons or 2px inside fields and clipped lists. Composite inputs show focus on the group. Keep real values distinct from placeholders.
 
@@ -44,9 +47,9 @@ The app sidebar collapses automatically at 1080px and below or inside a library.
 
 The library dialog opens on Name and previews the initial and accent on its bookplate. Keep the guiding question and description in the same form and put any missing requirement by the save action. The same sheet edits existing details.
 
-The Library workspace uses `--gx-sidebar` for Library, `--gx-canvas` for the middle, and `--gx-surface-2` for Inspector. Their headers share a 44px minimum height and hairline, growing with text size. Chats, Sources and Key Results share a compact group heading. Library Chat shares Home's paper composer, keeping controls on one row at default desktop widths so the flexible model label shrinks before wrapping while effort, scope, web, mic and Send stay reachable. In compact or crowded states (such as selected sources with Clear and Stop and write), scope + Clear, model + effort and mic + Send stay grouped and wrap cleanly onto separate rows rather than overlapping or collapsing the model label; Chat hides the secondary provider label inside the chip to prioritize the model name (keeping full names in `aria-label`, `title` and the menu). In forced colors, focused shared composers show an explicit `Highlight` outline. Answers render serif text on the canvas with sans user question cards, ink citations and jade focus.
+The Library workspace uses `--gx-sidebar` for Library, `--gx-canvas` for the middle, and `--gx-surface-2` for Inspector. Their headers share a 44px minimum height and hairline, growing with text size. Chats, Sources and Key Results share a compact group heading. Library Chat shares Home's paper composer, keeping controls on one row at default desktop widths so the flexible model label shrinks before wrapping while effort, scope, web, mic and Send stay reachable. In compact or crowded states (such as selected sources with Clear and Stop and write), scope + Clear, model + effort and mic + Send stay grouped and wrap cleanly onto separate rows rather than overlapping or collapsing the model label; Chat hides the secondary provider label inside the chip to prioritize the model name (keeping full names in `aria-label`, `title` and the menu). In forced colors, focused shared composers show an explicit `Highlight` outline. Answers render serif text on the canvas with sans user question cards, ink citations and olive or sage focus.
 
-Studio, Sources and Chats share one body-portaled action menu (`ArtifactMenu` / `PopMenu`) with edge flipping, arrow navigation and focus restoration. Studio tiles and output rows pair a catalog icon with a title and details that wrap as the Inspector resizes. Current rows use a short jade rule. Row menus appear on hover or keyboard focus and stay visible on touch. Empty Studio shows all ten creation tiles. From the first work card, **New output** opens the picker and choosing a type closes it. [Studio outputs](OUTPUTS.md#conversations-and-versions)
+Studio, Sources and Chats share one body-portaled action menu (`ArtifactMenu` / `PopMenu`) with edge flipping, arrow navigation and focus restoration. Studio tiles and output rows pair a catalog icon with a title and details that wrap as the Inspector resizes. Current rows use a short rule in the brand colour. Row menus appear on hover or keyboard focus and stay visible on touch. Empty Studio shows all ten creation tiles. From the first work card, **New output** opens the picker and choosing a type closes it. [Studio outputs](OUTPUTS.md#conversations-and-versions)
 
 The Inspector uses underlined tabs and tabular Evidence counts. When an answer is selected, Evidence opens with **Answer check**, then **Cited sources**, then the collapsible **Brief**; clicking an answer's source count opens Evidence and focuses the **Cited sources** heading. With no answer selected, **Scope** precedes **Brief**. Supporting provenance uses foldable rows. The Brief uses serif for the goal, selectable text for reading, and inline fields in edit mode. [Conversation Brief](ASK.md#conversation-brief)
 
@@ -100,7 +103,7 @@ Print uses a dedicated `#print-root`. A4 output prepares at 178mm with static nu
 
 ## Panels and reading
 
-- Use shared ink, quiet and ghost buttons. Icon buttons carry an accessible name. Name the action where the user needs to decide.
+- Use shared primary, quiet and ghost buttons. Icon buttons carry an accessible name. Name the action where the user needs to decide.
 - Home starts with search and keeps one composer visible at a time. Opening Ask collapses the top search bar into a compact context bar with Search, library scope, Web and model controls; filing uses the shared `LibraryPicker`. `@` opens the library list, and selecting a library adds a removable scope chip. Arrow keys and Enter move and open results. Use the labelled listbox and active descendant for the scope menu.
 - Library Contents shows sections and source rows. A source opens in its own detail page from Contents, search or Inbox. The detail toolbar handles navigation and Trash. Use the stable source identity when opening or updating a row.
 - Source pages give the original and its reading a single home. Use the matching reader for notes, recordings, captured web pages, documents, photos and tables. Display reading status, evidence and filing options beside the content where available.

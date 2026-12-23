@@ -84,13 +84,13 @@
 }
 .gx-btn-sm { min-height: 30px; padding: 4px 10px; gap: 6px; font-size: var(--gx-text-xs); border-radius: var(--gx-radius-xs); }
 .gx-btn-primary, .primary-button {
-  background: var(--gx-ink);
+  background: var(--gx-brand);
   color: var(--gx-on-ink) !important;
   box-shadow: var(--gx-shadow-xs);
 }
-:is(.gx-btn-primary, .primary-button):hover:where(:not(:disabled)) { background: color-mix(in srgb, var(--gx-ink) 73%, var(--gx-brand)); }
-.gx-btn-quiet, .quiet-button { border-color: var(--gx-line-3); background: transparent; color: var(--gx-ink) !important; }
-:is(.gx-btn-quiet, .quiet-button):hover:where(:not(:disabled)) { border-color: var(--gx-control-border); background: var(--gx-hover); }
+:is(.gx-btn-primary, .primary-button):hover:where(:not(:disabled)) { background: color-mix(in srgb, var(--gx-brand) 72%, var(--gx-ink)); }
+.gx-btn-quiet, .quiet-button { border-color: var(--gx-control-border); background: transparent; color: var(--gx-ink) !important; }
+:is(.gx-btn-quiet, .quiet-button):hover:where(:not(:disabled)) { border-color: var(--gx-muted); background: var(--gx-hover); }
 .gx-btn-ghost { background: transparent; color: var(--gx-muted) !important; }
 .gx-btn-ghost:hover:where(:not(:disabled)) { background: var(--gx-hover); color: var(--gx-ink) !important; }
 :is(.gx-btn, .primary-button, .quiet-button):active:enabled { box-shadow: inset 0 1px 3px var(--gx-line-2); }
@@ -139,7 +139,6 @@ kbd {
   display: inline-grid;
   place-items: center;
   border: 1px solid var(--gx-line-2);
-  border-bottom-color: var(--gx-line-3);
   border-radius: var(--gx-radius-xs);
   background: var(--gx-surface);
   color: var(--gx-faint);
@@ -147,11 +146,6 @@ kbd {
   font-size: calc(10.5px * var(--gx-fs, 1));
   font-weight: 500;
   line-height: 1;
-  box-shadow: 0 1px 0 var(--gx-line);
-}
-:root[data-theme="dark"] kbd {
-  border-bottom-color: rgba(0, 0, 0, 0.45);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 1px 0 rgba(0, 0, 0, 0.36);
 }
 
 /* Library bookplates. The binding and the initial share one optical inset. */
@@ -220,7 +214,7 @@ kbd {
   align-items: center;
   gap: 7px;
   flex: none;
-  border: 1px solid var(--gx-line-2);
+  border: 1px solid var(--gx-control-border);
   border-radius: var(--gx-radius-pill);
   background: transparent;
   color: var(--gx-ink-2) !important;
@@ -229,16 +223,26 @@ kbd {
   transition: background-color var(--gx-dur-fast) var(--gx-ease), border-color var(--gx-dur-fast) var(--gx-ease), transform var(--gx-dur) var(--gx-ease), box-shadow var(--gx-dur) var(--gx-ease);
 }
 .gx-chip svg { color: var(--gx-faint); transition: color var(--gx-dur) var(--gx-ease), transform var(--gx-dur) var(--gx-ease); }
-.gx-chip:hover { border-color: var(--gx-line-3); background: var(--gx-surface-2); box-shadow: var(--gx-shadow-sm); }
+.gx-chip:hover { border-color: var(--gx-muted); background: var(--gx-hover); }
 .gx-chip:hover svg { color: var(--gx-chip-tone, var(--gx-ink)); transform: scale(1.06); }
 .gx-chip:active { transform: scale(0.98); }
 .gx-chip-icon { width: 32px; padding: 0; justify-content: center; }
 .gx-chip.tone-green { --gx-chip-tone: var(--gx-id-green); }
-.gx-chip.tone-blue { --gx-chip-tone: var(--gx-id-blue); }
+.gx-chip.tone-blue { --gx-chip-tone: var(--gx-ink-2); }
 .gx-chip.tone-clay { --gx-chip-tone: var(--gx-id-clay); }
 .gx-chip.tone-violet { --gx-chip-tone: var(--gx-id-violet); }
 .gx-chip.tone-amber { --gx-chip-tone: var(--gx-id-amber); }
 .gx-chip.tone-rose { --gx-chip-tone: var(--gx-id-rose); }
+
+/* Let the global focus outline replace the border immediately, even on hover
+   or while a picker is open. Keep the border width for stable layout. */
+@media not all and (forced-colors: active) {
+  :is(.gx-btn-quiet, .quiet-button, .gx-search-trigger, .gx-picker-trigger, .gx-chip):focus-visible {
+    border-color: transparent !important;
+    outline-offset: 0;
+    transition-property: background-color, color, transform, box-shadow;
+  }
+}
 
 /* Source-kind icons keep a quiet identity colour on a neutral tile. */
 .gx-kind-icon {
@@ -252,7 +256,7 @@ kbd {
   color: var(--gx-faint);
 }
 .gx-kind-icon.kind-note { color: var(--gx-id-clay); }
-.gx-kind-icon.kind-paper, .gx-kind-icon.kind-file { color: var(--gx-id-blue); }
+.gx-kind-icon.kind-paper, .gx-kind-icon.kind-file { color: var(--gx-ink-2); }
 .gx-kind-icon.kind-link { color: var(--gx-id-amber); }
 .gx-kind-icon.kind-image { color: var(--gx-id-violet); }
 .gx-kind-icon.kind-table { color: var(--gx-id-green); }

@@ -9,8 +9,6 @@
   place-items: center;
   padding: clamp(12px, 4vw, 32px);
   background: var(--gx-overlay);
-  -webkit-backdrop-filter: var(--gx-scrim-filter);
-  backdrop-filter: var(--gx-scrim-filter);
   animation: gx-fade var(--gx-dur) var(--gx-ease) backwards;
 }
 .gx-shortcut-sheet {
@@ -20,7 +18,7 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  border: 1px solid var(--gx-glass-border);
+  border: 1px solid var(--gx-line-2);
   border-radius: var(--gx-radius-lg);
   background: var(--gx-canvas);
   box-shadow: var(--gx-shadow-lg);

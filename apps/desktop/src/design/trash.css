@@ -25,10 +25,9 @@
   align-items: center;
   column-gap: 14px;
   border-bottom: 1px solid var(--gx-line);
-  transition: background-color var(--gx-dur-fast) var(--gx-ease), opacity var(--gx-dur) var(--gx-ease);
+  transition: background-color var(--gx-dur-fast) var(--gx-ease);
 }
-.gx-trash-row:is(:hover, :focus-within) { background: var(--gx-surface-2); }
-.gx-trash-row.is-working { opacity: 0.6; }
+.gx-trash-row:is(.is-working, :hover, :focus-within) { background: var(--gx-surface-2); }
 .gx-trash-row > .gx-kind-tile { width: 32px; height: 32px; border: 0; background: transparent; }
 
 .gx-trash-body { min-width: 0; display: grid; gap: 3px; }
@@ -68,7 +67,7 @@
 .gx-trash-confirm.is-bar > span { flex: 1; font-size: var(--gx-text-sm); }
 .gx-trash-row .gx-trash-confirm > span { flex: 1; min-width: min(180px, 100%); text-align: right; }
 
-.gx-btn-danger { border-color: color-mix(in srgb, var(--gx-danger) 36%, transparent); background: var(--gx-surface); color: var(--gx-danger) !important; box-shadow: var(--gx-shadow-xs); }
+.gx-btn-danger { border-color: var(--gx-danger); background: var(--gx-surface); color: var(--gx-danger) !important; box-shadow: var(--gx-shadow-xs); }
 .gx-btn-danger:hover:not(:disabled) { background: var(--gx-danger-wash); }
 
 /* The ways in: an Inbox row, the item toolbar, library settings. */
@@ -86,7 +85,7 @@
   display: inline-flex;
   align-items: center;
   flex: none;
-  border: 1px solid var(--gx-line-3);
+  border: 1px solid var(--gx-control-border);
   border-radius: var(--gx-radius-xs);
   background: var(--gx-surface);
   color: var(--gx-ink);
@@ -99,7 +98,7 @@
   transition: background-color var(--gx-dur-fast) var(--gx-ease), border-color var(--gx-dur-fast) var(--gx-ease);
 }
 .atlas-toast .gx-toast-action:hover { background: var(--gx-hover); }
-.atlas-toast .gx-toast-action kbd { margin-left: 6px; opacity: 0.6; font-family: inherit; font-size: calc(11px * var(--gx-fs, 1)); }
+.atlas-toast .gx-toast-action kbd { margin-left: 6px; background: transparent; color: inherit; font-family: inherit; font-size: calc(11px * var(--gx-fs, 1)); }
 
 @container trash (max-width: 44em) {
   .gx-trash-row { grid-template-columns: 32px minmax(0, 1fr); row-gap: 10px; }

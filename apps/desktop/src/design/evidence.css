@@ -3,11 +3,9 @@
   width: min(460px, 100vw);
   display: flex;
   flex-direction: column;
-  border-left: 1px solid var(--gx-glass-border);
-  background: var(--gx-glass-bg);
-  box-shadow: var(--gx-glass-shadow);
-  -webkit-backdrop-filter: var(--gx-glass-filter);
-  backdrop-filter: var(--gx-glass-filter);
+  border-left: 1px solid var(--gx-line-2);
+  background: var(--gx-surface);
+  box-shadow: var(--gx-shadow-lg);
   position: fixed;
   top: var(--gx-titlebar-h, 44px);
   right: 0;
@@ -76,7 +74,6 @@
 @media (prefers-reduced-motion: reduce) { .conversation-scroll [data-citation-index].is-located { animation: none; } }
 
 .gx-evidence-body { min-height: 0; padding: 18px 20px 24px; flex: 1; overflow-y: auto; overscroll-behavior: contain; }
-:is(.gx-evidence, .library-inspector.is-overlay) .gx-evidence-body { background: var(--gx-surface); }
 :is(.gx-evidence, .library-inspector.is-overlay) .gx-evidence-body.is-viewer { background: var(--gx-canvas); }
 .library-inspector .gx-evidence-passages { box-sizing: border-box; inline-size: min(100%, 45rem); margin-inline: auto; }
 .library-inspector .gx-evidence-body > section { inline-size: min(100%, 66ch); margin-inline: auto; }

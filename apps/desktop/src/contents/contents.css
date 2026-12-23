@@ -168,13 +168,13 @@
 /* Move to… and Add sources here… */
 .contents-picker-overlay {
   position: fixed; inset: 0; z-index: var(--gx-z-modal); display: grid; place-items: start center; padding: 12vh 16px 24px;
-  background: var(--gx-overlay); -webkit-backdrop-filter: var(--gx-scrim-filter); backdrop-filter: var(--gx-scrim-filter);
+  background: var(--gx-overlay);
   animation: gx-fade var(--gx-dur) var(--gx-ease) backwards;
 }
 .contents-picker {
   width: min(460px, 100%); max-height: min(70vh, calc(100vh - 12vh - 24px)); display: flex; flex-direction: column; overflow: hidden;
-  border: 1px solid var(--gx-glass-border); border-radius: var(--gx-radius-lg); background: var(--gx-surface);
-  box-shadow: var(--gx-glass-shadow); animation: gx-pop var(--gx-dur-slow) var(--gx-ease) backwards;
+  border: 1px solid var(--gx-line-2); border-radius: var(--gx-radius-lg); background: var(--gx-surface);
+  box-shadow: var(--gx-shadow-lg); animation: gx-pop var(--gx-dur-slow) var(--gx-ease) backwards;
 }
 .contents-picker > header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 12px 10px 16px; }
 .contents-picker > header strong { font-size: var(--gx-text-md); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

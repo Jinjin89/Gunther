@@ -352,6 +352,20 @@ const clickExpression = (selector, text) => `(() => {
   return true;
 })()`;
 
+const opaqueSurfaceExpression = (selector) => `(() => {
+  const surface = document.querySelector(${JSON.stringify(selector)});
+  if (!surface?.getClientRects().length) return false;
+  const style = getComputedStyle(surface);
+  if (style.visibility !== 'visible' || Number(style.opacity) !== 1) return false;
+  if ([style.filter, style.backdropFilter, style.webkitBackdropFilter].some((filter) => filter && filter !== 'none')) return false;
+  // Let the browser resolve the colour space and check only the alpha byte.
+  const context = document.createElement('canvas').getContext('2d');
+  context.fillStyle = 'transparent';
+  context.fillStyle = style.backgroundColor;
+  context.fillRect(0, 0, 1, 1);
+  return context.getImageData(0, 0, 1, 1).data[3] === 255;
+})()`;
+
 const setAriaValueExpression = (ariaLabel, value) => `(() => {
   const element = document.querySelector('[aria-label=${JSON.stringify(ariaLabel)}]');
   if (!element) return false;
@@ -787,13 +801,27 @@ async function run() {
         && document.querySelector(${JSON.stringify(`${sourceRow} .contents-drag-handle`)})?.disabled === false`,
       "filed note and its drag handle in the Sources tree",
     );
-    const sourceActions = clickExpression(`${sourceRow} button`, `Actions for ${noteTitle}`);
+    const sourceActionsLabel = `Actions for ${noteTitle}`;
+    const sourceActions = clickExpression(`${sourceRow} button`, sourceActionsLabel);
+    const sourceMenu = `[role="menu"][aria-label=${JSON.stringify(sourceActionsLabel)}]`;
     if (!await cdp.evaluate(sourceActions)) throw new SmokeFailure("The source actions menu could not be opened");
     await waitForEvaluation(
       cdp,
-      `[...document.querySelectorAll(${JSON.stringify(`[role="menu"][aria-label=${JSON.stringify(`Actions for ${noteTitle}`)}] [role="menuitem"]`)})].map((button) => button.textContent.trim()).join('|') === 'Rename|Move to…|Move to Trash'`,
+      `[...document.querySelectorAll(${JSON.stringify(`${sourceMenu} [role="menuitem"]`)})].map((button) => button.textContent.trim()).join('|') === 'Rename|Move to…|Move to Trash'`,
       "single-row menu for the unplaced note",
     );
+    try {
+      await cdp.send("Emulation.setEmulatedMedia", {
+        features: [{ name: "prefers-reduced-transparency", value: "reduce" }],
+      });
+      await waitForEvaluation(
+        cdp,
+        `matchMedia('(prefers-reduced-transparency: reduce)').matches && ${opaqueSurfaceExpression(sourceMenu)}`,
+        "opaque, unfiltered source menu with reduced transparency",
+      );
+    } finally {
+      await cdp.send("Emulation.setEmulatedMedia", { features: [] });
+    }
     if (!await cdp.evaluate(sourceActions)) throw new SmokeFailure("The source actions menu could not be closed");
     if (!await cdp.evaluate(clickExpression(`${sourceRow} button.contents-source`, noteTitle))) {
       throw new SmokeFailure("The filed source summary could not be opened");
@@ -1192,6 +1220,11 @@ async function run() {
       throw new SmokeFailure("Studio could not be reopened from its rail");
     }
     await waitForEvaluation(cdp, `document.querySelector('${studio}')?.getClientRects().length > 0`, "Studio visible in the Inspector overlay");
+    await waitForEvaluation(
+      cdp,
+      opaqueSurfaceExpression(".library-inspector.is-overlay > .inspector-panel"),
+      "opaque, unfiltered Inspector overlay with Studio open",
+    );
     await resizeViewport(800, 640);
     await waitForEvaluation(
       cdp,
@@ -1312,7 +1345,7 @@ async function run() {
 
     result = {
       status: "passed",
-      checks: 57,
+      checks: 59,
       browser: path.basename(chromeBinary),
       knowledgeBaseId: knowledgeBase.id,
       noteId: filedNote.id,
@@ -1333,6 +1366,7 @@ async function run() {
         "filed source written to its readable library folder",
         "successful local retry copy cleared",
         "filed note showed its row actions and drag handle and reopened through its summary with preserved content",
+        "Source actions menu was opaque and unfiltered with reduced transparency",
         "grounded Chat answer persisted with a cited passage, Brief and Trace in the wider Evidence Inspector",
         "Chats search reopened a saved answer",
         "grounded answer showed key results waiting for an Analysis model",
@@ -1341,6 +1375,7 @@ async function run() {
         "Report opened Setup and blocked Plan after the model was removed",
         "Chat kept All sources or selected sources, ≤2 non-overlapping toolbar rows and side-by-side voice/send actions at 900 × 640",
         "Sources showed the total and fit at 900 × 640, with Studio available from its rail",
+        "Opening Studio at 900 × 640 showed an opaque Inspector overlay without backdrop blur",
         "Library collapsed at 800 × 640 and reopened from its rail",
         "Workspace panels replaced the side rails below 568px and opened the Studio overlay",
         "section ticks set Chat and Studio scope, enabled Plan with the current selection, and persisted on library reopen",

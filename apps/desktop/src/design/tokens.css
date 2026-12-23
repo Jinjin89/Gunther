@@ -1,44 +1,44 @@
-/* Warm paper inside a stone frame. Use jade for identity and focus. */
+/* Ivory paper, linen chrome, walnut type and olive actions. */
 :root {
-  --gx-canvas: #fdfcf8;
-  --gx-chrome: #eeece5;
-  --gx-sidebar: #f4f2ec;
-  --gx-surface: #fffefa;
-  --gx-surface-2: #f6f5f0;
+  --gx-canvas: #fcfbf7;
+  --gx-chrome: #efebe3;
+  --gx-sidebar: #f5f2eb;
+  --gx-surface: #fffefb;
+  --gx-surface-2: #f8f6f0;
   --gx-media-paper: #ffffff;
-  --gx-hover: #e9ede7;
-  --gx-active: #dce8e1;
-  --gx-overlay: rgba(20, 30, 31, 0.3);
+  --gx-hover: #f0ede5;
+  --gx-active: #e6e8da;
+  --gx-overlay: rgba(42, 34, 26, 0.32);
 
-  --gx-ink: #15363b;
-  --gx-ink-2: #30494b;
-  --gx-muted: #4b5d5c;
-  --gx-faint: #586764;
-  --gx-ghost: #606b68;
-  --gx-on-ink: #fffefa;
+  --gx-ink: #2d2823;
+  --gx-ink-2: #493f36;
+  --gx-muted: #584f46;
+  --gx-faint: #6a6157;
+  --gx-ghost: var(--gx-faint);
+  --gx-on-ink: var(--gx-surface);
 
-  --gx-line: rgba(26, 47, 48, 0.09);
-  --gx-line-2: rgba(26, 47, 48, 0.16);
-  --gx-line-3: rgba(26, 47, 48, 0.29);
+  --gx-line: rgba(61, 46, 30, 0.1);
+  --gx-line-2: rgba(61, 46, 30, 0.18);
+  --gx-line-3: rgba(61, 46, 30, 0.3);
   --gx-control-bg: var(--gx-surface);
-  --gx-control-border: #838d89;
+  --gx-control-border: #887c6e;
   /* A single line of scaled text plus padding and border, with a 36px floor. */
   --gx-control-h: max(36px, calc(20px * var(--gx-fs, 1) + 14px));
-  --gx-focus: #08765d;
+  --gx-focus: #53672b;
 
-  --gx-brand: #146953;
-  --gx-brand-wash: rgba(20, 105, 83, 0.1);
+  --gx-brand: #4b5b31;
+  --gx-brand-wash: rgba(75, 91, 49, 0.1);
   --gx-id-green: var(--gx-brand);
-  --gx-id-blue: #346382;
-  --gx-id-clay: #984e33;
-  --gx-id-violet: #695193;
-  --gx-id-amber: #925c0c;
-  --gx-id-rose: #a4404b;
-  --gx-danger: #a93c35;
-  --gx-danger-wash: rgba(169, 60, 53, 0.08);
+  --gx-id-blue: #526579;
+  --gx-id-clay: #8a462c;
+  --gx-id-violet: #745265;
+  --gx-id-amber: #815a21;
+  --gx-id-rose: #934244;
+  --gx-danger: #a43c2d;
+  --gx-danger-wash: rgba(164, 60, 45, 0.08);
   --gx-warning: #80510d;
   --gx-warning-wash: rgba(128, 81, 13, 0.1);
-  --gx-selection: rgba(20, 105, 83, 0.18);
+  --gx-selection: rgba(119, 135, 59, 0.2);
 
   /* Type */
   --gx-font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "Noto Sans", "Helvetica Neue", Arial, "PingFang SC", "Hiragino Sans", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
@@ -61,17 +61,16 @@
   --gx-radius-xl: 22px;
   --gx-radius-pill: 999px;
 
-  /* Gentle contact shadows on paper. Reserve the deeper shadows for overlays. */
-  --gx-shadow-xs: 0 1px 2px rgba(30, 28, 22, 0.05);
-  --gx-shadow-sm: var(--gx-shadow-xs), 0 4px 12px -6px rgba(30, 28, 22, 0.1);
-  --gx-shadow-md: 0 2px 4px rgba(30, 28, 22, 0.05), 0 12px 30px -14px rgba(30, 28, 22, 0.16);
-  --gx-shadow-lg: 0 3px 8px rgba(30, 28, 22, 0.06), 0 28px 64px -22px rgba(30, 28, 22, 0.24);
+  /* Warm, diffuse shadows. Only small floating menus get a translucent surface. */
+  --gx-shadow-xs: 0 1px 2px rgba(54, 39, 24, 0.055);
+  --gx-shadow-sm: var(--gx-shadow-xs), 0 5px 14px -7px rgba(54, 39, 24, 0.12);
+  --gx-shadow-md: 0 2px 4px rgba(54, 39, 24, 0.05), 0 12px 32px -12px rgba(54, 39, 24, 0.16);
+  --gx-shadow-lg: 0 3px 10px rgba(54, 39, 24, 0.07), 0 28px 68px -24px rgba(54, 39, 24, 0.25);
   --gx-card-shadow: var(--gx-shadow-xs);
   --gx-glass-bg: var(--gx-surface);
   --gx-glass-border: var(--gx-line-2);
-  --gx-glass-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.48), var(--gx-shadow-md);
+  --gx-glass-shadow: var(--gx-shadow-md);
   --gx-glass-filter: none;
-  --gx-scrim-filter: none;
 
   /* Motion */
   --gx-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
@@ -92,66 +91,62 @@
 }
 
 :root[data-theme="dark"] {
-  --gx-canvas: #1c282b;
-  --gx-chrome: #141e20;
-  --gx-sidebar: #182325;
-  --gx-surface: #253336;
-  --gx-surface-2: #202e31;
-  --gx-hover: #2b3b3d;
-  --gx-active: #33484a;
-  --gx-overlay: rgba(4, 10, 11, 0.6);
+  --gx-canvas: #211f1c;
+  --gx-chrome: #191714;
+  --gx-sidebar: #1e1c19;
+  --gx-surface: #2a2723;
+  --gx-surface-2: #25231f;
+  --gx-hover: #343029;
+  --gx-active: #3b4031;
+  --gx-overlay: rgba(13, 10, 7, 0.62);
 
-  --gx-ink: #f2f0e8;
-  --gx-ink-2: #d8e1dc;
-  --gx-muted: #bfccc7;
-  --gx-faint: #aebfbb;
-  --gx-ghost: #a3b5b1;
-  --gx-on-ink: #142325;
+  --gx-ink: #f4eddf;
+  --gx-ink-2: #ded5c6;
+  --gx-muted: #d0c5b6;
+  --gx-faint: #b6ac9e;
+  --gx-on-ink: var(--gx-chrome);
 
-  --gx-line: rgba(230, 240, 237, 0.1);
-  --gx-line-2: rgba(230, 240, 237, 0.17);
-  --gx-line-3: rgba(230, 240, 237, 0.3);
-  --gx-control-border: #819491;
-  --gx-focus: #83d9be;
+  --gx-line: rgba(249, 237, 214, 0.11);
+  --gx-line-2: rgba(249, 237, 214, 0.19);
+  --gx-line-3: rgba(249, 237, 214, 0.32);
+  --gx-control-border: #9a9082;
+  --gx-focus: #cbdc97;
 
-  --gx-brand: #78cab0;
-  --gx-brand-wash: rgba(120, 202, 176, 0.14);
-  --gx-id-blue: #91bdd9;
-  --gx-id-clay: #e5a17e;
-  --gx-id-violet: #b8a8e6;
-  --gx-id-amber: #e0b568;
-  --gx-id-rose: #eb9499;
-  --gx-danger: #f49489;
-  --gx-danger-wash: rgba(244, 148, 137, 0.1);
+  --gx-brand: #bccc98;
+  --gx-brand-wash: rgba(188, 204, 152, 0.14);
+  --gx-id-blue: #adc1d0;
+  --gx-id-clay: #eeb18b;
+  --gx-id-violet: #cdb1c8;
+  --gx-id-amber: #e5bd7e;
+  --gx-id-rose: #edaaa4;
+  --gx-danger: #f39b91;
+  --gx-danger-wash: rgba(243, 155, 145, 0.1);
   --gx-warning: #e5bb72;
   --gx-warning-wash: rgba(229, 187, 114, 0.11);
-  --gx-selection: rgba(120, 202, 176, 0.26);
+  --gx-selection: rgba(188, 204, 152, 0.2);
 
-  --gx-shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.18);
-  --gx-shadow-sm: var(--gx-shadow-xs), 0 4px 12px -6px rgba(0, 0, 0, 0.28);
-  --gx-shadow-md: 0 2px 4px rgba(0, 0, 0, 0.2), 0 12px 30px -14px rgba(0, 0, 0, 0.45);
-  --gx-shadow-lg: 0 3px 8px rgba(0, 0, 0, 0.24), 0 28px 64px -22px rgba(0, 0, 0, 0.58);
-  --gx-glass-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), var(--gx-shadow-md);
+  --gx-shadow-xs: 0 1px 2px rgba(8, 6, 4, 0.2);
+  --gx-shadow-sm: var(--gx-shadow-xs), 0 5px 14px -7px rgba(8, 6, 4, 0.32);
+  --gx-shadow-md: 0 2px 4px rgba(8, 6, 4, 0.22), 0 12px 32px -12px rgba(8, 6, 4, 0.48);
+  --gx-shadow-lg: 0 3px 10px rgba(8, 6, 4, 0.26), 0 28px 68px -24px rgba(8, 6, 4, 0.6);
 }
 
 @media screen {
   :root[data-theme="dark"] { --gx-media-paper: #f7f6f2; }
 
-  @supports ((backdrop-filter: blur(18px)) or (-webkit-backdrop-filter: blur(18px))) {
+  @supports (background: color-mix(in srgb, white, transparent)) and
+            ((backdrop-filter: blur(12px)) or (-webkit-backdrop-filter: blur(12px))) {
     :root {
-      --gx-glass-bg: color-mix(in srgb, var(--gx-surface) 90%, transparent);
-      --gx-glass-filter: blur(18px) saturate(1.12);
-      --gx-scrim-filter: blur(3px);
+      --gx-glass-bg: color-mix(in srgb, var(--gx-surface) 92%, transparent);
+      --gx-glass-filter: blur(12px);
     }
   }
 }
 
-@media (prefers-reduced-transparency: reduce) {
-  :root,
-  :root[data-theme="dark"] {
+@media (prefers-contrast: more), (prefers-reduced-transparency: reduce) {
+  :root {
     --gx-glass-bg: var(--gx-surface);
     --gx-glass-filter: none;
-    --gx-scrim-filter: none;
   }
 }
 
@@ -166,7 +161,6 @@
     --gx-glass-border: CanvasText;
     --gx-glass-shadow: none;
     --gx-glass-filter: none;
-    --gx-scrim-filter: none;
     --gx-card-shadow: none;
   }
 }
@@ -175,6 +169,7 @@
 :root {
   color: var(--gx-ink);
   background: var(--gx-canvas);
+  accent-color: var(--gx-brand);
   font-family: var(--gx-font-sans);
 
   --atlas-ink: var(--gx-ink);
@@ -251,8 +246,8 @@ body { background: var(--gx-canvas); color: var(--gx-ink); font-family: var(--gx
 /* One stroke weight for every Lucide glyph: lighter, calmer, consistent. */
 .atlas-app-shell svg.lucide,
 .capture-window-surface svg.lucide { stroke-width: 1.75; }
-*::-webkit-scrollbar-thumb { background: rgba(110, 120, 114, 0.24); background-clip: padding-box; }
-*::-webkit-scrollbar-thumb:hover { background: rgba(110, 120, 114, 0.42); background-clip: padding-box; }
+*::-webkit-scrollbar-thumb { background: var(--gx-line-3); background-clip: padding-box; }
+*::-webkit-scrollbar-thumb:hover { background: var(--gx-control-border); background-clip: padding-box; }
 
 /* Shared motion vocabulary */
 @keyframes gx-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }

@@ -219,6 +219,31 @@ describe("Sources tree", () => {
     await waitFor(() => expect(remove).toHaveBeenCalledWith("lib", "c"));
   });
 
+  it("keeps a source menu open on sibling and menu scroll, then restores focus on ancestor scroll", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(knowledgeApi, "contents").mockResolvedValue(base);
+    render(<><Tree {...props()} /><section aria-label="Conversation" /></>);
+    const trigger = await screen.findByRole("button", { name: "Actions for My notes on week 3" });
+    await user.click(trigger);
+    const menu = screen.getByRole("menu");
+
+    fireEvent.scroll(screen.getByRole("region", { name: "Conversation" }));
+    expect(menu).toBeVisible();
+    fireEvent.scroll(menu);
+    expect(menu).toBeVisible();
+    expect(menu.contains(document.activeElement)).toBe(true);
+
+    fireEvent.scroll(screen.getByRole("region", { name: "Sources" }));
+    expect(menu).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+
+    await user.click(trigger);
+    const reopened = screen.getByRole("menu");
+    fireEvent.scroll(document);
+    expect(reopened).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+  });
+
   it("moves one source with Move to… and sends the chosen section", async () => {
     const user = userEvent.setup();
     const moved: Contents = { ...base, placements: base.placements.map((item) => item.sourceId === "rec2" ? { ...item, sectionId: "b" } : item) };

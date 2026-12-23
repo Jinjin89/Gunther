@@ -152,11 +152,11 @@ button.gx-library-card:is(:hover, :focus-visible) { border-color: var(--gx-brand
   column-gap: 16px;
   position: relative;
   border-bottom: 1px solid var(--gx-line-2);
-  transition: background-color var(--gx-dur-fast) var(--gx-ease), opacity var(--gx-dur) var(--gx-ease);
+  transition: background-color var(--gx-dur-fast) var(--gx-ease);
 }
+.gx-inbox-item.is-working,
 .gx-inbox-item:hover,
 .gx-inbox-item:has(.gx-inbox-open:focus-visible) { background: var(--gx-surface-2); }
-.gx-inbox-item.is-working { opacity: 0.6; }
 .gx-inbox-item > .gx-kind-tile { width: 32px; height: 32px; border: 0; background: transparent; }
 .gx-inbox-open {
   max-width: 100%;

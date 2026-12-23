@@ -274,7 +274,7 @@ button.gx-md-task:active { transform: scale(0.88); }
   top: var(--gx-md-toolbar-top, 0px);
   z-index: 2;
   background: var(--gx-canvas);
-  box-shadow: 0 8px 12px -12px color-mix(in srgb, var(--gx-canvas) 90%, transparent);
+  box-shadow: var(--gx-shadow-xs);
 }
 .gx-md-toolbar button {
   width: 30px;
@@ -304,7 +304,7 @@ button.gx-md-task:active { transform: scale(0.88); }
 .gx-md-toolbar-end { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; }
 .gx-md-toolbar button:disabled { opacity: 0.4; }
 .gx-md-surface { min-width: 0; }
-.gx-md-surface .cm-content:focus-visible { outline: 2px solid var(--gx-ink); outline-offset: -2px; }
+.gx-md-surface .cm-content:focus-visible { outline: 2px solid var(--gx-focus); outline-offset: -2px; }
 .gx-md-surface .cm-editor { font-feature-settings: "kern", "liga", "calt"; }
 .gx-md-placeholder-text {
   min-height: var(--gx-md-editor-min, 220px);
