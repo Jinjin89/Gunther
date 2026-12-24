@@ -39,42 +39,44 @@
 .gx-filter button { width: 24px; height: 24px; display: grid; place-items: center; border: 0; border-radius: var(--gx-radius-xs); background: transparent; color: var(--gx-faint); }
 .gx-filter button:hover { background: var(--gx-hover); color: var(--gx-ink); }
 
-/* A single inset groups the collection. Hover and focus lift one library. */
+/* Keep three columns at the 1120px page limit and let larger text reduce the count. */
 .gx-library-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, max(268px, 17em)), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, max(276px, 17em)), 1fr));
   gap: 12px;
-  padding: 10px;
-  border-radius: var(--gx-radius-xl);
-  background: var(--gx-surface-2);
 }
 .gx-library-grid:empty { display: none; }
-.gx-library-card {
+.gx-library-card, .gx-library-new {
   min-width: 0;
   min-height: 184px;
   padding: clamp(12px, 2cqi, 18px);
   display: flex;
   flex-direction: column;
-  border: 0;
+  border: 1px solid var(--gx-line);
   border-radius: var(--gx-radius-lg);
-  background: transparent;
+  background: var(--gx-surface);
   color: var(--gx-ink);
   text-align: start;
 }
-button.gx-library-card, .gx-library-new {
-  transition: background-color var(--gx-dur-fast) var(--gx-ease), box-shadow var(--gx-dur) var(--gx-ease), transform var(--gx-dur) var(--gx-ease);
+button:is(.gx-library-card, .gx-library-new) {
+  transition: background-color var(--gx-dur-fast) var(--gx-ease), border-color var(--gx-dur-fast) var(--gx-ease), box-shadow var(--gx-dur) var(--gx-ease), transform var(--gx-dur) var(--gx-ease);
 }
-button.gx-library-card:is(:hover, :focus-visible), .gx-library-new:is(:hover, :focus-visible) {
+button:is(.gx-library-card, .gx-library-new):is(:hover, :focus-visible) {
+  border-color: var(--gx-line-2);
   background: var(--gx-surface);
-  box-shadow: var(--gx-shadow-xs);
+  box-shadow: var(--gx-shadow-sm);
 }
-button.gx-library-card:active, .gx-library-new:active {
+button:is(.gx-library-card, .gx-library-new):focus-visible { outline-offset: -2px; }
+button:is(.gx-library-card, .gx-library-new):active {
   background: var(--gx-active);
   box-shadow: none;
   transition-duration: var(--gx-press);
 }
+@media (prefers-contrast: more) {
+  .gx-library-card { border-color: var(--gx-control-border); }
+}
 @media (prefers-reduced-motion: no-preference) {
-  button.gx-library-card:active, .gx-library-new:active { transform: scale(.99); }
+  button:is(.gx-library-card, .gx-library-new):active { transform: scale(.99); }
 }
 .gx-library-card-top { display: flex; align-items: center; gap: 12px; }
 .gx-library-eyebrow {
@@ -127,31 +129,30 @@ button.gx-library-card:active, .gx-library-new:active {
 }
 .gx-library-meta > span { display: inline-flex; align-items: center; gap: 6px; color: var(--gx-muted); font-weight: 500; }
 .gx-library-new {
-  grid-column: 1 / -1;
-  padding: 14px clamp(12px, 2cqi, 18px);
-  display: flex;
-  flex-wrap: wrap;
   align-items: center;
+  justify-content: center;
   gap: 8px;
-  border: 0;
-  border-radius: var(--gx-radius-md);
-  background: transparent;
-  color: var(--gx-ink);
+  border-style: dashed;
+  border-color: var(--gx-line-2);
+  background: var(--gx-surface-2);
   font-size: var(--gx-text-md);
   font-weight: 500;
-  text-align: start;
-}
-.gx-library-new small { margin-inline-start: 18px; color: var(--gx-muted); font-size: var(--gx-text-sm); font-weight: 400; }
-.gx-library-new:only-child {
-  padding-block: clamp(28px, 6vh, 60px);
-  flex-direction: column;
   text-align: center;
 }
-.gx-library-new:only-child span { font: 600 var(--gx-text-xl)/1.25 var(--gx-font-sans); letter-spacing: -.02em; }
-.gx-library-new:only-child small { margin: 0; max-width: 40ch; line-height: 1.6; text-wrap: balance; }
-@container libraries (max-width: 42em) {
-  .gx-library-new:not(:only-child) small { flex-basis: 100%; margin-inline-start: 26px; }
+.gx-library-new small {
+  max-width: 40ch;
+  color: var(--gx-muted);
+  font-size: var(--gx-text-sm);
+  font-weight: 400;
+  line-height: 1.6;
+  text-wrap: balance;
 }
+.gx-library-new:only-child {
+  grid-column: 1 / -1;
+  padding-block: clamp(28px, 6vh, 60px);
+  border: 0;
+}
+.gx-library-new:only-child span { font: 600 var(--gx-text-xl)/1.25 var(--gx-font-sans); letter-spacing: -.02em; }
 
 /* Inbox */
 .gx-inbox { max-width: 920px; container: inbox / inline-size; }
