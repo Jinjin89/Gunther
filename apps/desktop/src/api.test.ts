@@ -63,6 +63,61 @@ describe("desktop knowledge API contract", () => {
     expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/search?q=marker&limit=40&knowledgeBaseId=biology&knowledgeBaseId=lab%2Fnotes");
   });
 
+  it("loads the Home summary for the requested workspace and forwards cancellation", async () => {
+    const { signal } = new AbortController();
+    await knowledgeApi.homeSummary("wsp_primary", signal);
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/api/home/summary");
+    expect(init.method ?? "GET").toBe("GET");
+    expect(init.signal).toBe(signal);
+    expect(new Headers(init.headers).get("X-Gunther-Workspace-Id")).toBe("wsp_primary");
+  });
+
+  it("encodes the Home query and each library with the requested facet, limit and workspace", async () => {
+    const { signal } = new AbortController();
+    await knowledgeApi.homeSearch("cells & genes+");
+    await knowledgeApi.homeSearch("C# / 细胞", {
+      kind: "key_result", limit: 12, knowledgeBaseIds: ["lab/notes", "a&b"], expectedWorkspaceId: "wsp_secondary", signal,
+    });
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/home/search?q=cells%20%26%20genes%2B&kind=all&limit=24");
+    const [url, init] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(url).toBe("/api/home/search?q=C%23%20%2F%20%E7%BB%86%E8%83%9E&kind=key_result&limit=12&knowledgeBaseId=lab%2Fnotes&knowledgeBaseId=a%26b");
+    expect(init.method ?? "GET").toBe("GET");
+    expect(init.signal).toBe(signal);
+    expect(new Headers(init.headers).get("X-Gunther-Workspace-Id")).toBe("wsp_secondary");
+  });
+
+  it("binds the Home conversation, streams, brief, evidence and filing to the same workspace", async () => {
+    const workspaceId = "wsp_home";
+    const { signal } = new AbortController();
+    const payload = { content: "What changed?", knowledgeBaseIds: ["field"], expectedKnowledgeBaseId: "@home" };
+    await knowledgeApi.createSession("@home", { selectedSourceIds: [] }, workspaceId);
+    await knowledgeApi.session("chat/1", workspaceId);
+    fetchMock.mockResolvedValueOnce(stream(events(["done", { assistantMessage: { id: "answer" } }])));
+    await knowledgeApi.sendMessageStream("chat/1", payload, vi.fn(), signal, workspaceId);
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await expect(knowledgeApi.followAnswer("chat/1", vi.fn(), signal, workspaceId)).resolves.toBeNull();
+    await knowledgeApi.stopAnswer("chat/1", workspaceId);
+    await knowledgeApi.refreshBrief("chat/1", workspaceId);
+    await knowledgeApi.editBrief("chat/1", { goal: "Compare sites", constraints: [], settled: [], open: [] }, workspaceId);
+    await knowledgeApi.keyResults("field", signal, undefined, workspaceId);
+    await knowledgeApi.fileSession("chat/1", "field", workspaceId);
+
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "/api/knowledge-bases/%40home/sessions", "/api/sessions/chat%2F1",
+      "/api/sessions/chat%2F1/messages/stream", "/api/sessions/chat%2F1/answer/stream",
+      "/api/sessions/chat%2F1/answer/stop", "/api/sessions/chat%2F1/brief/refresh",
+      "/api/sessions/chat%2F1/brief", "/api/knowledge-bases/field/key-results", "/api/sessions/chat%2F1/file",
+    ]);
+    for (const [, init] of fetchMock.mock.calls) {
+      expect(new Headers(init.headers).get("X-Gunther-Workspace-Id")).toBe(workspaceId);
+    }
+    expect(JSON.parse(fetchMock.mock.calls[2]![1].body)).toEqual(payload);
+    for (const index of [2, 3, 7]) expect(fetchMock.mock.calls[index]![1].signal).toBe(signal);
+  });
+
   it("keeps the durable output address in both Trash responses", async () => {
     const open = { view: "library", libraryId: "biology", tab: "outputs", conversationId: "talk",
       planId: "draft_1", artifactId: "saved-version", lineageId: "work", typeId: "report" };

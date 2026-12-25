@@ -538,7 +538,7 @@ async function run() {
     await cdp.send("Page.navigate", { url: uiOrigin });
     await waitForEvaluation(
       cdp,
-      "document.readyState === 'complete' && document.querySelector('[aria-label=\"Search your knowledge or the web\"]') !== null",
+      "document.readyState === 'complete' && document.querySelector('[aria-label=\"Search your workspace\"]') !== null",
       "Gunther search-first Home",
     );
 
@@ -768,12 +768,12 @@ async function run() {
     const queueEmpty = await cdp.evaluate("JSON.parse(localStorage.getItem('gunther:local-captures') || '[]').length === 0");
     if (!queueEmpty) throw new SmokeFailure("Successful capture remained in the local retry queue");
 
-    // Home is the search surface: the filed source must be findable and routed to its library.
+    // The filed source should appear in workspace search with its library.
     if (!await cdp.evaluate(clickExpression("button", "Home"))) {
       throw new SmokeFailure("Home navigation was not clickable after filing");
     }
-    await waitForEvaluation(cdp, "document.querySelector('[aria-label=\"Search your knowledge or the web\"]') !== null", "search-first Home after filing");
-    if (!await cdp.evaluate(setAriaValueExpression("Search your knowledge or the web", marker))) {
+    await waitForEvaluation(cdp, "document.querySelector('[aria-label=\"Search your workspace\"]') !== null", "search-first Home after filing");
+    if (!await cdp.evaluate(setAriaValueExpression("Search your workspace", marker))) {
       throw new SmokeFailure("Home search composer was not editable");
     }
     await waitForEvaluation(cdp, "document.querySelector('button[aria-label=\"Run search\"]')?.disabled === false", "enabled Home search");
@@ -782,7 +782,7 @@ async function run() {
     }
     await waitForEvaluation(
       cdp,
-      `[...document.querySelectorAll('button.gx-result')].some((button) => button.querySelector('strong')?.textContent.trim() === ${JSON.stringify(noteTitle)} && button.textContent.includes(${JSON.stringify(libraryTitle)}))`,
+      `[...document.querySelectorAll('[aria-label="Search results"] button[data-result-item]')].some((button) => button.querySelector('strong')?.textContent.trim() === ${JSON.stringify(noteTitle)} && button.textContent.includes(${JSON.stringify(libraryTitle)}))`,
       "filed source found from Home search with its library",
     );
 

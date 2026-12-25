@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -20,7 +20,11 @@ from gunther.artifact_workspace import (
     status,
 )
 from gunther.citations import citation_numbers, renumber_citations
+from gunther.context import ContextLimits, Part, budget_for_limits, fit
+from gunther.context import trim_text as _one_line
+from gunther.evidence import CONTEXT_CHARS, Evidence, EvidenceKey
 from gunther.markup import Markup
+from gunther.model_profiles import DIALECTS
 from gunther.output_types import DECK_USES, OUTPUT_TYPES, SHAPES
 from gunther.outputs import Notes, Pool, layout_of
 from gunther.schemas import PreferenceLineOut
@@ -80,14 +84,16 @@ def ranges(numbers: Sequence[int]) -> str:
     return ", ".join(out)
 
 
-def _one_line(text: str, limit: int) -> str:
-    text = " ".join(text.split())
-    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+def omitted(count: int, item: str) -> str:
+    return f"{count} {item}{'s' if count != 1 else ''} omitted"
 
 
 # The view -----------------------------------------------------------------------------------------
 
 MARKS = {"you": "you said", "edited": "edited", "guessed": "guessed"}
+# Excerpts together use at most one full reading, with each as long as a history message.
+EXCERPT_CHARS = 600
+DECISION_RESERVE = 2_000
 
 
 @dataclass
@@ -112,6 +118,9 @@ class View:
     asked: Any = None
     material: Notes = field(default_factory=Notes)
     revising: bool = False
+    opening_pool_top: int | None = None
+    evidence_allowed: Callable[[Evidence], bool] | None = None
+    reads: dict[EvidenceKey, str] = field(default_factory=dict)
 
 
 def _line(label: str, line: Line | PreferenceLineOut | None, empty: str = "not set") -> str:
@@ -162,14 +171,16 @@ def resolve_passage(passage: str, body: str, deck: bool) -> str:
 
 def part_lines(
     work: Work, brief: ConversationBrief, numbering: Numbering, *, written_parts: bool = True,
-) -> list[str]:
-    """The map: each part with where it stands and what it says."""
+    pointed: Collection[str] = (), for_answer: bool = False,
+) -> Part:
+    """Render both maps together so the same headings and source identities survive a cut."""
 
     deck = work.spec.kind == "slides"
     shape = SHAPES[work.spec.kind]
     lines: list[str] = []
+    compact: list[str] = []
     for part in status(work, brief):
-        item = next(i for i in work.outline if i.id == part.item_id)
+        item = work.outline[part.position - 1]
         written = work.parts.get(item.id) if written_parts else None
         state = {
             "ok": "ok",
@@ -185,11 +196,20 @@ def part_lines(
             extras += f" · sources {ranges(view)}"
         if item.cards and part.state != "ok":
             extras += f" · cards {', '.join(item.cards)}"
-        lines.append(f"{head}{item.heading}" + (f" · {state}{extras}" if written_parts else ""))
+        heading = f"{head}{item.heading}" + (f" · {state}{extras}" if written_parts else "")
+        lines.append(heading)
+        hide = written is not None and item.id not in pointed and (for_answer or part.state == "ok")
+        # On checked slides the preview itself usually carries all the source numbers.
+        if hide and deck and part.state == "ok" and view:
+            heading += f" · sources {ranges(view)}"
+        compact.append(heading)
         if item.notes:
             lines.append(f"      Writer notes: {_one_line(item.notes, 400)}")
+            if not (hide and for_answer):
+                compact.append(lines[-1])
         if written is None:
             continue
+        start = len(lines)
         if deck:
             lines += [f"      {row}" for row in _deck_text(numbering.text(written.text)) if row]
         else:
@@ -197,10 +217,81 @@ def part_lines(
                 f"      ¶{n} {_one_line(numbering.text(chunk), 200)}"
                 for n, chunk in enumerate(_paragraphs(written.text), start=1)
             ]
-    return lines
+        if not hide:
+            compact.extend(lines[start:])
+    if not lines and not for_answer:
+        lines = compact = ["  (nothing is planned yet)"]
+    return Part("part previews", ("\n".join(lines), "\n".join(compact)), 1 if for_answer else 4)
 
 
-def build_view(v: View) -> str:
+def _material_overview(material: Notes) -> Part:
+    groups = (
+        ("Document", material.sources),
+        ("Saved answer", material.knowledge),
+        ("Discussion", material.discussions),
+    )
+    counts = [
+        f"{len(items)} {kind.lower()}{'s' if len(items) != 1 else ''}"
+        for kind, items in groups if items
+    ]
+
+    def overview(limit: int) -> str:
+        rows = ["Material available in the chosen scope (overview, not citable passages):"]
+        for kind, items in groups:
+            for title, text in items:
+                description = f" — {_one_line(text, limit)}" if limit else ""
+                rows.append(f"- {kind}: {_one_line(title, 160)}{description}")
+        return "\n".join(rows)
+
+    return Part("material", (
+        overview(400), overview(100), overview(0), "Material available: " + ", ".join(counts),
+    ), 5)
+
+
+def _history(v: View) -> Part:
+    exchanges = list(v.history)[-v.limits.history:]
+    if not exchanges:
+        return Part("history", ("(nothing before this message)",))
+
+    def messages(limit: int) -> list[str]:
+        return [
+            f"You: {_one_line(said, limit)}\nGunther: {_one_line(replied, limit)}"
+            for said, replied in exchanges
+        ]
+
+    short = messages(200)
+    return Part("history", (
+        "\n".join(messages(600)),
+        *("\n".join(short[n:]) for n in range(len(short))),
+        "(earlier exchanges omitted to fit this model)",
+    ), 3)
+
+
+def _pointed(text: str, quote: str) -> Part:
+    def indent(body: str) -> str:
+        return "\n".join(f"      {row}" if row.strip() else "" for row in body.splitlines())
+
+    at = text.find(quote) if quote else -1
+    if at < 0:
+        excerpt = text[:1500]
+    else:
+        start = text.rfind("\n\n", 0, at)
+        end = text.find("\n\n", at + len(quote))
+        excerpt = text[start + 2 if start >= 0 else 0:end if end >= 0 else None]
+    return Part("pointed text", (indent(text), indent(excerpt)), 2)
+
+
+def build_view(
+    v: View, *, window: int | None = None, limits: ContextLimits | None = None,
+    system: str = "", levels: dict[str, int] | None = None,
+) -> str:
+    return build_view_fitted(v, window=window, limits=limits, system=system, levels=levels)[0]
+
+
+def build_view_fitted(
+    v: View, *, window: int | None = None, limits: ContextLimits | None = None,
+    system: str = "", levels: dict[str, int] | None = None, output: int | None = None,
+) -> tuple[str, int]:
     """The orchestrator's view, as text. Its headings and their order are a contract."""
 
     ws, brief = v.workspace, v.brief
@@ -209,19 +300,6 @@ def build_view(v: View) -> str:
     out.append(
         "Mode: revise the active verified version." if v.revising else "Mode: plan for approval."
     )
-    material = v.material
-    has_material = bool(material.sources or material.knowledge or material.discussions)
-    if has_material:
-        out.append("Material available in the chosen scope (overview, not citable passages):")
-        for kind, items in (
-            ("Document", material.sources),
-            ("Saved answer", material.knowledge),
-            ("Discussion", material.discussions),
-        ):
-            out += [
-                f"- {kind}: {_one_line(title, 160)} — {_one_line(text, 400)}"
-                for title, text in items
-            ]
     for kind in [work.spec.kind] if work else ["slides", "report"]:
         options = (
             f"Layouts: {', '.join(studio_format.LAYOUTS)}"
@@ -249,20 +327,41 @@ def build_view(v: View) -> str:
         *(f"- open: {line.text}" for line in brief.open),
     ]
     out += [row for row in shown if row] or ["- (nothing yet)"]
-    if ws.works:
-        listed = []
-        for number, each in enumerate(ws.works, start=1):
-            name = SHAPES[each.spec.kind].name
-            saved = f"version {v.versions[each.key]}" if each.key in v.versions else "not saved yet"
-            active = " (active)" if each.key == ws.active else ""
-            listed.append(f'[{number}] {name} "{each.title or "untitled"}" {saved}{active}')
-        out.append("Artifacts: " + " · ".join(listed))
+    parts = [Part("brief", ("\n".join(out),))]
+    out = []
+    material = v.material
+    has_material = bool(material.sources or material.knowledge or material.discussions)
+    if has_material:
+        parts.append(_material_overview(material))
+    sources = v.pool.by_ref()
+    numbering = Numbering(work.version_map if work and v.revising else [], list(sources))
+    # New sources go after the conversation so a search leaves the outline cached.
+    opening, additions = [], []
+    readings, restored = {}, []
+    for ref in dict.fromkeys(numbering.order):
+        if ref not in sources:
+            continue
+        item = sources[ref]
+        number = numbering.view(ref)
+        added = v.opening_pool_top is not None and ref > v.opening_pool_top
+        titles = additions if added else opening
+        titles.append(f"  [{number}] {_one_line(item.title, 60)} ({item.kind})")
+        passage = v.reads.get(item.key) or item.context
+        if passage and (v.evidence_allowed is None or v.evidence_allowed(item)):
+            if item.key in v.reads:
+                readings[item.key] = (number, passage)
+            else:
+                restored.append((number, passage))
+    out.append("Pool:")
+    if opening:
+        out += opening
     else:
-        out.append("Artifacts: none yet.")
-    numbering = Numbering(
-        work.version_map if work and v.revising else [], [i.ref for i in v.pool.items if i.ref],
-    )
-    pointed = ""
+        out.append(
+            "  At the start of this turn, no evidence passages loaded yet; "
+            "the material above is available." if has_material else "  (empty at turn start)"
+        )
+    focus = v.focus or {}
+    position = focus.get("section")
     if work:
         shape = SHAPES[work.spec.kind]
         name = shape.name
@@ -281,6 +380,59 @@ def build_view(v: View) -> str:
         )
         if work.plan is not None:
             out.append("The plan's catalog type is fixed. Start a separate plan to change it.")
+        out.append("Parts:")
+    parts.append(Part("pool and work", ("\n".join(out),)))
+    pointed_id = None
+    if work:
+        if position and 1 <= position <= len(work.outline):
+            pointed_id = work.outline[position - 1].id
+        parts.append(part_lines(
+            work, brief, numbering, written_parts=v.revising,
+            pointed=[pointed_id] if pointed_id else [],
+        ))
+    parts.extend([Part("conversation", ("Conversation:",)), _history(v)])
+    out = []
+    if v.asked is not None:
+        options = " | ".join(v.asked.options)
+        status = "this message answers it" if v.kind == "answer" else "pending"
+        out.append(f'You asked: "{v.asked.question}" Options: {options} ({status})')
+    if additions:
+        out += ["Added to the pool this turn:", *additions]
+    if out:
+        parts.append(Part("question and additions", ("\n".join(out),)))
+        out = []
+
+    def passages(rows, limit=EXCERPT_CHARS, *, header=True):
+        lines = ["Passages from the pool:"] if header else []
+        lines.extend(f"  [{number}] {_one_line(text, limit)}" for number, text in rows)
+        return "\n".join(lines)
+
+    # Preserve the shared cap and display order at full size. Read recency comes from the turn,
+    # independent of the source numbers assigned by the saved version.
+    cap = CONTEXT_CHARS // EXCERPT_CHARS
+    current = list(readings.values())[:cap]
+    restored = restored[:cap - len(current)]
+    if current:
+        newest = [key for key in v.reads if key in readings][-4:]
+        recent = [row for key, row in readings.items() if key in newest]
+        parts.append(Part("readings", (
+            passages(current), passages(recent), passages(recent, 250),
+        ), 1))
+    if restored:
+        parts.append(Part("restored", (
+            passages(restored, header=not current), passages(restored[:4], header=not current), "",
+        ), 6))
+    if ws.works:
+        listed = []
+        for number, each in enumerate(ws.works, start=1):
+            kind = SHAPES[each.spec.kind].name
+            saved = f"version {v.versions[each.key]}" if each.key in v.versions else "not saved yet"
+            active = " (active)" if each.key == ws.active else ""
+            listed.append(f'[{number}] {kind} "{each.title or "untitled"}" {saved}{active}')
+        out.append("Artifacts: " + " · ".join(listed))
+    else:
+        out.append("Artifacts: none yet.")
+    if work:
         approach, outline = approach_state(work, brief), outline_state(work)
         said = {
             "ok": "up to date",
@@ -309,66 +461,39 @@ def build_view(v: View) -> str:
                 + " / ".join(_one_line(fact, 160) for fact in facts)
                 + (extra if v.pool.top > work.approach_top else "")
             )
-        out.append("Parts:")
-        out += part_lines(work, brief, numbering, written_parts=v.revising) or [
-            "  (nothing is planned yet)",
-        ]
-        focus = v.focus or {}
-        if focus and (focus.get("section") or focus.get("quote")):
-            how = "selected" if focus.get("selected", True) else "on screen"
-            position = focus.get("section")
-            line = f"Pointed at ({how}): "
-            if position and 1 <= position <= len(work.outline):
-                line += f"part {position}, in full"
-                written = work.parts.get(work.outline[position - 1].id) if v.revising else None
-                if written is not None:
-                    shown_text = numbering.text(shape.markup(
-                        "\n".join(_deck_text(written.text, None))
-                        if name == "deck"
-                        else written.text
-                    ))
-                    pointed = "\n".join(
-                        f"      {row}" if row.strip() else "" for row in shown_text.splitlines()
-                    )
-            elif position:
-                line += f"part {position} (there is no such part)"
-            if focus.get("quote"):
-                line += f"{'; ' if position else ''}selected text: “{focus['quote']}”"
-            out.append(line)
-            if pointed:
-                out.append(pointed)
-    pool_items = [i for i in v.pool.items if i.ref is not None]
-    newest = list(reversed(pool_items))[:10]
-    line = f"Pool: {len(pool_items)} sources"
-    if not pool_items and has_material:
-        line += "; no evidence passages loaded yet; the material above is available."
-    if newest:
-        names = [
-            f"[{numbering.view(i.ref) or i.ref}] {_one_line(i.title, 60)} ({i.kind})"
-            for i in newest
-        ]
-        line += "; newest: " + " · ".join(names)
-        if len(pool_items) > len(newest):
-            line += f" · and {len(pool_items) - len(newest)} more"
-    out.append(line)
-    out.append("Changes so far:")
-    out += [f"- {row}" for row in ws.log[-v.limits.log :]] or ["- (none)"]
-    out.append("Conversation:")
-    for said, replied in list(v.history)[-v.limits.history :]:
-        out += [f"You: {_one_line(said, 600)}", f"Gunther: {_one_line(replied, 600)}"]
-    if not v.history:
-        out.append("(nothing before this message)")
-    if v.asked is not None:
-        options = " | ".join(v.asked.options)
-        status = "this message answers it" if v.kind == "answer" else "pending"
-        out.append(f'You asked: "{v.asked.question}" Options: {options} ({status})')
-    out.append("This turn so far:")
-    out += [f"- {row}" for row in v.notes] or ["- (nothing yet)"]
+    parts.append(Part("artifacts and approach", ("\n".join(out),)))
+    log = [f"- {row}" for row in ws.log[-v.limits.log:]] or ["- (none)"]
+    parts.append(Part("change log", (
+        "Changes so far:\n" + "\n".join(log),
+        "Changes so far:\n" + "\n".join(log[-4:]),
+        "",
+    ), 7))
+
+    def notes(rows: Sequence[str], limit: int | None = None) -> str:
+        shown = [f"- {_one_line(row, limit) if limit else row}" for row in rows]
+        return "This turn so far:\n" + "\n".join(shown or ["- (nothing yet)"])
+
+    parts.append(Part("turn notes", (
+        notes(v.notes), notes(v.notes[-6:], 300), notes(v.notes[-3:], 300),
+        notes(v.notes[-3:], 120),
+    ), 8))
     if v.not_done:
-        out.append("Not done:")
-        out += [f"- {row}" for row in v.not_done]
-    decisions, calls, searches = v.left
-    out.append(f"Budget left: {decisions} decisions · {calls} model calls · {searches} searches")
+        parts.append(Part("not done", ("Not done:\n" + "\n".join(f"- {r}" for r in v.not_done),)))
+    quote = focus.get("quote") or ""
+    if work and (position or quote):
+        how = "selected" if focus.get("selected", True) else "on screen"
+        line = f"Pointed at ({how}): "
+        if pointed_id:
+            line += f"part {position}, in full"
+        elif position:
+            line += f"part {position} (there is no such part)"
+        if quote:
+            line += f"{'; ' if position else ''}selected text: “{quote}”"
+        parts.append(Part("selection", (line,)))
+        written = work.parts.get(pointed_id) if pointed_id and v.revising else None
+        if written is not None:
+            body = "\n".join(_deck_text(written.text, None)) if name == "deck" else written.text
+            parts.append(_pointed(numbering.text(shape.markup(body)), quote))
     label = {
         "message": "message",
         "plan": "planning feedback",
@@ -376,8 +501,42 @@ def build_view(v: View) -> str:
         "start": "use current settings",
         "continue": '"continue"',
     }.get(v.kind, v.kind)
-    out += [f"Latest message ({label}):", v.text]
-    return "\n".join(out)
+    parts.append(Part("latest", (f"Latest message ({label}):\n{v.text}",)))
+    decisions, calls, searches = v.left
+    left = f"Budget left: {decisions} decisions · {calls} model calls · {searches} searches"
+    limits = limits or ContextLimits(window=window)
+    if output is None:
+        # Standalone views have no model-specific thinking allowance or output floor.
+        output = DIALECTS["none"].reserve_tokens(
+            None, default_reply=DECISION_RESERVE, window=limits.window,
+        )
+    budget = budget_for_limits(limits, system, output=output)
+    levels = levels if levels is not None else {}
+    # Charge the notice too. It can force another cut, but levels only ever increase.
+    tail = left
+    while True:
+        texts, overflow = fit([*parts, Part("budget", (tail,))], budget, levels)
+        cuts = []
+        for part, text in zip(parts, texts[:-1], strict=True):
+            if text == part.versions[0]:
+                continue
+            level = levels[part.name]
+            if part.name == "history" and level > 1:
+                cuts.append(omitted(level - 1, "exchange"))
+            elif part.name in ("readings", "restored"):
+                count = len(current) if part.name == "readings" else len(restored)
+                dropped = max(0, count - 4) if text else count
+                label = "new" if part.name == "readings" else "earlier"
+                if dropped:
+                    cuts.append(omitted(dropped, f"{label} passage"))
+                else:
+                    cuts.append(f"{label} passages shortened")
+            else:
+                cuts.append(part.name)
+        notice = " · view cut to fit this model: " + ", ".join(cuts) if cuts else ""
+        if tail == left + notice:
+            return "\n".join(filter(None, texts)), overflow
+        tail = left + notice
 
 
 def _brief_json(brief: ConversationBrief, spec: WorkSpec | None) -> dict[str, Any]:

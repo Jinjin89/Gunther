@@ -2,7 +2,7 @@
 
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from pydantic import BaseModel, Field
 
@@ -20,7 +20,7 @@ from gunther.checks import (
     verdicts_of,
 )
 from gunther.citations import collapse_citations, has_unsourced, leads_in
-from gunther.claim_checks import check_claims, check_evidence_hash, checker_inventory
+from gunther.claim_checks import _passage, check_claims, check_evidence_hash, checker_inventory
 from gunther.evidence import Evidence
 from gunther.llm import ModelError, ModelInfo
 from gunther.markup import parse_markup
@@ -59,6 +59,7 @@ def output_claim_inventory(
     kind: str, unit: str | OutputUnit, by_ref: dict[int, Evidence], prior: Verdicts | None = None,
     *,
     rest: str | None = None, saved: bool = False, scientific: bool = False,
+    snapshot: Callable[[Evidence], str] = _passage,
 ) -> tuple[str, Verdicts]:
     """Project a unit once, then check that projection against the ordinary evidence pool."""
     shape = SHAPES[kind]
@@ -72,25 +73,27 @@ def output_claim_inventory(
             spans.append((start, start + len(part)))
             start += len(part) + 1
         text = "\n".join(parts)
-        return text, checker_inventory(text, by_ref, spans=spans)
+        return text, checker_inventory(text, by_ref, spans=spans, snapshot=snapshot)
     text = "\n".join(parts)
     if scientific:
         text = parse_markup(text).map_prose(
             lambda prose: re.sub(r"(?m)^([ \t]*)\d+[.)]\s+", r"\1", prose),
             include_inline=True,
         )
-    return text, checker_inventory(text, by_ref, prior)
+    return text, checker_inventory(text, by_ref, prior, snapshot=snapshot)
 
 
 def check_part(
     checker: AskAgent, model: ModelInfo, question: str, text: str,
     by_ref: dict[int, Evidence], *, limit: int, prior: Verdicts | None = None,
-    inventory: Verdicts | None = None,
+    inventory: Verdicts | None = None, snapshot: Callable[[Evidence], str] = _passage,
 ) -> Verdicts:
     """Check the active claims and keep prior outcomes keyed by claim and evidence."""
 
     previous = prior or {}
-    active = checker_inventory(text, by_ref, previous) if inventory is None else inventory
+    active = inventory
+    if active is None:
+        active = checker_inventory(text, by_ref, previous, snapshot=snapshot)
     claims = [claim_view(row) for row in merge_verdicts(active, previous).values()]
     checker.check_claim_records(model, question, text, by_ref, limit=limit, claims=claims)
     checked = verdicts_of(*(verdict("checker", row) for row in claims))
@@ -100,9 +103,12 @@ def check_part(
 def check_projected_parts(
     checker: AskAgent, model: ModelInfo, kind: str, units: Sequence[str | OutputUnit],
     by_ref: dict[int, Evidence], *, limit: int,
+    snapshot: Callable[[Evidence], str] = _passage,
 ) -> list[Verdicts]:
     """Batch projected claims while retaining each unit's own stored verdicts."""
-    projected = [output_claim_inventory(kind, unit, by_ref) for unit in units]
+    projected = [
+        output_claim_inventory(kind, unit, by_ref, snapshot=snapshot) for unit in units
+    ]
     active = {}
     for text, inventory in projected:
         # Joining independent projections can change which backticks form a code span.
@@ -114,6 +120,7 @@ def check_projected_parts(
     checked = check_part(
         checker, model, "Verify the cited claims in these output lines.",
         "\n".join(text for text, _ in projected), by_ref, limit=limit, inventory=inventory,
+        snapshot=snapshot,
     )
     _saved_issues(checked)
     return [merge_verdicts(inventory, checked) for _, inventory in projected]

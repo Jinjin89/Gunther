@@ -23,6 +23,7 @@ from gunther.slide_inspection import measure_slides
 from gunther.slide_review import _checked_content
 from gunther.studio import format as fmt
 from gunther.studio import prompts as P
+from gunther.studio.material import Material
 from gunther.studio.reference import DECK_FORMAT, READ_NOTE
 
 logger = logging.getLogger(__name__)
@@ -114,7 +115,7 @@ def look(
     assemble: Callable[[list[Draft]], BuiltOutput],
     emit: Events,
     unfence: Callable[[str], str],
-    material: str | None = None,
+    material: Material | str | None = None,
     spec: Spec | None = None,
     approved: Sequence[Planned] = (),
 ) -> tuple[BuiltOutput, dict[str, Any], dict[str, Any] | None]:

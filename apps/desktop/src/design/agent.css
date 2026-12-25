@@ -92,9 +92,10 @@
 .gx-home-sources { margin: 10px 0 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: 6px; }
 .gx-home-sources li { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 3px 9px 3px 4px; border: 1px solid var(--gx-line); border-radius: var(--gx-radius-pill); background: var(--gx-surface); font-size: var(--gx-text-xs); }
 .gx-home-sources i { width: 18px; height: 18px; display: grid; place-items: center; flex: none; border-radius: 50%; background: var(--gx-hover); color: var(--gx-ink); font-style: normal; font-weight: 700; font-size: var(--gx-text-2xs); font-variant-numeric: tabular-nums; }
-.gx-home-sources a, .gx-home-sources button { min-width: 0; display: inline-flex; align-items: center; gap: 5px; padding: 0; border: 0; background: transparent; color: var(--gx-ink); font: inherit; text-decoration: none; cursor: pointer; }
-.gx-home-sources span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
-.gx-home-sources small { color: var(--gx-faint); }
+.gx-home-sources button { min-width: 0; min-height: 24px; display: inline-flex; align-items: center; gap: 5px; padding: 0; border: 0; border-radius: var(--gx-radius-xs); background: transparent; color: var(--gx-ink); font: inherit; cursor: pointer; }
+.gx-home-sources svg { flex: none; }
+.gx-home-sources :is(span, small) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
+.gx-home-sources small { max-width: 14ch; color: var(--gx-faint); font-size: var(--gx-text-2xs); }
 
 /* The skill chosen with /, before the text; its menu opens above the box. */
 .composer-skill { padding: 10px 14px 0; display: flex; }
@@ -143,7 +144,6 @@
 .gx-dictation-bars i:nth-child(3) { animation-delay: 240ms; }
 .gx-dictation-bars i:nth-child(4) { animation-delay: 360ms; }
 @keyframes gx-dictation-wait { from { transform: scaleY(0.25); } to { transform: scaleY(0.6); } }
-.gx-home-dictation { padding: 8px 14px 0; font-size: var(--gx-text-xs); }
 .mic-button.is-listening, .gx-mic.is-listening {
   background: var(--gx-ink) !important; color: var(--gx-on-ink) !important; border-color: transparent !important;
   animation: gx-mic-ring 1.6s ease-out infinite;
@@ -151,7 +151,7 @@
 .mic-button.is-listening svg, .gx-mic.is-listening svg { animation: none; }
 .mic-button.is-starting, .mic-button.is-finishing, .gx-mic.is-starting, .gx-mic.is-finishing { background: var(--gx-hover); }
 @keyframes gx-mic-ring { from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--gx-ink) 35%, transparent); } to { box-shadow: 0 0 0 9px transparent; } }
-.gx-composer.is-dictating, .composer.is-dictating, .gx-home-followup.is-dictating {
+.gx-composer.is-dictating, .composer.is-dictating {
   border-color: var(--gx-line-3);
 }
 @media (prefers-reduced-motion: reduce) {

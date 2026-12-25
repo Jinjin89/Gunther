@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from gunther import key_results
 from gunther.evidence import Evidence, KeyResultMatch, ReadResult, Tool, ToolFailure
-from gunther.evidence_reader import nearby_figures, read_passage
+from gunther.evidence_reader import nearby_figures, read_passage, read_targeted, source_outline
 from gunther.models import (
     Assertion,
     ContentBlock,
@@ -47,6 +47,17 @@ class _LibraryScope:
     # Set when the question is about one topic: only these passages may be quoted.
     block_scope: list[str] | None
     topic_evidence: dict
+    live: Callable[[Session], tuple[list[str], list[str] | None]] | None = None
+
+    def read_scope(self, session: Session) -> tuple[Collection[str], Collection[str] | None]:
+        """A read may only narrow the selection the turn started with."""
+        if self.live is None:
+            return self.source_ids, self.block_scope
+        sources, blocks = self.live(session)
+        allowed = self.block_scope
+        if blocks is not None:
+            allowed = blocks if allowed is None else list(set(allowed).intersection(blocks))
+        return set(self.source_ids).intersection(sources), allowed
 
 
 def _around(text: str, snippet: str, limit: int = READ_PAGE_CHARS) -> str:
@@ -419,6 +430,22 @@ class EvidenceService:
 
         return replace(tool, run=search)
 
+    def _ask_inspector(self, scope: _LibraryScope) -> Callable[[Evidence], str]:
+        def inspect(item: Evidence) -> str:
+            with self.sessions() as session:
+                sources, blocks = scope.read_scope(session)
+                return source_outline(session, item, source_ids=sources, block_ids=blocks)
+
+        return inspect
+
+    def _ask_targeted_reader(self, scope: _LibraryScope) -> Callable[[Evidence, str], ReadResult]:
+        def read(item: Evidence, focus: str) -> ReadResult:
+            with self.sessions() as session:
+                sources, blocks = scope.read_scope(session)
+                return read_targeted(session, item, focus, source_ids=sources, block_ids=blocks)
+
+        return read
+
     def _ask_reader(
         self, web_on: bool, scope: _LibraryScope | None = None,
     ) -> Callable[[Evidence], str | ReadResult]:
@@ -430,10 +457,9 @@ class EvidenceService:
         def read(item: Evidence) -> str | ReadResult:
             if item.kind == "library":
                 with self.sessions() as session:
+                    sources, blocks = scope.read_scope(session) if scope else (None, None)
                     _, snapshot = read_passage(
-                        session, item, window="section",
-                        source_ids=scope.source_ids if scope else None,
-                        block_ids=scope.block_scope if scope else None,
+                        session, item, window="section", source_ids=sources, block_ids=blocks,
                     )
                 return snapshot
             if item.kind == "web" and item.url:

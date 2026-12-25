@@ -12,15 +12,16 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Annotated, Literal, TypedDict
 
 from pydantic import AliasChoices, BaseModel, Field, ValidationError, WithJsonSchema
 
-from gunther import usage
-from gunther.llm import ModelError, ModelGateway, ModelInfo
+from gunther import trace, usage
+from gunther.citations import strip_citations
+from gunther.context import SOFT_INPUT_TOKENS
+from gunther.llm import ContextLengthError, ModelError, ModelGateway, ModelInfo, run_fitted
 from gunther.model_profiles import Effort
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,9 @@ EDITED_MARK = "(edited by the user)"
 GOAL_PATH = "goal"
 OPEN_MAX = 8
 SETTLED_MAX = 12
+COVERAGE_VERSION = 2
+
+type VerifiedClaim = str | tuple[str, tuple[int, ...]]
 
 BRIEF_KEEPER = """You are the memory step of Gunther, a research assistant. Keep a short brief \
 of this conversation: the user's goal, their constraints (what to include or exclude, for whom, \
@@ -104,6 +108,11 @@ class Stored:
     through: str | None = None
     error: str | None = None
     last_change: BriefChange | None = None
+    # Failed exchanges need folding. Clipped exchanges need local excerpts, not
+    # another attempt to squeeze the same exchange into the keeper's window.
+    gaps: list[str] = field(default_factory=list)
+    partial: list[str] = field(default_factory=list)
+    coverage_version: int = COVERAGE_VERSION
 
 
 def constraint_path(text: str) -> str:
@@ -131,8 +140,16 @@ def load(raw: str | None) -> Stored:
         last_change = BriefChange.model_validate(change) if change is not None else None
     except (ValueError, ValidationError, AttributeError, TypeError):
         return Stored()
+    def ids(key: str) -> list[str]:
+        value = data.get(key)
+        return [v for v in value if isinstance(v, str) and v] if isinstance(value, list) else []
+
+    version = data.get("coverage_version", 0 if through else COVERAGE_VERSION)
     return Stored(
         brief=brief,
+        gaps=ids("gaps"),
+        partial=ids("partial"),
+        coverage_version=version if version in (0, 1, COVERAGE_VERSION) else 0,
         edited=edited,
         through=through if isinstance(through, str) else None,
         error=error if isinstance(error, str) else None,
@@ -146,6 +163,9 @@ def dump(stored: Stored) -> str:
             "brief": stored.brief.model_dump(),
             "edited": stored.edited,
             "through": stored.through,
+            "gaps": stored.gaps,
+            "partial": stored.partial,
+            "coverage_version": stored.coverage_version,
             "error": stored.error,
             "last_change": stored.last_change.model_dump() if stored.last_change else None,
         },
@@ -276,29 +296,54 @@ def _quoted(because: str, said: str) -> bool:
     return bool(words) and words in " ".join(said.split()).casefold()
 
 
+def _same_conclusion(previous: SettledItem, item: SettledItem) -> bool:
+    return (
+        previous.by == item.by and _same(previous.text, item.text)
+        and set(previous.refs) == set(item.refs)
+    )
+
+
 def _enforce(
     brief: Brief,
     pool_refs: Collection[int],
     said: str = "",
-    supported_claims: Sequence[str] | None = None,
+    supported_claims: Sequence[VerifiedClaim] | None = None,
+    previous: Sequence[SettledItem] = (),
 ) -> Brief:
     """Settled needs the user's own words (found in their latest message) or source
     numbers that are in the pool; anything else is open."""
 
+    def plain(text: str) -> str:
+        words = strip_citations(text, trim_space=True)
+        return " ".join(words.split()).strip(" .。!！").casefold()
+
+    verified = [
+        (plain(claim), None) if isinstance(claim, str) else (plain(claim[0]), set(claim[1]))
+        for claim in supported_claims or ()
+    ]
     settled: list[SettledItem] = []
     open_items = list(brief.open)
     for item in brief.settled:
         if item.by == "sources":
             refs = [ref for ref in dict.fromkeys(item.refs) if ref in pool_refs]
-
-            def plain(text: str) -> str:
-                return re.sub(r"\s+", " ", re.sub(r"\[[^\]]*\]", "", text)).strip(" .。!！")
-
-            allowed = supported_claims is None or any(
-                plain(item.text).casefold() == plain(claim).casefold() for claim in supported_claims
+            wording = plain(item.text)
+            requested = set(item.refs)
+            # Preserve an unchanged earlier settlement without offering the
+            # keeper every historical claim again. New refs need current proof.
+            allowed = (
+                supported_claims is None
+                or any(_same_conclusion(old, item) for old in previous)
+                or any(
+                    wording == text and (numbers is None or requested <= numbers)
+                    for text, numbers in verified
+                )
             )
-            if refs and allowed:
-                settled.append(item.model_copy(update={"refs": refs, "because": ""}))
+            all_available = supported_claims is None or len(refs) == len(requested)
+            if refs and wording and allowed and all_available:
+                settled.append(item.model_copy(update={
+                    "text": strip_citations(item.text, trim_space=True),
+                    "refs": refs, "because": "",
+                }))
                 continue
         elif item.by == "you" and _quoted(item.because, said):
             settled.append(item.model_copy(update={"refs": []}))
@@ -319,13 +364,13 @@ def merge(
     fresh: Brief,
     pool_refs: Collection[int],
     said: str = "",
-    supported_claims: Sequence[str] | None = None,
+    supported_claims: Sequence[VerifiedClaim] | None = None,
     answered_id: str | None = None,
 ) -> Brief:
     """The model's new brief with the user's own lines kept as written, and first.
     ``said`` is the user's latest message, where an agreement must be found."""
 
-    fresh = _enforce(fresh, pool_refs, said, supported_claims)
+    fresh = _enforce(fresh, pool_refs, said, supported_claims, old.brief.settled)
     mine = set(old.edited)
     kept_constraints = [t for t in old.brief.constraints if constraint_path(t) in mine]
     kept_settled = [i for i in old.brief.settled if settled_path(i.text) in mine]
@@ -334,7 +379,7 @@ def merge(
     for item in fresh.settled:
         if _matching_settled(kept_settled, item.text) is not None:
             continue
-        previous = _matching_settled(old.brief.settled, item.text)
+        previous = next((i for i in old.brief.settled if _same_conclusion(i, item)), None)
         origin = previous.message_id if previous is not None else answered_id
         settled.append(item.model_copy(update={"message_id": origin}))
     constraints = unique([*kept_constraints, *fresh.constraints])
@@ -363,7 +408,7 @@ class BriefKeeper:
         question: str,
         answer: str,
         pool_refs: Collection[int],
-        supported_claims: Sequence[str] | None = None,
+        supported_claims: Sequence[VerifiedClaim] | None = None,
         *,
         answered_id: str,
     ) -> Stored:
@@ -371,22 +416,77 @@ class BriefKeeper:
         the reason, so the page can offer a retry."""
 
         current = render(stored.brief, stored.edited) or "(empty)"
-        prompt = (
-            f"Current brief:\n{current}\n\n"
-            f"Latest message:\n{question[:QUESTION_CHARS]}\n\n"
-            f"Latest answer:\n{answer[:ANSWER_CHARS]}"
-        )
-        if supported_claims is not None:
-            prompt += "\n\nVerified claims eligible to settle (copy wording):\n" + (
-                "\n".join(supported_claims)[-ANSWER_CHARS:] or "(none)"
+        # Answer-local display numbers are not conversation pool references.
+        claims = "\n".join(
+            claim if isinstance(claim, str) else (
+                strip_citations(claim[0], trim_space=True)
+                + " " + "".join(f"[{ref}]" for ref in claim[1])
             )
+            for claim in supported_claims or ()
+        )
+
+        def prompt(q: str, a: str, verified: str) -> str:
+            rendered = (
+                f"Current brief:\n{current}\n\n"
+                f"Latest message:\n{q}\n\n"
+                f"Latest answer:\n{a}"
+            )
+            if supported_claims is not None:
+                rendered += "\n\nVerified claims eligible to settle (copy wording):\n" + (
+                    verified or "(none)"
+                )
+            return rendered
+
+        def build(target: int | None) -> tuple[bool, str, str]:
+            q, a = question[:QUESTION_CHARS], answer[:ANSWER_CHARS]
+            verified = claims[-ANSWER_CHARS:]
+            if target is not None:
+                def size(text: str) -> int:
+                    return self.gateway.measure(
+                        model, system=BRIEF_KEEPER, messages=text, schema=Brief, effort=self.effort,
+                    ).input
+
+                fixed = size(prompt("", "", ""))
+                room = max(0, target - fixed)
+                # Keep the same fraction of each input, including multibyte text.
+                lo, hi = 0, max(len(q), len(a), len(verified), 1)
+                scale = hi
+
+                def shortened(n: int) -> tuple[str, str, str]:
+                    return (
+                        q[:len(q) * n // scale], a[:len(a) * n // scale],
+                        verified[len(verified) - len(verified) * n // scale:],
+                    )
+
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if size(prompt(*shortened(mid))) <= target:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                if not lo or not room:
+                    raise ContextLengthError(
+                        "This exchange cannot fit the brief keeper's context window.",
+                        model_ref=model.ref,
+                    )
+                q, a, verified = shortened(lo)
+                trace.note("compaction", "Shortened the exchange for the brief", target=target)
+            clipped = (q, a, verified) != (question, answer, claims)
+            return clipped, BRIEF_KEEPER, prompt(q, a, verified)
+
         try:
-            fresh, _ = self.gateway.complete_json(
-                model, Brief, system=BRIEF_KEEPER, prompt=prompt, effort=self.effort
+            (fresh, _), clipped = run_fitted(
+                self.gateway, model, build=build, schema=Brief, effort=self.effort,
+                soft_cap=SOFT_INPUT_TOKENS, max_retries=1,
+                send=lambda _, system, text: self.gateway.complete_json(
+                    model, Brief, system=system, prompt=text, effort=self.effort,
+                ),
             )
         except ModelError as error:
             logger.info("The brief could not be updated: %s", error)
-            return replace(stored, error=str(error))
+            return replace(stored, error=str(error), gaps=list(dict.fromkeys(
+                [*stored.gaps, answered_id]
+            )))
         merged = merge(
             stored, fresh, pool_refs, question, supported_claims, answered_id=answered_id
         )
@@ -394,6 +494,9 @@ class BriefKeeper:
             stored,
             brief=merged,
             through=answered_id,
+            gaps=[message for message in stored.gaps if message != answered_id],
+            partial=[message for message in stored.partial if message != answered_id]
+            + ([answered_id] if clipped or empty(merged) else []),
             error=None,
             last_change=diff_brief(stored.brief, merged, answered_id),
         )

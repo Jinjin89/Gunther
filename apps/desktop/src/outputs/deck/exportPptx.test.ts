@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseDeck } from "./parseDeck";
 import { pptxBytes } from "./exportPptx";
 import { fixture } from "./fixtures";
+import { DECK_THEME_TOKENS } from "./theme";
 
 const SOURCES = ["Harlow 2024 · p. 3", "Okafor 2025", "Lindqvist 2023 · table 4"];
 
@@ -26,6 +27,21 @@ describe("exportPptx", () => {
     const summary = await zip.file("ppt/slides/slide3.xml")!.async("string");
     expect(summary).toContain('baseline="30000"');
     expect(summary).toContain("Sources: Harlow 2024; Okafor 2025; Lindqvist 2023");
+  });
+
+  it("exports a muted superscript star and its legend alongside numbered PowerPoint citations", async () => {
+    const content = "<!-- layout: title; design: v2 -->\n# Evidence [1] and context [?]";
+    const zip = await JSZip.loadAsync(await pptxBytes(content, { sources: ["Report"] }));
+    const xml = await zip.file("ppt/slides/slide1.xml")!.async("string");
+    const doc = new DOMParser().parseFromString(xml, "application/xml");
+    const marks = [...doc.getElementsByTagName("a:r")].filter((run) =>
+      run.getElementsByTagName("a:rPr")[0]?.getAttribute("baseline") === "30000");
+    expect(marks.map((run) => run.textContent)).toEqual(["1", "✦"]);
+    expect(marks[0]!.getElementsByTagName("a:rPr")[0]?.getAttribute("b")).toBe("1");
+    expect(marks[1]!.getElementsByTagName("a:rPr")[0]?.getAttribute("b")).not.toBe("1");
+    expect(marks[1]!.getElementsByTagName("a:srgbClr")[0]?.getAttribute("val")?.toLowerCase())
+      .toBe(DECK_THEME_TOKENS.paper.muted.slice(1));
+    expect(xml).toContain("Sources: Report; ✦ model knowledge");
   });
 
   it("draws a designed deck by the template when no browser draws it, without its design block", async () => {

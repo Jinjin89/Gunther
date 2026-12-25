@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { CitationDetails } from "../components/evidence/CitationButton";
 import { MarkdownView } from "../components/markdown/MarkdownView";
 import { AgentSteps, AnswerBody, citationNumbers, LiveAnswer } from "./AnswerBody";
+import { applyAnswerEvent } from "./liveAnswer";
 
 describe("AnswerBody", () => {
   it("links only citations that exist", () => {
@@ -87,18 +88,21 @@ describe("AnswerBody", () => {
     render(<AnswerBody content="Sourced [2]. Own knowledge [?]." numbers={[1, 2]} onCitation={onCitation} />);
     await userEvent.click(screen.getByRole("button", { name: "Inspect citation 2" }));
     expect(onCitation).toHaveBeenCalledWith(1);
-    expect(screen.getByText("unverified")).toBeInTheDocument();
+    const mark = screen.getByText("✦", { selector: "sup" });
+    expect(mark).toHaveAttribute("aria-label", "Model knowledge");
+    expect(mark).toHaveAttribute("title", "From the model's own knowledge; no source was found for it");
   });
 
   it("leaves citation syntax and spacing in fenced code, inline code and math", async () => {
     const code = "arr[1]  =  arr[7]\n[?]";
-    const content = `A result [1] uses \`arr[1]\` and $$x[1]$$.\n\n~~~python\n${code}\n~~~\n\n$$\nx[1] + y[?]\n\n$$`;
+    const content = `A result [1] uses \`arr[1]\`, \`[?]\` and $$x[1]$$.\n\n~~~python\n${code}\n~~~\n\n$$\nx[1] + y[?]\n\n$$`;
     const { container } = render(<AnswerBody content={content} numbers={[1]} onCitation={vi.fn()} />);
     expect(screen.getAllByRole("button", { name: "Inspect citation 1" })).toHaveLength(1);
     expect(screen.getByText("arr[1]", { selector: "code" })).toBeVisible();
+    expect(screen.getByText("[?]", { selector: "code" })).toBeVisible();
     expect(container.querySelector("pre code")?.textContent).toBe(code);
     await waitFor(() => expect([...container.querySelectorAll(".katex annotation")].map((node) => node.textContent)).toEqual(["x[1]", "x[1] + y[?]\n"]));
-    expect(screen.queryByText("unverified")).toBeNull();
+    expect(screen.queryByText("✦")).toBeNull();
   });
 
   it("typesets inline math, a display formula and a math fence", async () => {
@@ -124,7 +128,7 @@ describe("AnswerBody", () => {
     expect(container.querySelector("blockquote")?.textContent).toContain("Literal [1], [1], [1], [1], [?].");
     expect(screen.getAllByRole("button", { name: "Inspect citation 1" })).toHaveLength(1);
     expect(screen.getAllByRole("button", { name: "Inspect citation 2" })).toHaveLength(1);
-    expect(screen.queryByText("unverified")).toBeNull();
+    expect(screen.queryByText("✦")).toBeNull();
   });
 
   it("renders a citation after a decoded autolink and keeps a positioned escaped literal", () => {
@@ -241,7 +245,67 @@ describe("AnswerBody", () => {
   });
 });
 
+describe("LiveAnswer", () => {
+  const check = { type: "step", tool: "check", label: "Checked citations" } as const;
+
+  it("shows citation progress below streamed text while keeping citation marks hidden", () => {
+    const state = applyAnswerEvent({ text: "A finding [1].", steps: [] }, { ...check, state: "running" });
+    render(<LiveAnswer state={state} />);
+    const status = screen.getByRole("status");
+    expect(status).toHaveTextContent("Checking citations…");
+    expect(screen.getByText("A finding.").closest(".message-body")?.nextElementSibling).toBe(status);
+  });
+
+  it("follows the last running step through revision and recheck, then clears the status", () => {
+    const revise = { type: "step", tool: "revise", label: "Revised to follow the method" } as const;
+    const recheck = { ...check, label: "Checked the revision" };
+    let state = applyAnswerEvent({ text: "Draft.", steps: [] }, { ...check, state: "done" });
+    state = applyAnswerEvent(state, { ...revise, state: "running" });
+    state = applyAnswerEvent(state, { ...recheck, state: "running" });
+    const { rerender } = render(<LiveAnswer state={state} />);
+    expect(screen.getByText("Checked citations")).toBeVisible();
+    expect(screen.getByText("Checking the revision")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent("Checking the revision…");
+
+    state = applyAnswerEvent(state, { ...recheck, state: "done", error: "Recheck unavailable" });
+    rerender(<LiveAnswer state={state} />);
+    expect(screen.getByText("Checked the revision")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent("Revising to follow the method…");
+    expect(screen.getByText("Recheck unavailable")).toBeVisible();
+
+    state = applyAnswerEvent(state, { ...revise, state: "done" });
+    rerender(<LiveAnswer state={state} />);
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByText("Draft.")).toBeVisible();
+  });
+
+  it("hides the quoted claim in both running labels and restores it when lookup finishes", () => {
+    const lookup = {
+      type: "step", tool: "search_library", label: "Checked your library for a claim: “Water boils at 100 C”",
+    } as const;
+    const state = applyAnswerEvent({ text: "Draft.", steps: [] }, { ...lookup, state: "running" });
+    const { rerender } = render(<LiveAnswer state={state} />);
+    expect(within(screen.getByRole("listitem")).getByText("Checking your library for a claim")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent(/^Checking your library for a claim…$/);
+    expect(screen.queryByText(/Water boils/)).toBeNull();
+
+    const done = applyAnswerEvent(state, { ...lookup, state: "done", found: 1 });
+    rerender(<LiveAnswer state={done} />);
+    expect(within(screen.getByRole("listitem")).getByText(lookup.label)).toBeVisible();
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+});
+
 describe("AgentSteps", () => {
+  it("shows a spinner and the running label while checking citations", () => {
+    render(<AgentSteps steps={[
+      { tool: "check", label: "Checked citations", query: "", found: 0, error: null, running: true },
+    ]} />);
+    const step = screen.getByRole("listitem");
+    expect(within(step).getByText("Checking citations")).toBeVisible();
+    expect(step.querySelector("svg.spin")).toBeInTheDocument();
+  });
+
   it("shows each search and what it found, and failures", () => {
     render(<AgentSteps steps={[
       { tool: "search_library", label: "Searched your library for “CD3D”", query: "CD3D", found: 3, error: null },

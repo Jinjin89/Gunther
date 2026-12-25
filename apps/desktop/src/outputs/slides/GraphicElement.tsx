@@ -29,7 +29,7 @@ function graphicTextWidth(raw: string, font: number) {
   const marks = [...raw.matchAll(/\[(?:(i|p|d):)?(\d+(?:\s*[,，、]\s*\d+)*)\]|\[\?\]/g)];
   const words = chartLabelWidth(raw.replace(/\[(?:(?:i|p|d):)?\d+(?:\s*[,，、]\s*\d+)*\]|\[\?\]/g, ""), font);
   const markWidth = marks.reduce((sum, match) => {
-    if (match[0] === "[?]") return sum + chartLabelWidth("unverified", font);
+    if (match[0] === "[?]") return sum + chartLabelWidth("✦", font);
     const numbers = (match[2] ?? "").match(/\d+/g) ?? [];
     const citations = numbers.reduce((width, number) => width + chartLabelWidth(`[${number}]`, font), 0);
     if (match[1] === "i") return sum + chartLabelWidth("inference · from", font) + citations;

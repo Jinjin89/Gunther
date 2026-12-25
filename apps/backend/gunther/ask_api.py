@@ -1,13 +1,14 @@
 """Ask sessions, briefs, skills and streaming answer routes."""
 
+import threading
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import Response, StreamingResponse
 
-from gunther.answer_runs import AnswerRun, Stopped
+from gunther.answer_runs import AnswerRun, Stopped, check_stop, stopping_on
 from gunther.api_common import _answer_runs, _service, _sse
-from gunther.ask_turns import AskFailure
+from gunther.ask_turns import AskFailure, SessionConflict, check_session_owner
 from gunther.brief import BriefEditInput
 from gunther.schemas import (
     AskSkillOut,
@@ -131,6 +132,8 @@ def file_home_session(
 ) -> KnowledgeSessionSummaryOut:
     try:
         return _service(request).file_home_session(session_id, payload.knowledge_base_id)
+    except SessionConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
 
@@ -155,6 +158,13 @@ async def stream_session_message(
     activity = request.app.state.activity
     runs = _answer_runs(request)
     library_id = service.session_library(session_id)
+    if library_id is not None:
+        try:
+            check_session_owner(library_id, payload.expected_knowledge_base_id)
+        except SessionConflict as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        # Carry the observed owner across registration, preparation and interruption.
+        payload = payload.model_copy(update={"expected_knowledge_base_id": library_id})
     question = payload.content.strip()
     if len(question) > 80:
         question = question[:80] + "…"
@@ -164,8 +174,18 @@ async def stream_session_message(
         else {"view": "library", "libraryId": library_id, "tab": "ask", "sessionId": session_id}
     )
 
+    abort = threading.Event()
+    phase_lock = threading.Lock()
+    writing = False
+
+    def on_stop(run: AnswerRun) -> None:
+        # Research can consume a gathering Stop. Workers inherit only permanent cancellation.
+        with phase_lock:
+            if run.stop_requested.is_set() and (writing or not researching):
+                abort.set()
+
     def work(run: AnswerRun) -> None:
-        writing = False
+        on_stop(run)
         # A conversation that isn't there is answered 404 below, with nothing to show.
         tracked = None
         if library_id:
@@ -189,48 +209,64 @@ async def stream_session_message(
                 data["questionId"] = question_id
             run.publish("error", data)
 
+        def interrupt(failure: AskFailure | None = None) -> None:
+            try:
+                question_id = service.record_interrupted_question(
+                    session_id, payload, "failed" if failure else "stopped", failure,
+                )
+            except SessionConflict as error:
+                fail(409, str(error))
+                return
+            if failure:
+                fail(failure.status, str(failure), question_id)
+            else:
+                run.publish("stopped", {"type": "stopped"})
+
         def hear(event: dict) -> None:
             nonlocal writing
+            with phase_lock:
+                first_text = event["type"] == "text" and not writing
+                if first_text:
+                    if researching:
+                        # A gathering Stop that arrived after the last poll is used up here.
+                        run.stop_requested.clear()
+                    writing = True
+                if run.stop_requested.is_set() and (writing or not researching):
+                    abort.set()
+            check_stop()
             if tracked is not None:
                 label = event.get("label")
                 if event["type"] == "step" and event.get("state") == "running" and label:
                     tracked.update(detail=label)
-                elif event["type"] == "text" and not writing:
+                elif first_text:
                     tracked.update(detail="Writing")
-            # Research keeps what it found when stopped before it writes (see ``stopping``);
-            # every other answer is dropped.
-            if run.stop_requested.is_set():
-                if writing or not researching:
-                    raise Stopped
-                if event["type"] == "text":
-                    # Too late to end gathering: the answer is already being written.
-                    run.stop_requested.clear()
-            if event["type"] == "text":
-                writing = True
             if event["type"] != "saving":
                 run.publish(event["type"], event)
 
         def stopping() -> bool:
             """Research: the first Stop ends gathering. It is used up, so a second Stop,
             while the answer is being written, drops the answer as for any other."""
-            if writing or not run.stop_requested.is_set():
-                return False
-            run.stop_requested.clear()
-            return True
+            with phase_lock:
+                if writing or not run.stop_requested.is_set():
+                    return False
+                run.stop_requested.clear()
+                return True
 
         try:
-            turn = (
-                service.create_session_turn(session_id, payload, hear, stopping)
-                if researching
-                else service.create_session_turn(session_id, payload, hear)
-            )
+            with stopping_on(abort):
+                check_stop()
+                turn = (
+                    service.create_session_turn(session_id, payload, hear, stopping)
+                    if researching
+                    else service.create_session_turn(session_id, payload, hear)
+                )
             run.publish("done", turn.model_dump(mode="json", by_alias=True))
         except Stopped:
-            service.record_interrupted_question(session_id, payload, "stopped")
-            run.publish("stopped", {"type": "stopped"})
+            interrupt()
         except AskFailure as error:
-            question_id = service.record_interrupted_question(session_id, payload, "failed", error)
-            fail(error.status, str(error), question_id)
+            interrupt(error)
+        except SessionConflict as error:
+            fail(409, str(error))
         except LookupError as error:
             fail(404, str(error))
         except ValueError as error:
@@ -239,11 +275,9 @@ async def stream_session_message(
             from gunther.api import logger
 
             logger.exception("Answering a question failed")
-            error = AskFailure("The answer could not be written.", 500)
-            question_id = service.record_interrupted_question(session_id, payload, "failed", error)
-            fail(error.status, str(error), question_id)
+            interrupt(AskFailure("The answer could not be written.", 500))
 
-    run = _answer_runs(request).start(session_id, payload.content, work)
+    run = runs.start(session_id, payload.content, work, on_stop=on_stop)
     if run is None:
         raise HTTPException(
             status_code=409,

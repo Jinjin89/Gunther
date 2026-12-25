@@ -96,6 +96,7 @@ def test_empty_database_is_created_and_versioned(tmp_path: Path) -> None:
             (32, "key_results"),
             (33, "key_result_indexes"),
             (34, "artifact_audio"),
+            (35, "home_search_index"),
         ]
         assert get_schema_version(engine) == LATEST_SCHEMA_VERSION
     finally:

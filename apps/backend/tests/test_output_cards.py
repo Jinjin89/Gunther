@@ -3,7 +3,13 @@ import re
 from pathlib import Path
 
 import pytest
-from fake_models import FakeProvider, is_sentence_checking, orchestrator_replies, studio_task
+from fake_models import (
+    FakeProvider,
+    is_sentence_checking,
+    is_writing,
+    orchestrator_replies,
+    studio_task,
+)
 from test_artifact_agent import done, turn
 from test_outputs import app_for, library, plan_and_approve, route, workspace
 
@@ -115,7 +121,7 @@ def studio_reply(draft, *, repair=None):
             ]})
         if "Unsupported in part" in task:
             return task.split("Part 1:\n", 1)[1].split("\n\nUnsupported in part", 1)[0]
-        if "as instructed, changing only what" in system:
+        if is_writing(request):
             return "## What follows from losing factor T?\nThe white-cell branch expands [1]."
         if "You are the relevance" in system:
             return '{"relevant":[1]}'

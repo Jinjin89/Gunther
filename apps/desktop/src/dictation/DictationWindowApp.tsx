@@ -256,7 +256,7 @@ export default function DictationWindowApp() {
       const restoredOutcome = dismissing
         && latestRequest?.action === "outcome" && latestRequest.takeId === takeId;
       if (latestRevision !== revision && !restoredOutcome) return;
-      if (dismissing) {
+      if (dismissing || (request.action === "stop" && captureTakeId.current === takeId)) {
         setCommandError("Could not close voice input. Try again.");
       } else if (captureTakeId.current === takeId) {
         setCommandError("Voice input is still running. Try stopping again.");
@@ -271,11 +271,19 @@ export default function DictationWindowApp() {
   const starting = active && dictation.state === "starting";
   const finishing = presentation.phase === "finishing" || (active && dictation.state === "finishing");
   const outcome = presentation.phase === "outcome" ? presentation.outcome : null;
-  const copyRetryText = outcome?.kind === "copy_failed" ? outcome.text ?? null : null;
+  const copyText = outcome?.kind === "copy_failed"
+    ? outcome.text ?? null
+    : outcome?.kind === "error" && outcome.text?.trim()
+      ? outcome.text
+      : null;
+  const copyLabel = outcome?.kind === "copy_failed" ? "Retry copy" : "Copy";
   const message = commandError ?? outcome?.message;
   const shortcut = formatCombo("alt+space");
   const dismissing = Boolean(outcome || displayedRequest?.action === "outcome");
-  const buttonLabel = dismissing ? "Dismiss voice input" : "Stop voice input";
+  const cancelling = !dismissing && presentation.phase === "active"
+    && dictation.state === "finishing" && displayedRequest?.action === "stop";
+  const closing = dismissing || cancelling;
+  const buttonLabel = dismissing ? "Dismiss voice input" : cancelling ? "Cancel voice input" : "Stop voice input";
 
   let text = "";
   let placeholder = "Starting…";
@@ -313,13 +321,13 @@ export default function DictationWindowApp() {
         <span className="dictation-label" role={message ? "alert" : "status"} title={message ?? undefined}>
           {message ?? (finishing ? "Finishing…" : "Voice input")}
         </span>
-        {copyRetryText !== null && (
+        {copyText !== null && (
           <button type="button" className="dictation-retry" onClick={() => {
             if (displayedRequest && !pendingNotice.current
                 && displayedRequest.revision === lastRequest.current?.revision) {
-              void finish(displayedRequest.takeId, { kind: "completed", text: copyRetryText });
+              void finish(displayedRequest.takeId, { kind: "completed", text: copyText });
             }
-          }}>Retry copy</button>
+          }}>{copyLabel}</button>
         )}
         {outcomeReadFailed && pendingNotice.current && (
           <button type="button" className="dictation-retry" onClick={() => {
@@ -327,15 +335,15 @@ export default function DictationWindowApp() {
             if (notice && !notice.inFlight) fetchOutcomeSnapshot(notice.event);
           }}>Retry loading</button>
         )}
-        <span className="dictation-key" aria-hidden>{shortcut}</span>
+        {!dismissing && <span className="dictation-key" aria-hidden>{shortcut}</span>}
         <button
           type="button"
           className="dictation-stop"
           aria-label={buttonLabel}
-          title={dismissing ? buttonLabel : `${buttonLabel} · ${shortcut}`}
+          title={closing ? buttonLabel : `${buttonLabel} · ${shortcut}`}
           onClick={() => { if (displayedRequest) void stopPanel(displayedRequest); }}
         >
-          {dismissing ? <X size={13} /> : <Square size={11} fill="currentColor" />}
+          {closing ? <X size={13} /> : <Square size={11} fill="currentColor" />}
         </button>
       </header>
       <div

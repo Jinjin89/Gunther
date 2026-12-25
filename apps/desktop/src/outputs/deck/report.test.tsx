@@ -92,6 +92,19 @@ describe("a studio report", () => {
     expect(xml).toContain("Harlow 2024 · p. 3");
   });
 
+  it("exports a muted superscript star alongside numbered Word citations", async () => {
+    const content = "<!-- report: v2 -->\n# Report\n\n## Findings\n\nEvidence [1]. **Additional context [?].**";
+    const zip = await JSZip.loadAsync(await docxBytes(content));
+    const xml = await zip.file("word/document.xml")!.async("string");
+    const doc = new DOMParser().parseFromString(xml, "application/xml");
+    const marks = [...doc.getElementsByTagName("w:r")].filter((run) =>
+      run.getElementsByTagName("w:vertAlign")[0]?.getAttribute("w:val") === "superscript");
+    expect(marks.map((run) => run.textContent)).toEqual(["1", "✦"]);
+    expect(marks[0]!.getElementsByTagName("w:color")[0]?.getAttribute("w:val")).toBe("2668B6");
+    expect(marks[1]!.getElementsByTagName("w:color")[0]?.getAttribute("w:val")).toBe("6B7280");
+    expect(marks[1]!.getElementsByTagName("w:b")[0]?.getAttribute("w:val")).toBe("false");
+  });
+
   it("writes every paragraph of an unheaded preamble to Word once and in order", async () => {
     const saved = "<!-- report: v2 -->\n# Field report\n\nThe first paragraph\nwraps onto the next line.\n\nA second paragraph.\n\nThe closing paragraph.";
     const zip = await JSZip.loadAsync(await docxBytes(saved));

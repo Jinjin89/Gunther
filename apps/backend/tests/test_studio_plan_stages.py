@@ -2,12 +2,15 @@ import json
 from copy import deepcopy
 from dataclasses import replace
 
+import openai
 import pytest
-from fake_models import FakeProvider, gateway, model
+from fake_models import FakeProvider, api_error, gateway, model
 from pydantic import BaseModel
 from test_studio_pipeline import DECK, pool, request_text, router
 
-from gunther.llm import ModelError
+from gunther import trace
+from gunther.context import ContextLimits, budget_for_limits
+from gunther.llm import ContextLengthError, ModelError
 from gunther.output_types import OUTPUT_TYPES
 from gunther.outputs import FirstWrite, Notes, ParentWrite, Spec, heading_of, split_document
 from gunther.schemas import OutputScope, PlanCountOut, PlanLineInput, PlanOptionsOut, PlanPartOut
@@ -808,13 +811,17 @@ def test_corrupt_preparation_falls_back_at_its_boundary_and_long_read_stays_on_a
     agents = StudioAgents(gateway(fake))
     options = options_for("report")
     prepared = prepare(agents, "report")
-    assert prepared.run.read_digest and "Notes from the material" in prepared.material
+    assert prepared.material.digest and "Notes from the material" in prepared.material.text()
     assert has_preferences(task_of(fake.requests[0]))
     plan = propose(agents, prepared, options)
     saved = deepcopy(prepared.progress)
     fake.requests.clear()
     reopened = prepare(agents, "report", resume=saved)
     assert reopened.material == prepared.material and not fake.requests
+    legacy = deepcopy(saved)
+    legacy["read"] = {"notes": prepared.material.notes, "digest": prepared.material.digest[0]}
+    recovered = prepare(agents, "report", resume=legacy)
+    assert recovered.material == prepared.material and not fake.requests
     parent = ParentWrite("w", "library", None, "lineage", "v1")
     generate(agents, reopened, options, plan, permit=parent)
     checks = [task for r in fake.requests if "checking step" in (task := request_text(r))]
@@ -824,6 +831,374 @@ def test_corrupt_preparation_falls_back_at_its_boundary_and_long_read_stays_on_a
     repaired = prepare(agents, "report", resume=saved)
     assert repaired.progress["memo"]["answer"] and "story_key" not in repaired.progress
     assert len(fake.requests) == 1 and "lead analyst" in task_of(fake.requests[0])
+
+
+@pytest.mark.parametrize("window", [None, 128_000])
+def test_whole_material_keeps_the_same_bytes_in_every_view(window):
+    sources = pool()
+    extra = "Personal notes\n\n"
+    material = M.Material.of(sources.items[::-1], ContextLimits(window), notes=extra)
+    expected = extra + "\n\n".join(f"[{i.ref}] ({i.title})\n{i.text}" for i in sources.items)
+    assert material.form == "whole" and not material.digest
+    for view in ("read", "list", "check"):
+        assert material.text(beside=90_000, view=view, cited=[3]) == expected
+
+
+def test_fit_reduces_openings_before_shortening_all_digests_evenly():
+    items = [replace(i, context=i.text + " context" * 90) for i in pool().items]
+    source = M.Material.of(items, ContextLimits(window=10_000), notes="Keep this note.\n\n")
+    source.digest = [
+        "\n".join(f"Detail {n}.{k} " + "extra " * 20 for k in range(8))
+        for n in (1, 2, 3)
+    ]
+    saved = source.saved
+    beside = 8_150
+    rendered = source.text(beside)
+    assert M.tokens(rendered) + beside <= budget_for_limits(source.limits)
+    assert rendered.startswith(source.notes) and "context" not in rendered
+    assert rendered.endswith("(Notes cut to fit this model.)")
+    for item in items:
+        assert f"[{item.ref}] ({item.title})" in rendered
+        assert rendered.count(f"Detail {item.ref}.") == 4
+    assert source.saved == saved and "Detail 3.7" in source.text()
+    assert "Detail" not in source.text(view="list")
+    checked = source.text(beside, view="check", cited=[3, 1, 99, 3])
+    assert "Detail" not in checked and "Notes from the material" not in checked
+    assert checked.endswith(StudioAgents._material([items[0], items[2]]))
+
+
+def _notes_reply(request):
+    if task_of(request).startswith("You are a research analyst"):
+        return json.dumps({"facts": [
+            {"text": f"Finding {n} " + "data " * 100, "refs": [1]} for n in range(32)
+        ]})
+    return dispatch("report")(request)
+
+
+def _teach_window(models, fake, window):
+    fake.replies.insert(0, api_error(
+        openai.BadRequestError, 400, f"The maximum context length is {window} tokens.",
+    ))
+    with pytest.raises(ContextLengthError):
+        models.complete(model(), system="", messages="A previous request")
+    fake.requests.clear()
+    assert models.context_window(model()) == window
+
+
+def test_known_window_fits_each_stage_before_the_first_build_request():
+    fake = FakeProvider(_notes_reply)
+    agents = StudioAgents(gateway(fake))
+    window = 29_000
+    _teach_window(agents.gateway, fake, window)
+    options = options_for("report")
+    prepared = prepare(agents, "report")
+    plan = propose(agents, prepared, options)
+    built = generate(agents, prepared, options, plan)
+    assert prepared.material.form == "notes"
+    assert any("read the material in parts" in note for note in built.notes)
+    for marker in ("research analyst reading part", "lead analyst", "planning a written report",
+                   "Write the report"):
+        request, = [r for r in fake.requests if marker in task_of(r)]
+        prompt = request_text(request)
+        room = M.WRITE_TOKENS if marker == "Write the report" else 0
+        assert M.tokens(prompt) + room <= window
+        if room:
+            assert "(Notes cut to fit this model.)" in prompt
+        elif marker == "lead analyst":
+            assert "Finding 31 " in prompt
+
+
+@pytest.mark.parametrize("initial", [None, 32_000])
+def test_writer_retries_once_with_a_tighter_read_and_preserves_approval(initial):
+    writers = []
+    snapshots = []
+    learned = 29_000
+
+    def reply(request):
+        if "Write the report" in task_of(request):
+            writers.append(request_text(request))
+            if len(writers) == 1:
+                return api_error(
+                    openai.BadRequestError, 400,
+                    f"The maximum context length is {learned} tokens.",
+                )
+            assert snapshots[-1]["read"]["limits"]["window"] == learned
+            assert "draft" not in snapshots[-1]
+        return _notes_reply(request)
+
+    fake = FakeProvider(reply)
+    agents = StudioAgents(gateway(fake))
+    if initial:
+        _teach_window(agents.gateway, fake, initial)
+    options = options_for("report")
+    prepared = prepare(agents, "report")
+    assert prepared.material.form == ("notes" if initial else "whole")
+    plan = propose(agents, prepared, options)
+    before = deepcopy(prepared.progress)
+    fake.requests.clear()
+    built = generate(agents, prepared, options, plan, checkpoint=snapshots.append)
+    assert len(writers) == 2 and built.content
+    assert "Notes from the material" in writers[1]
+    assert prepared.material.form == "notes" and prepared.material.limits.window == learned
+    assert prepared.progress["read"] == prepared.material.saved
+    for key in ("story_key", "storyline", "plan_draft"):
+        assert all(snapshot[key] == before[key] for snapshot in snapshots)
+    reads = [r for r in fake.requests if "research analyst reading part" in task_of(r)]
+    if initial:
+        assert not reads and prepared.material.digest == before["read"]["digest"]
+        assert len(writers[1]) < len(writers[0])
+    else:
+        assert len(reads) == 1 and "Notes from the material" not in writers[0]
+    fake.requests.clear()
+    reopened = prepare(agents, "report", resume=prepared.progress)
+    assert reopened.material == prepared.material and not fake.requests
+
+
+@pytest.mark.parametrize("stage", ["lead analyst", "planning a written report"])
+def test_planning_refusal_forces_notes_even_when_the_estimate_fits(stage):
+    attempts = []
+
+    def reply(request):
+        if stage in task_of(request):
+            attempts.append(request_text(request))
+            if len(attempts) == 1:
+                return api_error(
+                    openai.BadRequestError, 400, "The maximum context length is 64000 tokens.",
+                )
+        return _notes_reply(request)
+
+    fake = FakeProvider(reply)
+    agents = StudioAgents(gateway(fake))
+    prepared = prepare(agents, "report")
+    propose(agents, prepared, options_for("report"))
+    assert len(attempts) == 2
+    assert "Notes from the material" not in attempts[0]
+    assert "Notes from the material" in attempts[1]
+    assert prepared.progress["read"] == prepared.material.saved
+    assert prepared.material.limits.window == 64_000
+    assert sum("research analyst reading part" in task_of(r) for r in fake.requests) == 1
+
+
+@pytest.mark.parametrize("flag", ["emitted", "repair", "unchanged", "second_refusal"])
+def test_within_window_does_not_retry_unsafe_or_unchanged_refusals(flag):
+    def refuse(request):
+        if "research analyst reading part" in task_of(request):
+            return _notes_reply(request)
+        raise ContextLengthError(
+            "Refused", model_ref=model().ref, emitted=flag == "emitted", repair=flag == "repair",
+        )
+
+    agents = StudioAgents(gateway(FakeProvider(refuse)))
+    sources = pool()
+    run = Run(spec_for("report"), "")
+    limits = ContextLimits(window=32_000)
+    run.material = M.Material.of(sources.items, limits if flag == "unchanged" else None)
+    agents.gateway.context_limits = lambda _: limits
+    calls = []
+
+    def step():
+        calls.append(1)
+        return agents._material_text(model(), run.material, "Task", run.spec, "low")
+
+    with pytest.raises(ContextLengthError, match="Refused"):
+        agents._within_window(model(), run, sources, Notes(), no_event, {}, no_event, step)
+    assert len(calls) == (2 if flag == "second_refusal" else 1)
+
+
+def test_part_notes_require_local_references_and_grounded_quotes():
+    part = pool().items[:2]
+    result = M.PartNotes(
+        facts=[M.Ref(text="Claim", refs=[99, 1, 1]), M.Ref(text="Outside", refs=[3])],
+        quotes=[
+            M.Quote(text="TRIAL  followed\n412 buildings", refs=[1, 2, 99]),
+            M.Quote(text="An invented quotation", refs=[1]),
+        ],
+    )
+    kept = M._kept_notes(result, part)
+    assert kept.facts == [M.Ref(text="Claim", refs=[1])]
+    assert kept.quotes == [M.Quote(text=result.quotes[0].text, refs=[1])]
+
+
+def test_part_read_failure_is_labelled_bounded_and_resumable(monkeypatch):
+    monkeypatch.setattr(M, "DIRECT_TOKENS", 1)
+    monkeypatch.setattr(M, "PART_TOKENS", 1)
+    sources = pool()
+    sources.items[0] = replace(sources.items[0], context="A" * 1000 + " Hidden ending.")
+
+    def reply(request):
+        if "Hidden ending" in request_text(request):
+            raise ModelError("No notes available")
+        return '{"facts":[{"text":"Another result","refs":[2,3]}]}'
+
+    fake = FakeProvider(reply)
+    agents = StudioAgents(gateway(fake))
+    args = (model(), Run(spec_for("report"), ""), sources, Notes(), no_event)
+    material = agents.read(*args)
+    assert material.form == "notes" and len(material.failed_parts) == 1
+    assert "Passages [1] could not be read into notes" in material.text()
+    assert "A" * 999 in material.text() and "Hidden ending" not in material.text()
+    assert "Another result" in material.text()
+    assert agents.skipped == [{
+        "step": "read", "label": "Some passages were not read into notes",
+        "reason": "No notes available",
+    }]
+    fake.requests.clear()
+    assert agents.read(*args, kept=json.loads(json.dumps(material.saved))) == material
+    assert not fake.requests
+    fake.replies = [ModelError("All failed")]
+    with pytest.raises(ModelError, match="All failed"):
+        agents.read(*args)
+
+
+def test_overflowing_part_is_read_by_passage_and_an_oversize_passage_is_named(monkeypatch):
+    monkeypatch.setattr(M, "DIRECT_TOKENS", 1)
+    sources = pool()
+    refusal = ContextLengthError("Too long", model_ref=model().ref)
+    fake = FakeProvider(refusal, '{"facts":[{"text":"Result","refs":[1,2,3]}]}')
+    agents = StudioAgents(gateway(fake))
+    args = (model(), Run(spec_for("report"), ""), sources, Notes(), no_event)
+    read = agents.read(*args)
+    assert read.digest == ["- Result [1]\n- Result [2]\n- Result [3]"]
+    assert len(fake.requests) == 4
+    for item, request in zip(sources.items, fake.requests[1:], strict=True):
+        assert agents._passage(item) in request_text(request)
+    fake.replies = [refusal]
+    with pytest.raises(ModelError, match=r"passage \[1\]"):
+        agents.read(*args)
+    fake.requests.clear()
+    agents.gateway.context_limits = lambda _: ContextLimits(window=2_000)
+    with pytest.raises(ModelError, match="2,000-token context window"):
+        agents.read(*args)
+    assert not fake.requests
+
+
+def test_input_cap_is_separate_from_window_and_legacy_reads_restore_limits():
+    sources = pool()
+    sources.items[:] = [replace(sources.items[0], text="Three short words.")]
+    fake = FakeProvider()
+    agents = StudioAgents(gateway(fake))
+    limits = ContextLimits(input=4096)
+    agents.gateway.context_limits = lambda _: limits
+    args = (model(), Run(spec_for("report"), ""), sources, Notes(), no_event)
+    material = agents.read(*args)
+    assert material.form == "whole" and material.limits == limits
+    assert material.text() == agents._material(sources.items)
+    assert M.room_for_whole(limits) == M.room_for_whole(limits, write_reserve=0)
+    combined = ContextLimits(window=32_000)
+    assert M.room_for_whole(replace(combined, input=4096)) <= M.room_for_whole(combined)
+    old = {"notes": "", "form": "notes", "window": 32_000, "digest": ["Earlier note [1]"]}
+    restored = agents.read(*args, kept=old)
+    assert restored.limits == ContextLimits(window=32_000, input=4096)
+    limits = ContextLimits(window=30_000, input=8192, density=2.0)
+    again = agents.read(*args, kept=json.loads(json.dumps(restored.saved)))
+    assert again.limits == ContextLimits(window=30_000, input=4096, density=2.0)
+    assert again.digest == old["digest"] and not fake.requests
+
+
+def test_json_fit_accounts_for_schema_thinking_and_reply():
+    info = model("test", kind="compatible", dialect="qwen_budget")
+    limits = ContextLimits(window=16_000, density=1.5)
+    fake = FakeProvider('{"facts":[]}')
+    agents = StudioAgents(gateway(fake, info))
+    agents.gateway.context_limits = lambda _: limits
+    source = M.Material.of(pool().items, limits)
+    source.digest = ["\n".join(f"Finding {n} " + "測" * 230 for n in range(32))]
+    agents._material_json(info, M.PartNotes, source, "Collect findings", None, "low")
+    system, prompt = fake.requests[0]["messages"]
+    cost = agents.gateway.measure(
+        info, system=system["content"], messages=prompt["content"], effort="low",
+    )
+    assert cost.reserve == info.profile.dialect.reserve_tokens("low", window=limits.window)
+    assert cost.input <= budget_for_limits(limits, output=cost.reserve)
+    assert "Finding 0" in prompt["content"] and "(Notes cut to fit" in prompt["content"]
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_no_reread_for_notes_only_or_non_material_requests(empty):
+    error = ContextLengthError("Refused", model_ref=model().ref)
+    fake = FakeProvider(error)
+    agents = StudioAgents(gateway(fake))
+    sources = pool()
+    if empty:
+        sources.items.clear()
+    notes = Notes(knowledge=[("Prior", "Context")])
+    run = Run(spec_for("report"), "")
+    run.material = agents.read(model(), run, sources, notes, no_event)
+    agents.gateway.context_limits = lambda _: ContextLimits(window=32_000)
+
+    def step():
+        if empty:
+            return agents._material_text(model(), run.material, "Task", run.spec, "low")
+        return agents._json(model(), M.PartNotes, "Independent review", "Only slides", "low")
+
+    with pytest.raises(ContextLengthError, match="Refused"):
+        agents._within_window(model(), run, sources, notes, no_event, {}, None, step)
+    assert len(fake.requests) == 1 and run.material.form == "whole"
+
+
+def test_kept_notes_match_pdf_punctuation_and_trace_dropped_rows():
+    evidence = replace(
+        pool().items[0],
+        text="The ﬁlter’s “ampliﬁ-\ncation” – a measured value — was 42 percent.",
+    )
+    quote = M.Quote(text="The filter's \"amplification\" - ... value - was 42…", refs=[1])
+    result = M.PartNotes(
+        facts=[M.Ref(text="Outside this part", refs=[2])],
+        quotes=[quote, M.Quote(text="42 ... amplification", refs=[1])],
+    )
+    with trace.tracing(trace.Trace()) as captured:
+        kept = M._kept_notes(result, [evidence])
+    assert kept.quotes == [quote] and not kept.facts
+    assert captured.steps[0]["facts"] == captured.steps[0]["quotes"] == 1
+
+
+def test_note_repair_overflow_splits_and_groups_failures_by_original_part(monkeypatch):
+    monkeypatch.setattr(M, "DIRECT_TOKENS", 1)
+    fake = FakeProvider(
+        ContextLengthError("Repair refused", model_ref=model().ref, repair=True),
+        ModelError("First failed"), ModelError("Second failed"),
+        '{"facts":[{"text":"Remaining result","refs":[3]}]}',
+    )
+    agents = StudioAgents(gateway(fake))
+    source = agents.read(model(), Run(spec_for("report"), ""), pool(), Notes(), no_event)
+    assert len(fake.requests) == 4 and source.digest == ["- Remaining result [3]"]
+    assert len(agents.skipped) == len(source.failed_parts) == 1
+    assert source.failed_parts[0][0] == "[1]–[2]"
+    assert "First failed" in agents.skipped[0]["reason"]
+    assert "Second failed" in agents.skipped[0]["reason"]
+
+
+def test_replan_recovers_from_refusal_and_reuses_only_matching_read():
+    attempts = []
+
+    def reply(request):
+        if "planning a written report" in task_of(request):
+            attempts.append(request_text(request))
+            if len(attempts) == 1:
+                return api_error(
+                    openai.BadRequestError, 400, "The maximum context length is 32000 tokens.",
+                )
+        return _notes_reply(request)
+
+    fake = FakeProvider(reply)
+    agents = StudioWorkAgents(gateway(fake), "report")
+    sources = pool()
+
+    def replan(saved):
+        _, _, approach, _ = agents.replan_work(
+            model(), "low", spec_for("report"), sources, Notes(), no_event, saved, [], [], "",
+        )
+        return json.loads(json.dumps(approach))
+
+    saved = replan({"answer": "A finding"})
+    assert len(attempts) == 2 and "Notes from the material" in attempts[-1]
+    assert saved["read"]["form"] == "notes"
+    fake.requests.clear()
+    assert replan(saved)["read"] == saved["read"]
+    assert not any("research analyst reading part" in task_of(r) for r in fake.requests)
+    sources.items[0] = replace(sources.items[0], text="Corrected passage")
+    assert replan(saved)["read_pool"] != saved["read_pool"]
+    assert sum("research analyst reading part" in task_of(r) for r in fake.requests) == 1
 
 
 def test_scientific_revision_uses_validated_targets_instead_of_display_text():

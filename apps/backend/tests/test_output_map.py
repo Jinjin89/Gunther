@@ -1,7 +1,13 @@
 import json
 
 import pytest
-from fake_models import FakeProvider, is_sentence_checking, orchestrator_replies, studio_task
+from fake_models import (
+    FakeProvider,
+    is_sentence_checking,
+    is_writing,
+    orchestrator_replies,
+    studio_task,
+)
 from test_artifact_agent import done, turn
 from test_output_cards import EVIDENCE, EXAMPLES, checks_in, conversation, coverage_reply, document
 from test_outputs import app_for, plan_and_approve, route, workspace
@@ -60,7 +66,7 @@ def model_replies(draft, rewrite=None):
             claims = checks_in(request)
             assert all(" › " in text and "[1]" in text for _, text in claims)
             return json.dumps({"sentences": [{"n": n, "verdict": "supported"} for n, _ in claims]})
-        if "as instructed, changing only what" in system:
+        if is_writing(request):
             assert rewrite is not None and "complete replacement subtree only" in system
             return rewrite
         if "You are the relevance" in system:

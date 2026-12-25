@@ -50,3 +50,4 @@ Both come first.
 - When review repeatedly finds edge cases in a heuristic, remove it or give it one owner with one precedence rule.
 - Let an interrupted turn from an older build reopen with its stored work and restart from there.
 - Document the system as shipped. Fold completed plans into the living guide. [Documentation index](README.md#guides)
+

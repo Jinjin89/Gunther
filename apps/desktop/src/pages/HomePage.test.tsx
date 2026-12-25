@@ -1,427 +1,948 @@
-import type { SessionMessage } from "@gunther/contracts";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import type {
+  ActivityItem, CreateSessionMessageInput, HomeRow, HomeSearchHit, HomeSearchMatch, HomeSearchResponse,
+  HomeSummary, KeyResultEvidence, ModelMenu, SessionMessage,
+} from "@gunther/contracts";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { forgetAskSkills } from "../components/search/skills";
+import { WEB_PREFERENCE_KEY } from "../models/askModel";
+import { persistentStorage } from "../persistentStorage";
 import { makeBase, makeSource } from "../test/fixtures";
 import { HomePage } from "./HomePage";
 
 const api = vi.hoisted(() => ({
-  sources: vi.fn(),
-  search: vi.fn(),
-  webSearch: vi.fn(),
-  importSource: vi.fn(),
-  askSkills: vi.fn().mockResolvedValue([]),
-  modelMenu: vi.fn().mockResolvedValue(null),
-  sessions: vi.fn().mockResolvedValue([]),
-  createSession: vi.fn(),
-  sendMessageStream: vi.fn(),
+  homeSummary: vi.fn(), homeSearch: vi.fn(), webSearch: vi.fn(),
+  askSkills: vi.fn(), modelMenu: vi.fn(), health: vi.fn(),
+  session: vi.fn(), createSession: vi.fn(), sendMessageStream: vi.fn(), followAnswer: vi.fn(), refreshBrief: vi.fn(), fileSession: vi.fn(),
+  keyResults: vi.fn(), source: vi.fn(), sourceStructure: vi.fn(),
 }));
+vi.mock("../api", async (importOriginal) => ({ ...(await importOriginal<typeof import("../api")>()), knowledgeApi: api }));
+const activity = vi.hoisted(() => ({ items: [] as ActivityItem[] }));
+vi.mock("../activity/useActivity", () => ({ useActivity: () => activity }));
 
-vi.mock("../api", () => ({
-  knowledgeApi: api,
-}));
-
-const searchResult = (overrides: Partial<Awaited<ReturnType<typeof api.search>>[number]> = {}) => ({
-  id: "src_1",
-  knowledgeBaseId: "base_1",
-  kind: "source" as const,
-  title: "Preserved paper",
-  snippet: "A matching source",
-  meta: "paper",
-  updatedAt: new Date().toISOString(),
-  sourceSessionId: null,
-  sourceMessageId: null,
-  ...overrides,
+const workspaceId = "wsp_primary";
+const at = "2026-10-02T08:00:00Z";
+const base = makeBase({ id: "field", title: "Field notes", color: "blue" });
+const libraries = [{ id: base.id, title: base.title }];
+const summary = (patch: Partial<HomeSummary> = {}): HomeSummary => ({
+  workspaceId, asOf: at, chats: [], outputs: [], captures: [], keyResults: [], issues: [],
+  inbox: { unfiled: 0, needsReview: 0, total: 0, latestTitle: null }, ...patch,
 });
-
-const renderHome = (overrides: Partial<React.ComponentProps<typeof HomePage>> = {}) => {
-  const props: React.ComponentProps<typeof HomePage> = {
-    bases: [],
-    inboxCount: 0,
-    onCapture: vi.fn(),
-    onOpenBase: vi.fn(),
-    onAskBase: vi.fn(),
-    onOpenNote: vi.fn(),
-    onOpenLibraries: vi.fn(),
-    onCreateBase: vi.fn(),
-    onOpenInbox: vi.fn(),
-    onNotify: vi.fn(),
-    resolveWorkspaceId: vi.fn().mockResolvedValue("wsp_primary"),
-    ...overrides,
-  };
-  return { ...render(<HomePage {...props} />), props };
+const chat: HomeRow = {
+  kind: "chat", id: "chat-row", title: "Sampling sites", detail: "Home", libraries: [], at,
+  preview: "Compare the two sites", previewKind: "excerpt", target: { kind: "home_chat", sessionId: "home-chat" },
+};
+const libraryChat: HomeRow = {
+  ...chat, id: "library-row", title: "Survey method", libraries, detail: "Chat", at: "2026-10-02T06:00:00Z",
+  target: { kind: "library_chat", libraryId: base.id, sessionId: "library-chat", answerId: "answer-1" },
+};
+const output: HomeRow = {
+  kind: "output", id: "output-row", title: "Survey slides", detail: "Slides", libraries, at: "2026-10-02T07:00:00Z",
+  preview: "Ready", previewKind: "status", target: {
+    kind: "output", libraryId: base.id, conversationId: "talk", typeId: "deck", lineageId: "work", artifactId: "version", planId: "plan",
+  },
+};
+const paper: HomeRow = {
+  kind: "capture", id: "paper-row", title: "Habitat survey", detail: "Paper", libraries, at, sourceKind: "paper",
+  preview: "Changes in coastal species", previewKind: "summary", target: { kind: "item", itemType: "source", id: "src_1" },
+};
+const note: HomeRow = {
+  kind: "capture", id: "note-row", title: "Sampling log", detail: "Note", libraries: [], at, sourceKind: "note",
+  preview: "Monday at high tide", previewKind: "excerpt", target: { kind: "item", itemType: "note", id: "note_1" },
+};
+const result: HomeRow = {
+  kind: "key_result", id: "result-row", title: "Counts increased at both sites.", libraries, at,
+  preview: "", previewKind: "excerpt", detail: "Key result", meta: "2 passages",
+  target: { kind: "key_result", libraryId: base.id, resultId: "kr_1" },
+};
+const hit = (row: HomeRow, match: Partial<HomeSearchMatch> = {}): HomeSearchHit => ({
+  row, match: { field: "body", method: "keyword", locator: null, segments: [{ text: row.preview, match: false }], ...match },
+});
+const results = (patch: Partial<HomeSearchResponse> = {}): HomeSearchResponse => ({
+  query: "sampling", items: [], indexState: "ready", countsByKind: {}, hasMore: false, ...patch,
+});
+const session = { id: "home-chat", title: chat.title, knowledgeBaseId: "@home", messages: [], archived: false, messageCount: 0 };
+const question: SessionMessage = {
+  id: "question", sessionId: session.id, role: "user", content: "sampling", citations: [], createdAt: at,
+  context: { sourcesConsidered: 1, assertionsConsidered: 0, verifiedAssertions: 0, retrievalMode: "all", responderMode: "model" },
+};
+const answer: SessionMessage = { ...question, id: "answer", role: "assistant", content: "Two sites were surveyed." };
+const modelMenu: ModelMenu = {
+  models: ["Summary", "Analysis"].map((label) => ({
+    ref: label, provider: "Provider", label, display: label, vision: false,
+    levels: [{ id: "low", label: "Low" }, { id: "high", label: "High" }],
+  })),
+  default: { model: "Summary", effort: "high" }, efforts: [],
 };
 
-const searchBox = () => screen.getByRole("textbox", { name: "Search your knowledge or the web" });
-
+beforeEach(() => {
+  window.localStorage.clear();
+  forgetAskSkills();
+  activity.items = [];
+  Object.values(api).forEach((mock) => mock.mockReset());
+  api.homeSummary.mockResolvedValue(summary());
+  api.homeSearch.mockResolvedValue(results());
+  api.askSkills.mockResolvedValue([]);
+  api.modelMenu.mockResolvedValue(modelMenu);
+  api.health.mockResolvedValue({ webSearchMode: "tavily" });
+  api.session.mockResolvedValue({ ...session, messages: [question, answer], messageCount: 2 });
+  api.createSession.mockResolvedValue(session);
+  api.followAnswer.mockResolvedValue(null);
+  api.refreshBrief.mockResolvedValue({ goal: "", constraints: [], settled: [], open: [], edited: [], error: null });
+  api.sendMessageStream.mockImplementation(async (id: string, input: CreateSessionMessageInput) => {
+    const turn = api.sendMessageStream.mock.calls.length;
+    return {
+      session: { id, knowledgeBaseId: "@home", messageCount: 2 * turn },
+      userMessage: { ...question, id: "q-" + turn, content: input.content },
+      assistantMessage: { ...answer, id: "a-" + turn, context: { ...answer.context, knowledgeBaseIds: input.knowledgeBaseIds } },
+    };
+  });
+});
 afterEach(() => vi.restoreAllMocks());
 
-describe("HomePage", () => {
-  beforeEach(() => {
-    window.localStorage.clear();
-    api.sources.mockResolvedValue([]);
-    api.search.mockResolvedValue([]);
-    api.webSearch.mockResolvedValue({ query: "", answer: "", sources: [], mode: "not_configured", message: "Online search is not configured." });
+async function renderHome(overrides: Partial<React.ComponentProps<typeof HomePage>> = {}) {
+  const user = userEvent.setup();
+  const props: React.ComponentProps<typeof HomePage> = {
+    bases: [base], inboxCount: 0, resolveWorkspaceId: vi.fn().mockResolvedValue(workspaceId),
+    onCapture: vi.fn(), onOpenBase: vi.fn(), onOpenActivity: vi.fn(), onOpenNote: vi.fn(),
+    onOpenItem: vi.fn(), onCreateBase: vi.fn(), onOpenInbox: vi.fn(), onNotify: vi.fn(),
+    ...overrides,
+  };
+  const page = render(<HomePage {...props} />);
+  await waitFor(() => expect(screen.queryByRole("status", { name: "Loading Home" })).not.toBeInTheDocument());
+  return { ...page, props, user };
+}
+
+const searchBox = () => screen.getByRole("textbox", { name: "Search your workspace" });
+const askBox = () => screen.getByRole("textbox", { name: "Ask Gunther" });
+const followUpBox = () => screen.getByRole("textbox", { name: "Ask a follow-up" });
+const mode = (name: "Search" | "Ask") => within(screen.getByRole("group", { name: "Home mode" })).getByRole("button", { name });
+const button = (name: string | RegExp) => screen.getByRole("button", { name });
+
+async function openThread(messages: SessionMessage[], bases = [base]) {
+  api.homeSummary.mockResolvedValue(summary({ chats: [chat] }));
+  api.session.mockResolvedValue({ ...session, messages, messageCount: messages.length });
+  const page = await renderHome({ bases });
+  await page.user.click(button(/Sampling sites/));
+  await screen.findByRole("region", { name: session.title });
+  return page;
+}
+
+describe("Home Research Desk", () => {
+  it("has one page heading for the desk, unsent Ask, results and the open conversation", async () => {
+    const { user } = await renderHome();
+    const heading = () => screen.getByRole("heading", { level: 1 });
+    expect(heading()).toHaveAccessibleName("Home");
+    await user.click(mode("Ask"));
+    expect(heading()).toHaveAccessibleName("Ask Gunther");
+    await user.click(mode("Search"));
+    await user.type(searchBox(), "sampling{Enter}");
+    expect(heading()).toHaveAccessibleName("sampling");
+    await user.click(button("Switch to Ask"));
+    expect(heading()).toHaveAccessibleName("sampling");
+    await user.keyboard("{Enter}");
+    await screen.findByText(answer.content);
+    expect(heading()).toHaveAccessibleName(session.title);
+    await user.click(button("New"));
+    expect(heading()).toHaveAccessibleName("Ask Gunther");
   });
 
-  it("opens on a focused search composer with a greeting", () => {
-    renderHome({ profileName: "Keke Sun" });
-
+  it("starts with a focused local search and only the composer when there is no recent work", async () => {
+    await renderHome({ bases: [base, makeBase(), makeBase({ id: "empty", title: "New project" })] });
+    expect(api.homeSummary).toHaveBeenCalledExactlyOnceWith(workspaceId, expect.any(AbortSignal));
     expect(searchBox()).toHaveFocus();
-    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(/, Keke$/);
+    expect(mode("Search")).toHaveAttribute("aria-pressed", "true");
+    expect(mode("Ask")).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByRole("heading", { level: 1, name: "Home" })).toHaveClass("gx-sr-only");
+    expect(screen.getAllByRole("heading")).toHaveLength(1);
+    expect(screen.getAllByRole("button")).toEqual(within(screen.getByRole("search")).getAllByRole("button"));
+    expect(button("Choose a library")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /^(Web|Model:|Thinking effort:)/ })).not.toBeInTheDocument();
   });
 
-  it("keeps every capture source one click away and preserves its exact kind", async () => {
-    const user = userEvent.setup();
-    const { props } = renderHome();
-
-    const actions = [
-      ["Quick note", "note"],
-      ["Document", "file"],
-      ["Photo or scan", "image"],
-      ["Web page", "link"],
-      ["Recording", "recording"],
-      ["Table or data", "table"],
-    ] as const;
-
-    for (const [label, kind] of actions) {
-      await user.click(screen.getByRole("button", { name: label }));
-      expect(props.onCapture).toHaveBeenLastCalledWith(kind);
-    }
-
-    await user.click(screen.getByRole("button", { name: "All capture options" }));
-    expect(props.onCapture).toHaveBeenLastCalledWith();
-  });
-
-  it("makes an empty workspace useful without forcing a library first", async () => {
-    const user = userEvent.setup();
-    const { props } = renderHome({ inboxCount: 2 });
-
-    expect(screen.getByText("No libraries yet.")).toBeVisible();
-    expect(screen.getByText("2 items waiting in Inbox")).toBeVisible();
-
-    await user.click(screen.getByRole("button", { name: /New library/i }));
-    await user.click(screen.getByRole("button", { name: /2 items waiting in Inbox/i }));
-
-    expect(props.onCreateBase).toHaveBeenCalledOnce();
+  it("limits attention to active or failed work and the nonempty Inbox", async () => {
+    const running: ActivityItem = {
+      id: "transcribe:1", kind: "transcribe", title: "Transcribing", about: "Interview", state: "running",
+      detail: "Halfway", progress: 0.5, error: null, startedAt: at, endedAt: null, canStop: true,
+      open: { view: "item", itemType: "source", id: "recording" },
+    };
+    activity.items = [
+      running,
+      { ...running, id: "transcribe:2", title: "Transcription failed", state: "failed", progress: null, error: "Audio unavailable", open: null },
+      { ...running, id: "transcribe:3", title: "Transcript ready", state: "done" },
+    ];
+    api.homeSummary.mockResolvedValue(summary({ inbox: { total: 3, unfiled: 2, needsReview: 1, latestTitle: "Interview" } }));
+    const { user, props } = await renderHome();
+    expect(screen.getByRole("heading", { name: "In progress & needs attention" })).toBeVisible();
+    expect(screen.getByRole("progressbar", { name: "Transcribing" })).toHaveAttribute("value", "0.5");
+    expect(screen.getByText("Transcription failed")).toBeVisible();
+    expect(screen.getByText("Audio unavailable")).toBeVisible();
+    expect(screen.queryByText("Transcript ready")).not.toBeInTheDocument();
+    await user.click(button(/Transcribing/));
+    expect(props.onOpenActivity).toHaveBeenCalledWith(running.open);
+    const inbox = button(/3 captures waiting in Inbox/);
+    expect(inbox).toHaveTextContent("2 unfiled · 1 claim to review");
+    await user.click(inbox);
     expect(props.onOpenInbox).toHaveBeenCalledOnce();
   });
 
-  it("shows only the three most recent libraries and opens the selected one", async () => {
-    const user = userEvent.setup();
-    const bases = [
-      makeBase({ id: "base-1", title: "Biology" }),
-      makeBase({ id: "base-2", title: "Machine Learning" }),
-      makeBase({ id: "base-3", title: "Product Strategy" }),
-      makeBase({ id: "base-4", title: "Hidden fourth base" }),
-    ];
-    const { props } = renderHome({ bases });
-    const recent = screen.getByRole("region", { name: "Jump back in" });
+  it("updates progress locally, then refreshes the desk once when work finishes", async () => {
+    const job: ActivityItem = {
+      id: "answer:1", kind: "answer", title: "Answering", about: chat.title, state: "running", detail: "",
+      progress: 0.1, error: null, startedAt: at, endedAt: null, open: null, canStop: true,
+    };
+    activity.items = [job];
+    const { props, rerender } = await renderHome({ inboxCount: 3 });
+    expect(screen.queryByText(/waiting in Inbox/)).not.toBeInTheDocument();
+    activity.items = [{ ...job, progress: 0.5 }];
+    rerender(<HomePage {...props} />);
+    expect(screen.getByRole("progressbar")).toHaveAttribute("value", "0.5");
+    await act(async () => { await new Promise(requestAnimationFrame); });
+    expect(api.homeSummary).toHaveBeenCalledOnce();
 
-    expect(within(recent).getByRole("button", { name: /Biology/i })).toBeVisible();
-    expect(within(recent).getByRole("button", { name: /Machine Learning/i })).toBeVisible();
-    expect(within(recent).getByRole("button", { name: /Product Strategy/i })).toBeVisible();
-    expect(within(recent).queryByText("Hidden fourth base")).not.toBeInTheDocument();
-
-    await user.click(within(recent).getByRole("button", { name: /Machine Learning/i }));
-    expect(props.onOpenBase).toHaveBeenCalledWith("base-2");
+    api.homeSummary.mockResolvedValue(summary({ chats: [chat] }));
+    activity.items = [{ ...job, state: "done", endedAt: at }];
+    rerender(<HomePage {...props} />);
+    window.dispatchEvent(new Event("gunther:sources-updated"));
+    window.dispatchEvent(new Event("gunther:inbox-updated"));
+    expect(await screen.findByText(chat.title)).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "In progress & needs attention" })).not.toBeInTheDocument();
+    expect(api.homeSummary).toHaveBeenCalledTimes(2);
   });
 
-  it("loads at most four recently captured sources and keeps source kinds explicit", async () => {
-    api.sources.mockResolvedValue([
-      makeSource({ id: "s1", title: "Lecture recording", kind: "recording" }),
-      makeSource({ id: "s2", title: "Research paper", kind: "paper" }),
-      makeSource({ id: "s3", title: "Lab notes", kind: "note" }),
-      makeSource({ id: "s4", title: "Reference site", kind: "link" }),
-      makeSource({ id: "s5", title: "Fifth source", kind: "file" }),
-    ]);
+  it("orders chats and outputs by recency and shows library identity, summaries, excerpts and checked results", async () => {
+    api.homeSummary.mockResolvedValue(summary({ chats: [libraryChat, chat], outputs: [output], captures: [paper, note], keyResults: [result] }));
+    await renderHome();
+    expect(screen.getByRole("heading", { name: "Continue" })).toBeVisible();
+    expect(screen.getAllByRole("button", { name: /Sampling sites|Survey slides|Survey method/ }))
+      .toEqual([button(/Sampling sites/), button(/Survey slides/), button(/Survey method/)]);
+    expect(screen.getByRole("heading", { name: "Recent captures" })).toBeVisible();
+    const capture = button(/Habitat survey/);
+    expect(within(capture).getByText("F")).toHaveClass("gx-glyph", "tone-blue");
+    expect(capture).toHaveTextContent("Field notes · Paper · Summary Changes in coastal species");
+    const excerpt = button(/Sampling log/);
+    expect(excerpt).toHaveTextContent("Inbox · Note · Monday at high tide");
+    expect(within(excerpt).queryByText("Summary")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Checked key results" })).toBeVisible();
+    expect(button(/Counts increased/)).toHaveTextContent("Field notes · 2 passages");
+  });
 
-    renderHome();
+  it.each(["chat", "output"])("reserves a Continue slot when the six newest rows are all of kind %s", async (kind) => {
+    const newest = kind === "chat" ? chat : output;
+    const other = kind === "chat" ? output : chat;
+    const recent = Array.from({ length: 6 }, (_, i) => ({
+      ...newest, id: "recent-" + i, title: "Recent " + i, at: new Date(Date.parse(at) + (6 - i) * 1000).toISOString(),
+    }));
+    api.homeSummary.mockResolvedValue(summary(kind === "chat" ? { chats: recent, outputs: [other] } : { chats: [other], outputs: recent }));
+    const { user } = await renderHome();
+    expect(screen.getAllByText(/^Recent \d$/)).toHaveLength(5);
+    expect(screen.queryByText("Recent 5")).not.toBeInTheDocument();
+    expect(screen.getByText(other.title)).toBeVisible();
+    await user.click(button("Show more"));
+    expect(screen.getByText("Recent 5")).toBeVisible();
+    await user.click(button("Show less"));
+    expect(screen.queryByText("Recent 5")).not.toBeInTheDocument();
+  });
 
-    await waitFor(() => expect(api.sources).toHaveBeenCalledOnce());
-    expect(await screen.findByText("Lecture recording")).toBeVisible();
-    expect(screen.getByText("Research paper")).toBeVisible();
-    expect(screen.getByText("Lab notes")).toBeVisible();
-    expect(screen.getByText("Reference site")).toBeVisible();
-    expect(screen.queryByText("Fifth source")).not.toBeInTheDocument();
-    expect(screen.getByText(/Recording ·/)).toBeVisible();
-    expect(screen.getByText(/Paper ·/)).toBeVisible();
+  it("waits for libraries before showing the three starters in a fresh workspace", async () => {
+    const { user, props, rerender } = await renderHome({ bases: [], basesReady: false });
+    expect(screen.queryByText("Start with one thing")).not.toBeInTheDocument();
+    rerender(<HomePage {...props} basesReady />);
+    await user.click(button(/^Capture /));
+    expect(props.onCapture).toHaveBeenCalledExactlyOnceWith();
+    await user.click(button(/^Create a library/));
+    expect(props.onCreateBase).toHaveBeenCalledOnce();
+    await user.click(button(/^Ask with Web/));
+    expect(askBox()).toHaveFocus();
+    expect(button("Web")).toHaveAttribute("aria-pressed", "true");
+    expect(api.createSession).not.toHaveBeenCalled();
+  });
+
+  it("explains how to enable Web when it is unavailable", async () => {
+    api.health.mockResolvedValue({ webSearchMode: "not_configured" });
+    const { user } = await renderHome({ bases: [] });
+    const starter = button(/^Ask with Web/);
+    expect(starter).toBeDisabled();
+    expect(starter).toHaveTextContent("Settings");
+    await user.click(mode("Ask"));
+    expect(button("Web")).toBeDisabled();
+    expect(button("Web")).toHaveAttribute("title", expect.stringContaining("Settings"));
+  });
+
+  it("keeps Search and Ask usable through a summary failure and retries inline", async () => {
+    api.homeSummary.mockRejectedValue(new Error("Desk unavailable"));
+    const { user } = await renderHome();
+    expect(screen.getByRole("alert")).toHaveTextContent("Desk unavailable");
+    await user.type(searchBox(), "sampling{Enter}");
+    expect(api.homeSearch).toHaveBeenCalledWith("sampling", expect.objectContaining({ expectedWorkspaceId: workspaceId }));
+    await user.click(button("Switch to Ask"));
+    await user.keyboard("{Enter}");
+    expect(await screen.findByText(answer.content)).toBeVisible();
+    await user.click(button("Back to Home"));
+    await user.keyboard("{Escape}");
+    const notice = screen.getByRole("alert");
+    api.homeSummary.mockResolvedValue(summary({ captures: [paper] }));
+    await user.click(within(notice).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText(paper.title)).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("names a failed section while preserving rows that loaded", async () => {
+    api.homeSummary.mockResolvedValue(summary({ issues: [{ section: "outputs", message: "Unavailable" }], captures: [note] }));
+    await renderHome({ bases: [] });
+    expect(screen.getByRole("status")).toHaveTextContent("Outputs Unavailable");
+    expect(screen.getByText(note.title)).toBeVisible();
+    expect(screen.queryByText("Start with one thing")).not.toBeInTheDocument();
   });
 });
 
-describe("HomePage search", () => {
-  beforeEach(() => {
-    window.localStorage.clear();
-    api.sources.mockResolvedValue([]);
-    api.search.mockResolvedValue([]);
-    api.webSearch.mockResolvedValue({ query: "", answer: "", sources: [], mode: "not_configured", message: "Online search is not configured." });
+describe("Home workspace search", () => {
+  it("keeps a keyboard-selected facet and its counts mounted while its results reload", async () => {
+    const countsByKind = { source: 1, key_result: 1 };
+    let finish!: (response: HomeSearchResponse) => void;
+    const reload = new Promise<HomeSearchResponse>((resolve) => { finish = resolve; });
+    api.homeSearch.mockResolvedValueOnce(results({ items: [hit(paper), hit(result)], countsByKind })).mockReturnValueOnce(reload);
+    const { user } = await renderHome();
+    await user.type(searchBox(), "sampling{Enter}");
+    const facet = button("Key results 1");
+    act(() => facet.focus());
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("region", { name: "Search results", busy: true })).toBeVisible();
+    expect(button("Key results 1")).toBe(facet);
+    expect(facet).toHaveFocus();
+    expect(facet).toHaveAttribute("aria-pressed", "true");
+    expect(button("Sources 1")).toBeVisible();
+    expect(screen.queryByText(paper.title)).not.toBeInTheDocument();
+    await act(async () => { finish(results({ items: [hit(result)], countsByKind })); });
+    expect(screen.getByText(result.title)).toBeVisible();
+    expect(button("Key results 1")).toBe(facet);
+    expect(facet).toHaveFocus();
   });
 
-  it("searches only your knowledge by default and opens a source in Sources", async () => {
-    api.search.mockResolvedValueOnce([searchResult()]);
-    const user = userEvent.setup();
-    const { props } = renderHome();
+  it("pauses a missing library scope through search, facet and Ask actions until explicitly removed", async () => {
+    api.homeSearch.mockResolvedValue(results({ items: [hit(paper)], countsByKind: { source: 1 } }));
+    const { props, user, rerender } = await renderHome();
+    await user.type(searchBox(), "@field{Enter}sampling{Enter}");
+    expect(api.homeSearch).toHaveBeenCalledExactlyOnceWith("sampling", expect.objectContaining({ knowledgeBaseIds: [base.id] }));
+    rerender(<HomePage {...props} bases={[]} />);
+    expect(screen.getByRole("alert")).toHaveTextContent("Unavailable library");
+    expect(button("Remove unavailable library")).toBeVisible();
+    expect(button("Run search")).toBeDisabled();
+    await user.keyboard("{Enter}");
+    await user.click(button("Sources 1"));
+    expect(api.homeSearch).toHaveBeenCalledOnce();
+    await user.click(button("Switch to Ask"));
+    expect(askBox()).toHaveValue("sampling");
+    expect(button("Remove unavailable library")).toBeVisible();
+    await user.keyboard("{Enter}");
+    expect(api.createSession).not.toHaveBeenCalled();
+    expect(api.sendMessageStream).not.toHaveBeenCalled();
+    await user.click(mode("Search"));
+    expect(api.homeSearch).toHaveBeenCalledOnce();
+    await user.click(button("Remove unavailable library"));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(api.homeSearch).toHaveBeenCalledTimes(2);
+    expect(api.homeSearch).toHaveBeenLastCalledWith("sampling", expect.objectContaining({ knowledgeBaseIds: [] }));
+  });
 
-    await user.type(searchBox(), "paper");
-    await user.click(screen.getByRole("button", { name: "Run search" }));
-    await user.click(await screen.findByRole("button", { name: /Preserved paper/i }));
-
-    expect(api.search).toHaveBeenCalledWith("paper");
+  it("submits Enter locally, scopes facets on the server and renders exactly the supplied match segments", async () => {
+    const exact = hit(paper, {
+      method: "exact", field: "passage", locator: "p. 4",
+      segments: [{ text: "sampling: <b>", match: false }, { text: "Sampling", match: true }, { text: "</b> dates", match: false }],
+    });
+    const semantic = hit(result, { method: "semantic", field: "sentence", segments: [{ text: "Different sampling sites", match: false }] });
+    const countsByKind = { source: 7, key_result: 1, chat: 2 };
+    api.homeSearch.mockResolvedValueOnce(results({ items: [exact, semantic], countsByKind, hasMore: true, indexState: "indexing" }))
+      .mockResolvedValueOnce(results({ items: [semantic], countsByKind }));
+    const { user } = await renderHome();
+    await user.type(searchBox(), "@field{Enter}sampling{Enter}");
+    expect(api.homeSearch).toHaveBeenCalledExactlyOnceWith("sampling", {
+      kind: "all", knowledgeBaseIds: [base.id], expectedWorkspaceId: workspaceId, signal: expect.any(AbortSignal),
+    });
     expect(api.webSearch).not.toHaveBeenCalled();
-    expect(window.localStorage.getItem("gunther:open-source:base_1")).toBe("src_1");
-    expect(props.onOpenBase).toHaveBeenCalledWith("base_1", "contents");
+    expect(api.createSession).not.toHaveBeenCalled();
+    const matches = within(screen.getByRole("region", { name: "Search results" }));
+    expect(matches.getByRole("heading", { name: "sampling @Field notes" })).toBeVisible();
+    expect(matches.getByRole("status")).toHaveTextContent("Showing 2 of 10 matches · Indexing recent changes…");
+    const facets = within(matches.getByRole("group", { name: "Filter results by type" }));
+    expect(facets.getByRole("button", { name: "All 10", pressed: true })).toBeVisible();
+    expect(facets.getByRole("button", { name: "Sources 7" })).toBeVisible();
+    expect(facets.getByRole("button", { name: "Chats 2" })).toBeVisible();
+
+    const source = matches.getByRole("button", { name: /Habitat survey/ });
+    expect(source).toHaveTextContent("sampling: <b>Sampling</b> dates");
+    expect(within(source).getByText("Sampling", { selector: "mark" })).toBeVisible();
+    expect(source.querySelectorAll("mark")).toHaveLength(1);
+    expect(source).toHaveTextContent("Field notes · Source · Paper · p. 4");
+    expect(within(source).getByText("F")).toHaveClass("gx-glyph", "tone-blue");
+    const related = matches.getByRole("button", { name: /Counts increased/ });
+    expect(within(related).getByText("Related by meaning")).toBeVisible();
+    expect(related.querySelector("mark")).toBeNull();
+
+    await user.click(facets.getByRole("button", { name: "Key results 1" }));
+    expect(api.homeSearch).toHaveBeenLastCalledWith("sampling", expect.objectContaining({
+      kind: "key_result", knowledgeBaseIds: [base.id], expectedWorkspaceId: workspaceId,
+    }));
+    expect(button("Key results 1")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByText(paper.title)).not.toBeInTheDocument();
+    expect(api.webSearch).not.toHaveBeenCalled();
   });
 
-  it("sends unfiled captures to Inbox", async () => {
-    api.search.mockResolvedValueOnce([searchResult({ id: "src_unfiled", knowledgeBaseId: null, title: "Unsorted scan" })]);
-    const user = userEvent.setup();
-    const { props } = renderHome();
-
-    await user.type(searchBox(), "scan{Enter}");
-    const result = await screen.findByRole("button", { name: /Unsorted scan/ });
-    expect(result).toHaveTextContent("Inbox");
-    await user.click(result);
-
-    expect(props.onOpenInbox).toHaveBeenCalledOnce();
-    expect(props.onOpenBase).not.toHaveBeenCalled();
+  it("clears an empty library filter and switches a true empty search to Ask for review", async () => {
+    api.homeSearch.mockResolvedValue(results({ indexState: "lexical_only" }));
+    const { user } = await renderHome();
+    await user.type(searchBox(), "@field{Enter}sampling{Enter}");
+    expect(screen.getByText("No matches with these filters.")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent("Matching by text");
+    await user.click(button("Clear filters"));
+    expect(api.homeSearch).toHaveBeenLastCalledWith("sampling", expect.objectContaining({ kind: "all", knowledgeBaseIds: [] }));
+    expect(screen.queryByRole("button", { name: "Remove Field notes" })).not.toBeInTheDocument();
+    expect(screen.getByText("Nothing in your workspace matches yet.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Clear filters" })).not.toBeInTheDocument();
+    await user.type(searchBox(), " unsent edit");
+    await user.click(button("Switch to Ask"));
+    expect(mode("Ask")).toHaveAttribute("aria-pressed", "true");
+    expect(askBox()).toHaveValue("sampling");
+    expect(askBox()).toHaveFocus();
+    expect(api.createSession).not.toHaveBeenCalled();
   });
 
-  it("includes the web only when asked, and remembers the choice", async () => {
-    const user = userEvent.setup();
-    renderHome();
-
-    await user.click(screen.getByRole("button", { name: "Web" }));
-    await user.type(searchBox(), "annotation{Enter}");
-
-    await waitFor(() => expect(api.webSearch).toHaveBeenCalledWith("annotation"));
-    expect(await screen.findByText("Web search isn’t set up yet.")).toBeVisible();
-    expect(window.localStorage.getItem("gunther:search-web")).toBe("on");
-  });
-
-  it.each([["MacIntel", "⌘↵"], ["Win32", "Ctrl+↵"]])("labels the composer shortcut for %s", async (platform, combo) => {
-    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
-    renderHome();
-
-    expect(screen.queryByRole("button", { name: /Ask Gunther/ })).not.toBeInTheDocument();
-    await userEvent.type(searchBox(), "notes");
-    expect(searchBox()).toHaveAccessibleDescription(expect.stringContaining(`${combo} to ask`));
-    expect(screen.getByRole("button", { name: /Ask Gunther/ })).toBeVisible();
-  });
-
-  it("does not let an older slow query overwrite newer results", async () => {
-    let resolveOlder: ((value: Awaited<ReturnType<typeof api.search>>) => void) | undefined;
-    api.search
-      .mockImplementationOnce(() => new Promise((resolve) => { resolveOlder = resolve; }))
-      .mockResolvedValueOnce([searchResult({ id: "src_new", title: "Newer result", snippet: "The latest query" })]);
-    const user = userEvent.setup();
-    renderHome();
-
-    await user.type(searchBox(), "older");
-    await user.click(screen.getByRole("button", { name: "Run search" }));
+  it("aborts a superseded search and ignores its late response", async () => {
+    let finish!: (value: HomeSearchResponse) => void;
+    const older = new Promise<HomeSearchResponse>((resolve) => { finish = resolve; });
+    api.homeSearch.mockReturnValueOnce(older).mockResolvedValueOnce(results({ items: [hit(note)], countsByKind: { note: 1 } }));
+    const { user } = await renderHome();
+    await user.type(searchBox(), "older{Enter}");
+    const signal = api.homeSearch.mock.calls[0]![1].signal;
+    expect(screen.getByRole("region", { name: "Search results", busy: true })).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent("Searching…");
+    expect(signal.aborted).toBe(false);
     await user.clear(searchBox());
-    await user.type(searchBox(), "newer");
-    await user.click(screen.getByRole("button", { name: "Run search" }));
-    expect(await screen.findByRole("button", { name: /Newer result/i })).toBeInTheDocument();
-
-    resolveOlder?.([searchResult({ id: "src_old", title: "Older stale result", snippet: "Must not replace the latest query" })]);
-    await waitFor(() => expect(screen.queryByText("Older stale result")).not.toBeInTheDocument());
-    expect(screen.getByText("Newer result")).toBeInTheDocument();
+    await user.type(searchBox(), "sampling{Enter}");
+    expect(signal.aborted).toBe(true);
+    expect(screen.getByText(note.title)).toBeVisible();
+    await act(async () => { finish(results({ query: "older", items: [hit(paper)], countsByKind: { source: 1 } })); });
+    expect(screen.queryByText(paper.title)).not.toBeInTheDocument();
+    expect(screen.getByText(note.title)).toBeVisible();
   });
 
-  it("uses @ to pick a library, scopes results to it, and hands the question to Ask", async () => {
-    const bases = [
-      makeBase({ id: "biology", title: "Biology", color: "green" }),
-      makeBase({ id: "computing", title: "Computing", eyebrow: "Software", color: "blue" }),
-    ];
-    api.search.mockResolvedValueOnce([
-      searchResult({ id: "bio-src", knowledgeBaseId: "biology", title: "Cell atlas notes", snippet: "marker genes for T cells" }),
-      searchResult({ id: "cs-src", knowledgeBaseId: "computing", title: "Compiler notes", snippet: "marker passes" }),
-      searchResult({ id: "note-1", knowledgeBaseId: null, kind: "note", title: "Loose note", snippet: "marker" }),
-    ]);
-    const user = userEvent.setup();
-    const { props } = renderHome({ bases });
-
-    await user.type(searchBox(), "@bio");
-    const menu = screen.getByRole("listbox", { name: "Libraries" });
-    expect(within(menu).getByRole("option", { name: /Biology/ })).toHaveAttribute("aria-selected", "true");
-    expect(within(menu).queryByRole("option", { name: /Computing/ })).not.toBeInTheDocument();
-
-    await user.keyboard("{Enter}");
-    expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Remove Biology" })).toBeVisible();
-    expect(searchBox()).toHaveValue("");
-
-    await user.type(searchBox(), "marker genes{Enter}");
-    await waitFor(() => expect(api.search).toHaveBeenCalledWith("marker genes", 40, ["biology"]));
-    expect(await screen.findByRole("button", { name: /Cell atlas notes/ })).toBeVisible();
-    expect(screen.queryByText("Compiler notes")).not.toBeInTheDocument();
-    expect(screen.queryByText("Loose note")).not.toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: /Ask Biology/ }));
-    expect(props.onAskBase).toHaveBeenCalledWith("biology", "marker genes");
-  });
-
-  it("opens a mentioned library directly when there is nothing else to search", async () => {
-    const user = userEvent.setup();
-    const { props } = renderHome({ bases: [makeBase({ id: "biology", title: "Biology" })] });
-
-    await user.type(searchBox(), "@Bio{Enter}");
-    await user.click(screen.getByRole("button", { name: "Open library" }));
-
-    expect(props.onOpenBase).toHaveBeenCalledWith("biology");
-    expect(api.search).not.toHaveBeenCalled();
-  });
-
-  it("closes the library menu on Escape and removes the last library with Backspace", async () => {
-    const user = userEvent.setup();
-    renderHome({ bases: [makeBase({ id: "biology", title: "Biology" })] });
-
-    await user.type(searchBox(), "@");
-    expect(screen.getByRole("listbox", { name: "Libraries" })).toBeVisible();
+  it("distinguishes a failed search from no matches and returns to the desk on Escape", async () => {
+    api.homeSummary.mockResolvedValue(summary({ chats: [chat] }));
+    api.homeSearch.mockRejectedValue(new Error("Workspace offline"));
+    const { user } = await renderHome();
+    await user.type(searchBox(), "sampling{Enter}");
+    expect(screen.getByRole("alert")).toHaveTextContent("Workspace offline");
+    expect(screen.queryByText("Nothing in your workspace matches yet.")).not.toBeInTheDocument();
     await user.keyboard("{Escape}");
-    expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
-
-    await user.clear(searchBox());
-    await user.click(screen.getByRole("button", { name: "Choose a library" }));
-    await user.keyboard("{Enter}");
-    expect(screen.getByRole("button", { name: "Remove Biology" })).toBeVisible();
-
-    await user.keyboard("{Backspace}");
-    expect(screen.queryByRole("button", { name: "Remove Biology" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Search results" })).not.toBeInTheDocument();
+    expect(searchBox()).toHaveValue("");
+    expect(screen.getByText(chat.title)).toBeVisible();
   });
 
-  it("opens the library menu after CJK text but not inside an email address", async () => {
-    const user = userEvent.setup();
-    renderHome({ bases: [makeBase({ id: "biology", title: "Biology" })] });
-
-    await user.type(searchBox(), "me@lab");
-    expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
-
-    await user.clear(searchBox());
-    await user.type(searchBox(), "关于@bio");
-    expect(screen.getByRole("listbox", { name: "Libraries" })).toBeVisible();
-    await user.keyboard("{Enter}");
-    expect(screen.getByRole("button", { name: "Remove Biology" })).toBeVisible();
-    expect(searchBox()).toHaveValue("关于");
-  });
-
-  it("moves between results with the arrow keys and returns to the search box", async () => {
-    api.search.mockResolvedValueOnce([
-      searchResult({ id: "a", title: "First paper" }),
-      searchResult({ id: "b", title: "Second paper" }),
-    ]);
-    const user = userEvent.setup();
-    renderHome();
-
-    await user.type(searchBox(), "paper{Enter}");
-    const first = await screen.findByRole("button", { name: /First paper/ });
-    const second = screen.getByRole("button", { name: /Second paper/ });
-
+  it("moves between results with the arrow keys and returns focus to the composer", async () => {
+    api.homeSearch.mockResolvedValue(results({ items: [hit(paper), hit(note)], countsByKind: { source: 1, note: 1 } }));
+    const { user } = await renderHome();
+    await user.type(searchBox(), "sampling{Enter}");
     await user.keyboard("{ArrowDown}");
-    expect(first).toHaveFocus();
-    await user.keyboard("{ArrowDown}");
-    expect(second).toHaveFocus();
-    await user.keyboard("{ArrowDown}");
-    expect(second).toHaveFocus();
+    expect(button(/Habitat survey/)).toHaveFocus();
+    await user.keyboard("{ArrowDown}{ArrowDown}");
+    expect(button(/Sampling log/)).toHaveFocus();
     await user.keyboard("{ArrowUp}{ArrowUp}");
     expect(searchBox()).toHaveFocus();
   });
 
-  it("returns to the calm Home when Escape clears a search", async () => {
-    api.search.mockResolvedValueOnce([searchResult()]);
-    const user = userEvent.setup();
-    renderHome();
-
-    await user.type(searchBox(), "paper{Enter}");
-    expect(await screen.findByRole("region", { name: "Search results" })).toBeVisible();
-
-    await user.keyboard("{Escape}");
-    expect(screen.queryByRole("region", { name: "Search results" })).not.toBeInTheDocument();
+  it("offers a separate Open action for a single library and leaves empty search disabled", async () => {
+    const { user, props } = await renderHome({ bases: [base, makeBase()] });
+    await user.type(searchBox(), "@fie");
+    const menu = within(screen.getByRole("listbox", { name: "Libraries" }));
+    expect(menu.getByRole("option", { name: /Field notes/ })).toHaveAttribute("aria-selected", "true");
+    expect(menu.queryByRole("option", { name: /Bioinformatics/ })).not.toBeInTheDocument();
+    await user.keyboard("{Enter}{Enter}");
     expect(searchBox()).toHaveValue("");
-    expect(screen.getByRole("region", { name: "Jump back in" })).toBeVisible();
+    expect(button("Run search")).toBeDisabled();
+    expect(props.onOpenBase).not.toHaveBeenCalled();
+    await user.click(button("Open Field notes"));
+    expect(props.onOpenBase).toHaveBeenCalledExactlyOnceWith(base.id);
+    expect(api.homeSearch).not.toHaveBeenCalled();
+  });
+
+  it("dismisses the library menu on Escape and removes the last scope with Backspace", async () => {
+    const { user } = await renderHome();
+    await user.type(searchBox(), "@");
+    expect(screen.getByRole("listbox", { name: "Libraries" })).toBeVisible();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
+    await user.clear(searchBox());
+    await user.click(button("Choose a library"));
+    await user.keyboard("{Enter}");
+    expect(button("Remove Field notes")).toBeVisible();
+    await user.keyboard("{Backspace}");
+    expect(screen.queryByRole("button", { name: "Remove Field notes" })).not.toBeInTheDocument();
+  });
+
+  it("opens the library menu after CJK text but leaves email addresses intact", async () => {
+    const { user } = await renderHome();
+    await user.type(searchBox(), "me@lab");
+    expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
+    await user.clear(searchBox());
+    await user.type(searchBox(), "关于@field{Enter}");
+    expect(button("Remove Field notes")).toBeVisible();
+    expect(searchBox()).toHaveValue("关于");
   });
 });
 
-describe("HomePage Ask", () => {
-  const session = { id: "home-chat", knowledgeBaseId: "@home", messages: [], messageCount: 0 };
-  const message: SessionMessage = {
-    id: "question", sessionId: session.id, role: "user", content: "sampling", citations: [], createdAt: "2026-10-02T08:00:00.000Z",
-    context: { sourcesConsidered: 1, assertionsConsidered: 0, verifiedAssertions: 0, retrievalMode: "all", responderMode: "model" },
-  };
-  const answer: SessionMessage = { ...message, id: "answer", role: "assistant", content: "The forecast explains the change." };
-  const turn = { session: { ...session, messageCount: 2 }, userMessage: message, assistantMessage: answer };
-
-  beforeEach(() => {
-    window.localStorage.clear();
-    forgetAskSkills();
-    api.sources.mockResolvedValue([]);
-    api.search.mockResolvedValue([]);
-    api.webSearch.mockResolvedValue({ query: "sampling", answer: "", sources: [], mode: "not_configured" });
-    api.createSession.mockResolvedValue(session);
-    api.sendMessageStream.mockReset().mockResolvedValue(turn);
+describe("Home Search and Ask modes", () => {
+  it("keeps both nonempty drafts through mode changes and Switch to Ask from results", async () => {
+    const { user } = await renderHome();
+    await user.type(searchBox(), "@field{Enter}sampling{Enter}");
+    await user.click(mode("Ask"));
+    expect(askBox()).toHaveValue("sampling");
+    await user.clear(askBox());
+    await user.type(askBox(), "Why did the count change?");
+    await user.click(button("Remove Field notes"));
+    await user.click(mode("Search"));
+    expect(searchBox()).toHaveValue("sampling");
+    expect(button("Remove Field notes")).toBeVisible();
+    await user.type(searchBox(), " log");
+    await user.click(button("Switch to Ask"));
+    expect(askBox()).toHaveValue("Why did the count change?");
+    expect(screen.queryByRole("button", { name: "Remove Field notes" })).not.toBeInTheDocument();
+    await user.click(mode("Search"));
+    expect(searchBox()).toHaveValue("sampling log");
+    await user.click(mode("Ask"));
+    expect(askBox()).toHaveValue("Why did the count change?");
+    expect(api.createSession).not.toHaveBeenCalled();
   });
 
-  afterEach(() => {
-    forgetAskSkills();
-    api.askSkills.mockResolvedValue([]);
-    api.modelMenu.mockResolvedValue(null);
+  it("reports the 500-character search limit inline, preserves text and counts Unicode characters", async () => {
+    const { user } = await renderHome();
+    const limit = "a".repeat(499) + "🌱";
+    const tooLong = limit + "b";
+    fireEvent.change(searchBox(), { target: { value: tooLong } });
+    expect(screen.getByRole("alert")).toHaveTextContent("500 characters");
+    expect(searchBox()).toHaveAccessibleDescription("Shorten your search to 500 characters or fewer.");
+    expect(searchBox()).toHaveAttribute("aria-invalid", "true");
+    expect(button("Run search")).toBeDisabled();
+    await user.keyboard("{Enter}");
+    expect(searchBox()).toHaveValue(tooLong);
+    expect(api.homeSearch).not.toHaveBeenCalled();
+    await user.click(mode("Ask"));
+    expect(askBox()).toHaveValue(tooLong);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await user.click(mode("Search"));
+    fireEvent.change(searchBox(), { target: { value: limit } });
+    expect(button("Run search")).toBeEnabled();
+    await user.keyboard("{Enter}");
+    expect(api.homeSearch).toHaveBeenCalledExactlyOnceWith(limit, expect.objectContaining({ expectedWorkspaceId: workspaceId }));
   });
 
-  it.each(["Search button", "search shortcut"])("shows one composer and restores search with the %s", async (method) => {
-    const base = makeBase({ id: "field", title: "Field notes" });
-    api.modelMenu.mockResolvedValue({
-      models: ["Summary", "Analysis"].map((label) => ({ ref: label, provider: "Provider", label, display: label, vision: false, levels: [] })),
-      default: { model: "Summary", effort: "high" }, efforts: [],
-    });
-    const { props, rerender } = renderHome({ bases: [base], focusRequest: 1 });
+  it("blocks a twenty-first library in both modes before starting a search or creating a conversation", async () => {
+    const bases = Array.from({ length: 21 }, (_, i) => makeBase({ id: "lib-" + i, title: "Library " + (i + 1) }));
+    const { user } = await renderHome({ bases });
+    await user.type(searchBox(), "@{Enter}".repeat(21) + "sampling");
+    expect(screen.getByRole("alert")).toHaveTextContent("Choose at most 20 libraries.");
+    expect(button("Run search")).toBeDisabled();
+    await user.keyboard("{Enter}");
+    expect(api.homeSearch).not.toHaveBeenCalled();
+    await user.click(mode("Ask"));
+    expect(askBox()).toHaveAccessibleDescription("Choose at most 20 libraries.");
+    await user.keyboard("{Enter}");
+    expect(api.createSession).not.toHaveBeenCalled();
+    expect(api.sendMessageStream).not.toHaveBeenCalled();
+    expect(askBox()).toHaveValue("sampling");
+    await user.click(button("Remove Library 21"));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await user.keyboard("{Enter}");
+    await screen.findByText(answer.content);
+    expect(api.sendMessageStream.mock.calls[0]![1].knowledgeBaseIds).toEqual(bases.slice(0, 20).map(({ id }) => id));
+  });
 
-    const search = searchBox();
-    fireEvent.change(search, { target: { value: "@field", selectionStart: 6 } });
-    fireEvent.keyDown(search, { key: "Enter" });
-    fireEvent.change(search, { target: { value: "sampling" } });
-    fireEvent.keyDown(search, { key: "Enter" });
-    fireEvent.click(screen.getByRole("button", { name: /Ask Gunther/ }));
+  it.each([
+    { platform: "MacIntel", combo: "⌘↵", modifier: { metaKey: true } },
+    { platform: "Win32", combo: "Ctrl+↵", modifier: { ctrlKey: true } },
+  ])("switches with $combo on $platform and leaves the draft ready for review", async ({ platform, combo, modifier }) => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    const { user } = await renderHome();
+    await user.type(searchBox(), "@field{Enter}sampling");
+    expect(searchBox()).toHaveAccessibleDescription(combo + " to switch to Ask");
+    fireEvent.keyDown(searchBox(), { key: "Enter", ...modifier });
+    expect(mode("Ask")).toHaveAttribute("aria-pressed", "true");
+    expect(askBox()).toHaveValue("sampling");
+    expect(askBox()).toHaveFocus();
+    expect(button("Remove Field notes")).toBeVisible();
+    expect(api.homeSearch).not.toHaveBeenCalled();
+    expect(api.createSession).not.toHaveBeenCalled();
+    expect(api.sendMessageStream).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(askBox(), { key: "Enter", ...modifier });
     expect(await screen.findByText(answer.content)).toBeVisible();
+    expect(api.sendMessageStream).toHaveBeenCalledExactlyOnceWith(session.id,
+      expect.objectContaining({ content: "sampling", knowledgeBaseIds: [base.id], expectedKnowledgeBaseId: "@home" }),
+      expect.any(Function), expect.any(AbortSignal), workspaceId);
+  });
+
+  it("switches visibly to Ask when a skill is picked and keeps the text after the command", async () => {
+    api.askSkills.mockResolvedValue([{ command: "compare", title: "Compare sources", description: "Compare evidence", budgets: [] }]);
+    const { user } = await renderHome();
+    await user.type(searchBox(), "/compare sampling sites");
+    await user.keyboard("{Home}{ArrowRight>8/}");
+    await user.click(await screen.findByRole("option", { name: "Compare sources, /compare" }));
+    expect(mode("Ask")).toHaveAttribute("aria-pressed", "true");
+    expect(askBox()).toHaveValue("sampling sites");
+    expect(button("Remove /compare")).toBeVisible();
+    expect(api.homeSearch).not.toHaveBeenCalled();
+    expect(api.createSession).not.toHaveBeenCalled();
+    await user.keyboard("{Escape}");
+    expect(askBox()).toHaveValue("");
+    expect(screen.queryByRole("button", { name: "Remove /compare" })).not.toBeInTheDocument();
+  });
+
+  it("uses the selected model and effort and gets Web permission separately for each turn", async () => {
+    persistentStorage.setItem(WEB_PREFERENCE_KEY, "on");
+    const reads = vi.spyOn(Storage.prototype, "getItem");
+    const writes = vi.spyOn(Storage.prototype, "setItem");
+    const { user } = await renderHome();
+    await user.type(searchBox(), "@field{Enter}sampling");
+    await user.click(mode("Ask"));
+    expect(button("Choose a library")).toHaveAttribute("title", "Search sources in (@)");
+    expect(button("Web")).toHaveAttribute("aria-pressed", "false");
+    await user.click(button("Model: Summary"));
+    await user.click(screen.getByRole("menuitemradio", { name: "Analysis" }));
+    await user.click(button("Thinking effort: High"));
+    await user.click(screen.getByRole("menuitemradio", { name: "Low" }));
+    await user.click(button("Web"));
+    expect(button("Web")).toHaveAttribute("aria-pressed", "true");
+    expect(askBox()).toHaveAccessibleDescription("Queries and claims may leave your workspace.");
+    await user.type(askBox(), "{Enter}");
+    expect(await screen.findByText(answer.content)).toBeVisible();
+    expect(api.createSession).toHaveBeenCalledExactlyOnceWith("@home", { selectedSourceIds: [] }, workspaceId);
+    expect(api.sendMessageStream.mock.calls[0]![1]).toMatchObject({
+      content: "sampling", knowledgeBaseIds: [base.id], model: "Analysis", effort: "low", web: true, expectedKnowledgeBaseId: "@home",
+    });
     const followUp = screen.getByRole("textbox", { name: "Ask a follow-up" });
     expect(screen.getAllByRole("textbox")).toEqual([followUp]);
-    const context = within(screen.getByRole("group", { name: "Ask settings" }));
-    expect(context.getByText("Field notes")).toBeVisible();
-    fireEvent.click(context.getByRole("button", { name: "Web" }));
-    expect(context.getByRole("button", { name: "Web" })).toHaveAttribute("aria-pressed", "true");
-    fireEvent.click(context.getByRole("button", { name: "Model: Summary" }));
-    fireEvent.click(screen.getByRole("menuitemradio", { name: /Analysis/ }));
-
-    if (method === "Search button") fireEvent.click(context.getByRole("button", { name: "Search" }));
-    else rerender(<HomePage {...props} focusRequest={2} />);
-
-    expect(searchBox()).toHaveValue("sampling");
-    expect(searchBox()).toHaveFocus();
-    expect(screen.queryByRole("textbox", { name: "Ask a follow-up" })).not.toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "Search results" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "Model: Analysis" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "Web" })).toHaveAttribute("aria-pressed", "true");
+    expect(button("Web")).toHaveAttribute("aria-pressed", "false");
+    expect(button("Model: Analysis")).toBeVisible();
+    expect(button("Thinking effort: Low")).toBeVisible();
+    await user.type(followUp, "When?{Enter}");
+    expect(api.sendMessageStream).toHaveBeenCalledTimes(2);
+    expect(api.sendMessageStream.mock.calls[1]![1]).toMatchObject({ content: "When?", knowledgeBaseIds: [base.id], expectedKnowledgeBaseId: "@home" });
+    expect(api.sendMessageStream.mock.calls[1]![1]).not.toHaveProperty("web");
+    expect(api.webSearch).not.toHaveBeenCalled();
+    expect(reads).not.toHaveBeenCalledWith(WEB_PREFERENCE_KEY);
+    expect(writes).not.toHaveBeenCalledWith(WEB_PREFERENCE_KEY, expect.anything());
+    expect(persistentStorage.getItem(WEB_PREFERENCE_KEY)).toBe("on");
   });
 
-  it("carries the chosen research depth into the follow-up composer", async () => {
-    const user = userEvent.setup();
-    api.askSkills.mockResolvedValue([{ command: "research", title: "Deep research", description: "Explore evidence", budgets: ["standard", "deep"] }]);
-    api.sendMessageStream.mockResolvedValueOnce({ ...turn, assistantMessage: { ...answer, content: "Which locations?", context: {
-      ...answer.context, skill: { name: "research", version: 1, title: "Deep research", auto: false },
-      research: { state: "asking", budget: "deep", used: { searches: 0, reads: 0 }, limits: { searches: 8, reads: 8 }, coreQuestion: "", doneWhen: "" },
-    } } }).mockResolvedValueOnce({ ...turn, userMessage: { ...message, id: "follow-up", content: "The two coastal sites" }, assistantMessage: { ...answer, id: "follow-up-answer" } });
-    renderHome();
+  it("keeps the failed turn's scope but requires Web consent again on Retry", async () => {
+    const failed: SessionMessage = { ...question, context: {
+      ...question.context, interrupted: "failed",
+      askFailure: { hasTrace: false, needsModel: false, options: { knowledgeBaseIds: [base.id], web: true } },
+    } };
+    api.homeSummary.mockResolvedValue(summary({ chats: [chat] }));
+    api.session.mockResolvedValue({ ...session, messages: [failed], messageCount: 1 });
+    const { user } = await renderHome();
+    await user.click(button(/Sampling sites/));
+    expect(await screen.findByRole("button", { name: "Remove Field notes" })).toBeVisible();
+    expect(button("Web")).toHaveAttribute("aria-pressed", "false");
+    await user.click(button("Retry"));
+    expect(await screen.findByText(answer.content)).toBeVisible();
+    expect(api.sendMessageStream.mock.calls[0]![1]).toMatchObject({ content: question.content, knowledgeBaseIds: [base.id] });
+    expect(api.sendMessageStream.mock.calls[0]![1]).not.toHaveProperty("web");
+  });
 
-    await user.type(searchBox(), "/res");
-    await screen.findByRole("option", { name: /Deep research/ });
+  it.each(["Back to Home", "focus request"])("restores the submitted query and focus via %s", async (method) => {
+    const { user, props, rerender } = await renderHome();
+    await user.type(searchBox(), "@field{Enter}sampling{Enter}");
+    await user.click(button("Switch to Ask"));
     await user.keyboard("{Enter}");
-    await user.click(await screen.findByRole("button", { name: "Deep" }));
-    await user.type(searchBox(), "sampling{Enter}");
-    expect(await screen.findByText("Which locations?")).toBeVisible();
-    const conversation = within(screen.getByRole("region", { name: "Conversation with Gunther" }));
-    expect(await conversation.findByRole("button", { name: "Deep" })).toHaveAttribute("aria-pressed", "true");
+    await screen.findByText(answer.content);
+    await user.type(screen.getByRole("textbox", { name: "Ask a follow-up" }), "Private follow-up");
+    await user.click(button("Web"));
+    if (method === "Back to Home") await user.click(button("Back to Home"));
+    else rerender(<HomePage {...props} focusRequest={1} />);
+    expect(searchBox()).toHaveFocus();
+    expect(searchBox()).toHaveValue("sampling");
+    expect(button("Remove Field notes")).toBeVisible();
+    expect(screen.getByRole("region", { name: "Search results" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Web" })).not.toBeInTheDocument();
+    await user.click(mode("Ask"));
+    expect(askBox()).toHaveValue("sampling");
+    expect(button("Web")).toHaveAttribute("aria-pressed", "false");
+  });
+});
 
-    await user.type(conversation.getByRole("textbox", { name: "Ask a follow-up" }), "The two coastal sites{Enter}");
-    expect(api.sendMessageStream).toHaveBeenLastCalledWith(session.id, expect.objectContaining({ content: "The two coastal sites", skill: "research", budget: "deep" }), expect.any(Function), expect.any(AbortSignal));
+describe("Home conversation scope", () => {
+  it("closes Evidence on Escape from a follow-up and keeps the draft and its library scope", async () => {
+    const scoped = { ...answer, context: { ...answer.context, knowledgeBaseIds: [base.id] } };
+    const { user } = await openThread([question, scoped]);
+    const toggle = button(/Evidence & checks/);
+    await user.click(toggle);
+    expect(screen.getByRole("complementary", { name: "Evidence" })).toBeVisible();
+    const reply = followUpBox();
+    await user.type(reply, "And when?{Escape}");
+    expect(screen.queryByRole("complementary", { name: "Evidence" })).not.toBeInTheDocument();
+    expect(toggle).toHaveFocus();
+    expect(reply).toHaveValue("And when?");
+    expect(button("Remove Field notes")).toBeVisible();
+    await user.click(button("Clear draft"));
+    expect(reply).toHaveValue("");
+    await user.keyboard("{Escape}");
+    expect(button("Remove Field notes")).toBeVisible();
+    await user.type(reply, "When?{Enter}");
+    expect(api.sendMessageStream.mock.calls[0]![1].knowledgeBaseIds).toEqual([base.id]);
+  });
+
+  it.each([false, true])("reconciles the last answer after an idle follow, respecting explicit scope removal (%s)", async (remove) => {
+    const other = makeBase({ id: "other", title: "Second survey" });
+    const initial = { ...answer, context: { ...answer.context, knowledgeBaseIds: [base.id] } };
+    const saved = { ...answer, id: "later", content: "Saved while opening.", context: { ...answer.context, knowledgeBaseIds: [other.id] } };
+    const latest = { ...session, messages: [question, initial, { ...question, id: "q2" }, saved], messageCount: 4 };
+    let finish!: (history: typeof latest) => void;
+    api.session.mockResolvedValueOnce({ ...session, messages: [question, initial], messageCount: 2 })
+      .mockReturnValueOnce(new Promise<typeof latest>((resolve) => { finish = resolve; })).mockResolvedValue(latest);
+    api.homeSummary.mockResolvedValue(summary({ chats: [chat] }));
+    const { user } = await renderHome({ bases: [base, other] });
+    await user.click(button(/Sampling sites/));
+    expect(await screen.findByRole("button", { name: "Remove Field notes" })).toBeVisible();
+    if (remove) await user.click(button("Remove Field notes"));
+    await user.type(followUpBox(), "Unsent");
+    await act(async () => { finish(latest); });
+    expect(screen.getByText(saved.content)).toBeVisible();
+    expect(followUpBox()).toHaveValue("Unsent");
+    expect(screen.queryByRole("button", { name: "Remove Field notes" })).not.toBeInTheDocument();
+    if (remove) {
+      expect(screen.getByText("All libraries")).toBeVisible();
+      await user.click(button("Back to Home"));
+      await user.click(button(/Sampling sites/));
+      expect(await screen.findByText("All libraries")).toBeVisible();
+      expect(followUpBox()).toHaveValue("Unsent");
+    } else {
+      expect(button("Remove Second survey")).toBeVisible();
+    }
+  });
+
+  it("retries a stopped question against its original library after a later turn changed the scope", async () => {
+    const other = makeBase({ id: "other", title: "Second survey" });
+    const stopped: SessionMessage = {
+      ...question, context: { ...question.context, interrupted: "stopped", knowledgeBaseIds: [base.id] },
+    };
+    const later = { ...answer, context: { ...answer.context, knowledgeBaseIds: [other.id] } };
+    const { user } = await openThread([stopped, { ...question, id: "q2", content: "Next site?" }, later], [base, other]);
+    expect(button("Remove Second survey")).toBeVisible();
+    await user.click(button("Ask again"));
+    expect(api.sendMessageStream).toHaveBeenCalledExactlyOnceWith(session.id, expect.objectContaining({
+      content: stopped.content, knowledgeBaseIds: [base.id], expectedKnowledgeBaseId: "@home",
+    }), expect.any(Function), expect.any(AbortSignal), workspaceId);
+    expect(api.sendMessageStream.mock.calls[0]![1]).not.toHaveProperty("web");
+  });
+
+  it("requires a new scope before retrying an older question whose library is unavailable", async () => {
+    const stopped: SessionMessage = {
+      ...question, context: { ...question.context, interrupted: "stopped", knowledgeBaseIds: ["removed"] },
+    };
+    const { user, props } = await openThread([stopped, { ...question, id: "q2", content: "Next site?" }, answer]);
+    await user.click(button("Ask again"));
+    expect(api.sendMessageStream).not.toHaveBeenCalled();
+    expect(props.onNotify).toHaveBeenCalledWith(expect.stringContaining("unavailable library"));
+    await user.click(button("Edit"));
+    expect(followUpBox()).toHaveValue(stopped.content);
+  });
+
+  it("disables sending and retrying while filing and opens the filed session once", async () => {
+    const stopped: SessionMessage = { ...question, context: { ...question.context, interrupted: "stopped" } };
+    let finish!: (filed: { id: string }) => void;
+    api.fileSession.mockReturnValueOnce(new Promise<{ id: string }>((resolve) => { finish = resolve; }));
+    const { user, props } = await openThread([stopped]);
+    await user.type(followUpBox(), "Follow-up");
+    expect(button("Send")).toBeEnabled();
+    await user.click(button(/^File in a library/));
+    await user.click(screen.getByRole("option", { name: /Field notes/ }));
+    expect(api.fileSession).toHaveBeenCalledExactlyOnceWith(session.id, base.id, workspaceId);
+    expect(button(/^File in a library/)).toBeDisabled();
+    expect(button("Send")).toBeDisabled();
+    expect(button("Ask again")).toBeDisabled();
+    await user.type(followUpBox(), "{Enter}");
+    expect(api.sendMessageStream).not.toHaveBeenCalled();
+    expect(props.onOpenBase).not.toHaveBeenCalled();
+    await act(async () => { finish({ id: session.id }); });
+    expect(props.onOpenBase).toHaveBeenCalledExactlyOnceWith(base.id, "ask");
+    expect(persistentStorage.getItem("gunther:active-session:field")).toBe(session.id);
+    expect(screen.queryByRole("textbox", { name: "Ask a follow-up" })).not.toBeInTheDocument();
+  });
+});
+
+describe("Home row navigation", () => {
+  it("focuses the matched message and returns from a cited source to that conversation only once", async () => {
+    const matched: HomeRow = { ...chat, target: { kind: "home_chat", sessionId: session.id, messageId: answer.id } };
+    const cited: SessionMessage = { ...answer, citations: [{
+      id: "citation", sourceId: "src_1", sourceTitle: paper.title, assertionId: null,
+      quote: "Both sites were surveyed.", locator: "p. 4", status: "verified", confidence: 1,
+    }] };
+    api.session.mockResolvedValue({ ...session, messages: [question, cited], messageCount: 2 });
+    api.homeSearch.mockResolvedValue(results({ items: [hit(matched)], countsByKind: { chat: 1 } }));
+    api.source.mockResolvedValue(makeSource({ id: "src_1", kind: "paper" }));
+    const first = await renderHome();
+    await first.user.type(searchBox(), "sampling{Enter}");
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    await first.user.click(button(/Sampling sites/));
+    const article = (await screen.findByText(answer.content)).closest("article");
+    expect(scroll.mock.contexts).toContain(article);
+    expect(screen.getByRole("region", { name: session.title })).toHaveFocus();
+    await first.user.click(button("Show evidence 1: Habitat survey"));
+    await first.user.click(button("Open source"));
+    const item = { type: "source", id: "src_1" };
+    expect(first.props.onOpenItem).toHaveBeenCalledExactlyOnceWith(item, [item]);
+    first.unmount();
+
+    const second = await renderHome({ resumeSearch: true });
+    expect(await screen.findByRole("region", { name: session.title })).toHaveFocus();
+    expect(screen.getByText(answer.content)).toBeVisible();
+    expect(api.followAnswer).toHaveBeenCalledTimes(2);
+    expect(api.followAnswer).toHaveBeenLastCalledWith(session.id, expect.any(Function), expect.any(AbortSignal), workspaceId);
+    expect(api.homeSearch).toHaveBeenCalledOnce();
+    second.unmount();
+    await renderHome({ resumeSearch: true });
+    expect(searchBox()).toHaveValue("");
+    expect(api.followAnswer).toHaveBeenCalledTimes(2);
+  });
+
+  it("opens a Home chat by session ID and sends follow-ups to that thread", async () => {
+    api.homeSummary.mockResolvedValue(summary({ chats: [chat] }));
+    const { user } = await renderHome();
+    expect(api.session).not.toHaveBeenCalled();
+    await user.click(button(/Sampling sites/));
+    const region = await screen.findByRole("region", { name: session.title });
+    expect(region).toHaveFocus();
+    const thread = within(region);
+    expect(api.session.mock.calls).toEqual([[session.id, workspaceId], [session.id, workspaceId]]);
+    expect(api.followAnswer).toHaveBeenCalledExactlyOnceWith(session.id, expect.any(Function), expect.any(AbortSignal), workspaceId);
+    expect(thread.getByText(answer.content)).toBeVisible();
+    await user.type(thread.getByRole("textbox", { name: "Ask a follow-up" }), "Why?{Enter}");
+    expect(api.createSession).not.toHaveBeenCalled();
+    expect(api.sendMessageStream).toHaveBeenCalledExactlyOnceWith(session.id,
+      expect.objectContaining({ content: "Why?", expectedKnowledgeBaseId: "@home" }), expect.any(Function), expect.any(AbortSignal), workspaceId);
+  });
+
+  it("routes library chats and outputs to their exact saved locations", async () => {
+    api.homeSummary.mockResolvedValue(summary({ chats: [libraryChat], outputs: [output] }));
+    const { props, user } = await renderHome();
+    await user.click(button(/Survey method/));
+    expect(persistentStorage.getItem("gunther:active-session:field")).toBe("library-chat");
+    expect(persistentStorage.getItem("gunther:selected-message:field")).toBe("answer-1");
+    expect(props.onOpenBase).toHaveBeenCalledExactlyOnceWith(base.id, "ask");
+    expect(api.session).not.toHaveBeenCalled();
+    await user.click(button(/Survey slides/));
+    expect(props.onOpenActivity).toHaveBeenCalledExactlyOnceWith({
+      view: "library", libraryId: base.id, tab: "outputs", conversationId: "talk", typeId: "deck",
+      lineageId: "work", artifactId: "version", planId: "plan",
+    });
+  });
+
+  it("opens library and saved-answer search targets and clears a stale answer selection", async () => {
+    const library: HomeRow = {
+      ...libraryChat, kind: "library", id: base.id, title: base.title, target: { kind: "library", libraryId: base.id },
+    };
+    const saved: HomeRow = {
+      ...libraryChat, kind: "saved_answer", id: "saved", title: "Saved protocol",
+      target: { kind: "saved_answer", libraryId: base.id, unitId: "unit", sessionId: "origin" },
+    };
+    persistentStorage.setItem("gunther:selected-message:field", "old");
+    api.homeSearch.mockResolvedValue(results({ items: [hit(library), hit(saved)], countsByKind: { library: 1, saved_answer: 1 } }));
+    const { props, user } = await renderHome();
+    await user.type(searchBox(), "sampling{Enter}");
+    await user.click(button(/^Field notes/));
+    expect(props.onOpenBase).toHaveBeenCalledWith(base.id);
+    await user.click(button(/Saved protocol/));
+    expect(props.onOpenBase).toHaveBeenLastCalledWith(base.id, "ask");
+    expect(persistentStorage.getItem("gunther:active-session:field")).toBe("origin");
+    expect(persistentStorage.getItem("gunther:selected-message:field")).toBeNull();
+  });
+
+  it.each([
+    { title: /Habitat survey/, item: { type: "source", id: "src_1" } },
+    { title: /Sampling log/, item: { type: "note", id: "note_1" } },
+  ])("opens a $item.type with only the items in result order for the reader", async ({ title, item }) => {
+    api.homeSearch.mockResolvedValue(results({
+      items: [hit(note), hit(chat), hit(paper)], countsByKind: { note: 1, chat: 1, source: 1 },
+    }));
+    const { user, props } = await renderHome();
+    await user.type(searchBox(), "sampling{Enter}");
+    await user.click(button(title));
+    expect(props.onOpenItem).toHaveBeenCalledExactlyOnceWith(item, [
+      { type: "note", id: "note_1" }, { type: "source", id: "src_1" },
+    ]);
+  });
+
+  it.each([workspaceId, "wsp_other"])("restores a scoped search only once in the originating workspace on return to %s", async (returnId) => {
+    const response = results({ items: [hit(paper)], countsByKind: { source: 1 } });
+    api.homeSearch.mockResolvedValue(response);
+    const first = await renderHome();
+    await first.user.type(searchBox(), "@field{Enter}sampling{Enter}");
+    await first.user.click(button("Sources 1"));
+    await first.user.type(searchBox(), " extra draft");
+    await first.user.click(button(/Habitat survey/));
+    first.unmount();
+
+    api.homeSearch.mockClear();
+    api.homeSummary.mockResolvedValue(summary({ workspaceId: returnId }));
+    const second = await renderHome({ resumeSearch: true, resolveWorkspaceId: vi.fn().mockResolvedValue(returnId) });
+    if (returnId === workspaceId) {
+      expect(await screen.findByRole("button", { name: "Sources 1", pressed: true })).toBeVisible();
+      expect(api.homeSearch).toHaveBeenCalledExactlyOnceWith("sampling", {
+        kind: "source", knowledgeBaseIds: [base.id], expectedWorkspaceId: workspaceId, signal: expect.any(AbortSignal),
+      });
+      expect(searchBox()).toHaveValue("sampling");
+      expect(button("Remove Field notes")).toBeVisible();
+    } else {
+      expect(api.homeSearch).not.toHaveBeenCalled();
+      expect(searchBox()).toHaveValue("");
+    }
+    second.unmount();
+    api.homeSearch.mockClear();
+    api.homeSummary.mockResolvedValue(summary());
+    await renderHome({ resumeSearch: true });
+    expect(api.homeSearch).not.toHaveBeenCalled();
+    expect(searchBox()).toHaveValue("");
+  });
+
+  it("loads the selected key result on demand and opens the source of the chosen passage", async () => {
+    const first: KeyResultEvidence = {
+      id: "passage-a", sourceId: "src_1", sourceTitle: paper.title, revisionId: "rev_a", blockId: "a",
+      regionIds: [], locator: "p. 4", quote: "The first count doubled.",
+    };
+    const second: KeyResultEvidence = {
+      ...first, id: "passage-b", sourceId: "src_2", sourceTitle: "Second survey", revisionId: "rev_b", blockId: "b",
+      locator: "p. 6", quote: "There were ten more birds.",
+    };
+    api.homeSummary.mockResolvedValue(summary({ keyResults: [result] }));
+    api.keyResults.mockResolvedValue([{ id: "other", evidence: [] }, { id: "kr_1", evidence: [first, second] }]);
+    api.source.mockImplementation(async (id: string) => makeSource({ id, kind: "paper" }));
+    api.sourceStructure.mockResolvedValue({ blocks: [] });
+    const { user, props } = await renderHome();
+    expect(api.keyResults).not.toHaveBeenCalled();
+    await user.click(button(/Counts increased/));
+    expect(api.keyResults).toHaveBeenCalledExactlyOnceWith(base.id, expect.any(AbortSignal), undefined, workspaceId);
+    const panel = within(await screen.findByRole("complementary", { name: "Evidence" }));
+    expect(panel.getByText(first.quote)).toBeVisible();
+    const passages = within(panel.getByRole("group", { name: "Passages" }));
+    await user.click(passages.getByRole("button", { name: "Passage 2 · p. 6" }));
+    expect(panel.getByText(second.quote)).toBeVisible();
+    await user.click(panel.getByRole("button", { name: "Open source" }));
+    const item = { type: "source", id: "src_2" };
+    expect(props.onOpenItem).toHaveBeenCalledExactlyOnceWith(item, [item]);
+    expect(screen.queryByRole("complementary", { name: "Evidence" })).not.toBeInTheDocument();
+  });
+
+  it("refreshes the desk when a checked result loses its evidence", async () => {
+    api.homeSummary.mockResolvedValueOnce(summary({ keyResults: [result] }));
+    api.keyResults.mockResolvedValue([]);
+    const { user, props } = await renderHome();
+    await user.click(button(/Counts increased/));
+    expect(props.onNotify).toHaveBeenCalledWith("This key result no longer has current evidence.");
+    await waitFor(() => expect(screen.queryByText(result.title)).not.toBeInTheDocument());
+    expect(api.homeSummary).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("complementary", { name: "Evidence" })).not.toBeInTheDocument();
   });
 });

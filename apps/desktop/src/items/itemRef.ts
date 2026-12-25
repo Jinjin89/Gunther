@@ -1,4 +1,4 @@
-import type { InboxItem, KnowledgeSearchResult, SourceKind } from "@gunther/contracts";
+import type { InboxItem, SourceKind } from "@gunther/contracts";
 
 /** Anything that can be opened into its own detail page. */
 export type ItemRef =
@@ -16,12 +16,6 @@ export const sameItem = (left: ItemRef | null | undefined, right: ItemRef | null
 export function refFromInbox(item: InboxItem): ItemRef {
   if (item.itemType === "quick_note") return { type: "note", id: item.noteId ?? item.id };
   return { type: "source", id: item.sourceId ?? item.id };
-}
-
-export function refFromSearch(result: KnowledgeSearchResult): ItemRef | null {
-  if (result.kind === "note") return { type: "note", id: result.id };
-  if (result.kind === "source") return { type: "source", id: result.id };
-  return null;
 }
 
 /** Human names for each kind of source, used in headers and rows. */

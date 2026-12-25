@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import Literal
@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from gunther import brief as briefs
 from gunther import key_result_origins, key_results, trace, usage
-from gunther.agent import DEFAULT_STYLE, STYLES, AskAgent
+from gunther.agent import DEFAULT_STYLE, STYLES, AskAgent, ClippedTurn, history_start
 from gunther.artifact_workspace import evidence_from_citation
 from gunther.ask_research import Notes as Work
 from gunther.citations import has_checker_marks, rewrite_citations
@@ -59,6 +59,15 @@ from gunther.topics import topic_block_ids, topic_source_ids
 ASK_EFFORTS: tuple[Effort, Effort] = ("low", "off")
 
 
+class SessionConflict(RuntimeError):
+    """The conversation is busy or has moved since the caller opened it."""
+
+
+def check_session_owner(actual: str, expected: str | None) -> None:
+    if expected is not None and actual != expected:
+        raise SessionConflict("This conversation has moved. Reopen it before asking again.")
+
+
 class AskFailure(RuntimeError):
     def __init__(self, detail: str, status: int = 502, *, needs_model: bool = False) -> None:
         super().__init__(detail)
@@ -93,7 +102,7 @@ class _Answer:
     key_results_used: list[UsedKeyResultOut] = field(default_factory=list)
 
 
-# Reasoning is kept for the model that wrote it; past this it is cut.
+# At the historical clipping boundary we omit the reasoning and flag incomplete replay.
 MAX_KEPT_REASONING = 60_000
 
 
@@ -101,23 +110,62 @@ MAX_KEPT_REASONING = 60_000
 KEPT_TRACES = 200
 
 
-def conversation_history(messages: list[SessionMessage]) -> list[Turn]:
-    """A conversation in neutral form, for whichever model answers next."""
+def _history_messages(messages: list[SessionMessage]) -> list[SessionMessage]:
+    return [
+        message for message in messages
+        if message.role in {"assistant", "user"}
+        and not (
+            message.role == "user"
+            and '"interrupted"' in (message.context_json or "")
+            and json.loads(message.context_json).get("interrupted")
+        )
+    ]
 
-    turns: list[Turn] = []
-    for message in messages:
+
+def conversation_history(messages: list[SessionMessage]) -> list[Turn]:
+    """Replay only complete reasoning from the model that wrote the answer."""
+    turns = []
+    for message in _history_messages(messages):
         if message.role == "user":
-            # A question that was stopped or failed has no answer; the model never saw it.
-            if '"interrupted"' in (message.context_json or "") and json.loads(
-                message.context_json
-            ).get("interrupted"):
-                continue
             turns.append(Turn("user", message.content))
-        elif message.role == "assistant":
+        else:
             context = json.loads(message.context_json or "{}")
-            content = _in_pool_numbers(message)
-            turns.append(Turn("assistant", content, context.get("model"), context.get("reasoning")))
+            reasoning = context.get("reasoning")
+            # Legacy values exactly at the old storage cap may have been sliced.
+            clipped = context.get("reasoningClipped") or len(reasoning or "") >= MAX_KEPT_REASONING
+            turn = ClippedTurn if clipped else Turn
+            turns.append(turn(
+                "assistant", _in_pool_numbers(message), context.get("model"),
+                None if clipped else reasoning,
+            ))
     return turns
+
+
+def _uncovered_history(
+    messages: list[SessionMessage], history: Sequence[Turn], stored: briefs.Stored,
+) -> list[Turn]:
+    """Keep earlier exchanges unless the stored brief demonstrably covers them."""
+    split = history_start(history)
+    if not split:
+        return []
+    eligible = _history_messages(messages)
+    through = next((i for i, m in enumerate(eligible) if m.id == stored.through), -1)
+    if (
+        stored.coverage_version < briefs.COVERAGE_VERSION or briefs.empty(stored.brief)
+        or through < 0
+    ):
+        return list(history[:split])
+    missing = set(stored.gaps + stored.partial)
+    uncovered = []
+    for i, turn in enumerate(history[:split]):
+        answer = i + 1 if turn.role == "user" else i
+        paired = (
+            0 < answer < split and eligible[answer].role == "assistant"
+            and eligible[answer - 1].role == "user"
+        )
+        if not paired or answer > through or eligible[answer].id in missing:
+            uncovered.append(turn)
+    return uncovered
 
 
 def _in_pool_numbers(message: SessionMessage) -> str:
@@ -174,9 +222,14 @@ def conversation_pool(messages: list[SessionMessage]) -> list[Evidence]:
             continue
         for item in json.loads(message.citations_json or "[]"):
             ref = item.get("ref")
-            if ref is None or ref in held:
+            if ref is None:
                 continue
-            held[ref] = evidence_from_citation(ConversationCitationOut.model_validate(item))
+            current = evidence_from_citation(ConversationCitationOut.model_validate(item))
+            # A later answer can expand an existing card or bind its legacy anchor.
+            # A plain repeat should never discard the latest saved read.
+            previous = held.get(ref)
+            if previous is None or current.context or not previous.context:
+                held[ref] = current
     return [held[ref] for ref in sorted(held)]
 
 
@@ -323,31 +376,10 @@ class AskTurns:
             knowledge_session = self._brief_session(session, session_id)
             return self._brief_out(briefs.load(knowledge_session.brief_json))
 
-    @staticmethod
-    def _last_exchange(
-        messages: list[SessionMessage],
-    ) -> tuple[SessionMessage, SessionMessage] | None:
-        """The latest answer and the question it answers."""
-
-        for at in range(len(messages) - 1, 0, -1):
-            if messages[at].role == "assistant" and messages[at - 1].role == "user":
-                return messages[at - 1], messages[at]
-        return None
-
     def _catch_up_brief(self, session_id: str) -> None:
-        """Fold the last answer into the brief before the next question, when the page
-        never asked for it (closed too soon, or the update failed)."""
-
+        """Bound foreground maintenance to one missed exchange per question."""
         try:
-            with session_scope(self.sessions) as session:
-                knowledge_session = self._brief_session(session, session_id)
-                last = self._last_exchange(knowledge_session.messages)
-                behind = (
-                    last is not None
-                    and briefs.load(knowledge_session.brief_json).through != last[1].id
-                )
-            if behind:
-                self.refresh_brief(session_id)
+            self.refresh_brief(session_id)
         except LookupError:
             return  # the turn itself reports a session that is not there
         except Exception:
@@ -357,44 +389,43 @@ class AskTurns:
             logger.exception("Catching up the brief of %s failed", session_id)
 
     def refresh_brief(self, session_id: str) -> BriefOut:
-        """Bring the brief up to date with the conversation's last answer. A failed
-        update keeps the old brief and records why."""
-
+        """Fold the oldest pending exchange without advancing past a failed one."""
         with session_scope(self.sessions) as session:
             knowledge_session = self._brief_session(session, session_id)
             stored = briefs.load(knowledge_session.brief_json)
-            last = self._last_exchange(knowledge_session.messages)
-            if last is None or stored.through == last[1].id:
+            messages = _history_messages(knowledge_session.messages)
+            through = next((i for i, m in enumerate(messages) if m.id == stored.through), -1)
+            pending = next((
+                i for i, m in enumerate(messages)
+                if i and m.role == "assistant" and messages[i - 1].role == "user"
+                and (i > through or m.id in stored.gaps)
+            ), None)
+            if pending is None:
                 return self._brief_out(stored)
-            question, answered = last[0].content, last[1]
+            question, answered = messages[pending - 1].content, messages[pending]
+            prefix = messages[:pending + 1]
             answer = _in_pool_numbers(answered)
             answered_id = answered.id
-            used = json.loads(answered.context_json or "{}").get("model")
-            pool_refs = {
-                item.ref for item in conversation_pool(knowledge_session.messages) if item.ref
-            }
-            supported: list[str] = []
-            verified_refs: set[int] = set()
-            for message in knowledge_session.messages:
-                context = json.loads(message.context_json or "{}")
-                coverage = context.get("coverage") or {}
-                if (
-                    coverage.get("answerHash")
-                    != hashlib.sha256(message.content.encode()).hexdigest()
-                ):
-                    continue
+            context = json.loads(answered.context_json or "{}")
+            used = context.get("model")
+            pool_refs = {item.ref for item in conversation_pool(prefix) if item.ref}
+            supported: list[briefs.VerifiedClaim] = []
+            coverage = context.get("coverage") or {}
+            if coverage.get("answerHash") == hashlib.sha256(answered.content.encode()).hexdigest():
                 for claim in coverage.get("claims", []):
-                    if claim.get("verdict") == "supported" and not has_checker_marks(
-                        claim.get("text", "")
+                    text = claim.get("text", "")
+                    refs = tuple(claim.get("refs", ()))
+                    if (
+                        claim.get("verdict") == "supported" and text and not has_checker_marks(text)
+                        and refs and set(refs) <= pool_refs
                     ):
-                        supported.append(claim["text"])
-                        verified_refs.update(claim.get("refs", []))
-            pool_refs &= verified_refs
+                        supported.append((text, refs))
         chosen = self.models.for_role("ask") if self.models else None
         model = chosen[0] if chosen else (self.models.get(used) if self.models else None)
         if model is None or self.models is None:
             updated = replace(
-                stored, error="Set up a model under Settings → Models to keep a brief."
+                stored, error="Set up a model under Settings → Models to keep a brief.",
+                gaps=list(dict.fromkeys([*stored.gaps, answered_id])),
             )
         else:
             _, check_effort = self.agent_efforts or ASK_EFFORTS
@@ -404,6 +435,17 @@ class AskTurns:
                     supported_claims=supported,
                     answered_id=answered_id,
                 )
+        if updated.error is None:
+            if pending < through:
+                updated.through = stored.through
+            if stored.coverage_version < briefs.COVERAGE_VERSION:
+                # Older cursors may skip an exchange or point at a clipped answer.
+                legacy = [
+                    m.id for m in messages[:through + 1]
+                    if m.role == "assistant" and m.id != answered_id
+                ]
+                updated.partial = list(dict.fromkeys([*updated.partial, *legacy]))
+                updated.coverage_version = briefs.COVERAGE_VERSION
         return self._save_brief(session_id, updated, expect=stored)
 
     def _save_brief(
@@ -415,11 +457,7 @@ class AskTurns:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             knowledge_session = self._brief_session(session, session_id)
             current = briefs.load(knowledge_session.brief_json)
-            if (
-                current.brief != expect.brief
-                or current.edited != expect.edited
-                or current.through != expect.through
-            ):
+            if current != expect:
                 return self._brief_out(current)
             knowledge_session.brief_json = briefs.dump(stored)
             return self._brief_out(stored)
@@ -502,7 +540,12 @@ class AskTurns:
     ) -> KnowledgeSessionSummaryOut:
         """Move a Home conversation into a library; it keeps its messages and citations."""
 
-        with session_scope(self.sessions) as session:
+        # Keep registration out until the ownership change has committed.
+        with self.answer_runs.locked_active() as runs, session_scope(self.sessions) as session:
+            if any(run.session_id == session_id for run in runs):
+                raise SessionConflict(
+                    "Wait for the current answer to finish before filing this conversation."
+                )
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             knowledge_session = session.scalar(
                 self._session_query().where(KnowledgeSession.id == session_id)
@@ -562,13 +605,14 @@ class AskTurns:
             knowledge_session.focus_chapter_id = payload.focus_chapter_id
 
     def _turn_session(
-        self, session: Session, session_id: str,
+        self, session: Session, session_id: str, expected_owner: str | None,
     ) -> tuple[KnowledgeSession, KnowledgeBaseRecord | None]:
         knowledge_session = session.scalar(
             self._session_query().where(KnowledgeSession.id == session_id)
         )
         if knowledge_session is None:
             raise LookupError(f"Session {session_id} was not found")
+        check_session_owner(knowledge_session.knowledge_base_id, expected_owner)
         library = session.get(KnowledgeBaseRecord, knowledge_session.knowledge_base_id)
         if library is not None and library.trashed_at is not None:
             raise LookupError(f"Session {session_id} was not found")
@@ -591,6 +635,8 @@ class AskTurns:
         skill: AskSkill | None = None,
         budget: str | None = None,
         stopping: Callable[[], bool] | None = None,
+        cache_key: str | None = None,
+        earlier_history: Sequence[Turn] = (),
     ) -> _Answer:
         """Run the agent with the chosen model (or the Ask default) and describe the outcome."""
 
@@ -616,6 +662,7 @@ class AskTurns:
             result = agent.run(
                 question, history, toolbox, model, effort, events, pool or (), style, numbered,
                 brief=brief, skill=skill, budget_name=budget, stopping=stopping,
+                cache_key=cache_key, earlier_history=earlier_history,
             )
         except ModelError as error:
             raise AskFailure(str(error)) from error
@@ -644,6 +691,56 @@ class AskTurns:
             key_results_used=result.key_results_used,
         )
 
+    def _ask_selection(
+        self,
+        session: Session,
+        conversation: KnowledgeSession,
+        selected: list[str],
+        library_ids: list[str] | None,
+        *,
+        reading: bool = False,
+    ) -> tuple[list[str], list[str] | None]:
+        """Resolve current library membership and topic links in this transaction."""
+        base_id = conversation.knowledge_base_id
+        if base_id == HOME_SCOPE:
+            sources = self._home_source_ids(session, selected, library_ids)
+        else:
+            query = (
+                select(KnowledgeBaseSource.source_id)
+                .join(Source, Source.id == KnowledgeBaseSource.source_id)
+                .join(
+                    KnowledgeBaseRecord,
+                    KnowledgeBaseRecord.id == KnowledgeBaseSource.knowledge_base_id,
+                )
+                .where(
+                    KnowledgeBaseSource.knowledge_base_id == base_id,
+                    KnowledgeBaseRecord.trashed_at.is_(None),
+                    Source.trashed_at.is_(None),
+                )
+            )
+            if selected:
+                query = query.where(KnowledgeBaseSource.source_id.in_(selected))
+            sources = list(session.scalars(query))
+        topic = conversation.focus_chapter_id
+        if not topic or not topic.startswith("topic_"):
+            return sources, None
+        try:
+            blocks = topic_block_ids(session, base_id, topic)
+            filed = topic_source_ids(session, base_id, topic)
+        except LookupError:
+            # A missing section at turn start falls back to the library. A section
+            # removed during a turn no longer grants access to its old passages.
+            return ([], []) if reading else (sources, None)
+        if not filed:
+            return sources, blocks
+        # Whole-paper topics include sources linked by individual passages too.
+        linked = set(filed) | set(session.scalars(
+            select(SourceRevision.source_id)
+            .join(ContentBlock, ContentBlock.revision_id == SourceRevision.id)
+            .where(ContentBlock.id.in_(blocks))
+        ))
+        return [source for source in sources if source in linked], None
+
     def create_session_turn(
         self,
         session_id: str,
@@ -660,64 +757,32 @@ class AskTurns:
         self._catch_up_brief(session_id)
         # Prepare the evidence and flush the scope only as this transaction closes.
         with session_scope(self.sessions) as session, session.no_autoflush:
-            knowledge_session, library = self._turn_session(session, session_id)
+            knowledge_session, library = self._turn_session(
+                session, session_id, payload.expected_knowledge_base_id,
+            )
+            prepared_owner = knowledge_session.knowledge_base_id
             self._apply_session_scope(session, knowledge_session, payload)
 
             selected_source_ids = json.loads(knowledge_session.selected_source_ids_json or "[]")
-            if knowledge_session.knowledge_base_id == HOME_SCOPE:
-                scoped_source_ids = self._home_source_ids(
-                    session, selected_source_ids, payload.knowledge_base_ids
+            scoped_source_ids, block_scope = self._ask_selection(
+                session, knowledge_session, selected_source_ids, payload.knowledge_base_ids,
+            )
+
+            def live_selection(db: Session) -> tuple[list[str], list[str] | None]:
+                current = db.get(KnowledgeSession, session_id)
+                if (
+                    current is None or current.archived
+                    or current.knowledge_base_id != prepared_owner
+                ):
+                    return [], []
+                return self._ask_selection(
+                    db, current, json.loads(current.selected_source_ids_json or "[]"),
+                    payload.knowledge_base_ids, reading=True,
                 )
-            else:
-                if selected_source_ids:
-                    scoped_source_ids = selected_source_ids
-                else:
-                    scoped_source_ids = list(
-                        session.scalars(
-                            select(KnowledgeBaseSource.source_id).where(
-                                KnowledgeBaseSource.knowledge_base_id
-                                == knowledge_session.knowledge_base_id
-                            )
-                        ).all()
-                    )
-                # Recheck membership on every turn, including persisted session scope.
-                scoped_source_ids = list(
-                    session.scalars(
-                        select(KnowledgeBaseSource.source_id).where(
-                            KnowledgeBaseSource.knowledge_base_id
-                            == knowledge_session.knowledge_base_id,
-                            KnowledgeBaseSource.source_id.in_(scoped_source_ids),
-                            KnowledgeBaseSource.source_id.not_in(
-                                select(Source.id).where(Source.trashed_at.is_not(None))
-                            ),
-                        )
-                    )
-                )
-            block_scope = None
-            if knowledge_session.focus_chapter_id and knowledge_session.focus_chapter_id.startswith(
-                "topic_"
-            ):
-                base_id = knowledge_session.knowledge_base_id
-                topic_id = knowledge_session.focus_chapter_id
-                try:
-                    block_scope = topic_block_ids(session, base_id, topic_id)
-                    filed = topic_source_ids(session, base_id, topic_id)
-                except LookupError:
-                    # The section is gone: ask the whole library.
-                    block_scope, filed = None, []
-                if filed:
-                    # A topic of whole papers: ask all of them, and the sources of any
-                    # passages linked to it one by one.
-                    linked = set(filed) | set(
-                        session.scalars(
-                            select(SourceRevision.source_id)
-                            .join(ContentBlock, ContentBlock.revision_id == SourceRevision.id)
-                            .where(ContentBlock.id.in_(block_scope))
-                        )
-                    )
-                    scoped_source_ids = [item for item in scoped_source_ids if item in linked]
-                    block_scope = None
-            scope = self._library_scope(session, scoped_source_ids, block_scope)
+
+            scope = replace(
+                self._library_scope(session, scoped_source_ids, block_scope), live=live_selection,
+            )
             scoped_sources = (
                 list(
                     session.scalars(
@@ -749,19 +814,41 @@ class AskTurns:
                 tuple(offered),
                 tuple(notes),
                 reader=self._ask_reader(web_tool is not None, scope),
+                inspector=self._ask_inspector(scope) if scoped_source_ids else None,
+                targeted_reader=self._ask_targeted_reader(scope) if scoped_source_ids else None,
             )
             history = conversation_history(knowledge_session.messages)
             stored = briefs.load(knowledge_session.brief_json)
+            earlier = _uncovered_history(knowledge_session.messages, history, stored)
             question = payload.content.strip()
             everything = conversation_pool(knowledge_session.messages)
             # Only what this question may read: a library source that is out of scope now
             # (another library was picked, a source was removed) stays out of the answer.
             in_scope = set(scoped_source_ids)
-            pool = [
-                item
-                for item in everything
-                if item.kind != "library" or item.payload[0].source_id in in_scope
-            ]
+            allowed_blocks = set(block_scope) if block_scope is not None else None
+            pool = []
+            for item in everything:
+                citation = item.citation
+                if item.kind == "library":
+                    if citation.source_id not in in_scope:
+                        continue
+                    if allowed_blocks is not None:
+                        if citation.block_id not in allowed_blocks:
+                            continue
+                        # Earlier reads may have spanned more than the current topic.
+                        if item.context and (not citation.support_spans or any(
+                            span.get("blockId") not in allowed_blocks
+                            for span in citation.support_spans
+                        )):
+                            item = evidence_from_citation(citation.model_copy(
+                                update={"support_text": None, "support_spans": []}
+                            ))
+                pool.append(item)
+            eligible_refs = {item.ref for item in pool}
+            scoped_brief = stored.brief.model_copy(update={"settled": [
+                settled for settled in stored.brief.settled
+                if settled.by != "sources" or (settled.refs and set(settled.refs) <= eligible_refs)
+            ]})
 
         # Settings → Developer: keep how this answer is made, step by step.
         kept = trace.Trace() if self.tracing else None
@@ -776,15 +863,22 @@ class AskTurns:
                 pool,
                 payload.style,
                 max((item.ref or 0 for item in everything), default=0),
-                brief=briefs.render(stored.brief, stored.edited),
+                brief=briefs.render(scoped_brief, stored.edited),
+                earlier_history=earlier,
                 skill=skill,
                 budget=payload.budget,
                 stopping=stopping,
+                cache_key=hashlib.sha256(f"ask:{session_id}".encode()).hexdigest(),
             )
         citations = [
             item.payload[0].model_copy(update={"ref": item.ref}) for item in response.evidence
         ]
+        clipped = len(response.reasoning or "") >= MAX_KEPT_REASONING
         context = ConversationContextOut(
+            knowledge_base_ids=(
+                payload.knowledge_base_ids
+                if knowledge_session.knowledge_base_id == HOME_SCOPE else None
+            ),
             sources_considered=len(scoped_sources),
             assertions_considered=len(available_assertions),
             verified_assertions=sum(item.status == "verified" for item in available_assertions),
@@ -795,7 +889,7 @@ class AskTurns:
             effort=response.effort,
             effort_label=response.effort_label,
             notes=list(response.notes),
-            reasoning=(response.reasoning or "")[:MAX_KEPT_REASONING] or None,
+            reasoning=None if clipped else response.reasoning,
             style=payload.style if payload.style in STYLES else DEFAULT_STYLE,
             steps=[step.out() for step in response.steps],
             web_searched=any(step.tool == "search_web" for step in response.steps),
@@ -824,7 +918,7 @@ class AskTurns:
 
         with session_scope(self.sessions) as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
-            knowledge_session, library = self._turn_session(session, session_id)
+            knowledge_session, library = self._turn_session(session, session_id, prepared_owner)
             now = utc_now()
             user_message = SessionMessage(
                 id=_id("msg"),
@@ -841,7 +935,10 @@ class AskTurns:
                 citations_json=json.dumps(
                     [item.model_dump() for item in citations], ensure_ascii=False
                 ),
-                context_json=context.model_dump_json(),
+                context_json=(
+                    json.dumps({**context.model_dump(mode="json"), "reasoningClipped": True})
+                    if clipped else context.model_dump_json()
+                ),
                 created_at=now + timedelta(microseconds=1),
             )
             knowledge_session.messages.extend([user_message, assistant_message])
@@ -907,13 +1004,25 @@ class AskTurns:
         if not text:
             return None
         with session_scope(self.sessions) as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             knowledge_session = session.scalar(
                 self._session_query().where(KnowledgeSession.id == session_id)
             )
-            if knowledge_session is None or knowledge_session.archived:
+            if knowledge_session is None:
+                return None
+            check_session_owner(
+                knowledge_session.knowledge_base_id, payload.expected_knowledge_base_id,
+            )
+            if knowledge_session.archived:
                 return None
             now = utc_now()
-            context = ConversationContextOut(interrupted=reason)
+            context = ConversationContextOut(
+                interrupted=reason,
+                knowledge_base_ids=(
+                    payload.knowledge_base_ids
+                    if knowledge_session.knowledge_base_id == HOME_SCOPE else None
+                ),
+            )
             if failure is not None:
                 context.model_error = str(failure)
                 context.ask_failure = {
@@ -921,7 +1030,7 @@ class AskTurns:
                     "hasTrace": failure.kept_trace is not None,
                     "options": payload.model_dump(
                         mode="json", by_alias=True, exclude_unset=True,
-                        exclude={"content", "model", "effort"},
+                        exclude={"content", "model", "effort", "expected_knowledge_base_id"},
                     ),
                 }
             message = SessionMessage(

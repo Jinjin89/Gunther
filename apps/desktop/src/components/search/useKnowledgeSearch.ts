@@ -1,73 +1,71 @@
-import type { KnowledgeSearchResult, SearchScope, WebSearchResult } from "@gunther/contracts";
-import { useCallback, useMemo, useRef, useState } from "react";
-import { knowledgeApi } from "../../api";
-import type { KnowledgeBase } from "../../atlas";
-
-/** Library-scoped searches ask for a little more, since each library is a narrower pool. */
-const SCOPED_RESULT_LIMIT = 40;
+import type { HomeSearchKind, HomeSearchResponse } from "@gunther/contracts";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ApiRequestError, knowledgeApi } from "../../api";
 
 export interface SubmittedSearch {
   query: string;
-  scope: SearchScope;
   baseIds: string[];
+  kind: HomeSearchKind;
 }
 
-export function useKnowledgeSearch(bases: KnowledgeBase[]) {
+export function useKnowledgeSearch(onWorkspaceConflict?: () => void) {
   const [submitted, setSubmitted] = useState<SubmittedSearch | null>(null);
-  const [indexedResults, setIndexedResults] = useState<KnowledgeSearchResult[]>([]);
-  const [webResult, setWebResult] = useState<WebSearchResult | null>(null);
+  const [response, setResponse] = useState<HomeSearchResponse | null>(null);
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const latestRequest = useRef(0);
+  const generation = useRef(0);
+  const request = useRef<AbortController | null>(null);
 
-  const run = useCallback(async (query: string, scope: SearchScope, baseIds: string[]) => {
-    const needle = query.trim();
-    if (!needle) return;
-    const requestId = latestRequest.current + 1;
-    latestRequest.current = requestId;
-    const isCurrent = () => latestRequest.current === requestId;
-    setSubmitted({ query: needle, scope, baseIds });
-    setSearching(true);
-    setError(null);
-    setIndexedResults([]);
-    setWebResult(null);
-    const requests: Promise<void>[] = [];
-    if (scope !== "web") {
-      const request = baseIds.length ? knowledgeApi.search(needle, SCOPED_RESULT_LIMIT, baseIds) : knowledgeApi.search(needle);
-      requests.push(request.then((results) => {
-        if (!isCurrent()) return;
-        // The service scopes results itself; the filter keeps the UI honest regardless.
-        setIndexedResults(baseIds.length ? results.filter((result) => result.knowledgeBaseId !== null && baseIds.includes(result.knowledgeBaseId)) : results);
-      }).catch((reason: unknown) => {
-        if (isCurrent()) setError(reason instanceof Error ? reason.message : "Your local index could not be reached.");
-      }));
-    }
-    if (scope !== "knowledge") {
-      requests.push(knowledgeApi.webSearch(needle).then((result) => {
-        if (isCurrent()) setWebResult(result);
-      }).catch((reason: unknown) => {
-        if (isCurrent()) setWebResult({ query: needle, answer: "", sources: [], mode: "failed", message: reason instanceof Error ? reason.message : "Online search could not be reached." });
-      }));
-    }
-    await Promise.all(requests);
-    if (isCurrent()) setSearching(false);
+  const abort = useCallback(() => {
+    generation.current += 1;
+    request.current?.abort();
+    request.current = null;
   }, []);
+  useEffect(() => abort, [abort]);
 
   const reset = useCallback(() => {
-    latestRequest.current += 1;
+    abort();
     setSubmitted(null);
-    setIndexedResults([]);
-    setWebResult(null);
+    setResponse(null);
     setSearching(false);
     setError(null);
-  }, []);
+  }, [abort]);
 
-  const libraryMatches = useMemo(() => {
-    if (!submitted || submitted.scope === "web") return [];
-    const needle = submitted.query.toLowerCase();
-    const scopedBases = submitted.baseIds.length ? bases.filter((base) => submitted.baseIds.includes(base.id)) : bases;
-    return scopedBases.filter((base) => base.title.toLowerCase().includes(needle) || base.description.toLowerCase().includes(needle)).slice(0, 10);
-  }, [bases, submitted]);
+  const run = useCallback(async (query: string, baseIds: string[], kind: HomeSearchKind = "all", workspaceId?: string) => {
+    const needle = query.trim();
+    if (!needle) return reset();
+    abort();
+    const id = generation.current;
+    const controller = new AbortController();
+    request.current = controller;
+    const { signal } = controller;
+    const isCurrent = () => generation.current === id && !signal.aborted;
+    setSubmitted({ query: needle, baseIds, kind });
+    // The list is replaced for each request. SearchResults keeps just the
+    // unchanged facets mounted while the next page of hits is loading.
+    setResponse(null);
+    setSearching(true);
+    setError(null);
+    try {
+      const results = await knowledgeApi.homeSearch(needle, {
+        kind, knowledgeBaseIds: baseIds, signal, ...(workspaceId ? { expectedWorkspaceId: workspaceId } : {}),
+      });
+      if (isCurrent()) setResponse(results);
+    } catch (reason) {
+      if (!isCurrent()) return;
+      if (reason instanceof ApiRequestError && reason.status === 409 && onWorkspaceConflict) {
+        reset();
+        onWorkspaceConflict();
+        return;
+      }
+      setError(reason instanceof Error ? reason.message : "Your workspace could not be searched.");
+    } finally {
+      if (isCurrent()) {
+        request.current = null;
+        setSearching(false);
+      }
+    }
+  }, [abort, onWorkspaceConflict, reset]);
 
-  return { submitted, indexedResults, libraryMatches, webResult, searching, error, run, reset };
+  return { submitted, response, searching, error, run, reset };
 }

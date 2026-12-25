@@ -4,10 +4,12 @@ import contextvars
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 
 import pytest
-from fake_models import FakeProvider, gateway, model
+from fake_models import FakeProvider, gateway, is_orchestrating, model
 from pydantic import BaseModel
+from test_artifact_agent import a_gate, planning_agent
 from test_studio_pipeline import (
     DECK,
     UNSUPPORTED_DECK,
@@ -17,15 +19,29 @@ from test_studio_pipeline import (
     request_text,
     router,
 )
+from test_studio_science import pixels, science_pool, science_router
 
-from gunther.llm import Turn
-from gunther.outputs import Notes, Spec
+from gunther import usage
+from gunther.artifact_workspace import PartRec
+from gunther.context import ContextLimits, budget_for_limits
+from gunther.evidence import Evidence, Tool
+from gunther.llm import (
+    ContextLengthError,
+    ModelError,
+    StructuredOutputError,
+    TruncatedOutputError,
+    Turn,
+)
+from gunther.outputs import Draft, Notes, Spec
+from gunther.run_budget import BudgetedGateway, RunBudget
 from gunther.studio import design as D
 from gunther.studio import format as fmt
 from gunther.studio import material
 from gunther.studio import prompts as P
 from gunther.studio.pipeline import StudioAgents
 from gunther.studio.requests import material_request, warm_map
+from gunther.studio.state import Run
+from gunther.studio.work import StudioWorkAgents
 
 REPORT = """<!-- report: v2 -->
 # Plan with the adjusted saving
@@ -177,8 +193,263 @@ def test_build_requests_share_material_and_warm_workers(kind, tmp_path):
         print(f"{kind}: {step_of(request)}: shared {shared} / total {total} characters")
 
 
+@pytest.mark.parametrize("scientific", [False, True])
+@usage.job("outputs", ref="deck-conversation")
+def test_part_edits_share_system_material_and_whole_deck(scientific):
+    fake = FakeProvider("UNCHANGED")
+    info = model("gpt-4o", kind="openai")
+    agents = StudioWorkAgents(gateway(fake, info), "slides")
+    if scientific:
+        agents.scientific_context = {
+            "purpose": "explain_study",
+            "study_map": {
+                "study_type": "experimental",
+                "question": "How much did cooling change?",
+                "contribution": "An adjusted comparison",
+                "claims": [{"claim": "The trial lasted three summers.", "refs": [1]}],
+            },
+        }
+    sources = pool()
+    spec = Spec("slides", "colleagues", brief="Discuss the trial", emphasize=("uncertainty",))
+    notes = Notes(knowledge=(("Team decision", "Focus on comparisons"),))
+    parts = fmt.split_slides(DECK)
+    titles = [fmt.parse_slide(part).title for part in parts]
+    instructions = ["Shorten the methods.", "Explain the adjusted estimate."]
+    for index, instruction in enumerate(instructions, 1):
+        agents.write_part(
+            info, "low", spec, parts, titles, index, sources, notes=notes, refs=[index],
+            instruction=instruction, writer_notes=f"Edit note {index}",
+        )
+
+    first, second = fake.requests
+    assert first["prompt_cache_key"] == second["prompt_cache_key"] == "studio:deck-conversation"
+    system = first["messages"][0]["content"]
+    assert system == second["messages"][0]["content"]
+    assert "working on one slide" in system and P.TRUTH in system
+    assert (P.SCIENCE_TRUTH in system) == scientific
+    prefix, first_task = first["messages"][1]["content"].split(P.TASK_BOUNDARY)
+    shared, second_task = second["messages"][1]["content"].split(P.TASK_BOUNDARY)
+    assert prefix == shared and prefix.startswith("The material:\n\n")
+    material, whole = prefix.split("\n\nThe whole ", 1)
+    assert all(material.count(item.text) == 1 for item in sources.items)
+    assert all(fmt.without_design(part) in whole for part in parts)
+    assert "Focus on comparisons" in whole and spec.brief in whole
+    assert ("An adjusted comparison" in whole) == scientific
+    for index, task in enumerate((first_task, second_task), 1):
+        assert f"Rewrite slide {index + 1} as instructed" in task
+        assert instructions[index - 1] in task and f"Edit note {index}" in task
+        assert f"The slide now:\n{fmt.without_design(parts[index])}" in task
+        assert "uncertainty" in task
+        assert instructions[index - 1] not in system + prefix
+        assert "The slide now:" not in system + prefix
+
+
+def test_large_pool_keeps_part_specific_selection_after_the_shared_document():
+    fake = FakeProvider("UNCHANGED")
+    agents = StudioWorkAgents(gateway(fake), "slides")
+    sources = pool()
+    # More than the 60,000-character editing budget, with different priority references.
+    for index in range(24):
+        sources.adopt(Evidence("library", f"Reading {index}", "Measurements. " * 250))
+    parts = fmt.split_slides(DECK)
+    titles = [fmt.parse_slide(part).title for part in parts]
+    for index, item in enumerate(sources.items[-2:], 1):
+        agents.write_part(
+            model(), "low", Spec("slides", "colleagues"), parts, titles, index, sources,
+            instruction="Use the measurements.", refs=[item.ref],
+        )
+    first, second = [r["messages"][1]["content"].split(P.TASK_BOUNDARY) for r in fake.requests]
+    assert first[0] == second[0] and "The whole " in first[0]
+    assert "Reading 22" in first[1] and "Reading 23" not in first[1]
+    assert "Reading 23" in second[1] and "Reading 22" not in second[1]
+
+
+def test_slide_fit_shares_rules_and_keeps_problems_with_the_slide():
+    fixed = "<!-- layout: points -->\n## Cooling fell in the trial\n- First point\n- Second point"
+    fake = FakeProvider(fixed)
+    info = model("gpt-4o", kind="openai")
+    agents = StudioWorkAgents(gateway(fake, info), "slides", cache_key="fit")
+    sources = pool()
+    slides = [
+        "<!-- layout: points -->\n## The main findings [2][2]",
+        "<!-- layout: section -->\n# The conclusion\nFirst line\nSecond line",
+    ]
+    for index, slide in enumerate(slides, 1):
+        assert agents.fit(info, "low", Spec("slides", "team"), index, sources, slide) == fixed
+
+    first, second = fake.requests
+    assert first["prompt_cache_key"] == second["prompt_cache_key"] == "fit"
+    system = first["messages"][0]["content"]
+    assert system == second["messages"][0]["content"] and system.startswith("Some slides break")
+    assert first["messages"][1]["content"].split(P.TASK_BOUNDARY)[0] == (
+        "The material:\n\n" + agents._passage(sources.by_ref()[2])
+    )
+    assert second["messages"][1]["content"].startswith(P.TASK_BOUNDARY)
+    for index, (slide, request) in enumerate(zip(slides, fake.requests, strict=True), 2):
+        shared, task = request["messages"][1]["content"].split(P.TASK_BOUNDARY)
+        assert slide not in system + shared
+        assert all(item.text not in task + system for item in sources.items)
+        assert f"Slide {index} problems:" in task and f"Slide {index} as written:\n{slide}" in task
+        problems = fmt.check_slide(fmt.parse_slide(slide), first=False, read=False)
+        assert problems and all(p in task and p not in system + shared for p in problems)
+
+
+@pytest.mark.parametrize("reading_field", ["context", "text", "snapshot"])
+def test_decisions_keep_the_outline_and_show_the_new_reading(reading_field):
+    fake = FakeProvider(
+        '{"actions":[{"do":"read_source","source":1}]}',
+        '{"actions":[{"do":"reply","text":"I read the passage."}]}',
+    )
+    info = model("gpt-4o", kind="openai")
+    budget = RunBudget(8, 8, 200, 200, phase="turn")
+    gate = a_gate()
+    gate.work.version_map = [2, 1]
+    passage = "Measurements began in June. " + "More data. " * 20 + "The trial ended in August."
+    full = passage + " Details." * 100 + "Beyond the limit."
+
+    def read(item):
+        assert item.ref == 2
+        if reading_field == "snapshot":
+            citation = item.citation.model_copy(update={
+                "quote": full, "support_text": full,
+                "support_spans": [{"block_id": item.citation.block_id}],
+            })
+            return replace(item, text=full, payload=(citation, None))
+        return replace(item, **{reading_field: full})
+
+    agent = planning_agent(
+        gate, fake, model=info, budget=budget, gateway=BudgetedGateway(gateway(fake, info), budget),
+        reader=read, seeds=pool().items, notes=Notes(sources=(("Trial", "A brief summary"),)),
+    )
+    result = agent.run()
+    assert result.outcome == "replied"
+    assert "Measurements began in June." in result.steps[0]["note"]
+    assert "ended in August" not in result.steps[0]["note"]
+    first, second = fake.requests
+    assert is_orchestrating(first) and first["messages"][0] == second["messages"][0]
+    assert first["prompt_cache_key"] == second["prompt_cache_key"] == "studio:conv"
+    before, after = [r["messages"][-1]["content"] for r in fake.requests]
+    shared = before.split("Conversation:")[0]
+    assert after.startswith(shared)
+    assert shared.index("Brief (") < shared.index("A brief summary") < shared.index("Pool:")
+    assert (
+        shared.index("[1] Source 2") < shared.index("[2] Source 1")
+        < shared.index("[3] Source 3") < shared.index("Parts:")
+    )
+    assert passage not in before and f"[1] {passage}" in after and "Beyond the limit." not in after
+    assert after.index("Parts:") < after.index("This turn so far:") < after.index("Budget left:")
+    assert before.endswith("Budget left: 12 decisions · 200 model calls · 8 searches")
+    assert after.endswith("Budget left: 11 decisions · 199 model calls · 7 searches")
+
+    # Reopening the same stored workspace must not cost another tool call.
+    resumed = FakeProvider('{"actions":[{"do":"reply","text":"I remember."}]}')
+    next_turn = planning_agent(gate, resumed, kind="continue")
+    held = next_turn.pool.by_ref()[2]
+    assert held.context == full
+    if reading_field == "snapshot":
+        assert held.citation.support_spans == [{"block_id": held.citation.block_id}]
+    else:
+        assert held.citation.quote == pool().by_ref()[2].text
+    assert next_turn.run().outcome == "replied"
+    reopened = resumed.requests[0]["messages"][-1]["content"]
+    assert f"[1] {passage}" in reopened and "Beyond the limit." not in reopened
+    assert next_turn.ctx.budget.searches == 0
+    scoped = planning_agent(gate, resumed, evidence_allowed=lambda item: item.ref != 2)
+    assert passage not in scoped._view()
+
+
+def test_planning_appends_new_sources_without_changing_the_existing_prefix():
+    fake = FakeProvider(
+        '{"actions":[{"do":"search_library","query":"weather adjustment"}]}',
+        '{"actions":[{"do":"reply","text":"I found another source."}]}',
+    )
+    info = model("gpt-4o", kind="openai")
+    sources = pool().items
+    tool = Tool("search_library", "the library", lambda _: sources[2:], "your library", grade=False)
+    with usage.job("outputs", ref="plan-conversation"):
+        agent = planning_agent(
+            a_gate(authority=None), fake, gateway=gateway(fake, info), model=info,
+            seeds=sources[:2], library_tool=tool, history=[("Previous question", "Previous reply")],
+        )
+        assert agent.run().outcome == "replied"
+    first, second = fake.requests
+    assert first["prompt_cache_key"] == second["prompt_cache_key"] == "studio:plan-conversation"
+    before, after = [r["messages"][-1]["content"] for r in fake.requests]
+    prefix = before.split("\nArtifacts:")[0]
+    assert "[1] Source 1" in prefix and "[2] Source 2" in prefix
+    assert prefix.index("Parts:") < prefix.index("Conversation:") < prefix.index("Previous reply")
+    assert after.startswith(prefix + "\nAdded to the pool this turn:\n  [3] Source 3")
+    assert "2 sources found since it was written" in before
+    assert "3 sources found since it was written" in after
+    assert after.index("Conversation:") < after.index("Artifacts:") < after.index("Approach:")
+
+
 class Answer(BaseModel):
     answer: str
+
+
+def test_restyle_workers_and_json_use_the_job_active_at_request_time():
+    fake = FakeProvider(build_router)
+    info = model("gpt-4o", kind="openai")
+    agents = StudioAgents(gateway(fake, info))
+    with usage.job("outputs", "slides", ref="saved-deck"):
+        D.restyle(agents, info, fmt.split_slides(DECK), "light", workers=12)
+    assert len(fake.requests) >= 2
+    assert {r["prompt_cache_key"] for r in fake.requests} == {"studio:saved-deck"}
+
+    fake.replies[:] = ['{"answer":"ok"}']
+    with usage.job("outputs", ref="another-deck"):
+        agents._json(info, Answer, "Rules", "Task", "low")
+    assert fake.requests[-1]["prompt_cache_key"] == "studio:another-deck"
+    agents._json(info, Answer, "Rules", "Task", "low")
+    assert "prompt_cache_key" not in fake.requests[-1]
+
+
+@usage.job("outputs", ref="ignored-when-explicit")
+def test_studio_leaves_one_schema_repair_to_the_gateway():
+    fake = FakeProvider('{"wrong": 1}')
+    info = model("gpt-4o", kind="openai")
+    agents = StudioAgents(gateway(fake, info), cache_key="repair")
+    with pytest.raises(StructuredOutputError):
+        agents._json(info, Answer, "Shared rules", "Task", "low")
+    first, repair = fake.requests
+    assert first["prompt_cache_key"] == repair["prompt_cache_key"] == "repair"
+    assert repair["messages"][:-2] == first["messages"]
+    assert repair["messages"][-2]["content"] == '{"wrong": 1}'
+
+
+@pytest.mark.parametrize("partial", ["", "Only the first paragraph"])
+def test_studio_retries_a_truncated_response_once_at_low_effort(partial):
+    fake = FakeProvider({"finish": "length", "reasoning": "Thinking", "content": partial}, "Done")
+    agents = StudioAgents(gateway(fake))
+    assert agents._text(model(), "Shared rules", "Task", "high") == "Done"
+    assert [request["reasoning_effort"] for request in fake.requests] == ["high", "low"]
+
+
+@pytest.mark.parametrize("partial", ["", "Only the first paragraph"])
+def test_studio_reports_stream_truncation_without_appending_another_stream(partial):
+    fake = FakeProvider({"finish": "length", "content": partial}, "Another response")
+    chunks = []
+    with pytest.raises(TruncatedOutputError):
+        StudioAgents(gateway(fake))._text(model(), "Rules", "Task", "high", on_text=chunks.append)
+    assert len(fake.requests) == 1 and "".join(chunks) == partial
+
+
+@pytest.mark.parametrize("effort, calls", [("low", 1), ("high", 2)])
+def test_studio_never_accepts_incomplete_buffered_text(effort, calls):
+    fake = FakeProvider({"finish": "length", "content": "Only the first paragraph"})
+    with pytest.raises(TruncatedOutputError):
+        StudioAgents(gateway(fake))._text(model(), "Rules", "Task", effort)
+    assert len(fake.requests) == calls
+
+
+@pytest.mark.parametrize("effort", [None, "off", "low", "high"])
+def test_studio_does_not_retry_low_effort_or_match_error_words(effort):
+    error = ModelError("ran out of room") if effort == "high" else TruncatedOutputError("limit")
+    fake = FakeProvider(error)
+    with pytest.raises(type(error)):
+        StudioAgents(gateway(fake))._text(model(), "Shared rules", "Task", effort)
+    assert len(fake.requests) == 1
 
 
 @pytest.mark.parametrize("schema_at", ["system", "end"])
@@ -235,36 +506,290 @@ def test_design_warms_first_actual_request_after_a_figure():
     assert len(fake.requests) == 2
 
 
-def test_large_material_keeps_original_passages_and_fixed_order(monkeypatch):
+def _prefix(request):
+    return request["messages"][1]["content"].split(P.TASK_BOUNDARY)[0]
+
+
+def test_large_material_keeps_index_in_fixed_order_and_checks_originals(monkeypatch):
     monkeypatch.setattr(material, "DIRECT_TOKENS", 1)
     monkeypatch.setattr(material, "PART_TOKENS", 1)
+    sources = pool()
+    sample = science_pool(warning=True).items[0]
+    for i, item in enumerate(sources.items):
+        citation = item.citation.model_copy(update={
+            "figures": sample.citation.figures, "source_metadata": {"year": 2026},
+        })
+        sources.items[i] = replace(
+            item, locator=f"p. {item.ref}", payload=(citation, None),
+            context=item.text + " Background." * 100 + f" End of passage {item.ref}.",
+            extraction_warnings=sample.extraction_warnings,
+        )
+    sources.items.reverse()
 
     def route(request):
-        if "research analyst reading part" in request_text(request):
-            return '{"facts": [{"text": "Reading note", "refs": [1]}]}'
+        if "research analyst reading part" in task_of(request):
+            ref = next(i.ref for i in sources.items if i.context in _prefix(request))
+            return json.dumps({"facts": [{"text": "Reading note", "refs": [ref]}]})
         return build_router(request)
 
     fake = FakeProvider(route)
     agents = StudioAgents(gateway(fake), design=False)
-    sources = pool()
-    sources.items.reverse()
     build_studio(agents, model(), "high", Spec("report", "collaborator"), sources, Notes())
-    calls = [r for r in fake.requests if "research analyst reading part" not in request_text(r)]
-    prefix = calls[0]["messages"][1]["content"].split(P.TASK_BOUNDARY)[0]
-    assert "Reading note" in prefix
-    for item in sources.items:
-        assert agents._passage(item) in prefix
-    assert prefix.index("[1] (Source") < prefix.index("[2] (Source") < prefix.index("[3] (Source")
-    raw = "The material:\n\n" + agents._material(sorted(sources.items, key=lambda item: item.ref))
+    calls = [r for r in fake.requests if "research analyst reading part" not in task_of(r)]
+    prefix = _prefix(calls[0])
+    assert "Notes from the material" in prefix and prefix.count("Reading note") == 3
+    offsets = [prefix.index(f"[{n}] (Source {n} · p. {n})") for n in (1, 2, 3)]
+    assert offsets == sorted(offsets)
+    for marker in (
+        "gunther-asset:ast_signal", "Figure provenance:", "Extraction warnings:",
+        'Source metadata: {"year": 2026}',
+    ):
+        assert prefix.count(marker) == 3
+    assert "End of passage" not in prefix
     checks = []
     for request in calls:
-        seen = request["messages"][1]["content"].split(P.TASK_BOUNDARY)[0]
+        seen = _prefix(request)
         if step_of(request) == "claim check":
             checks.append(seen)
-            assert seen == raw
+            assert "Cited passages (in full):" in seen
+            assert "Notes from the material" not in seen and "Reading note" not in seen
         else:
             assert seen == prefix
-    assert checks
+    for item in sources.items:
+        assert any(agents._passage(item) in check for check in checks)
+        assert any(agents._passage(item) not in check for check in checks)
+
+
+def test_scientific_notes_keep_figures_warnings_and_exact_cited_text(tmp_path, monkeypatch):
+    sources = science_pool(warning=True)
+    sources.items[0] = replace(
+        sources.items[0], context=sources.items[0].text + " More text." * 100 + "Final detail.",
+    )
+    science = science_router()
+
+    def route(request):
+        if "research analyst reading part" in task_of(request):
+            return '{"facts":[{"text":"Study note","refs":[1]}]}'
+        return science(request)
+
+    fake = FakeProvider(route)
+    models = gateway(fake)
+    monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(window=32_000))
+    agents = StudioAgents(models, use="read", design=False, asset_reader=pixels(tmp_path))
+    built = build_studio(
+        agents, model(), "low", Spec("slides", "Researchers", brief="Explain this study"),
+        sources, Notes(),
+    )
+    assert built.approach["purpose"] == "explain_study"
+    assert "gunther-asset:ast_signal" in built.content
+    source = material.Material.of(sources.items, ContextLimits(window=32_000))
+    assert source.figures == "![Controlled experiments](gunther-asset:ast_signal)"
+    assert source.figures in agents._figures(source)
+    writer = next(r for r in fake.requests if task_of(r).startswith("Write the scientific"))
+    prefix = _prefix(writer)
+    assert "Study note" in prefix and "Final detail." not in prefix
+    for marker in (
+        source.figures, "Figure provenance:", "Extraction warnings:", "Source metadata:",
+    ):
+        assert marker in prefix
+    checks = [_prefix(r) for r in fake.requests if "sentence-checking step" in task_of(r)]
+    assert any(agents._passage(sources.items[0]) in check for check in checks)
+    assert all("Actual image readings" in check and "Study note" not in check for check in checks)
+
+
+@pytest.mark.parametrize("window", [None, 32_000, 128_000])
+def test_conversation_checks_and_replanning_use_the_known_window(monkeypatch, window):
+    sources = pool()
+    sources.items[:] = [
+        replace(i, context=i.text + " Some context." * 100 + f" Tail {i.ref}.")
+        for i in sources.items
+    ]
+
+    def route(request):
+        if "research analyst reading part" in task_of(request):
+            return '{"facts":[{"text":"Saved note","refs":[2]}]}'
+        return router(request)
+
+    fake = FakeProvider(route)
+    models = gateway(fake)
+    monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(window=window))
+    agents = StudioWorkAgents(models, "report")
+    agents.check_built(model(), "## Savings\nThe adjusted saving was 9% [2].", sources, 1)
+    check = _prefix(fake.requests[0])
+    agents.replan_work(
+        model(), "low", Spec("report", "collaborator"), sources, Notes(), lambda _: None,
+        {"answer": "Compare the savings."}, [], [], "",
+    )
+    story = next(_prefix(r) for r in fake.requests if "planning a written report" in task_of(r))
+    reads = [r for r in fake.requests if "research analyst reading part" in task_of(r)]
+    if window == 32_000:
+        assert len(reads) == 1
+        assert "Cited passages (in full):" in check and "Tail 2." in check
+        assert "Tail 1." not in check and "Tail 3." not in check
+        assert "Saved note" in story and "Tail" not in story
+    else:
+        assert check == story == "The material:\n\n" + agents._material(sources.items)
+        assert not reads
+
+
+def test_check_measurement_includes_the_wrapped_cited_material_and_image_readings(monkeypatch):
+    fake = FakeProvider('{"answer":"ok"}')
+    models = gateway(fake)
+    monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(window=32_000))
+    sources = pool()
+    agents = StudioAgents(models)
+    agents.scientific_context = {"figure_readings": [{"asset_id": "figure"}]}
+    checker = agents._checker(model(), sources.by_ref(), None, cited=[2]).gateway
+    assert checker.context_window(model()) == 32_000
+    assert checker.context_limits(model()) == models.context_limits(model())
+    cost = checker.measure(model(), system="Rules", messages="Check", schema=Answer)
+    checker.complete_json(model(), Answer, system="Rules", prompt="Check")
+    system, prompt = fake.requests[0]["messages"]
+    assert "Actual image readings" in prompt["content"]
+    assert agents._passage(sources.items[1]) in prompt["content"]
+    assert cost == models.measure(model(), system=system["content"], messages=prompt["content"])
+
+
+def test_check_view_reduces_duplicates_then_tails_without_using_notes():
+    items = [
+        replace(item, text="Start " + "x" * 900 + f" EVIDENCE {item.ref}.")
+        for item in pool().items
+    ]
+    limits = ContextLimits(window=32_000)
+    source = material.Material.of(items, limits)
+    source.digest = ["Reading notes"]
+    refs = [i.ref for i in items]
+    full = source.text(view="check", cited=refs)
+    room = budget_for_limits(limits)
+    tails = source.text(room - 160, view="check", cited=refs)
+    index = source.text(room - 35, view="check", cited=refs)
+    assert "Reading notes" not in full + tails + index
+    assert "Cited passages (continued)" in tails and "Start" not in tails
+    assert "Notes cut" not in tails + index and "EVIDENCE" not in index
+    for item in items:
+        assert StudioAgents._passage(item) in full
+        assert f"EVIDENCE {item.ref}" in tails
+        assert f"[{item.ref}] ({item.title})" in index
+
+
+def test_bisected_checks_bind_child_refs_and_keep_cache_key(monkeypatch):
+    info = model("gpt-4o", kind="openai")
+    sources = pool()
+    sources.items[:] = [
+        replace(i, text="研" * 950 + f" Detail {i.ref}.") for i in sources.items[:2]
+    ]
+    refused = []
+
+    def reply(request):
+        # The provider can reject an eligible batch even after a local size check.
+        if "(2) " in task_of(request):
+            refused.append(request)
+            raise ContextLengthError("Cannot fit both", model_ref=info.ref)
+        return router(request)
+
+    fake = FakeProvider(reply)
+    models = gateway(fake, info)
+    limits = ContextLimits(input=4000)
+    monkeypatch.setattr(models, "context_limits", lambda _: limits)
+    agents = StudioAgents(models, cache_key="studio:checking")
+    verdicts = agents._claims(
+        info, "The trial followed 412 buildings [1].\nThe adjusted saving was 9% [2].",
+        sources.by_ref(),
+    )
+    assert len(verdicts) == 2 and all(v["verdict"] == "supported" for v in verdicts.values())
+    children = [r for r in fake.requests if r not in refused]
+    assert len(children) == 2
+    for i, request in enumerate(children, 1):
+        assert request["prompt_cache_key"] == "studio:checking"
+        assert f"Detail {i}." in _prefix(request) and f"Detail {3 - i}." not in _prefix(request)
+        assert material.tokens(request_text(request)) <= budget_for_limits(limits)
+
+
+@pytest.mark.parametrize("kind", ["report", "audio"])
+def test_unchecked_claims_are_reported_at_verification(kind):
+    fake = FakeProvider('{"sentences":[]}')
+    agents = StudioAgents(gateway(fake))
+    run = Run(Spec(kind, "collaborator"), "")
+    sources = pool()
+    parts = ["A: The trial followed 412 buildings [1]."]
+    drafts = agents.verify(model(), run, parts, sources, lambda _: None)
+    assert any(v["verdict"] == "unchecked" for v in drafts[0].verdicts.values())
+    assert agents.skipped[-1]["label"] == "Some claims could not be checked"
+    assert "unchecked" in agents.trail[-1]["detail"]
+
+
+def test_same_key_evidence_change_past_900_invalidates_studio_verdict():
+    sources = pool()
+    original = replace(sources.items[0], text="x" * 920 + " The result was true.")
+    sources.items[0] = original
+    text = "The result was true [1]."
+    fake = FakeProvider(router)
+    agents = StudioWorkAgents(gateway(fake), "report")
+    previous = agents.check_built(model(), text, sources, 1).verdicts
+    assert agents._claims(model(), text, sources.by_ref(), prior=previous) == previous
+    assert len(fake.requests) == 1
+    sources.items[0] = replace(original, text="x" * 920 + " The result was false.")
+    assert sources.items[0].key == original.key
+    checked = agents.check_edit(
+        model(), text, sources, PartRec(text=text, inputs="same", verdicts=previous), 1, None,
+    )
+    assert len(fake.requests) == 2 and "The result was false." in _prefix(fake.requests[-1])
+    assert checked.verdicts.keys() != previous.keys()
+
+
+def test_optional_repairs_skip_on_fitted_refusal_and_cover_reserves_actual_output(monkeypatch):
+    error = ContextLengthError("Over the limit", model_ref=model().ref)
+    fake = FakeProvider(error)
+    models = gateway(fake)
+    limits = ContextLimits(window=32_000)
+    monkeypatch.setattr(models, "context_limits", lambda _: limits)
+    agents = StudioAgents(models)
+    sources = pool()
+    for n in range(100):
+        sources.adopt(Evidence("library", f"Study {n}", "測" * 200))
+    run = Run(Spec("slides", "scientist"), "talk")
+    run.material = material.Material.of(sources.items, limits)
+    drafts = [Draft(text, {}) for text in fmt.split_slides(DECK)]
+
+    def try_optional(step):
+        return agents._within_window(
+            model(), run, sources, Notes(), lambda _: None, {}, None, step,
+        )
+
+    assert try_optional(lambda: agents._cover(model(), drafts, sources, run.material)) is drafts
+    assert try_optional(lambda: agents._fix_claims(
+        model(), drafts[:1], sources.by_ref(), material=run.material,
+    )) is None
+    assert len(fake.requests) == 2 and len(agents.skipped) == 2
+    for request in fake.requests:
+        assert material.tokens(request_text(request)) <= budget_for_limits(limits, output=16_000)
+    assert all(row["reason"] == "Over the limit" for row in agents.skipped)
+
+
+def test_edit_and_fit_keep_selected_content_within_measured_input(monkeypatch):
+    fixed = "<!-- layout: points -->\n## Cooling fell in the trial\n- One point\n- Another point"
+    fake = FakeProvider("UNCHANGED", fixed)
+    models = gateway(fake)
+    limits = ContextLimits(window=24_000, input=6000, density=1.1)
+    monkeypatch.setattr(models, "context_limits", lambda _: limits)
+    agents = StudioWorkAgents(models, "slides")
+    sources = pool()
+    sources.items[:] = [replace(i, context="研" * 3000) for i in sources.items]
+    parts = fmt.split_slides(DECK)
+    titles = [fmt.parse_slide(part).title for part in parts]
+    parts[-1] += "\n" + "字" * 9000
+    spec = Spec("slides", "team")
+    assert agents.write_part(
+        model(), "low", spec, parts, titles, 1, sources, instruction="Clarify it.", refs=[1],
+    ) == parts[1]
+    slide = "<!-- layout: points -->\n## The main findings [1][2][3]"
+    assert agents.fit(model(), "low", spec, 1, sources, slide) == fixed
+    first, second = fake.requests
+    assert parts[1] in task_of(first) and "Clarify it." in task_of(first)
+    assert slide in task_of(second)
+    for request in fake.requests:
+        assert "[1] (Source 1)" in request_text(request)
+        assert material.tokens(request_text(request)) <= budget_for_limits(limits, output=16_000)
 
 
 def test_concurrent_checks_do_not_replace_asks_gateway():

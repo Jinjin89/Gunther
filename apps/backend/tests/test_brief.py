@@ -102,7 +102,9 @@ def test_a_failed_update_keeps_the_old_brief_and_says_so() -> None:
     stored = Stored(before, through="msg_1", last_change=diff_brief(Brief(), before, "msg_1"))
     updated, _ = keep("this is not a brief", stored)
     assert updated.error
-    assert replace(updated, error=None) == stored
+    assert updated.gaps == ["msg_2"]
+    assert replace(updated, error=None, gaps=[]) == stored
+    assert load(dump(updated)) == updated
 
 
 def test_keeper_records_changes_from_the_merged_brief() -> None:
@@ -170,7 +172,11 @@ def test_the_brief_is_stored_and_rendered_for_a_model() -> None:
         "edited": stored.edited,
         "through": "msg_2",
     })
-    assert load(old_json) == stored
+    assert load(old_json) == replace(stored, coverage_version=0)
+    assert stored.coverage_version == 2
+    for version in (0, 1, 2):
+        saved = replace(stored, coverage_version=version, gaps=["gap"], partial=["partial"])
+        assert load(dump(saved)) == saved
     assert load("{}") == Stored() and load("nonsense") == Stored()
     assert render(stored.brief, stored.edited) == (
         "Goal: Learn markers\n"

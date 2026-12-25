@@ -2,65 +2,146 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from threading import Lock
 from typing import Any
 
-from gunther.llm import REQUEST_ADMISSION, ModelError
+from gunther.answer_runs import check_stop
+from gunther.context import ContextLimits, Cost
+from gunther.llm import REQUEST_ADMISSION, REQUEST_CHARGE, ModelError, ModelGateway, ModelInfo
 
 
-@dataclass
 class RunBudget:
-    searches_limit: int
-    reads_limit: int
-    gathering_limit: int
-    total_limit: int
-    searches: int = 0
-    reads: int = 0
-    model_calls: int = 0
-    gathering_calls: int = 0
-    phase: str = "gather"
-    seen: set[tuple[str, str]] = field(default_factory=set)
-    exhausted: list[str] = field(default_factory=list)
+    """Share admission and accounting across all workers of one run."""
+
+    def __init__(
+        self,
+        searches_limit: int,
+        reads_limit: int,
+        gathering_limit: int,
+        total_limit: int,
+        searches: int = 0,
+        reads: int = 0,
+        model_calls: int = 0,
+        gathering_calls: int = 0,
+        phase: str = "gather",
+        seen: set[tuple[str, str]] | None = None,
+        exhausted: list[str] | None = None,
+    ) -> None:
+        self._lock = Lock()
+        self.searches_limit = searches_limit
+        self.reads_limit = reads_limit
+        self.gathering_limit = gathering_limit
+        self.total_limit = total_limit
+        self._searches = searches
+        self._reads = reads
+        self._model_calls = model_calls
+        self._gathering_calls = gathering_calls
+        self._phase = phase
+        self._seen = set(seen or ())
+        self._exhausted = list(exhausted or ())
+
+    @property
+    def phase(self) -> str:
+        with self._lock:
+            return self._phase
+
+    @phase.setter
+    def phase(self, value: str) -> None:
+        with self._lock:
+            self._phase = value
+
+    @property
+    def searches(self) -> int:
+        with self._lock:
+            return self._searches
+
+    @property
+    def reads(self) -> int:
+        with self._lock:
+            return self._reads
+
+    @property
+    def model_calls(self) -> int:
+        with self._lock:
+            return self._model_calls
+
+    @property
+    def gathering_calls(self) -> int:
+        with self._lock:
+            return self._gathering_calls
+
+    @property
+    def seen(self) -> set[tuple[str, str]]:
+        with self._lock:
+            return self._seen.copy()
+
+    @property
+    def exhausted(self) -> list[str]:
+        with self._lock:
+            return self._exhausted.copy()
+
+    def _mark_exhausted(self, resource: str) -> None:
+        # Called under the same lock as the limit check.
+        if resource not in self._exhausted:
+            self._exhausted.append(resource)
 
     def admit_search(self, tool: str, query: str) -> bool:
         marker = (tool, " ".join(query.casefold().split()))
-        if marker in self.seen:
-            return False
-        if self.searches >= self.searches_limit:
-            if "searches" not in self.exhausted:
-                self.exhausted.append("searches")
-            return False
-        self.seen.add(marker)
-        self.searches += 1
-        return True
+        with self._lock:
+            if marker in self._seen:
+                return False
+            if self._searches >= self.searches_limit:
+                self._mark_exhausted("searches")
+                return False
+            self._seen.add(marker)
+            self._searches += 1
+            return True
+
+    def admit_read(self) -> bool:
+        with self._lock:
+            if self._reads >= self.reads_limit:
+                self._mark_exhausted("reads")
+                return False
+            self._reads += 1
+            return True
+
+    def _remaining_model_calls(self) -> int:
+        remaining = self.total_limit - self._model_calls
+        if self._phase == "gather":
+            remaining = min(remaining, self.gathering_limit - self._gathering_calls)
+        return max(0, remaining)
+
+    def remaining_model_calls(self) -> int:
+        with self._lock:
+            return self._remaining_model_calls()
 
     def admit_model(self) -> None:
-        if self.model_calls >= self.total_limit or (
-            self.phase == "gather" and self.gathering_calls >= self.gathering_limit
-        ):
-            if "modelCalls" not in self.exhausted:
-                self.exhausted.append("modelCalls")
-            raise ModelError("The run's model-call budget is exhausted.")
-        self.model_calls += 1
-        if self.phase == "gather":
-            self.gathering_calls += 1
+        with self._lock:
+            check_stop()
+            if not self._remaining_model_calls():
+                self._mark_exhausted("modelCalls")
+                raise ModelError("The run's model-call budget is exhausted.")
+            self._model_calls += 1
+            if self._phase == "gather":
+                self._gathering_calls += 1
 
     def snapshot(self) -> dict[str, Any]:
-        return {
-            "used": {
-                "searches": self.searches,
-                "reads": self.reads,
-                "modelCalls": self.model_calls,
-                "gatheringCalls": self.gathering_calls,
-            },
-            "limits": {
-                "searches": self.searches_limit,
-                "reads": self.reads_limit,
-                "modelCalls": self.total_limit,
-                "gatheringCalls": self.gathering_limit,
-            },
-            "exhausted": self.exhausted.copy(),
-        }
+        with self._lock:
+            return {
+                "used": {
+                    "searches": self._searches,
+                    "reads": self._reads,
+                    "modelCalls": self._model_calls,
+                    "gatheringCalls": self._gathering_calls,
+                },
+                "limits": {
+                    "searches": self.searches_limit,
+                    "reads": self.reads_limit,
+                    "modelCalls": self.total_limit,
+                    "gatheringCalls": self.gathering_limit,
+                },
+                "exhausted": self._exhausted.copy(),
+            }
 
 
 class BudgetedGateway:
@@ -70,32 +151,36 @@ class BudgetedGateway:
         self.gateway, self.budget = gateway, budget
 
     def _call(self, method: str, *args: Any, **kwargs: Any) -> Any:
-        parent = REQUEST_ADMISSION.get()
-        self.budget.admit_model()
-        if parent is not None:
-            parent()
-        first = True
+        check_stop()
+        send = getattr(self.gateway, method)
+        if not isinstance(self.gateway, ModelGateway):
+            # A stand-in has no lower-level send hook. Its call is the request.
+            if (admit := REQUEST_ADMISSION.get()) is not None:
+                admit()
+            self.budget.admit_model()
+            return send(*args, **kwargs)
 
-        def request() -> None:
-            nonlocal first
-            if first:
-                first = False  # already admitted above
-            else:
-                self.budget.admit_model()
-                if parent is not None:
-                    parent()
-
-        token = REQUEST_ADMISSION.set(request)
+        # The provider gateway charges at dispatch, after any retry or cache-probe wait.
+        token = REQUEST_CHARGE.set(self.budget.admit_model)
         try:
-            return getattr(self.gateway, method)(*args, **kwargs)
+            return send(*args, **kwargs)
         finally:
-            REQUEST_ADMISSION.reset(token)
+            REQUEST_CHARGE.reset(token)
 
     def complete(self, *args: Any, **kwargs: Any) -> Any:
         return self._call("complete", *args, **kwargs)
 
     def complete_json(self, *args: Any, **kwargs: Any) -> Any:
         return self._call("complete_json", *args, **kwargs)
+
+    def measure(self, model: ModelInfo, **kwargs: Any) -> Cost:
+        return self.gateway.measure(model, **kwargs)
+
+    def context_limits(self, model: ModelInfo) -> ContextLimits:
+        return self.gateway.context_limits(model)
+
+    def context_window(self, model: ModelInfo) -> int | None:
+        return self.gateway.context_window(model)
 
     def for_role(self, role: str) -> Any:
         finder = getattr(self.gateway, "for_role", None)

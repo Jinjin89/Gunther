@@ -16,7 +16,8 @@ from gunther.studio import prompts as P
 from gunther.studio import science as S
 from gunther.studio.drafting import source_images_kept
 from gunther.studio.look import vision_model
-from gunther.studio.requests import material_request, warm_map
+from gunther.studio.material import Material
+from gunther.studio.requests import warm_map
 from gunther.studio.state import DeckStory, Run, _matches_plan, _no_events
 
 logger = logging.getLogger("gunther.studio.pipeline")
@@ -68,27 +69,24 @@ class StudioStudy:
         )
 
     def study_map(
-        self, model, effort, run: Run, pool: Pool, material: str, emit: Events
+        self, model, effort, run: Run, pool: Pool, material: Material | str, emit: Events
     ) -> S.StudyMap:
         """The study's argument, mapped before any slide is planned. Links to passages or
         figures the material does not hold are sent back once; still wrong, the step fails."""
 
         self._stage(emit, "study", "Understanding the study", "running")
-        system, prompt = material_request(
-            material,
-            P.STUDY_MAP.format(brief=run.spec.brief or "(none)", audience=run.spec.audience),
-            run.spec,
-        )
-        study = self._json(model, S.StudyMap, system, prompt, effort)
+        task = P.STUDY_MAP.format(brief=run.spec.brief or "(none)", audience=run.spec.audience)
+        study = self._material_json(model, S.StudyMap, material, task, run.spec, effort)
         if problems := S.map_problems(study, pool.items):
             again = (
-                prompt
-                + "\n\nYour study map:\n"
+                "\n\nYour study map:\n"
                 + study.model_dump_json()
                 + "\n\nFix these links and return the whole map again:\n"
                 + "\n".join(f"- {p}" for p in problems)
             )
-            study = self._json(model, S.StudyMap, system, again, effort)
+            study = self._material_json(
+                model, S.StudyMap, material, task, run.spec, effort, followup=again,
+            )
             if problems := S.map_problems(study, pool.items):
                 self._stage(emit, "study", "Understanding the study", "failed", problems[0])
                 raise ModelError("The study map cites material it does not have: " + problems[0])
@@ -96,33 +94,29 @@ class StudioStudy:
         return study
 
     def coverage_plan(
-        self, model, effort, run: Run, pool: Pool, material: str, emit: Events
+        self, model, effort, run: Run, pool: Pool, material: Material | str, emit: Events
     ) -> S.CoveragePlan:
         """A source-derived accounting step, independent of the eventual writer storyline."""
 
         self._stage(emit, "coverage", "Planning source coverage", "running")
-        system, prompt = material_request(
-            material,
-            P.COVERAGE_PLAN.format(
-                brief=run.spec.brief or "(none)",
-                audience=run.spec.audience,
-                figures=", ".join(S.figure_inventory(pool.items)) or "(none)",
-                memo=self._study_text(run),
-            ),
-            run.spec,
+        task = P.COVERAGE_PLAN.format(
+            brief=run.spec.brief or "(none)",
+            audience=run.spec.audience,
+            figures=", ".join(S.figure_inventory(pool.items)) or "(none)",
+            memo=self._study_text(run),
         )
-        plan = self._json(model, S.CoveragePlan, system, prompt, effort)
+        plan = self._material_json(
+            model, S.CoveragePlan, material, task, run.spec, effort,
+        )
         if problems := S.coverage_problems(plan, pool.items):
-            plan = self._json(
-                model,
-                S.CoveragePlan,
-                system,
-                prompt
-                + "\n\nYour plan:\n"
+            again = (
+                "\n\nYour plan:\n"
                 + plan.model_dump_json()
                 + "\n\nFix every accounting problem and return the whole plan:\n"
-                + "\n".join(f"- {problem}" for problem in problems),
-                effort,
+                + "\n".join(f"- {problem}" for problem in problems)
+            )
+            plan = self._material_json(
+                model, S.CoveragePlan, material, task, run.spec, effort, followup=again,
             )
             if problems := S.coverage_problems(plan, pool.items):
                 self._stage(emit, "coverage", "Planning source coverage", "failed", problems[0])
@@ -224,7 +218,7 @@ class StudioStudy:
         self._stage(emit, "figures", "Looking at the figures", "done", f"{len(readings)} read")
         return readings
 
-    def scientific_review(self, model, run: Run, content: str, material: str):
+    def scientific_review(self, model, run: Run, content: str, material: Material | str):
         task = P.SCIENTIFIC_REVIEW.format(
             brief=run.spec.brief or "(none)",
             audience=run.spec.audience,
@@ -232,8 +226,8 @@ class StudioStudy:
             coverage=(run.coverage_plan.model_dump_json() if run.coverage_plan else "(none)"),
             story=content,
         )
-        return self._json(
-            model, S.ScientificReview, *material_request(material, task, run.spec), "low",
+        return self._material_json(
+            model, S.ScientificReview, material, task, run.spec, "low",
         )
 
     @staticmethod
@@ -346,7 +340,7 @@ class StudioStudy:
             return None, images
 
     def _compare_learner(
-        self, model, run: Run, deck: str, learner: S.LearnerReview, material: str
+        self, model, run: Run, deck: str, learner: S.LearnerReview, material: Material | str
     ) -> S.CoverageReview | None:
         task = P.COVERAGE_COMPARISON + (
             "\nStudy map, image readings and coverage plan:\n"
@@ -357,10 +351,12 @@ class StudioStudy:
             + deck
         )
         try:
-            return self._json(
-                model, S.CoverageReview, *material_request(material, task, run.spec), "low",
+            return self._material_json(
+                model, S.CoverageReview, material, task, run.spec, "low",
             )
         except ModelError as error:
+            if self._can_reread(model, run, error):
+                raise
             logger.info("Comparing the learner with the source failed: %s", error)
             self.skipped.append(
                 {"step": "science", "label": "Learner comparison unavailable", "reason": str(error)}
@@ -374,7 +370,7 @@ class StudioStudy:
         run: Run,
         deck: str,
         pool: Pool,
-        material: str,
+        material: Material | str,
         problems: list[S.ScientificProblem],
     ) -> str:
         """Rewrite affected slides, allowing one slide to become several; structural omissions
@@ -423,10 +419,10 @@ class StudioStudy:
                     "\n" + P.APPROVED_OUTLINE
                     + "\nReturn exactly one replacement slide for each selected position."
                 )
-            revised = _unfence(
-                self._text(model, *material_request(material, task, run.spec), "low", 24_000)
-            )
+            revised = _unfence(self._material_text(model, material, task, run.spec, "low"))
         except ModelError as error:
+            if self._can_reread(model, run, error):
+                raise
             logger.info("The targeted scientific revision failed: %s", error)
             return rejected(str(error))
 
@@ -479,7 +475,7 @@ class StudioStudy:
         return self.fix_format(model, effort, run, "\n\n---\n\n".join(out), _no_events)
 
     def scientific_gate(
-        self, model, effort, run: Run, deck: str, pool: Pool, material: str, emit: Events
+        self, model, effort, run: Run, deck: str, pool: Pool, material: Material | str, emit: Events
     ) -> str:
         """Source-aware coverage, an independent slide-only learner, comparison and code gates.
 
@@ -500,6 +496,8 @@ class StudioStudy:
         try:
             review: S.ScientificReview | None = self.scientific_review(model, run, deck, material)
         except ModelError as error:
+            if self._can_reread(model, run, error):
+                raise
             logger.info("The scientific review failed: %s", error)
             review = None
             self.skipped.append(
@@ -602,7 +600,8 @@ class StudioStudy:
         )
 
     def _recheck_science(
-        self, model, run: Run, deck: str, material: str, problems: list[S.ScientificProblem]
+        self, model, run: Run, deck: str, material: Material | str,
+        problems: list[S.ScientificProblem],
     ) -> list[S.ScientificProblem]:
         """Which of the review's problems the revision did not resolve. Unknown counts as open."""
 
@@ -613,10 +612,12 @@ class StudioStudy:
             deck=deck,
         )
         try:
-            check = self._json(
-                model, S.ProblemCheck, *material_request(material, task, run.spec), "low",
+            check = self._material_json(
+                model, S.ProblemCheck, material, task, run.spec, "low",
             )
         except ModelError as error:
+            if self._can_reread(model, run, error):
+                raise
             logger.info("The scientific re-check failed: %s", error)
             self.skipped.append(
                 {

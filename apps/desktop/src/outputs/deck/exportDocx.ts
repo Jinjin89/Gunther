@@ -19,6 +19,7 @@ export interface DocxOptions {
 const FONT = "Georgia";
 const SANS = "Arial";
 const ACCENT = "2668B6";
+const MUTED = "6B7280";
 const SOFT = "F3F4F6";
 const WIDTH = 9026; // A4 with 1" margins, in twentieths of a point
 
@@ -36,7 +37,10 @@ function runs(raw: string, base: Base = {}): ParagraphChild[] {
       else if (token.t === "bold") walk(tokens(token.v), { ...inherit, bold: true });
       else if (token.t === "em") walk(tokens(token.v), { ...inherit, italics: true });
       else if (token.t === "code") out.push(new TextRun(clean({ ...style, text: token.v, font: "Courier New" })));
-      else out.push(new TextRun(clean({ ...style, text: token.unverified ? "?" : token.n.join(","), superScript: true, color: ACCENT, bold: true })));
+      else out.push(new TextRun(clean({
+        ...style, text: token.unverified ? "✦" : token.n.join(","), superScript: true,
+        color: token.unverified ? MUTED : ACCENT, bold: !token.unverified,
+      })));
     }
   };
   walk(tokens(raw), {});

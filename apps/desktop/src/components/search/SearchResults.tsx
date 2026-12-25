@@ -1,44 +1,36 @@
-import type { KnowledgeSearchResult, WebSearchResult } from "@gunther/contracts";
-import type { KeyboardEvent } from "react";
-import { ArrowRight, ArrowUpRight, BookOpen, Bookmark, Check, ChevronRight, CircleAlert, FileText, Globe2, MessageSquareText, Sparkles, StickyNote, WifiOff } from "lucide-react";
+import type { HomeRow, HomeSearchKind, HomeSearchResponse } from "@gunther/contracts";
+import {
+  BookOpen, Bookmark, ChevronRight, CircleAlert, CircleCheck, FileText, MessageSquareText,
+  Presentation, Sparkles, StickyNote, type LucideIcon,
+} from "lucide-react";
+import { useEffect, useState, type KeyboardEvent } from "react";
 import type { KnowledgeBase } from "../../atlas";
 import { LibraryGlyph } from "../../design/LibraryGlyph";
+import { formatDate } from "../../items/ItemLayout";
 import type { SubmittedSearch } from "./useKnowledgeSearch";
 
-const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-/** Emphasise the searched words inside a snippet. */
-function Highlighted({ text, query }: { text: string; query: string }) {
-  const terms = query.split(/\s+/).filter((term) => term.length > 1).map(escapeRegExp);
-  if (!terms.length || !text) return <>{text}</>;
-  const parts = text.split(new RegExp(`(${terms.join("|")})`, "gi"));
-  return <>{parts.map((part, index) => index % 2 === 1 ? <mark key={index}>{part}</mark> : part)}</>;
-}
-
-const kindLabel: Record<KnowledgeSearchResult["kind"], string> = {
-  knowledge_unit: "Accepted knowledge",
-  source: "Source",
-  session: "Conversation",
-  note: "Note",
+type ResultKind = Exclude<HomeSearchKind, "all">;
+const kinds: Record<ResultKind, { facet: string; label: string; Icon: LucideIcon }> = {
+  source: { facet: "Sources", label: "Source", Icon: FileText },
+  chat: { facet: "Chats", label: "Chat", Icon: MessageSquareText },
+  output: { facet: "Outputs", label: "Output", Icon: Presentation },
+  key_result: { facet: "Key results", label: "Key result", Icon: CircleCheck },
+  note: { facet: "Notes", label: "Note", Icon: StickyNote },
+  library: { facet: "Libraries", label: "Library", Icon: BookOpen },
+  saved_answer: { facet: "Saved answers", label: "Saved answer", Icon: Bookmark },
 };
+const facets: HomeSearchKind[] = ["all", ...Object.keys(kinds) as ResultKind[]];
 
-const kindIcon = (kind: KnowledgeSearchResult["kind"]) => kind === "note" ? StickyNote : kind === "session" ? MessageSquareText : kind === "source" ? FileText : Sparkles;
-
-interface SearchResultsProps {
+export interface SearchResultsProps {
   bases: KnowledgeBase[];
   submitted: SubmittedSearch;
-  indexedResults: KnowledgeSearchResult[];
-  libraryMatches: KnowledgeBase[];
-  webResult: WebSearchResult | null;
+  response: HomeSearchResponse | null;
   searching: boolean;
   error: string | null;
-  savingResearch: boolean;
-  researchSaved: boolean;
-  onOpenResult: (result: KnowledgeSearchResult) => void;
-  onOpenBase: (id: string) => void;
-  onAsk: (baseId: string, question: string) => void;
-  onSaveResearch: () => void;
-  /** Return keyboard focus to the search box (↑ from the first result, or Esc). */
+  onKindChange: (kind: HomeSearchKind) => void;
+  onOpenRow: (row: HomeRow, queue: HomeRow[]) => void;
+  onSwitchToAsk: () => void;
+  onClearFilters: () => void;
   onExit?: () => void;
 }
 
@@ -56,129 +48,103 @@ const moveFocus = (event: KeyboardEvent<HTMLElement>, onExit?: () => void) => {
 };
 
 export function SearchResults({
-  bases,
-  submitted,
-  indexedResults,
-  libraryMatches,
-  webResult,
-  searching,
-  error,
-  savingResearch,
-  researchSaved,
-  onOpenResult,
-  onOpenBase,
-  onAsk,
-  onSaveResearch,
-  onExit,
+  bases, submitted, response, searching, error, onKindChange, onOpenRow, onSwitchToAsk, onClearFilters, onExit,
 }: SearchResultsProps) {
-  const scopedBases = submitted.baseIds.map((id) => bases.find((base) => base.id === id)).filter((base): base is KnowledgeBase => Boolean(base));
-  const askTarget = scopedBases.length === 1 ? scopedBases[0] : undefined;
-  const localCount = indexedResults.length + libraryMatches.length;
-  const includesKnowledge = submitted.scope !== "web";
-  const includesWeb = submitted.scope !== "knowledge";
+  const { query, kind, baseIds } = submitted;
+  const libraries = new Map(bases.map((base) => [base.id, base]));
+  const filtered = kind !== "all" || baseIds.length > 0;
+  const hits = response?.items ?? [];
+  const queue = hits.map(({ row }) => row);
+  // Changing just the facet leaves these counts valid. Keep its button (and focus)
+  // mounted while the list is replaced, without carrying hits into another search.
+  const scope = JSON.stringify([query, baseIds]);
+  const [previous, setPrevious] = useState<{ scope: string; counts: HomeSearchResponse["countsByKind"] } | null>(null);
+  useEffect(() => {
+    if (response) setPrevious({ scope, counts: response.countsByKind });
+  }, [scope, response]);
+  const facetCounts = response?.countsByKind ?? (previous?.scope === scope ? previous.counts : null);
+  const counts = facetCounts ?? {};
+  const total = Object.values(counts).reduce((sum, count) => sum + count, 0);
+  const countFor = (key: HomeSearchKind) => key === "all" ? total : counts[key] ?? 0;
+  const count = countFor(kind);
+  const status = response?.hasMore ? `Showing ${hits.length} of ${count} matches`
+    : `${hits.length} ${hits.length === 1 ? "match" : "matches"}`;
+  const indexNote = response?.indexState === "indexing" ? "Indexing recent changes…"
+    : response?.indexState === "lexical_only" && (kind === "all" || kind === "source" || kind === "key_result")
+      ? "Matching by text" : null;
 
   return (
     <section className="gx-results" aria-label="Search results" aria-busy={searching} onKeyDown={(event) => moveFocus(event, onExit)}>
       <header className="gx-results-header">
         <h1>
-          <span className="gx-results-query">{submitted.query}</span>
-          {scopedBases.length > 0 && (
-            <span className="gx-results-scope">
-              in {scopedBases.map((base, index) => <span key={base.id}>{index > 0 && ", "}<LibraryGlyph base={base} size="xs" /> {base.title}</span>)}
-            </span>
-          )}
+          <span className="gx-results-query">{query}</span>
+          {baseIds.length > 0 && <span className="gx-results-scope">
+            {baseIds.map((id) => {
+              const base = libraries.get(id);
+              return <span key={id} className="gx-library-pill">
+                {base && <LibraryGlyph base={base} size="xs" />}<span>@{base?.title ?? "Unavailable library"}</span>
+              </span>;
+            })}
+          </span>}
         </h1>
-        <p role="status">{searching ? "Searching…" : includesKnowledge ? `${localCount} ${localCount === 1 ? "match" : "matches"} in your knowledge${includesWeb ? " · web included" : ""}` : "Web only"}</p>
-      </header>
-
-      {askTarget && (
-        <button type="button" className="gx-ask-card" data-result-item onClick={() => onAsk(askTarget.id, submitted.query)}>
-          <span className="gx-ask-icon"><Sparkles size={16} /></span>
-          <span className="gx-ask-copy">
-            <strong>Ask {askTarget.title}</strong>
-            <small>Get an answer grounded in this library’s sources, with citations.</small>
-          </span>
-          <ArrowRight size={15} className="gx-nudge" />
+        <p role="status">
+          {searching ? "Searching…" : error || !response ? null : status}
+          {!searching && !error && indexNote && <span className="gx-results-index"> · {indexNote}</span>}
+        </p>
+        <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" title="Switch to Ask with this query" onClick={onSwitchToAsk}>
+          <Sparkles size={14} />Switch to Ask
         </button>
-      )}
-
-      {error && <p className="gx-inline-alert" role="alert"><CircleAlert size={14} />{error}</p>}
-
-      {includesWeb && webResult && (
-        (webResult.answer || webResult.sources.length > 0) ? (
-          <article className="gx-web-answer">
-            <header>
-              <span><Globe2 size={14} />From the web</span>
-              {webResult.mode === "tavily" && (
-                <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" disabled={savingResearch || researchSaved} onClick={onSaveResearch}>
-                  {researchSaved ? <Check size={13} /> : <Bookmark size={13} />}
-                  {researchSaved ? "Saved to Inbox" : savingResearch ? "Saving…" : "Save research"}
-                </button>
-              )}
-            </header>
-            {webResult.answer && <p>{webResult.answer}</p>}
-            {webResult.sources.length > 0 && (
-              <div className="gx-web-sources">
-                {webResult.sources.map((source, index) => (
-                  <a href={source.url} target="_blank" rel="noreferrer" key={source.url}>
-                    <i>{index + 1}</i>
-                    <span><strong>{source.title}</strong><small>{source.url.replace(/^https?:\/\/(www\.)?/, "").split("/")[0]}</small></span>
-                    <ArrowUpRight size={12} />
-                  </a>
-                ))}
-              </div>
-            )}
-          </article>
-        ) : (
-          <p className="gx-inline-note"><WifiOff size={14} /><span><strong>{webResult.mode === "not_configured" ? "Web search isn’t set up yet." : "The web couldn’t be reached."}</strong> {webResult.message ?? "Your own knowledge is still searched below."}</span></p>
-        )
-      )}
-
-      {includesKnowledge && (
+      </header>
+      {facetCounts && <div className="gx-tabs gx-desk-facets" role="group" aria-label="Filter results by type">
+        {facets.map((key) => {
+          const active = kind === key;
+          const matches = countFor(key);
+          if (!matches && !active && key !== "all") return null;
+          return <button type="button" key={key} className={active ? "is-active" : ""} aria-pressed={active}
+            onClick={() => { if (!active) onKindChange(key); }}>
+            <span>{key === "all" ? "All" : kinds[key].facet}</span><i>{matches}</i>
+          </button>;
+        })}
+      </div>}
+      {searching ? (
+        <div className="gx-result-list" aria-hidden="true">
+          {[0, 1, 2].map((index) => <div className="gx-result-skeleton" key={index}><i /><span><b /><b /></span></div>)}
+        </div>
+      ) : error ? (
+        <p className="gx-inline-alert" role="alert"><CircleAlert size={14} />{error}</p>
+      ) : response && !hits.length ? (
+        <div className="gx-results-empty">
+          {filtered ? <>
+            <strong>No matches with these filters.</strong>
+            <button type="button" className="gx-link" onClick={onClearFilters}>Clear filters</button>
+          </> : <>
+            <strong>Nothing in your workspace matches yet.</strong>
+            <span>Switch to Ask or try other words.</span>
+          </>}
+        </div>
+      ) : (
         <div className="gx-result-list">
-          {searching && localCount === 0 && [0, 1, 2].map((index) => <div className="gx-result-skeleton" key={index} aria-hidden="true"><i /><span><b /><b /></span></div>)}
-          {indexedResults.map((result) => {
-            const base = bases.find((item) => item.id === result.knowledgeBaseId);
-            const Icon = kindIcon(result.kind);
-            return (
-              <button type="button" className="gx-result" data-result-item key={`indexed-${result.kind}-${result.id}`} onClick={() => onOpenResult(result)}>
-                <span className="gx-result-icon"><Icon size={15} /></span>
-                <span className="gx-result-body">
-                  <strong>{result.title}</strong>
-                  {result.snippet && <p><Highlighted text={result.snippet} query={submitted.query} /></p>}
-                  <small>
-                    {base ? <><LibraryGlyph base={base} size="xs" />{base.title}</> : result.kind === "note" ? "Notebook" : result.knowledgeBaseId ?? "Inbox"}
-                    <i>·</i>{kindLabel[result.kind]}
-                    {result.meta && <><i>·</i>{result.meta}</>}
-                  </small>
-                </span>
-                <ChevronRight size={15} className="gx-result-chevron" />
-              </button>
-            );
+          {hits.map(({ row, match }) => {
+            const first = row.libraries[0];
+            const base = first && libraries.get(first.id);
+            const type = row.target.kind === "item" ? row.target.itemType : row.kind === "capture" ? "source" : row.kind;
+            const { Icon, label } = kinds[type];
+            const scope = row.libraries.map((library) => library.title).join(", ") || (row.kind === "capture" ? "Inbox" : "Unfiled");
+            const metadata = [...new Set([scope, label, row.detail, match.locator, row.meta].filter(Boolean))];
+            return <button type="button" className="gx-result" data-result-item key={JSON.stringify([row.kind, row.id, row.target])} onClick={() => onOpenRow(row, queue)}>
+              <span className="gx-result-icon" aria-hidden="true">{base ? <LibraryGlyph base={base} size="sm" /> : <Icon size={16} />}</span>
+              <span className="gx-result-body">
+                <strong>{row.title}</strong>
+                <p>{match.segments.map((segment, index) => segment.match ? <mark key={index}>{segment.text}</mark> : segment.text)}</p>
+                <small>
+                  {metadata.join(" · ")}
+                  {row.at && <><i>·</i><time dateTime={row.at}>{formatDate(row.at)}</time></>}
+                  {match.method === "semantic" && <span className="gx-result-semantic evidence-pill">Related by meaning</span>}
+                </small>
+              </span>
+              <ChevronRight size={15} className="gx-result-chevron" aria-hidden="true" />
+            </button>;
           })}
-          {libraryMatches.map((base) => (
-              <button
-                type="button"
-                className="gx-result"
-                data-result-item
-                key={`library-${base.id}`}
-                onClick={() => onOpenBase(base.id)}
-              >
-                <span className="gx-result-icon"><BookOpen size={15} /></span>
-                <span className="gx-result-body">
-                  <strong>{base.title}</strong>
-                  <p><Highlighted text={base.description} query={submitted.query} /></p>
-                  <small><LibraryGlyph base={base} size="xs" />Library</small>
-                </span>
-                <ChevronRight size={15} className="gx-result-chevron" />
-              </button>
-            ))}
-          {!searching && localCount === 0 && (
-            <div className="gx-results-empty">
-              <strong>Nothing in {scopedBases.length === 1 ? scopedBases[0]!.title : "your knowledge"} matches yet.</strong>
-              <span>{askTarget ? "Ask the library instead — it can still reason over its sources." : includesWeb ? "Use the web result as a lead, then save only what you trust." : "Try different words, or turn on Web to look further."}</span>
-            </div>
-          )}
         </div>
       )}
     </section>

@@ -1,167 +1,318 @@
+import {
+  createSessionMessageSchema, type ConversationBriefInput, type CreateSessionMessageInput,
+  type KnowledgeSession, type KnowledgeSessionSummary, type SessionMessage,
+} from "@gunther/contracts";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ApiRequestError, knowledgeApi } from "../api";
+import type { SkillBudget } from "../components/search/skills";
 import { persistentStorage } from "../persistentStorage";
-import type { CreateSessionMessageInput, KnowledgeSession, KnowledgeSessionSummary, SessionMessage } from "@gunther/contracts";
-import { useCallback, useEffect, useRef, useState } from "react";
 import { readAloud } from "../speech/readAloud";
-import { knowledgeApi } from "../api";
 import { useAnswerRun } from "./useAnswerRun";
 
 /** Home's conversations belong to no library; the service files them under this id. */
 const HOME_SCOPE = "@home";
-const HOME_SESSION_KEY = "gunther:home-session";
+const NEW_DRAFT = "__new__";
 /** Set (and announced as a window event of the same name) when Activity asks Home to show a conversation. */
 export const OPEN_HOME_SESSION_KEY = "gunther:open-home-session";
 
 type AskOptions = Omit<CreateSessionMessageInput, "content">;
 
-const remembered = () => {
-  try {
-    return persistentStorage.getItem(HOME_SESSION_KEY);
-  } catch {
-    return null;
-  }
-};
-const remember = (id: string | null) => {
-  try {
-    if (id) persistentStorage.setItem(HOME_SESSION_KEY, id);
-    else persistentStorage.removeItem(HOME_SESSION_KEY);
-  } catch {
-    // The conversation is still saved; it just will not reopen by itself.
-  }
-};
+interface HomeDraft {
+  text: string;
+  /** Only null inherits the last turn. An empty array explicitly selects all libraries. */
+  mentionIds: string[] | null;
+  skill: string | null;
+  budget: SkillBudget;
+}
+type DraftChange = Partial<HomeDraft> | ((draft: HomeDraft) => Partial<HomeDraft>);
+const emptyDraft: HomeDraft = { text: "", mentionIds: null, skill: null, budget: "standard" };
 
-/**
- * Questions asked from Home: one conversation at a time, kept by the service,
- * answered by the same agent as a library's Ask but over every library.
- */
-export function useHomeAsk() {
+const draftKey = (workspaceId?: string | null, id?: string | null) => `${workspaceId ?? ""}::${id ?? NEW_DRAFT}`;
+
+function latestScope(messages: SessionMessage[]): string[] {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]!;
+    if (message.role === "assistant" || (message.role === "user" && message.context?.interrupted)) {
+      return message.context?.knowledgeBaseIds ?? message.context?.askFailure?.options?.knowledgeBaseIds ?? [];
+    }
+  }
+  return [];
+}
+
+const isHomeSession = (session: KnowledgeSessionSummary) => session.knowledgeBaseId === HOME_SCOPE && !session.archived;
+
+function isWorkspaceConflict(reason: unknown): reason is ApiRequestError {
+  // apiError maps the workspace middleware's string detail to message. A moved or busy session also returns 409.
+  return reason instanceof ApiRequestError && reason.status === 409 && reason.message === "Workspace identity changed";
+}
+
+/** A null identity means Home is still bootstrapping. Omitted for unbound callers. */
+export function useHomeAsk(workspaceId?: string | null, onWorkspaceConflict?: (error: ApiRequestError) => void) {
   const [session, setSession] = useState<KnowledgeSession | null>(null);
-  const [recent, setRecent] = useState<KnowledgeSessionSummary[]>([]);
-  const [error, setError] = useState<string | null>(null);
-  // Whether the conversation is on screen; closing it leaves it saved under Recent.
   const [shown, setShown] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [drafts, setDrafts] = useState(() => new Map<string, HomeDraft>());
+  const [filing, setFiling] = useState(false);
+  const [briefUpdating, setBriefUpdating] = useState(false);
   const navigation = useRef(0);
+  const briefRequest = useRef(0);
+  const activeId = useRef<string | null>(null);
+  const workspace = useMemo<[string] | []>(() => workspaceId ? [workspaceId] : [], [workspaceId]);
+  const conflict = useRef(onWorkspaceConflict);
+  conflict.current = onWorkspaceConflict;
+  const handleConflict = useCallback((...reasons: unknown[]) => {
+    const mismatch = reasons.find(isWorkspaceConflict);
+    if (mismatch) conflict.current?.(mismatch);
+  }, []);
+  const readSession = useCallback((id: string) => knowledgeApi.session(id, ...workspace), [workspace]);
+  // Synchronous guards also cover the interval before the buttons re-render.
+  const filingRequest = useRef<number | null>(null);
+  const running = useRef(false);
+  const submitted = useRef<HomeDraft | null>(null);
 
-  const reloadRecent = useCallback(() => {
-    void Promise.resolve()
-      .then(() => knowledgeApi.sessions(HOME_SCOPE))
-      .then((items) => setRecent(items.filter((item) => item.messageCount > 0).slice(0, 5)))
-      .catch(() => undefined);
+  const sessionId = session?.id;
+  const key = draftKey(workspaceId, sessionId);
+  const draftState = drafts.get(key) ?? emptyDraft;
+  const writeDraft = useCallback((key: string, change: DraftChange) => {
+    setDrafts((current) => {
+      const previous = current.get(key) ?? emptyDraft;
+      const draft = { ...previous, ...(typeof change === "function" ? change(previous) : change) };
+      if (draft.text === previous.text && draft.mentionIds === previous.mentionIds
+        && draft.skill === previous.skill && draft.budget === previous.budget) return current;
+      const next = new Map(current);
+      if (draft.text || draft.mentionIds || draft.skill || draft.budget !== emptyDraft.budget) next.set(key, draft);
+      else next.delete(key);
+      return next;
+    });
+  }, []);
+  const setDraftState = useCallback((change: DraftChange) => writeDraft(key, change), [key, writeDraft]);
+  const setDraft = useCallback((text: string) => setDraftState({ text }), [setDraftState]);
+
+  const select = useCallback((next: KnowledgeSession | null) => {
+    activeId.current = next?.id ?? null;
+    briefRequest.current += 1;
+    setBriefUpdating(false);
+    setSession(next);
+    setShown(next !== null);
+    setError(null);
   }, []);
 
+  const updateBrief = useCallback(async (id: string, input?: ConversationBriefInput) => {
+    // EvidencePane can finish queued edits even after another session has opened.
+    const request = id === activeId.current ? ++briefRequest.current : null;
+    if (request !== null) setBriefUpdating(true);
+    try {
+      const brief = await (input ? knowledgeApi.editBrief(id, input, ...workspace) : knowledgeApi.refreshBrief(id, ...workspace));
+      if (request === briefRequest.current) {
+        setSession((current) => current?.id === id ? { ...current, brief } : current);
+      }
+    } catch (reason) {
+      if (request !== briefRequest.current) return;
+      handleConflict(reason);
+      const message = reason instanceof Error ? reason.message : "The conversation brief could not be updated.";
+      setSession((current) => current?.id === id ? {
+        ...current,
+        brief: { goal: "", constraints: [], settled: [], open: [], edited: [], ...current.brief, error: message },
+      } : current);
+    } finally {
+      if (request === briefRequest.current) setBriefUpdating(false);
+    }
+  }, [handleConflict, workspace]);
+  const refreshBrief = useCallback(async () => {
+    if (sessionId) await updateBrief(sessionId);
+  }, [sessionId, updateBrief]);
+  const saveBrief = useCallback(async (input: ConversationBriefInput) => {
+    if (sessionId) await updateBrief(sessionId, input);
+  }, [sessionId, updateBrief]);
+
   const { pending, live, follow, send, cancel, detach } = useAnswerRun({
-    readSession: knowledgeApi.session,
+    expectedWorkspaceId: workspaceId ?? undefined,
+    readSession,
     refreshAfterFollow: true,
+    onStart() { running.current = true; },
     onSaved(id, turn, fresh) {
-      if (fresh) setSession(fresh);
-      else if (turn) setSession((current) => current?.id === id
-        ? { ...current, ...turn.session, messages: [...current.messages, turn.userMessage, turn.assistantMessage] }
-        : current);
-      reloadRecent();
+      running.current = false;
+      submitted.current = null;
+      const saved = fresh ?? turn?.session;
+      if (!saved || saved.id !== id || !isHomeSession(saved)) { select(null); return; }
+      if (fresh) {
+        setSession(fresh);
+      } else if (turn) {
+        setSession((current) => current?.id === id
+          ? { ...current, ...turn.session, messages: [...current.messages, turn.userMessage, turn.assistantMessage] }
+          : current);
+      }
+      if (turn) void updateBrief(id);
     },
-    onFailure({ fresh, message }) {
-      if (fresh) { setSession(fresh); reloadRecent(); }
-      if (message) setError(message);
+    onFailure({ question, reason, fresh, message, readError }) {
+      running.current = false;
+      const target = draftKey(workspaceId, activeId.current);
+      const moved = fresh && fresh.id === activeId.current && !isHomeSession(fresh);
+      if (fresh && fresh.id === activeId.current && !moved) setSession(fresh);
+      if (moved) activeId.current = null;
+      if (message || moved) {
+        setError(message || "That conversation is no longer available on Home.");
+        const restore = submitted.current ?? { ...emptyDraft, text: question };
+        setDrafts((current) => current.has(target) ? current : new Map(current).set(target, restore));
+      }
+      submitted.current = null;
+      handleConflict(reason, readError);
     },
   });
-
-  useEffect(() => {
-    reloadRecent();
-    // Activity asked for a particular conversation: that one opens instead (see below).
-    const id = persistentStorage.getItem(OPEN_HOME_SESSION_KEY) ? null : remembered();
-    const version = navigation.current;
-    if (id) {
-      void Promise.resolve()
-        .then(() => knowledgeApi.session(id))
-        .then((loaded) => {
-          if (version !== navigation.current) return;
-          if (loaded.knowledgeBaseId !== HOME_SCOPE) { remember(null); return; }
-          setSession(loaded);
-          follow(loaded.id);
-        })
-        .catch(() => { if (version === navigation.current) remember(null); });
-    }
-    return () => { navigation.current += 1; };
-  }, [follow, reloadRecent]);
+  useLayoutEffect(() => { running.current = pending !== null; }, [pending]);
 
   const ask = useCallback(async (question: string, options: AskOptions = {}) => {
     const content = question.trim();
-    if (!content || pending) return;
+    if (workspaceId === null || !content || running.current || filingRequest.current !== null) return;
+    if (sessionId && activeId.current !== sessionId) return;
+    const message = createSessionMessageSchema.safeParse({ ...options, content });
+    if (!message.success) {
+      setError("Check the question and its options before sending.");
+      return;
+    }
+    // Filing elsewhere can change the owner before the stream is registered.
+    const payload = { ...message.data, expectedKnowledgeBaseId: HOME_SCOPE };
     navigation.current += 1;
     setError(null);
     setShown(true);
-    await send(session?.id ?? (async (signal) => {
-      const created = await knowledgeApi.createSession(HOME_SCOPE, { selectedSourceIds: [] });
+    const fromDraft = draftState.text.trim() === content;
+    submitted.current = fromDraft ? draftState : {
+      text: question, mentionIds: options.knowledgeBaseIds ?? null,
+      skill: options.skill ?? null, budget: options.budget ?? emptyDraft.budget,
+    };
+    if (fromDraft) setDraftState(emptyDraft);
+    await send(activeId.current ?? (async (signal) => {
+      const created = await knowledgeApi.createSession(HOME_SCOPE, { selectedSourceIds: [] }, ...workspace);
       if (!signal.aborted) {
-        remember(created.id);
-        setSession(created);
+        if (!isHomeSession(created)) throw new Error("A Home conversation could not be started.");
+        select(created);
+        // A follow-up may already have been typed while the session was being created.
+        setDrafts((current) => {
+          const followUp = current.get(key);
+          if (!followUp) return current;
+          const next = new Map(current).set(draftKey(workspaceId, created.id), followUp);
+          next.delete(key);
+          return next;
+        });
       }
       return created.id;
-    }), { content, ...options });
-  }, [pending, send, session]);
+    }), payload);
+  }, [draftState, key, select, send, sessionId, setDraftState, workspace, workspaceId]);
 
   const close = useCallback(() => {
     navigation.current += 1;
     detach();
-    setShown(false);
-    setError(null);
-  }, [detach]);
+    submitted.current = null;
+    running.current = false;
+    select(null);
+  }, [detach, select]);
+
+  const previousWorkspace = useRef(workspaceId);
+  useLayoutEffect(() => {
+    if (previousWorkspace.current === workspaceId) return;
+    previousWorkspace.current = workspaceId;
+    filingRequest.current = null;
+    setFiling(false);
+    close();
+  }, [workspaceId, close]);
 
   const fresh = useCallback(() => {
-    navigation.current += 1;
-    detach();
-    remember(null);
-    setSession(null);
-    setError(null);
-    setShown(false);
-  }, [detach]);
+    close();
+    writeDraft(draftKey(workspaceId), emptyDraft);
+  }, [close, workspaceId, writeDraft]);
 
-  const open = useCallback(async (id: string) => {
+  const open = useCallback(async (id: string): Promise<boolean> => {
+    if (workspaceId === null || filingRequest.current !== null) return false;
     const version = ++navigation.current;
-    try {
-      const loaded = await knowledgeApi.session(id);
-      if (version !== navigation.current) return;
-      setError(null);
-      remember(loaded.id);
-      setSession(loaded);
-      setShown(true);
-      follow(loaded.id);
-    } catch (reason) {
-      if (version === navigation.current) {
-        setError(reason instanceof Error ? reason.message : "That conversation could not be opened.");
+    const history = async () => {
+      try {
+        const loaded = await readSession(id);
+        if (loaded.id !== id || !isHomeSession(loaded)) {
+          if (version === navigation.current && loaded.id === id && activeId.current === id) activeId.current = null;
+          throw new Error("That conversation is no longer available on Home.");
+        }
+        return loaded;
+      } catch (reason) {
+        if (version === navigation.current) {
+          setError(reason instanceof Error ? reason.message : "That conversation could not be opened.");
+          handleConflict(reason);
+        }
+        return null;
       }
-    }
-  }, [follow]);
-  // Activity opens a conversation: from a key left for a Home that was not on screen, or an event.
-  useEffect(() => {
-    const take = (id: string | null) => {
-      persistentStorage.removeItem(OPEN_HOME_SESSION_KEY);
-      if (id) void open(id);
     };
-    take(persistentStorage.getItem(OPEN_HOME_SESSION_KEY));
-    const heard = (event: Event) => take((event as CustomEvent<{ sessionId?: string }>).detail?.sessionId ?? null);
+    const loaded = await history();
+    if (!loaded || version !== navigation.current) return false;
+    if (activeId.current !== loaded.id) submitted.current = null;
+    select(loaded);
+    const briefVersion = briefRequest.current;
+    follow(loaded.id, async () => {
+      if (version !== navigation.current) return;
+      const latest = await history();
+      if (!latest || version !== navigation.current) return;
+      // A local brief edit may have finished while this history read was in flight.
+      const keepBrief = briefVersion !== briefRequest.current;
+      setSession((current) => {
+        if (current?.id !== id || latest.messages.length < current.messages.length) return current;
+        return keepBrief ? { ...current, messages: latest.messages, messageCount: latest.messageCount } : latest;
+      });
+    });
+    return true;
+  }, [follow, handleConflict, readSession, select, workspaceId]);
+
+  // Only Activity can request an open on mount. Consume its handoff once, even in Strict Mode.
+  useEffect(() => {
+    if (workspaceId === null) return;
+    const take = (id: string | null) => {
+      if (!id) return;
+      persistentStorage.removeItem(OPEN_HOME_SESSION_KEY);
+      void open(id);
+    };
+    const heard = (event: Event) => take((event as CustomEvent<{ sessionId?: string }>).detail?.sessionId
+      ?? persistentStorage.getItem(OPEN_HOME_SESSION_KEY));
     window.addEventListener(OPEN_HOME_SESSION_KEY, heard);
-    return () => window.removeEventListener(OPEN_HOME_SESSION_KEY, heard);
-  }, [open]);
-  /** Move the conversation into a library; it stops being Home's. */
+    let active = true;
+    queueMicrotask(() => { if (active) take(persistentStorage.getItem(OPEN_HOME_SESSION_KEY)); });
+    return () => {
+      active = false;
+      navigation.current += 1;
+      window.removeEventListener(OPEN_HOME_SESSION_KEY, heard);
+    };
+  }, [open, workspaceId]);
+
   const file = useCallback(async (libraryId: string): Promise<string | null> => {
-    if (!session) return null;
+    if (!sessionId || activeId.current !== sessionId || running.current || filingRequest.current !== null) return null;
+    const version = ++navigation.current;
+    filingRequest.current = version;
+    setFiling(true);
+    setError(null);
     try {
-      const filed = await knowledgeApi.fileSession(session.id, libraryId);
-      remember(null);
-      setSession(null);
-      setShown(false);
-      reloadRecent();
+      const filed = await knowledgeApi.fileSession(sessionId, libraryId, ...workspace);
+      if (version !== navigation.current) return null;
+      close();
+      setDraftState(emptyDraft);
       return filed.id;
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "The conversation could not be filed.");
+      if (version === navigation.current) {
+        setError(reason instanceof Error ? reason.message : "The conversation could not be filed.");
+        handleConflict(reason);
+      }
       return null;
+    } finally {
+      if (filingRequest.current === version) {
+        filingRequest.current = null;
+        setFiling(false);
+      }
     }
-  }, [reloadRecent, session]);
+  }, [close, handleConflict, sessionId, setDraftState, workspace]);
 
-  // Reading aloud goes on while its conversation is open, and stops when another one is.
-  const shownId = shown ? session?.id : undefined;
+  const shownId = shown ? sessionId : undefined;
   useEffect(() => { if (shownId) readAloud.focusSession(shownId); }, [shownId]);
 
-  const messages: SessionMessage[] = session?.messages ?? [];
-  return { session, messages, recent, pending: pending?.question ?? null, live, error, shown, ask, cancel, close, fresh, open, file };
+  const messages = useMemo(() => session?.messages ?? [], [session?.messages]);
+  const sessionScopeIds = useMemo(() => latestScope(messages), [messages]);
+  return {
+    session, messages, pending: pending?.question ?? null, live, error, shown, sessionScopeIds,
+    draft: draftState.text, setDraft, draftState, setDraftState,
+    ask, cancel, close, fresh, open, file, filing, refreshBrief, saveBrief, briefUpdating,
+  };
 }

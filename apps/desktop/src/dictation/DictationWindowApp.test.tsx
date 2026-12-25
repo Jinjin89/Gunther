@@ -324,6 +324,29 @@ it("retains the latest preview and reports capture and transcription errors", as
   await act(async () => terminal.resolve(reported(outcomeRequest({ kind: "error", copied: false, text, message }))));
   expect(screen.getByRole("alert")).toHaveTextContent(message);
   expect(preview()).toHaveTextContent(text);
+  const copy = screen.getByRole("button", { name: "Copy" });
+  expect(copy).toBeVisible();
+  mock.complete.mockResolvedValueOnce({ status: "applied", copied: true });
+  await act(async () => { fireEvent.click(copy); });
+  expect(mock.complete).toHaveBeenLastCalledWith(1, { kind: "completed", text });
+});
+
+it("omits Copy on blank error outcomes and lets the user cancel while finishing", async () => {
+  const panel = await openPanel();
+  panel.capture("listening", "听到的文字");
+  deliver(stopRequest);
+  panel.capture("finishing", "听到的文字");
+  const cancel = screen.getByRole("button", { name: "Cancel voice input" });
+  expect(cancel).toHaveAttribute("title", "Cancel voice input");
+
+  mock.stopWindow.mockRejectedValueOnce(new Error("close failed"));
+  await act(async () => { fireEvent.click(cancel); });
+  expect(mock.stopWindow).toHaveBeenCalledExactlyOnceWith(stopRequest.takeId, stopRequest.revision);
+  expect(screen.getByRole("alert")).toHaveTextContent("Could not close voice input. Try again.");
+
+  await deliverOutcome(outcomeRequest({ kind: "error", copied: false, text: "   ", message: "No connection" }));
+  expect(screen.queryByRole("button", { name: "Copy" })).not.toBeInTheDocument();
+  expect(dismissButton()).toBeVisible();
 });
 
 it("resubmits an ignored ASR error after the next Stop without calling the released hook", async () => {

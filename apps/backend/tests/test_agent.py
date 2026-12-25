@@ -26,6 +26,7 @@ from fake_models import (
     is_planning,
     is_revising,
     is_sentence_checking,
+    model,
 )
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -509,13 +510,18 @@ def test_a_citation_the_source_does_not_support_becomes_unverified_and_is_looked
 
 
 def test_unsourced_sentences_found_by_the_checker_are_marked_and_looked_up() -> None:
+    def lookup(request: dict) -> dict:
+        # Result numbers restart for the web round. Citation numbers belong to the pool.
+        supports = [1] if "[1] Physics:" in request["messages"][-1]["content"] else []
+        return {"claims": [{"claim": 1, "supports": supports}]}
+
     fake = FakeProvider(
         agent_replies(
             "The marker is CD3D [1]. Water boils at 100 C.",
             {"action": "search_library", "query": "cd3d"},
             {"action": "answer"},
             checked={"sentences": [{"n": 2, "verdict": "unsourced"}]},
-            lookups={"claims": [{"claim": 1, "supports": [2]}]},
+            lookups=lookup,
         )
     )
     result = run(
@@ -852,12 +858,16 @@ def test_an_answer_can_be_streamed_as_it_is_worked_out(
     names = [name for name, _ in events]
     assert names[-1] == "done" and "intent" not in names
     steps = [data for name, data in events if name == "step"]
-    assert [s["state"] for s in steps] == ["running", "done"] and steps[1]["found"] == 1
+    assert [s["state"] for s in steps] == ["running", "done", "running", "done"]
+    assert steps[1]["found"] == 1
+    assert all(s["tool"] == "check" and s["label"] == "Checked citations" for s in steps[2:])
+    assert steps[-1]["error"] == "Citation checking was partial."
     assert "".join(data["text"] for name, data in events if name == "text") == (
         "CD3D marks T cells [1]."
     )
     turn = events[-1][1]
     assert turn["assistantMessage"]["content"] == "CD3D marks T cells [1]."
+    assert [s["tool"] for s in turn["assistantMessage"]["context"]["steps"]] == ["search_library"]
     assert [m["role"] for m in saved["messages"]] == ["user", "assistant"]
     assert saved["selectedSourceIds"] == selected
     assert fake.requests and not fake.write_lock_failures, fake.write_lock_failures
@@ -879,6 +889,27 @@ def test_the_checker_s_labels_and_notes_are_saved_with_the_answer(tmp_path: Path
     assert answer["content"] == "CD3D marks T cells [p:1]."
     assert answer["context"]["checked"] is True
     assert answer["context"]["supportNotes"] == ["no species"]
+
+
+def test_rejected_and_looked_up_claims_reload_without_draft_marker_state(tmp_path: Path) -> None:
+    fake = FakeProvider(
+        agent_replies(
+            "CD3D marks B cells [1]. CD3D marks T cells [?].",
+            {"action": "search_library", "query": "CD3D"},
+            {"action": "answer"},
+            checked={"sentences": [{"n": 1, "verdict": "not"}, {"n": 2, "verdict": "unsourced"}]},
+            lookups={"claims": [{"claim": 2, "supports": [1]}]},
+        )
+    )
+    with app_for(tmp_path, fake) as client:
+        session_id = ready_session(client)
+        sent = ask_turn(client, session_id, {"content": "CD3D?"}, headers=SIDECAR)
+        saved = client.get(f"/api/sessions/{session_id}", headers=SIDECAR).json()
+    for answer in (sent["assistantMessage"], saved["messages"][-1]):
+        assert answer["content"] == "CD3D marks B cells [?]. CD3D marks T cells [1]."
+        claims = answer["context"]["coverage"]["claims"]
+        assert [row["verdict"] for row in claims] == ["not", "supported"]
+        assert all("has_unsourced" not in row for row in claims)
 
 
 def test_notes_follow_the_partly_supported_markers_that_are_left() -> None:
@@ -1010,6 +1041,88 @@ def test_only_stop_ends_an_answer_early_and_keeps_the_question(tmp_path: Path) -
     assert events[-1][0] == "stopped"
     [message] = saved["messages"]
     assert message["content"] == "Stop me?" and message["context"]["interrupted"] == "stopped"
+
+
+def test_stop_while_waiting_for_another_requests_cache_probe(tmp_path, monkeypatch):
+    probing, waiting, release = threading.Event(), threading.Event(), threading.Event()
+
+    def reply(request):
+        if request.get("prompt_cache_key") == "owner":
+            probing.set()
+            assert release.wait(10)
+        return "OK"
+
+    target = model("custom", kind="compatible")
+    fake = FakeProvider(reply)
+    models = gateway(fake, target)
+    with app_for(tmp_path, fake) as client:
+        session_id = ready_session(client)
+        client.app.state.knowledge_service.models = models
+        owner, owner_result = in_background(
+            lambda: models.complete(target, system="", messages="Owner", cache_key="owner")
+        )
+        try:
+            assert probing.wait(5)
+            probe = models._cache_key_probes[target.ref]
+            wait = probe.wait
+
+            def observe_wait(timeout=None):
+                waiting.set()
+                return wait(timeout)
+
+            monkeypatch.setattr(probe, "wait", observe_wait)
+            worker, received = in_background(
+                lambda: stream(
+                    client, "POST", f"/api/sessions/{session_id}/messages/stream",
+                    json={"content": "Do not dispatch this question."},
+                )
+            )
+            assert waiting.wait(5)
+            stop = client.post(f"/api/sessions/{session_id}/answer/stop", headers=SIDECAR)
+            assert stop.status_code == 204
+        finally:
+            release.set()
+            owner.join(10)
+        worker.join(10)
+    assert owner_result[0].text == "OK"
+    assert received[0][-1][0] == "stopped"
+    assert [r["prompt_cache_key"] for r in fake.requests] == ["owner"]
+
+
+def test_stop_during_parallel_checks_cancels_queued_work_and_json_repairs(tmp_path: Path) -> None:
+    release = threading.Event()
+    answer = " ".join(f"Claim {n}." for n in range(81))
+    respond = agent_replies(answer, {"action": "answer"})
+
+    def reply(request):
+        if is_sentence_checking(request):
+            assert release.wait(10)
+            return "malformed"
+        return respond(request)
+
+    fake = FakeProvider(reply)
+    with app_for(tmp_path, fake) as client:
+        session_id = ready_session(client)
+        worker, received = in_background(
+            lambda: stream(
+                client, "POST", f"/api/sessions/{session_id}/messages/stream",
+                json={"content": "Check these claims."},
+            )
+        )
+        try:
+            wait_for(lambda: sum(is_sentence_checking(r) for r in fake.requests) == 4)
+            stop = client.post(f"/api/sessions/{session_id}/answer/stop", headers=SIDECAR)
+            assert stop.status_code == 204
+        finally:
+            release.set()
+            worker.join(10)
+        saved = client.get(f"/api/sessions/{session_id}", headers=SIDECAR).json()
+    [events] = received
+    assert events[-1][0] == "stopped"
+    assert [e["state"] for _, e in events if e.get("tool") == "check"] == ["running"]
+    assert sum(is_sentence_checking(r) for r in fake.requests) == 4
+    [question] = saved["messages"]
+    assert question["context"]["interrupted"] == "stopped"
 
 
 def activity_of(client: TestClient) -> dict[str, dict]:
@@ -1304,7 +1417,7 @@ def test_another_tool_can_be_tried_when_the_first_finds_nothing_relevant() -> No
             {"action": "search_web", "query": "lung epithelium cell types"},
             {"action": "answer"},
             kept=lambda request: json.dumps(
-                {"keep": [{"n": 1}] if "Lung atlas" in request["messages"][-1]["content"] else []}
+                {"keep": [1] if "Lung atlas" in request["messages"][-1]["content"] else []}
             ),
         )
     )
@@ -1408,8 +1521,10 @@ def test_a_plan_can_run_several_actions_in_order() -> None:
         )
     )
     result = run(fake, box(lib(search_library), web(search_web)))
-    assert order == ["library:cd3d", "web:cd3d review"]
+    # Workers can start in either order. The merged steps follow the plan.
+    assert sorted(order) == ["library:cd3d", "web:cd3d review"]
     assert [step.tool for step in result.steps] == ["search_library", "search_web"]
+    assert [step.query for step in result.steps] == ["cd3d", "cd3d review"]
     # "answer" ended gathering: the plan was asked once.
     assert sum(is_planning(r) for r in fake.requests) == 1
 
@@ -1429,8 +1544,8 @@ def test_the_budget_ends_gathering() -> None:
     queries.clear()
     fake = FakeProvider(agent_replies("Fact 1 [1].", *plans))
     run(fake, box(lib(search_library)), budget=Budget(calls=3))
-    # A plan and its grading are two calls: one more plan, then the budget is spent.
-    assert queries == ["query 1", "query 2"]
+    # The second plan used the last call. Its search would have no grader.
+    assert queries == ["query 1"]
     assert sum(is_planning(r) for r in fake.requests) == 2
 
     # A round that runs nothing ends gathering too, even with budget left.
@@ -1440,39 +1555,53 @@ def test_the_budget_ends_gathering() -> None:
     assert sum(is_planning(r) for r in fake.requests) == 1
 
 
-def test_results_of_a_round_are_graded_once_and_notes_are_kept() -> None:
+def test_normal_grading_selects_numbers_and_planner_gets_the_longer_excerpt() -> None:
+    detail = "CD3D marks T cells. " + "x" * 200 + " Qualification. " + "y" * 120
     fake = FakeProvider(
         agent_replies(
             "CD3D marks T cells [1].",
             acts(search("search_library", "cd3d"), search("search_web", "cd3d")),
             acts({"action": "answer"}),
-            kept=[
-                {"n": 1, "says": "CD3D is a T cell marker."},
-                {"n": 3, "says": "A review of CD3D."},
-            ],
+            kept=[1, 3],
         )
     )
     result = run(
         fake,
         box(
-            lib(lambda q: [passage("Cell note", "CD3D marks T cells."), passage("Other", "Nope.")]),
+            lib(lambda q: [passage("Cell note", detail), passage("Other", "Nope.")]),
             web(lambda q: [page("Review", "https://example.org/r", "A review of CD3D.")]),
         ),
     )
     graded = [r for r in fake.requests if is_grading_notes(r)]
     assert len(graded) == 1
+    system = system_of(graded[0])
+    assert "says" not in system and "serves" not in system
+    schema = json.loads(system.split("JSON schema:\n")[1])
+    assert schema["title"] == "Selected"
+    assert schema["properties"]["keep"]["items"] == {"type": "integer"}
     listing = str(graded[0]["messages"][-1]["content"])
     assert "[1] Cell note" in listing and "[3] Review" in listing
-    assert [(f.title, f.says) for f in result.work.findings] == [
-        ("Cell note", "CD3D is a T cell marker."),
-        ("Review", "A review of CD3D."),
-    ]
-    # The planner is shown the notes on the next round.
+    excerpt = detail.split(" y")[0] + "…"
+    assert excerpt in listing and result.work is None
     again = [r for r in fake.requests if is_planning(r)][1]["messages"][-1]["content"]
-    assert "Notes:" in again and "[1] CD3D is a T cell marker." in again
+    assert "Notes:" not in again and excerpt in again
+    assert "[2] web · Review: A review of CD3D." in again and "Nope." not in again
     assert "Budget left: searches 2/4, reads 3/3" in again
     # Only what was kept is in the pool.
     assert [item.title for item in result.evidence] == ["Cell note"]
+
+
+def test_grader_and_planner_share_the_unread_excerpt_at_a_numeric_boundary() -> None:
+    detail = "x" * 297 + " 10 patients"
+    fake = FakeProvider(agent_replies(
+        "Result [1].", search("search_library", "result"), {"action": "answer"}, kept=[1],
+    ))
+    run(fake, box(lib(lambda _: [passage("Trial", detail)])))
+    [grading] = [r["messages"][-1]["content"] for r in fake.requests if is_grading_notes(r)]
+    planning = [r["messages"][-1]["content"] for r in fake.requests if is_planning(r)][1]
+    graded = grading.split("[1] Trial: ")[1].splitlines()[0]
+    planned = planning.split("[1] library · Trial: ")[1].splitlines()[0]
+    assert graded == planned == "x" * 297 + "…"
 
 
 def test_a_grader_that_fails_keeps_every_result_and_no_notes() -> None:
@@ -1731,12 +1860,7 @@ def read_note(
         reply = ask_turn(
             client, session_id, {"content": "What?"}, headers=SIDECAR,
         )["assistantMessage"]
-    writing = [
-        str(r["messages"][-1]["content"])
-        for r in fake.requests
-        if str(r["messages"][-1]["content"]).startswith("Latest message")
-    ]
-    return writing[-1], reply
+    return writer_prompts(fake)[-1], reply
 
 
 def test_read_source_reads_the_section_around_a_passage(tmp_path: Path) -> None:
@@ -1779,7 +1903,7 @@ def test_read_source_stays_inside_the_topic_passages(tmp_path: Path) -> None:
     assert citation["quote"] == citation["supportText"] == passage
 
 
-def test_a_saved_answer_keeps_what_each_source_said(tmp_path: Path) -> None:
+def test_a_saved_normal_answer_has_citations_without_research_findings(tmp_path: Path) -> None:
     fake = FakeProvider(
         agent_replies(
             "CD3D marks T cells [1].",
@@ -1793,10 +1917,8 @@ def test_a_saved_answer_keeps_what_each_source_said(tmp_path: Path) -> None:
         reply = ask_turn(
             client, session_id, {"content": "CD3D?"}, headers=SIDECAR,
         )["assistantMessage"]
-    assert reply["context"]["work"] == {
-        "subQuestions": [],
-        "findings": [{"ref": 1, "serves": "", "says": "CD3D marks T cells."}],
-    }
+    assert reply["context"]["work"] is None
+    assert reply["citations"] and reply["content"] == "CD3D marks T cells [1]."
 
 
 # Skills ---------------------------------------------------------------------------------------
@@ -1854,7 +1976,7 @@ def method_check(passed: tuple[bool, ...], sentences: list[dict] | None = None):
 
     def reply(request: dict) -> dict:
         found = {"sentences": sentences or []}
-        if ASKED_CHECKLIST in system_of(request):
+        if ASKED_CHECKLIST in request["messages"][-1]["content"]:
             found["checklist"] = [
                 {"item": n, "passed": ok, "why": "" if ok else f"item {n} is missing"}
                 for n, ok in enumerate(passed, start=1)
@@ -1879,25 +2001,124 @@ def skilled(answer, checked, revised=None, plan=None, **kwargs):
 
 
 def test_a_failed_checklist_item_revises_once_then_checks_sentences_again() -> None:
+    events = []
     fake, result = skilled(
         CHECKED_ANSWER,
-        method_check((True, False, True)),
+        method_check(
+            (True, False, True), [{"n": n, "verdict": "supported"} for n in range(1, 4)]
+        ),
         revised=f"{CHECKED_ANSWER} The weather adjustment explains it [1].",
+        events=events.append,
     )
     assert result.content.endswith("The weather adjustment explains it [1].")
     checks = [r for r in fake.requests if is_sentence_checking(r)]
     assert len(checks) == 2
-    assert ASKED_CHECKLIST in system_of(checks[0])
-    assert ASKED_CHECKLIST not in system_of(checks[1])
-    assert "weather adjustment" in str(checks[1]["messages"][-1]["content"])
+    assert system_of(checks[0]) == system_of(checks[1])
+    assert ASKED_CHECKLIST in checks[0]["messages"][-1]["content"]
+    assert ASKED_CHECKLIST not in checks[1]["messages"][-1]["content"]
+    assert checks[1]["messages"][-1]["content"].endswith(
+        "Answer, by sentence:\n"
+        "Context (for reference only, do not return a verdict): Okafor found 9% [1].\n"
+        "(1) The weather adjustment explains it [1]."
+    )
     [revising] = [r for r in fake.requests if is_revising(r)]
     prompt = str(revising["messages"][-1]["content"])
-    assert "Answer:\n" + CHECKED_ANSWER in prompt
+    assert revising["messages"][-2]["role"] == "assistant"
+    assert revising["messages"][-2]["content"] == CHECKED_ANSWER
     assert "Items not passed:\n- Every disagreement names a likely reason" in prompt
-    assert "item 2 is missing" in prompt and "The pool:" in prompt
+    assert "item 2 is missing" in prompt and "The pool:" in revising["messages"][-3]["content"]
     labels = [step.label for step in result.steps]
     assert labels[-2:] == ["Checked the method", "Revised to follow the method"]
-    assert result.coverage["status"] == "partial" and not result.checked
+    assert "Checked citations" not in labels
+    progress = [
+        e for e in events if e.get("label") in {"Checked citations", "Checked the revision"}
+    ]
+    start = {"type": "step", "state": "running", "tool": "check", "label": "Checked citations"}
+    done = {**start, "state": "done", "query": "", "found": 0, "error": None}
+    assert progress == [
+        start, done, {**start, "label": "Checked the revision"},
+        {**done, "label": "Checked the revision"},
+    ]
+    assert [e["label"] for e in events if e.get("type") == "step"][-4:] == [
+        "Revised to follow the method", "Checked the revision", "Checked the revision",
+        "Revised to follow the method",
+    ]
+    assert result.coverage["status"] == "complete" and result.checked
+
+
+def test_revision_rechecks_only_changed_added_and_moved_citation_sentences() -> None:
+    draft = "One [1]. A [1], B. Previous [1].\n\nUnchanged [1]."
+    revised = "One [1]. A, B [1]. Replacement [1].\n\nUnchanged [1]. Added [1]."
+    fake, result = skilled(
+        draft,
+        method_check(
+            (True, False, True), [{"n": n, "verdict": "supported"} for n in range(1, 5)],
+        ),
+        revised=revised,
+    )
+    _, recheck = [r for r in fake.requests if is_sentence_checking(r)]
+    assert recheck["messages"][-1]["content"].split("Answer, by sentence:\n")[1] == (
+        "Context (for reference only, do not return a verdict): One [1].\n"
+        "(1) A, B [1].\n(2) Replacement [1].\n"
+        "Context (for reference only, do not return a verdict): Unchanged [1].\n"
+        "(3) Added [1]."
+    )
+    assert result.content == revised and result.checked
+    assert [c["n"] for c in result.coverage["claims"]] == [1, 2, 3, 4, 5]
+
+
+def test_identical_revision_finishes_the_live_recheck_without_another_model_call() -> None:
+    events = []
+    fake, result = skilled(
+        CHECKED_ANSWER,
+        method_check(
+            (True, False, True), [{"n": n, "verdict": "supported"} for n in (1, 2)],
+        ),
+        revised=CHECKED_ANSWER, events=events.append,
+    )
+    assert sum(is_sentence_checking(r) for r in fake.requests) == 1
+    assert sum(is_revising(r) for r in fake.requests) == 1
+    assert result.checked and result.coverage["unchecked"] == 0
+    for label in ("Checked citations", "Checked the revision"):
+        assert [e["state"] for e in events if e.get("label") == label] == ["running", "done"]
+    assert result.budget_usage["used"]["modelCalls"] == len(fake.requests)
+
+
+def test_only_the_accepted_candidates_verification_notes_survive() -> None:
+    revised = "Harlow found 18% [1]. Okafor found a different result [1]."
+    fake, result = skilled(
+        {"content": CHECKED_ANSWER, "finish": "length"},
+        method_check((True, False, True), [{"n": 1, "verdict": "supported"}]),
+        revised=revised,
+    )
+    assert sum(is_sentence_checking(r) for r in fake.requests) == 2
+    assert result.content == revised and result.coverage["status"] == "complete"
+    assert any("output limit" in note for note in result.notes)
+    assert not any("remain unchecked" in note for note in result.notes)
+
+
+def test_code_only_answer_skips_live_citation_progress() -> None:
+    events = []
+    fake = FakeProvider(agent_replies("~~~python\nprint(5)\n~~~", {"action": "answer"}))
+    result = run(fake, box(), events=events.append)
+    assert result.coverage["status"] == "skipped" and not result.coverage["claims"]
+    assert not any(is_sentence_checking(r) for r in fake.requests)
+    assert not any(e.get("tool") == "check" for e in events)
+
+
+def test_citation_progress_closes_even_when_checking_raises(monkeypatch) -> None:
+    events = []
+
+    def interrupted(*args, **kwargs):
+        raise RuntimeError("stopped")
+
+    monkeypatch.setattr(AskAgent, "check_sentences", interrupted)
+    fake = FakeProvider(agent_replies("Answer.", {"action": "answer"}))
+    with pytest.raises(RuntimeError, match="stopped"):
+        run(fake, box(), events=events.append)
+    running, done = [e for e in events if e.get("tool") == "check"]
+    assert running["state"] == "running" and done["state"] == "done"
+    assert done["label"] == "Checked citations" and "unavailable" in done["error"]
 
 
 def test_the_writer_and_reviser_keep_indented_code_at_the_start_of_the_answer() -> None:
@@ -1906,11 +2127,14 @@ def test_the_writer_and_reviser_keep_indented_code_at_the_start_of_the_answer() 
     revised = f"{written} Weather adjustment explains the gap [1]."
     fake, result = skilled(
         f"\n \n{written}\n\n",
-        method_check((True, False, True)),
+        method_check(
+            (True, False, True), [{"n": n, "verdict": "supported"} for n in range(1, 4)]
+        ),
         revised=f"\n\n{revised}\n \n",
     )
     [request] = [r for r in fake.requests if is_revising(r)]
-    assert f"Answer:\n{written}\n\nItems not passed:" in str(request["messages"][-1]["content"])
+    assert request["messages"][-2]["content"] == written
+    assert "Items not passed:" in request["messages"][-1]["content"]
     assert result.content == revised
 
 
@@ -2168,7 +2392,9 @@ def test_research_searches_every_sub_question_first_then_plans() -> None:
         {"action": "answer"},
         library=search,
     )
-    assert searched[:3] == ["trial results", "reanalysis", "downsides"]
+    initial = ["trial results", "reanalysis", "downsides"]
+    assert sorted(searched[:3]) == sorted(initial)
+    assert [s.query for s in result.steps if s.tool == "search_library"][:3] == initial
     assert searched[3:] == ["more on downsides"]
     order = [
         "frame" if is_framing(r) else "grade" if is_grading_notes(r) else "plan"
@@ -2177,6 +2403,9 @@ def test_research_searches_every_sub_question_first_then_plans() -> None:
     ]
     assert order[:3] == ["frame", "grade", "plan"]  # one grading round, then the first plan
     grading = next(r for r in fake.requests if is_grading_notes(r))
+    assert '"says"' in system_of(grading) and '"serves"' in system_of(grading)
+    assert json.loads(system_of(grading).split("JSON schema:\n")[1])["title"] == "Graded"
+    assert any(f.serves == "q1" and f.says for f in result.work.findings)
     assert "q1: What did the trial measure?" in str(grading["messages"][-1]["content"])
     planner = next(system_of(r) for r in fake.requests if is_planning(r))
     assert "This is a research question." in planner
@@ -2206,12 +2435,14 @@ def test_the_web_fills_only_sub_questions_the_library_left_thin() -> None:
 
     def search_web(query: str) -> list[Evidence]:
         web_queries.append(query)
-        return [page(f"Web {query}", f"https://example.org/{len(web_queries)}", "web text")]
+        return [page(f"Web {query}", f"https://example.org/{query}", "web text")]
 
     fake, result, events = researched(
         library=library, web_tool=web(search_web)
     )
-    assert web_queries == ["reanalysis", "downsides"]  # q1 has two library findings
+    expected = ["reanalysis", "downsides"]  # q1 has two library findings
+    assert sorted(web_queries) == sorted(expected)
+    assert [s.query for s in result.steps if s.tool == "search_web"] == expected
     assert sum(is_grading_notes(r) for r in fake.requests) == 2  # library round, web round
     assert result.research["used"]["searches"] == 5
 
@@ -2272,19 +2503,19 @@ def test_the_framer_is_told_how_many_sub_questions_to_make() -> None:
 
 
 def test_stopping_during_gathering_writes_from_what_was_found() -> None:
-    asked = {"n": 0}
-
-    def stopping() -> bool:
-        asked["n"] += 1
-        return asked["n"] > 2  # frame, then the first search go on; the second is stopped
-
+    stopped = threading.Event()
     searched: list[str] = []
 
     def search(query: str) -> list[Evidence]:
         searched.append(query)
+        stopped.set()  # This search launched before Stop, so its result is available.
         return doc(query)
 
-    fake, result, _ = researched(library=search, stopping=stopping)
+    fake, result, _ = researched(
+        framed={"sub_questions": FRAME["sub_questions"][:1]},
+        library=search,
+        stopping=stopped.is_set,
+    )
     assert searched == ["trial results"]
     assert result.research["state"] == "stopped_early"
     assert "Stopped early: written from what was found so far." in result.notes

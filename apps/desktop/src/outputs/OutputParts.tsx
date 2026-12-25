@@ -47,7 +47,7 @@ export function OutputPartTools({ position, onAsk, changed, label = "Ask about t
 const VERDICT: Record<OutputIssue["verdict"], { label: string; severe?: true }> = {
   contradicted: { label: "Contradicted", severe: true },
   unsupported: { label: "Unsupported", severe: true },
-  unverified: { label: "Unverified" },
+  unverified: { label: "Model knowledge" },
   unsourced: { label: "Unsourced" },
   unchecked: { label: "Unchecked" },
 };

@@ -6,7 +6,7 @@ from copy import deepcopy
 from dataclasses import replace
 
 import pytest
-from fake_models import FakeProvider, gateway, model
+from fake_models import FakeProvider, gateway, model, studio_task
 from PIL import Image, ImageDraw
 from test_studio_pipeline import build_studio, request_text, router
 
@@ -18,6 +18,8 @@ from gunther.studio import format as fmt
 from gunther.studio import prompts as P
 from gunther.studio import science as S
 from gunther.studio.pipeline import StudioAgents
+
+SCIENCE_WRITER = "You are working on one slide of an existing scientific"
 
 STUDY = {
     "question": "Does adaptive filtering reduce sensor drift?",
@@ -338,7 +340,7 @@ def science_router(study=None, *, first=DECK, revised=DECK, reading=READING, rea
         if task.startswith("Check whether a targeted revision resolved"):
             # Nothing confirmed: every problem stays open (unknown counts as open).
             return json.dumps({"problems": []})
-        if task.startswith("You are working on one slide of an existing scientific"):
+        if request["messages"][0]["content"].startswith(SCIENCE_WRITER):
             return fmt.split_slides(DECK)[1]
         if written := re.search(r"Slide \d+ as written:\n(.*?)\n\nRewrite it now\.", task, re.S):
             # A talk deck's slide fixed for the format: the presenter's notes are added.
@@ -615,11 +617,11 @@ def test_an_edit_that_states_a_damaged_value_is_asked_again_then_fails(tmp_path)
     asked = []
 
     def edit(request):
-        task = request_text(request).split(P.TASK_BOUNDARY)[-1]
-        if task.startswith("You are working on one slide"):
-            asked.append(task)
+        system = request["messages"][0]["content"]
+        if system.startswith(SCIENCE_WRITER):
+            asked.append(studio_task(request))
             return replies.pop(0)
-        raise AssertionError(task[:200])
+        raise AssertionError(system[:200])
 
     agents = StudioWorkAgents(gateway(FakeProvider(edit)), "slides")
     agents.use = "read"
@@ -654,10 +656,11 @@ def test_edit_keeps_scientific_purpose_map_readings_and_reference_numbers(tmp_pa
     route = science_router()
 
     def edit(request):
-        task = request_text(request).split(P.TASK_BOUNDARY)[-1]
-        if task.startswith("You are working on one slide"):
-            assert "Scientific evidence rules" in task and "Actual FigureReadings" in task
-            assert '"study_type":"experimental"' in task
+        system = request["messages"][0]["content"]
+        if system.startswith(SCIENCE_WRITER):
+            shared, _ = request["messages"][-1]["content"].split(P.TASK_BOUNDARY)
+            assert "Scientific evidence rules" in system
+            assert "Actual FigureReadings" in shared and '"study_type":"experimental"' in shared
             return rewritten
         return route(request)
 
@@ -1013,11 +1016,11 @@ def test_artifact_conversation_edit_keeps_the_study_workflow(tmp_path, restyle):
     route = science_router(study, first=NO_IMAGE, revised=NO_IMAGE)
 
     def inner(request):
-        task = request_text(request).split(P.TASK_BOUNDARY)[-1]
-        if "knowledge assertions" in task:
+        system = request["messages"][0]["content"]
+        if "knowledge assertions" in system:
             return '{"assertions": []}'
-        if task.startswith("You are working on one slide"):
-            assert "Scientific evidence rules" in task
+        if system.startswith(SCIENCE_WRITER):
+            assert "Scientific evidence rules" in system
             return fmt.split_slides(NO_IMAGE)[1].replace(
                 "Feed reference error back", "Use reference error"
             )

@@ -88,7 +88,7 @@ export function AnswerBody({ content, numbers, onCitation, supportNotes, coverag
         const { href } = props;
         const suffix = node.properties.dataCitationTail;
         const tail = typeof suffix === "string" ? suffix : undefined;
-        if (href === UNSOURCED_LINK) return withTail(<sup className="unverified-mark" title="From the model's own knowledge; no source was found for it">unverified</sup>, tail);
+        if (href === UNSOURCED_LINK) return withTail(<sup className="unverified-mark" aria-label="Model knowledge" title="From the model's own knowledge; no source was found for it">✦</sup>, tail);
         const infer = href ? INFER_LINK.exec(href) : null;
         if (infer?.[1]) return <span className="inference-mark" title="Follows from these sources; they do not state it">inference · from {citationRun(infer[1], tail)}</span>;
         const disputed = href ? DISPUTED_LINK.exec(href) : null;
@@ -120,6 +120,14 @@ export function usedSkill(skill: NonNullable<ConversationContext["skill"]>): str
   return `Used: ${skill.title}${skill.auto ? " (picked by Ask)" : ""}`;
 }
 
+function runningLabel(label: string): string {
+  if (label.startsWith("Checked ")) {
+    return label.replace(/^Checked /, "Checking ").replace(/: “.*$/, "");
+  }
+  return label.replace(/^Searched/, "Searching").replace(/^Read /, "Reading ")
+    .replace(/^Revised /, "Revising ");
+}
+
 /** What the agent did to answer: each search, with what it found. */
 export function AgentSteps({ steps }: { steps: Array<AgentStep | LiveStep> }) {
   if (!steps.length) return null;
@@ -132,7 +140,7 @@ export function AgentSteps({ steps }: { steps: Array<AgentStep | LiveStep> }) {
         ? `${result} ${result === 1 ? "result" : "results"}` : result;
       return <li key={index} className={step.error ? "is-error" : ""}>
         {running ? <LoaderCircle size={12} className="spin" /> : step.error ? <CircleAlert size={12} /> : <Icon size={12} />}
-        <span>{running ? step.label.replace(/^Searched/, "Searching").replace(/^Read /, "Reading ").replace(/^Revised /, "Revising ") : step.label}</span>
+        <span>{running ? runningLabel(step.label) : step.label}</span>
         {detail !== null && <small>{detail}</small>}
       </li>;
     })}
@@ -176,12 +184,16 @@ export function ResearchPlan({ context }: { context: ConversationContext }) {
 
 /** The answer while it is being written: the searches so far, then the text as it arrives. */
 export function LiveAnswer({ state, className = "" }: { state: LiveAnswerState; className?: string }) {
+  const activeStep = state.steps.filter((step) => step.running).at(-1);
   return <article className={`conversation-message role-assistant is-live ${className}`} aria-live="polite" aria-busy="true">
     <div className="message-author"><span className="assistant-mark"><BrandMark size={14} busy /></span><span>Gunther</span></div>
     {state.research && <LiveResearch research={state.research} />}
     <AgentSteps steps={state.steps} />
     {state.text
-      ? <div className="message-body"><AnswerBody content={state.text} numbers={[]} hideCitations /></div>
+      ? <>
+        <div className="message-body"><AnswerBody content={state.text} numbers={[]} hideCitations /></div>
+        {activeStep && <div className="live-wait" role="status"><span><i /><i /><i /></span><small>{runningLabel(activeStep.label)}…</small></div>}
+      </>
       : <div className="live-wait"><span><i /><i /><i /></span><small>{state.steps.length ? "Reading what it found…" : "Working out what to look up…"}</small></div>}
   </article>;
 }

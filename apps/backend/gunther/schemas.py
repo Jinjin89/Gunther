@@ -659,6 +659,7 @@ class UsedKeyResultOut(ApiModel):
 
 
 class ConversationContextOut(ApiModel):
+    knowledge_base_ids: list[str] | None = None
     sources_considered: int = 0
     assertions_considered: int = 0
     verified_assertions: int = 0
@@ -790,6 +791,8 @@ class KnowledgeSessionOut(KnowledgeSessionSummaryOut):
 
 class CreateSessionMessageInput(ApiModel):
     content: str = Field(min_length=1, max_length=20_000)
+    # Bind a turn to the conversation owner the client opened, including @home.
+    expected_knowledge_base_id: str | None = Field(default=None, min_length=1, max_length=160)
     # The model and effort for this answer; the Ask job's defaults when left out.
     model: str | None = Field(default=None, max_length=300)
     effort: Effort | None = None
@@ -2101,3 +2104,131 @@ class KnowledgeSearchResultOut(ApiModel):
     updated_at: str
     source_session_id: str | None = None
     source_message_id: str | None = None
+
+
+HomeRowKind = Literal["chat", "output", "capture", "key_result", "library", "saved_answer"]
+HomeFacet = Literal["library", "source", "note", "chat", "output", "key_result", "saved_answer"]
+HomeSearchKind = Literal["all", HomeFacet]
+
+
+class HomeLibraryRefOut(ApiModel):
+    id: str
+    title: str
+
+
+class HomeChatTargetOut(ApiModel):
+    kind: Literal["home_chat"] = "home_chat"
+    session_id: str
+    message_id: str | None = None
+
+
+class HomeLibraryChatTargetOut(ApiModel):
+    kind: Literal["library_chat"] = "library_chat"
+    library_id: str
+    session_id: str
+    answer_id: str | None = None
+
+
+class HomeOutputTargetOut(ApiModel):
+    kind: Literal["output"] = "output"
+    library_id: str
+    conversation_id: str | None = None
+    type_id: str | None = None
+    lineage_id: str | None = None
+    artifact_id: str | None = None
+    plan_id: str | None = None
+
+
+class HomeItemTargetOut(ApiModel):
+    kind: Literal["item"] = "item"
+    item_type: Literal["source", "note"]
+    id: str
+
+
+class HomeKeyResultTargetOut(ApiModel):
+    kind: Literal["key_result"] = "key_result"
+    library_id: str
+    result_id: str
+
+
+class HomeLibraryTargetOut(ApiModel):
+    kind: Literal["library"] = "library"
+    library_id: str
+
+
+class HomeSavedAnswerTargetOut(ApiModel):
+    kind: Literal["saved_answer"] = "saved_answer"
+    library_id: str
+    unit_id: str
+    session_id: str | None = None
+    answer_id: str | None = None
+
+
+HomeTargetOut = Annotated[
+    HomeChatTargetOut | HomeLibraryChatTargetOut | HomeOutputTargetOut | HomeItemTargetOut
+    | HomeKeyResultTargetOut | HomeLibraryTargetOut | HomeSavedAnswerTargetOut,
+    Field(discriminator="kind"),
+]
+
+
+class HomeRowOut(ApiModel):
+    kind: HomeRowKind
+    id: str
+    title: str
+    preview: str
+    preview_kind: Literal["summary", "excerpt", "status"]
+    at: str
+    libraries: list[HomeLibraryRefOut]
+    detail: str
+    state: str | None = None
+    source_kind: SourceKind | None = None
+    meta: str | None = None
+    target: HomeTargetOut
+
+
+class HomeInboxSummaryOut(ApiModel):
+    unfiled: int = 0
+    needs_review: int = 0
+    total: int = 0
+    latest_title: str | None = None
+
+
+class HomeSectionIssueOut(ApiModel):
+    section: Literal["chats", "outputs", "captures", "key_results", "inbox"]
+    message: str
+
+
+class HomeSummaryOut(ApiModel):
+    workspace_id: str
+    as_of: str
+    chats: list[HomeRowOut]
+    outputs: list[HomeRowOut]
+    captures: list[HomeRowOut]
+    key_results: list[HomeRowOut]
+    inbox: HomeInboxSummaryOut
+    issues: list[HomeSectionIssueOut]
+
+
+class HomeMatchSegmentOut(ApiModel):
+    text: str
+    match: bool
+
+
+class HomeSearchMatchOut(ApiModel):
+    field: Literal["title", "body", "passage", "summary", "plan", "sentence"]
+    method: Literal["exact", "keyword", "semantic", "hybrid"]
+    locator: str | None
+    segments: list[HomeMatchSegmentOut]
+
+
+class HomeSearchHitOut(ApiModel):
+    row: HomeRowOut
+    match: HomeSearchMatchOut
+
+
+class HomeSearchResponseOut(ApiModel):
+    query: str
+    items: list[HomeSearchHitOut]
+    has_more: bool
+    index_state: Literal["ready", "indexing", "lexical_only"]
+    counts_by_kind: dict[HomeFacet, int]

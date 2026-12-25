@@ -544,6 +544,115 @@ def test_audio_without_a_finish_acknowledgment_fails_instead_of_flushing(
     assert len(server.tasks) == 1
 
 
+@pytest.mark.parametrize("omitted", [None, ""])
+def test_task_finished_without_task_id_flushes_while_other_task_id_is_ignored(
+    tmp_path: Path, fake, monkeypatch: pytest.MonkeyPatch, omitted: str | None
+) -> None:
+    monkeypatch.setattr(realtime, "TASK_END_TIMEOUT", 1.5)
+    server = fake(never_finish=True, draft_at=None, finals=False)
+    with (
+        make_app(tmp_path, server, "qwen-audio-3.1-asr-flash") as client,
+        client.websocket_connect(V2.format(offset=0), headers=SIDECAR) as socket,
+    ):
+        assert socket.receive_json()["live"] == "stream"
+        (task,) = server.tasks
+        socket.send_json({"type": "input_audio_buffer.append", "audio": audio(100)})
+        socket.send_json({"type": "input_audio_buffer.commit"})
+        wait_for(lambda: task["finished"])
+        server.send(task, server.event("unrelated-task", "task-finished"))
+        header = (
+            {"event": "task-finished"}
+            if omitted is None
+            else {
+                "event": "task-finished",
+                "task_id": omitted,
+            }
+        )
+        server.send(task, json.dumps({"header": header}))
+        assert socket.receive_json() == {"type": "transcript.flushed", "until_ms": 100}
+
+
+@pytest.mark.parametrize("reply_text", ["对模型设定敏感是啥意思呀？", ""])
+def test_finish_timeout_recovers_unconfirmed_audio_via_upload(
+    tmp_path: Path, fake, monkeypatch: pytest.MonkeyPatch, reply_text: str
+) -> None:
+    monkeypatch.setattr(realtime, "TASK_END_TIMEOUT", 0.3)
+    uploads: list[dict[str, Any]] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        uploads.append(json.loads(request.content))
+        if not reply_text:
+            return httpx.Response(400, text="ASR_RESPONSE_HAVE_NO_WORDS")
+        return httpx.Response(200, json={"output": {"text": reply_text}})
+
+    server = fake(finals=False, never_finish=True)
+    monkeypatch.setattr("gunther.main.AsrHttpTransport", lambda: httpx.MockTransport(answer))
+    with (
+        make_app(tmp_path, server, "qwen-audio-3.1-asr-flash") as client,
+        client.websocket_connect(V2.format(offset=0), headers=SIDECAR) as socket,
+    ):
+        assert socket.receive_json()["live"] == "stream"
+        first_task = server.tasks[0]
+        socket.send_json({"type": "input_audio_buffer.append", "audio": audio(400)})
+        draft = socket.receive_json()
+        assert draft["type"] == "transcript.piece" and draft["final"] is False
+        socket.send_json({"type": "input_audio_buffer.commit"})
+        retracted = socket.receive_json()
+        assert retracted["type"] == "transcript.piece"
+        assert retracted["id"] == draft["id"] and retracted["final"] is True
+        assert retracted["text"] == ""
+        if reply_text:
+            final = socket.receive_json()
+            assert final["type"] == "transcript.piece" and final["final"] is True
+            assert final["text"] == reply_text
+            assert final["start_ms"] == 0 and final["end_ms"] == 400
+        assert socket.receive_json() == {"type": "transcript.flushed", "until_ms": 400}
+        server.wait_closed(first_task)
+    assert [item["model"] for item in uploads] == ["qwen-audio-3.1-asr-flash"]
+
+
+def test_finish_wait_resets_on_results_and_skips_upload_for_duplex_only_model(
+    tmp_path: Path, fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(realtime, "TASK_END_TIMEOUT", 0.35)
+    uploads: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        uploads.append(request)
+        return httpx.Response(200, json={"output": {"text": "unexpected"}})
+
+    server = fake(draft_at=None, finals=False, never_finish=True)
+    monkeypatch.setattr("gunther.main.AsrHttpTransport", lambda: httpx.MockTransport(answer))
+    with (
+        make_app(tmp_path, server, "fun-asr-realtime") as client,
+        client.websocket_connect(V2.format(offset=0), headers=SIDECAR) as socket,
+    ):
+        assert socket.receive_json()["live"] == "stream"
+        (task,) = server.tasks
+        socket.send_json({"type": "input_audio_buffer.append", "audio": audio(100)})
+        socket.send_json({"type": "input_audio_buffer.commit"})
+        wait_for(lambda: task["finished"])
+        time.sleep(0.2)
+        server.send(task, server.result(task["id"], {"sentence_id": 1, "text": "still going"}))
+        assert socket.receive_json()["text"] == "still going"
+        time.sleep(0.2)
+        server.end(task)
+        assert socket.receive_json() == {"type": "transcript.flushed", "until_ms": 100}
+
+    duplex_dir = tmp_path / "duplex"
+    duplex_dir.mkdir()
+    with (
+        make_app(duplex_dir, server, "fun-asr-realtime") as client,
+        client.websocket_connect(V2.format(offset=0), headers=SIDECAR) as socket,
+    ):
+        assert socket.receive_json()["live"] == "stream"
+        socket.send_json({"type": "input_audio_buffer.append", "audio": audio(100)})
+        socket.send_json({"type": "input_audio_buffer.commit"})
+        error = socket.receive_json()
+        assert error["type"] == "service.error" and error["code"] == "finish_unconfirmed"
+    assert uploads == []
+
+
 @pytest.mark.parametrize("terminal", ["task-finished", "task-failed"])
 def test_late_results_and_task_completion_precede_flush_after_exact_coverage(
     tmp_path: Path, fake, terminal: str

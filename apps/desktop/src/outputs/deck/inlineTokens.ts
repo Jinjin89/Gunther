@@ -37,7 +37,11 @@ export function citedIn(raw: string): { numbers: number[]; unverified: boolean }
   let unverified = false;
   for (const token of tokens(raw)) {
     if (token.t === "cite") { if (token.unverified) unverified = true; else for (const n of token.n) if (!numbers.includes(n)) numbers.push(n); }
-    else if ((token.t === "bold" || token.t === "em") && token.v) { const inner = citedIn(token.v); inner.numbers.forEach((n) => { if (!numbers.includes(n)) numbers.push(n); }); }
+    else if (token.t === "bold" || token.t === "em") {
+      const inner = citedIn(token.v);
+      unverified ||= inner.unverified;
+      for (const n of inner.numbers) if (!numbers.includes(n)) numbers.push(n);
+    }
   }
   return { numbers, unverified };
 }
@@ -60,10 +64,12 @@ export function shortSource(source: string, limit = 40): string {
 export function sourceLine(text: string, numbers: number[], sources: string[] | undefined, width = 1000): string {
   const { numbers: cited, unverified } = citedIn(text);
   const names = [...new Set(cited.map((n) => sources?.[numbers.indexOf(n)]).filter((s): s is string => !!s).map((s) => shortSource(s)))];
-  if (unverified) names.push("model knowledge, not verified");
-  if (!names.length) return "";
+  // Keep the legend visible when the source list is shortened.
+  const legend = unverified ? "✦ model knowledge" : "";
+  if (!names.length) return legend ? `Sources: ${legend}` : "";
   for (let keep = names.length; keep >= 1; keep -= 1) {
-    const line = `Sources: ${names.slice(0, keep).join("; ")}${keep < names.length ? ` +${names.length - keep} more` : ""}`;
+    const more = keep < names.length ? ` +${names.length - keep} more` : "";
+    const line = `Sources: ${names.slice(0, keep).join("; ")}${more}${legend ? `; ${legend}` : ""}`;
     if (keep === 1 || textWidth(line, 14) <= width) return line;
   }
   return "";

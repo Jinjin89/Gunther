@@ -21,6 +21,7 @@ _STORAGE_ONLY = "Storage settings are only on the desktop"
 _ACTIVITY_ONLY = "Activity controls are only on the desktop"
 _TRASH_ONLY = "Permanent and bulk trash actions are only on the desktop"
 _PROCESSING_ONLY = "Processing administration is only on the desktop"
+_HOME_ONLY = "Home is only on the desktop"
 
 _KEY_RESULT_ORIGIN = "/api/knowledge-bases/{base_id}/key-results/origins/{origin_kind}/{origin_id}"
 _ARTIFACT = "/api/knowledge-bases/{knowledge_base_id}/artifacts/{artifact_id}"
@@ -35,10 +36,13 @@ class OwnerRoute:
     denial_detail: str | None = None
     body: dict[str, object] | None = None
     path_params: dict[str, str] = field(default_factory=dict)
+    query: dict[str, str] = field(default_factory=dict)
 
 
 # Schema-valid request fixtures reach the owner check before any route effects.
 OWNER_ONLY_ROUTES = {
+    ("GET", "/api/home/summary"): OwnerRoute(200, _HOME_ONLY),
+    ("GET", "/api/home/search"): OwnerRoute(200, _HOME_ONLY, query={"q": "local"}),
     ("GET", "/api/storage"): OwnerRoute(200, _STORAGE_ONLY),
     ("POST", "/api/storage/reveal"): OwnerRoute(200, _STORAGE_ONLY),
     ("GET", "/api/activity"): OwnerRoute(200, _ACTIVITY_ONLY),
@@ -333,7 +337,8 @@ def test_devices_cannot_run_desktop_administration(desktop_and_gateway, monkeypa
     for client in (gateway, desktop):
         for method, path, case in routes:
             response = client.request(
-                method, path, headers=bearer, json=case.body, follow_redirects=False,
+                method, path, headers=bearer, params=case.query, json=case.body,
+                follow_redirects=False,
             )
             assert response.status_code == 403, (method, path)
             if case.denial_detail is not None:
@@ -344,7 +349,9 @@ def test_devices_cannot_run_desktop_administration(desktop_and_gateway, monkeypa
 
     for method, path, case in routes:
         if case.desktop_status is not None:
-            response = desktop.request(method, path, headers=owner, json=case.body)
+            response = desktop.request(
+                method, path, headers=owner, params=case.query, json=case.body,
+            )
             assert response.status_code == case.desktop_status, (method, path)
     open_folder.assert_called_once_with(desktop.app.state.library_folders.root)
     stop.assert_called_once_with()

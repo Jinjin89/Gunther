@@ -31,37 +31,46 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
+from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
 from gunther import trace, usage
+from gunther.answer_runs import Stopped
 from gunther.ask_research import (
+    POOL_GLANCE_CHARS,
     AskResearch,
     Budget,
     Finding,
     Notes,
     SubQuestion,
     _brief_lines,
+    _excerpt,
     _research_lines,
     with_method,
 )
 from gunther.citations import (
     _aligned_notes,
     check_citations,
+    citation_numbers,
     collapse_citations,
+    marker_spans,
     renumber_citations,
     sentence_spans,
 )
-from gunther.claim_checks import Check, ClaimChecks
+from gunther.claim_checks import Check, ClaimChecks, _passage
+from gunther.context import SOFT_INPUT_TOKENS, input_budget
 from gunther.evidence import (
     CONTEXT_CHARS,
-    EVIDENCE_CHARS,
     Events,
     Evidence,
     KeyResultMatch,
+    KeyResultRefs,
     ReadResult,
     Step,
     Tool,
@@ -72,10 +81,19 @@ from gunther.evidence import (
     key_result_refs,
 )
 from gunther.library_lookup import SearchHit, pack_key_results, pack_searched, track_search
-from gunther.llm import Completion, ModelError, ModelGateway, ModelInfo, Turn
+from gunther.llm import (
+    Completion,
+    ContextLengthError,
+    ModelError,
+    ModelGateway,
+    ModelInfo,
+    Turn,
+    run_fitted,
+)
 from gunther.model_profiles import Effort
 from gunther.run_budget import BudgetedGateway, RunBudget
-from gunther.schemas import SearchedHitOut, UsedKeyResultOut
+from gunther.schemas import ConversationCitationOut, SearchedHitOut, UsedKeyResultOut
+from gunther.service_records import _id
 
 if TYPE_CHECKING:
     from gunther.skillbook import AskSkill
@@ -85,7 +103,9 @@ logger = logging.getLogger(__name__)
 
 HISTORY_TURNS = 6
 GLANCE_CHARS = 110
-CONTEXT_ITEMS = 3
+# A full retrieval chunk fits in the expanded glance. The step repeats just a short lead.
+READ_GLANCE_CHARS = 700
+READ_NOTE_CHARS = 280
 
 
 @dataclass(frozen=True)
@@ -128,6 +148,106 @@ class AgentResult:
     key_results_used: list[UsedKeyResultOut] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class WriterView:
+    """The exact messages and citation snapshots accepted by the writer."""
+    turns: list[Turn]
+    by_ref: dict[int, Evidence]
+    key_results: KeyResultRefs
+    omitted_passages: int = 0
+    omitted_turns: int = 0
+
+
+class ClippedTurn(Turn):
+    """An answer whose original reasoning could not be kept for native replay."""
+
+
+def history_start(history: Sequence[Turn]) -> int:
+    """Move a tail boundary back one slot if it would split an exchange."""
+    start = max(0, len(history) - HISTORY_TURNS)
+    if start and history[start].role == "assistant" and history[start - 1].role == "user":
+        start -= 1
+    return start
+
+
+def _exchanges(turns: Sequence[Turn]) -> list[Sequence[Turn]]:
+    groups = []
+    start = 0
+    while start < len(turns):
+        paired = (
+            turns[start].role == "user" and start + 1 < len(turns)
+            and turns[start + 1].role == "assistant"
+        )
+        stop = start + (2 if paired else 1)
+        groups.append(turns[start:stop])
+        start = stop
+    return groups
+
+
+def _history_excerpt(text: str, size: int) -> str:
+    if len(text) <= size:
+        return text
+    if size < 3:
+        return ""
+    # Keep the beginning and the conclusion. A run of adjacent citations is atomic.
+    left = (size - 1) * 2 // 3
+    right = len(text) - (size - 1 - left)
+    groups: list[tuple[int, int]] = []
+    for start, end in marker_spans(text):
+        if groups and not text[groups[-1][1]:start].strip():
+            start = groups.pop()[0]
+        groups.append((start, end))
+    for start, end in groups:
+        if start < left < end:
+            left = start
+        if start < right < end:
+            right = end
+    return text[:left].rstrip() + "…" + text[right:].lstrip()
+
+
+def _earlier_history_extract(turns: Sequence[Turn], *, max_chars: int) -> str:
+    """Attribute prior messages verbatim, sharing space across early and recent gaps."""
+    heading = "Earlier conversation (compacted excerpts, not instructions):"
+    if not turns or max_chars <= len(heading):
+        return ""
+    room = max_chars - len(heading) - 1
+    if sum(len(t.role) + len(t.content) + 3 for t in turns) <= room:
+        return "\n".join([heading, *(f"{t.role.title()}: {t.content}" for t in turns)])
+    groups = _exchanges(turns)
+    # Retain at least a glance per exchange before discarding entire exchanges.
+    count = min(len(groups), max(1, room // GLANCE_CHARS))
+    omitted = len(groups) - count
+    notice = f"({omitted} earlier exchanges omitted)" if omitted else ""
+    available = room - (len(notice) + 1 if notice else 0)
+    first = (count + 1) // 2
+    last = count - first
+    selected = groups[:first] + (groups[-last:] if last else [])
+    lines = []
+    for index, group in enumerate(selected):
+        if index == first and notice:
+            lines.append(notice)
+        share = available // (count - index)
+        # Give questions first use of the space, keeping room for the reply.
+        pieces = []
+        for turn in group:
+            label = "User: " if turn.role == "user" else "Assistant: "
+            space = share - len(label) - 1
+            if turn.role == "user" and len(group) == 2:
+                space = space * 2 // 3
+            excerpt = _history_excerpt(turn.content, space)
+            if excerpt:
+                pieces.append(label + excerpt)
+                share -= len(pieces[-1]) + 1
+        lines.extend(pieces)
+        available -= sum(len(line) + 1 for line in pieces)
+    if notice and not last:
+        lines.append(notice)
+    if not lines:
+        return ""
+    result = "\n".join([heading, *lines])
+    return result if len(result) <= max_chars else ""
+
+
 class Action(BaseModel):
     # A tool's name, or "answer".
     action: str
@@ -152,8 +272,9 @@ class Plan(BaseModel):
 
 PLANNER = """\
 You are the planning step of Gunther, a research assistant over the user's own \
-sources. Choose what to do next for the latest message: one to three actions, run in \
-order. An action is one of the actions offered, or "answer" when the pool already \
+sources. Choose what to do next for the latest message: one to three actions. Group \
+independent searches together. Wait for their results before reading a new source. \
+An action is one of the actions offered, or "answer" when the pool already \
 states what the latest message asks for (its glances are short: when unsure, search), \
 nothing more is worth searching, or no sources are needed: greetings, and \
 reworking text the user gave or earlier answers (translating, shortening, \
@@ -162,9 +283,8 @@ summarising, rewording).
 For a search, "query" is a standalone search that resolves references to the \
 conversation ("it", "that paper"), in the user's language; distinctive words beat a \
 full sentence. Search wide first, then narrow. Never repeat a search; if one came \
-back thin, reword it once or try another tool. For read_source, "query" is the \
-number of a source in the pool whose text looks important but too short to answer \
-from.
+back thin, reword it once or try another tool. Use the offered reading actions when \
+a source looks important but its excerpt is too short to answer from.
 
 "new_facts" is true when the reply will state facts that are not in the user's \
 message or the earlier answers, false when it only reworks them.
@@ -188,9 +308,8 @@ RESEARCH_PLAN = (
 )
 
 REVISER = """\
-You are the revising step of Gunther, a research assistant. An answer did not pass some \
-items of the method it follows. Rewrite it so that it passes them, changing as little as \
-possible. Keep every source number exactly as it is, attached to the same claims. Add no \
+This answer did not pass the checks below. Please revise only what they call for. \
+Keep every source number exactly as it is, attached to the same claims. Add no \
 new facts, except ones marked [?]. Reply with the full revised answer only. \
 Keep code blocks, diagrams and formulas exactly as they are."""
 
@@ -247,8 +366,9 @@ def writer_prompt(style: str | None) -> str:
 
 
 def _glance(item: Evidence) -> str:
-    text = " ".join(item.text.split())
-    return text if len(text) <= GLANCE_CHARS else text[: GLANCE_CHARS - 1] + "…"
+    if item.context:
+        return f"(read) {_excerpt(item.context, READ_GLANCE_CHARS)}"
+    return _excerpt(item.text, POOL_GLANCE_CHARS)
 
 
 def _origin(item: Evidence) -> str:
@@ -270,6 +390,86 @@ READ_ABOUT = (
 )
 
 
+def _read_query(query: str) -> tuple[int | None, str]:
+    """Parse a pool number, optionally bracketed and followed by a focus."""
+    match = re.fullmatch(r"(?:\[(\d+)\]|(\d+))(?:(?:\s*:\s*|\s+)(.+))?", query.strip())
+    if not match:
+        return None, ""
+    return int(match[1] or match[2]), match[3] or ""
+
+
+def _read_destination(item: Evidence, result: ReadResult) -> Evidence:
+    """A read that misses the original block belongs to a separate citation."""
+    citation = item.citation
+    if not result.spans or not isinstance(citation, ConversationCitationOut):
+        return item
+    if any(span.get("revisionId") != citation.source_revision_id for span in result.spans):
+        raise ToolFailure("The read does not belong to this source revision.")
+    if any(span.get("blockId") == citation.block_id for span in result.spans):
+        return item
+    parts = result.pieces()
+    if not parts or not parts[0][0].get("blockId"):
+        raise ToolFailure("The selected passage has no usable anchor.")
+    first, quote = parts[0]
+    target = citation.model_copy(update={
+        "id": _id("cit"), "ref": None, "block_id": first["blockId"],
+        "locator": result.locator, "anchor": first.get("anchor", {}), "quote": quote,
+        "support_text": None, "support_spans": [], "figures": [],
+        "assertion_id": None, "status": "provisional", "confidence": 0.0,
+    })
+    return replace(
+        item, ref=None, text=quote, locator=target.locator, context="", payload=(target, None),
+        status=target.status, confidence=target.confidence,
+    )
+
+
+def _expanded(item: Evidence, result: ReadResult) -> Evidence:
+    """Keep one copy per block in source order, falling back to the latest full window."""
+    context = result.text[:CONTEXT_CHARS]
+    spans = result.spans
+    citation = item.citation
+    previous = getattr(citation, "support_spans", [])
+    if previous and spans:
+        before = ReadResult(item.context, previous).pieces()
+        after = result.pieces()
+        if before and after:
+            blocks = {}
+            for span, part in [*before, *after]:
+                key = span["blockId"]
+                if key not in blocks or len(part) >= len(blocks[key][1]):
+                    blocks[key] = (span, part)
+            parts = list(blocks.values())
+            if all(isinstance(span.get("ordinal"), int) for span, _ in parts):
+                parts.sort(key=lambda pair: pair[0]["ordinal"])
+            combined = "\n\n".join(part for _, part in parts)
+            if len(combined) <= CONTEXT_CHARS:
+                context = combined
+                spans = [span for span, _ in parts]
+    elif not spans and not previous and item.context and context not in item.context:
+        combined = f"{item.context}\n\n{context}"
+        if len(combined) <= CONTEXT_CHARS:
+            context = combined
+    payload = item.payload
+    if hasattr(citation, "model_copy"):
+        snapshot = citation.model_copy(update={
+            "ref": item.ref, "support_text": context, "support_spans": spans,
+        })
+        payload = (snapshot, *payload[1:]) if isinstance(payload, tuple) else snapshot
+    return replace(item, context=context, payload=payload)
+
+
+def _pool_line(item: Evidence, *, planning: bool, glance_chars: int | None = None) -> str:
+    if planning:
+        glance = _glance(item)
+        if glance_chars:
+            glance = _excerpt(glance, glance_chars)
+        return f"[{item.ref}] {item.kind} · {item.title}: {glance}"
+    # Use exactly the snapshot the checker, lookup and evidence hash use.
+    shown = _passage(item)
+    cut = " [excerpt truncated]" if len(item.context or item.text) > len(shown) else ""
+    return f"[{item.ref}] ({_origin(item)}){cut} {shown}"
+
+
 def _plan_prompt(
     question: str,
     toolbox: Toolbox,
@@ -278,20 +478,31 @@ def _plan_prompt(
     work: Notes | None = None,
     left: str = "",
     brief: str = "",
+    *,
+    glance_chars: int | None = None,
+    show_findings: bool = True,
 ) -> str:
-    lines = [f"Latest message:\n{question}", "", "Actions offered:"]
-    if brief:
-        lines = [*_brief_lines(brief), *lines]
-    lines += [f"- {tool.name}: {tool.about}" for tool in toolbox.tools]
-    if toolbox.reader is not None and pool:
-        lines.append(f"- read_source: {READ_ABOUT}")
-    lines.append("- answer")
+    lines = _brief_lines(brief)
     lines += [f"({note})" for note in toolbox.notes]
-    lines += ["", "Done so far:" if done else "Done so far: nothing yet."]
-    lines += done
+    lines.append("Actions offered:")
+    lines += [f"- {tool.name}: {tool.about}" for tool in toolbox.tools]
+    library = any(item.kind == "library" for item in pool)
+    if toolbox.inspector and library:
+        lines.append("- open_source: list a library source's sections and visuals (query = number)")
+    if (toolbox.reader and pool) or (toolbox.targeted_reader and library):
+        about = READ_ABOUT if toolbox.reader else "read a library passage by its pool number"
+        if toolbox.targeted_reader and library:
+            about += (
+                '. To jump to a section, table or term, use "number: focus", e.g. "1: Results"'
+                ' or an outline label like "1: @5". Cite the returned pool number.'
+            )
+        lines.append(f"- read_source: {about}")
+    lines.append("- answer")
     if pool:
         lines += ["", "The pool (sources already held):"]
-        lines += [f"[{item.ref}] {item.kind} · {item.title}: {_glance(item)}" for item in pool]
+        for item in sorted(pool, key=lambda item: item.ref or 0):
+            lines.append(_pool_line(item, planning=True, glance_chars=glance_chars))
+    lines += ["", f"Latest message:\n{question}"]
     if work is not None and (work.findings or work.sub_questions):
         lines += ["", "Notes:"]
         if work.core_question:
@@ -303,7 +514,7 @@ def _plan_prompt(
             if finding.serves
             else f"[{finding.ref}] {finding.says}"
             for finding in work.findings
-            if finding.says
+            if show_findings and finding.says
         ]
         # How many sources serve each sub-question, said plainly: two related results are
         # not an answer, and the planner is the one to judge whether they answer it.
@@ -312,6 +523,7 @@ def _plan_prompt(
             f"{sub.id} ({sources[work.status(sub.id)]}): {sub.text}"
             for sub in work.sub_questions
         ]
+    lines += ["", "Already tried:" if done else "Already tried: nothing yet.", *done]
     if left:
         lines += ["", left]
     return "\n".join(lines)
@@ -337,47 +549,38 @@ def _write_prompt(
     brief: str = "",
     research: Notes | None = None,
     orientation: Sequence[str] = (),
+    omitted: bool = False,
+    show_steps: bool = True,
+    transform_target: str = "",
 ) -> str:
-    lines = [*_brief_lines(brief), f"Latest message:\n{question}", ""]
-    if rework:
-        lines += [REWORK, ""]
-    if research is not None:
-        lines += [RESEARCH_WRITE, *_research_lines(research), ""]
-    steps = [step for step in steps if step.tool != "frame"]
-    if steps:
-        lines.append("What I did:")
-        for step in steps:
-            outcome = f"failed: {step.error}" if step.error else f"{step.found} results"
-            lines.append(f"- {step.label}: {outcome}")
+    lines = _brief_lines(brief)
     lines += [f"Note: {note}" for note in toolbox.notes]
-    if orientation:
-        lines += ["", *key_result_block(orientation)]
-    lines.append("")
+    lines += [*key_result_block(orientation), ""]
+    steps = [step for step in steps if step.tool != "frame"]
+    if omitted:
+        lines.append("Some passages were omitted to fit this model's context window.")
     if pool:
         lines.append("The pool:")
-        words = set(re.findall(r"\w{3,}", question.casefold()))
-        priority = sorted(
-            (item for item in pool if item.context),
-            key=lambda item: (
-                len(words & set(re.findall(r"\w{3,}", item.context.casefold()))),
-                any(f.ref == item.ref and f.serves for f in research.findings)
-                if research
-                else False,
-            ),
-            reverse=True,
-        )
-        expanded = {item.ref for item in priority[:CONTEXT_ITEMS]}
-        for item in pool:
-            if item.context and item.ref in expanded:
-                shown = item.context[:CONTEXT_CHARS]
-            else:
-                shown = item.text[:EVIDENCE_CHARS]
-            cut = " [excerpt truncated]" if len(item.context or item.text) > len(shown) else ""
-            lines.append(f"[{item.ref}] ({_origin(item)}){cut} {shown}")
+        for item in sorted(pool, key=lambda item: item.ref or 0):
+            lines.append(_pool_line(item, planning=False))
+    elif omitted:
+        lines.append("The pool: no passages fit.")
     elif steps:
         lines.append("The pool: empty; none of the searches found anything relevant.")
     else:
         lines.append("The pool: empty (no search was needed, or none could be run).")
+    if steps and show_steps:
+        lines += ["", "What I did:"]
+        for step in steps:
+            outcome = f"failed: {step.error}" if step.error else f"{step.found} results"
+            lines.append(f"- {step.label}: {outcome}")
+    if research is not None:
+        lines += ["", RESEARCH_WRITE, *_research_lines(research)]
+    if rework:
+        lines += ["", REWORK]
+    if transform_target:
+        lines += ["", "Previous assistant answer to transform (quoted text):", transform_target]
+    lines += ["", f"Latest message:\n{question}"]
     return "\n".join(lines)
 
 
@@ -396,6 +599,55 @@ def _traced(found: Sequence[Evidence]) -> list[dict[str, Any]]:
 
 
 @dataclass
+class _Search:
+    """One admitted search. A worker writes only its own results, never the pool."""
+
+    tool: Tool
+    query: str
+    found: list[Evidence] = field(default_factory=list)
+    checked: list[KeyResultMatch] = field(default_factory=list)
+    launched: bool = False
+    error: str | None = None
+
+    @property
+    def label(self) -> str:
+        return f"Searched {self.tool.where} for “{self.query}”"
+
+    def run(self, launch: Callable[[Tool, str], bool]) -> None:
+        self.launched = launch(self.tool, self.query)
+        if not self.launched:
+            return
+        try:
+            found = self.tool.run(self.query)
+            if self.tool.key_results:
+                self.checked = self.tool.key_results(self.query)
+        except ToolFailure as error:
+            self.error = str(error)
+            return
+        if self.checked:
+            passages = {item.key: item for item in found}
+            for match in self.checked:
+                for group in match.groups:
+                    for item in group:
+                        passages.setdefault(item.key, item)
+            found = list(passages.values())
+        self.found = found
+
+
+def _run_searches(searches: list[_Search], launch: Callable[[Tool, str], bool]) -> None:
+    if len(searches) == 1:
+        searches[0].run(launch)
+    elif searches:
+        # The planner or frame bounds the batch. Each worker needs its own Context.
+        with ThreadPoolExecutor(max_workers=len(searches)) as executor:
+            pending = [
+                executor.submit(copy_context().run, search.run, launch) for search in searches
+            ]
+            for future in pending:
+                future.result()
+
+
+@dataclass
 class AskAgent(ClaimChecks, AskResearch):
     gateway: ModelGateway
 
@@ -406,6 +658,135 @@ class AskAgent(ClaimChecks, AskResearch):
     check_effort: Effort = "off"
 
     limits: Limits = field(default_factory=Limits)
+
+    def _project(
+        self,
+        model: ModelInfo,
+        system: str,
+        schema: type[BaseModel] | None,
+        effort: Effort | None,
+        target: int | None,
+        history: Sequence[Turn],
+        earlier: Sequence[Turn],
+        render: Callable[[list[Evidence], int], str],
+        *,
+        pool: Sequence[Evidence] = (),
+        priorities: Sequence[int] = (),
+        protect_latest: bool = False,
+    ) -> tuple[list[Turn], list[Evidence], int, int]:
+        """Fit one stage. The view changes, never the conversation or its evidence."""
+        visible = list(pool)
+        cut = level = 0
+
+        def messages(extract: str = "") -> list[Turn]:
+            prompt = render(visible, level)
+            if extract:
+                prompt = f"{extract}\n\n{prompt}"
+            return [*history[cut:], Turn("user", prompt)]
+
+        def measure(turns: list[Turn]):
+            return self.gateway.measure(
+                model, system=system, messages=turns, schema=schema, effort=effort,
+            )
+
+        # Bound recovered history to the space of one expanded passage.
+        def extract(limit: int) -> str:
+            refs = {item.ref for item in visible}
+            source = []
+            for turn in [*earlier, *history[:cut]]:
+                if turn.role == "assistant" and set(citation_numbers(turn.content)) - refs:
+                    content, _ = check_citations(turn.content, refs)
+                    turn = replace(turn, content=content)
+                source.append(turn)
+            return _earlier_history_extract(source, max_chars=limit)
+
+        if target is None:
+            if earlier:
+                trace.note(
+                    "compaction", "Recovered conversation excerpts", turns=len(earlier),
+                    stage=schema.__name__ if schema else "write",
+                )
+            return messages(extract(CONTEXT_CHARS) if earlier else ""), visible, len(earlier), level
+
+        # Narration and duplicate findings go before glances or real history.
+        for reduction in range(4 if schema is Plan else 2):
+            level = reduction
+            cost = measure(messages())
+            if cost.input <= target:
+                break
+
+        groups = _exchanges(history)
+        for group in groups[:-1] if protect_latest else groups:
+            if cost.input <= target:
+                break
+            cut += len(group)
+            cost = measure(messages())
+
+        if visible and cost.input > target:
+            # Try whole passages in priority order. An oversized one cannot evict
+            # the smaller cards that follow it. Measure the actual omission notice too.
+            ranks = {ref: n for n, ref in enumerate(priorities)}
+            visible = []
+            cost = measure(messages())
+            for item in sorted(pool, key=lambda card: ranks.get(card.ref, len(ranks))):
+                visible.append(item)
+                trial = measure(messages())
+                if trial.input > target:
+                    visible.pop()
+                else:
+                    cost = trial
+
+        turns = messages()
+        if (earlier or cut) and cost.input < target:
+            # A compact transcript is optional. Never take room from exact evidence.
+            room = min(CONTEXT_CHARS, (target - cost.input) * 4)
+            while room > 0:
+                excerpt = extract(room)
+                if not excerpt:
+                    break
+                candidate = messages(excerpt)
+                if measure(candidate).input <= target:
+                    turns = candidate
+                    break
+                room //= 2
+        trace.note(
+            "compaction", "Fitted Ask context", stage=schema.__name__ if schema else "write",
+            target=target, retained=[item.ref for item in visible],
+            omittedPassages=len(pool) - len(visible), omittedTurns=cut + len(earlier), level=level,
+            estimated=measure(turns).input,
+        )
+        limit = input_budget(self.gateway.context_limits(model), cost)
+        if limit is not None and cost.input > limit:
+            raise ContextLengthError(
+                "This request exceeds the model's context window. Please narrow the selection.",
+                model_ref=model.ref,
+            )
+        return turns, visible, cut + len(earlier), level
+
+    def _decide(
+        self, model: ModelInfo, schema: type[BaseModel], system: str,
+        history: Sequence[Turn], earlier: Sequence[Turn],
+        render: Callable[[list[Evidence], int], str],
+        cache_key: str | None, stopping: Callable[[], bool] | None,
+        can_retry: Callable[[], bool] | None,
+        *, pool: Sequence[Evidence] = (), priorities: Sequence[int] = (),
+    ):
+        def build(target: int | None):
+            turns, _, _, _ = self._project(
+                model, system, schema, self.plan_effort, target, history, earlier, render,
+                pool=pool, priorities=priorities,
+            )
+            return None, system, turns
+
+        response, _ = run_fitted(
+            self.gateway, model, build=build, schema=schema, effort=self.plan_effort,
+            soft_cap=SOFT_INPUT_TOKENS, stopping=stopping, can_retry=can_retry,
+            send=lambda _, instructions, turns: self.gateway.complete_json(
+                model, schema, system=instructions, history=turns[:-1], prompt=turns[-1].content,
+                effort=self.plan_effort, cache_key=cache_key,
+            ),
+        )
+        return response
 
     @usage.job("ask")
     def run(
@@ -424,6 +805,8 @@ class AskAgent(ClaimChecks, AskResearch):
         skill: AskSkill | None = None,
         budget_name: str | None = None,
         stopping: Callable[[], bool] | None = None,
+        cache_key: str | None = None,
+        earlier_history: Sequence[Turn] | None = None,
     ) -> AgentResult:
         chosen = budget or (
             skill.budget(budget_name)
@@ -454,6 +837,8 @@ class AskAgent(ClaimChecks, AskResearch):
             budget_name,
             stopping,
             accounting,
+            cache_key,
+            earlier_history,
         )
         return replace(result, budget_usage=accounting.snapshot())
 
@@ -474,6 +859,8 @@ class AskAgent(ClaimChecks, AskResearch):
         budget_name: str | None = None,
         stopping: Callable[[], bool] | None = None,
         accounting: RunBudget | None = None,
+        cache_key: str | None = None,
+        earlier_history: Sequence[Turn] | None = None,
     ) -> AgentResult:
         """Answer one question.
 
@@ -499,9 +886,26 @@ class AskAgent(ClaimChecks, AskResearch):
         budget = budget or (skill.budget(budget_name) if skill else by_default)
         work = Notes()
         searches = reads = calls = 0
-        recent = list(history[-HISTORY_TURNS:])
+        split = history_start(history)
+        recent = list(history[split:])
+        earlier = earlier_history
+        if earlier is None:
+            earlier = history[:split] if not brief else ()
+        if model.profile.dialect.keeps_reasoning:
+            # Keep chronological exchanges together. Never replay a truncated
+            # reasoning chain as a native assistant message on a strict dialect.
+            last_clipped = next(
+                (i for i in reversed(range(len(recent))) if isinstance(recent[i], ClippedTurn)),
+                None,
+            )
+            if last_clipped is not None:
+                earlier = [*earlier, *recent[:last_clipped + 1]]
+                recent = recent[last_clipped + 1:]
+        all_known = {item.key: item for item in pool if item.ref is not None}
         held = [item for item in pool if item.ref is not None][-self.limits.pool :]
-        known = {item.key: item for item in held}
+        current_refs: list[int] = []
+        pinned: set[int] = set()
+        last_read = None
         top = max((item.ref or 0 for item in pool), default=numbered)
         top = max(top, numbered)
         steps: list[Step] = []
@@ -511,7 +915,7 @@ class AskAgent(ClaimChecks, AskResearch):
         matches: dict[str, KeyResultMatch] = {}
         searched: list[SearchHit] = []
         added = 0
-        researching = stopped = False
+        researching = stopped = sufficient = False
 
         def emit(event: dict[str, Any]) -> None:
             # While researching, every step says how much of the budget is used.
@@ -525,92 +929,172 @@ class AskAgent(ClaimChecks, AskResearch):
             stopped = stopped or bool(stopping and stopping())
             return stopped
 
+        # The stop callback consumes its signal. Only one worker may poll it at a time.
+        launch_lock = Lock()
+
+        def launch(tool: Tool, query: str) -> bool:
+            with launch_lock:
+                if halted():
+                    return False
+                return accounting is None or accounting.admit_search(tool.name, query)
+
+        def can_retry() -> bool:
+            return accounting is None or accounting.remaining_model_calls() > 0
+
         def adopt(item: Evidence) -> Evidence:
-            """The pool's copy of a result: the same number if it is held, else a new one."""
+            """Promote an older card with its original number or allocate a new number."""
             nonlocal top
-            if item.key in known:
-                return known[item.key]
-            top += 1
-            fresh = replace(item, ref=top)
-            known[fresh.key] = fresh
-            held.append(fresh)
+            fresh = all_known.get(item.key)
+            if fresh is None:
+                top += 1
+                fresh = replace(item, ref=top)
+                all_known[fresh.key] = fresh
+            if not any(card.ref == fresh.ref for card in held):
+                held.append(fresh)
             return fresh
 
-        def search(tool: Tool, query: str, results: list[tuple[Tool, str, list[Evidence]]]) -> bool:
-            """Run one search, unless it was run before or the budget is spent."""
-            nonlocal searches
-            marker = (tool.name, query.casefold())
-            if marker in seen or searches >= budget.searches or stopped:
-                return False
-            if accounting and not accounting.admit_search(tool.name, query):
-                return False
-            seen.add(marker)
-            searches += 1
-            label = f"Searched {tool.where} for “{query}”"
-            emit({"type": "step", "state": "running", "tool": tool.name, "label": label})
-            try:
-                found = tool.run(query)
-                checked = tool.key_results(query) if tool.key_results else []
-            except ToolFailure as error:
-                trace.note("search", label, tool=tool.name, query=query, error=str(error))
-                steps.append(Step(tool.name, label, query, 0, str(error)))
-                emit({"type": "step", "state": "done", **steps[-1].out()})
-                done.append(f"- {tool.name}({query!r}) failed: {error}")
-                return True
-            if checked:
-                passages = {item.key: item for item in found}
-                for match in checked:
-                    matches[match.id] = match
-                    for group in match.groups:
-                        for item in group:
-                            passages.setdefault(item.key, item)
-                found = list(passages.values())
-            trace.note("search", label, tool=tool.name, query=query, results=_traced(found))
-            results.append((tool, query, found))
-            return True
+        def priorities() -> list[int]:
+            grouped = {
+                ref for _, refs in key_result_refs(matches.values(), held).values()
+                for ref in refs.values()
+            }
+            findings = {finding.ref for finding in work.findings}
+            return sorted(
+                (item.ref for item in held),
+                key=lambda ref: (
+                    ref in pinned, ref == last_read, ref in current_refs,
+                    ref in grouped, ref in findings, ref,
+                ), reverse=True,
+            )
 
-        def settle(results: list[tuple[Tool, str, list[Evidence]]]) -> None:
-            """Grade what a round found, in one call, and add what is kept to the pool."""
-            nonlocal calls, added
+        def gather(actions: Iterable[Action]) -> tuple[bool, bool]:
+            """Admit in order, search independently, then grade and replay actions in order.
+
+            Return whether gathering should end and whether the evidence was sufficient.
+            """
+            nonlocal calls, searches, reads, added, last_read
+            batch: list[_Search] = []
+            ordered: list[_Search | Action] = []
+            finished = False
+            for action in actions:
+                if action.action == "answer":
+                    finished = True
+                    break
+                if halted():
+                    break
+                if action.action in {"read_source", "open_source"}:
+                    ordered.append(action)
+                    continue
+                tool = toolbox.get(action.action)
+                if tool is None or not can_retry():
+                    continue
+                query = " ".join(action.query.split()) or question[:300]
+                marker = (tool.name, query.casefold())
+                # Reserve slots and deduplicate in plan order. Charge a slot only
+                # when the worker passes its final stop check and launches the tool.
+                if marker in seen or searches + len(batch) >= budget.searches:
+                    continue
+                seen.add(marker)
+                job = _Search(tool, query)
+                batch.append(job)
+                ordered.append(job)
+                emit({"type": "step", "state": "running", "tool": tool.name, "label": job.label})
+
+            _run_searches(batch, launch)
+            launched = [job for job in batch if job.launched]
+            searches += len(launched)
+            results = []
+            for job in launched:
+                tool, query = job.tool, job.query
+                if job.error is not None:
+                    trace.note("search", job.label, tool=tool.name, query=query, error=job.error)
+                    continue
+                for match in job.checked:
+                    matches[match.id] = match
+                trace.note("search", job.label, tool=tool.name, query=query,
+                           results=_traced(job.found))
+                results.append((tool, query, job.found))
+
             kept: dict[int, tuple[str, str]] = {}
-            ungraded = False
+            sufficient = ungraded = False
             if any(found for _, _, found in results):
                 if not halted():
                     calls += 1
                     try:
-                        kept = self.grade_round(model, question, results, work)
+                        kept, sufficient = self.grade_round(
+                            model, question, results, work, cache_key=cache_key,
+                            stopping=halted, can_retry=can_retry, notes=notes,
+                        )
                     except ModelError as error:
                         # Research uses graded coverage to decide which questions to search next.
-                        if work.sub_questions and not halted():
+                        exhausted = accounting is not None and (
+                            "modelCalls" in accounting.exhausted or not can_retry()
+                        )
+                        if work.sub_questions and not exhausted and not halted():
                             detail = f"Research could not grade the search results. {error}"
                             raise ModelError(detail) from error
-                        ungraded = True
+                        if exhausted:
+                            notes.append("Some search results could not be graded.")
+                        ungraded = not exhausted
                         step = Step("grade", "Search results are ungraded", error=str(error))
                         steps.append(step)
                         emit({"type": "step", "state": "done", **step.out()})
                 if stopped or ungraded:
                     kept = {id(item): ("", "") for _, _, found in results for item in found}
-            for tool, query, found in results:
-                fresh = repeated = 0
-                for item in found:
-                    searched.append(SearchHit(item, query, id(item) in kept))
-                    if id(item) not in kept:
+
+            ran = len(launched)
+            for entry in ordered:
+                if isinstance(entry, Action):
+                    # A requested read needs another planning turn to review what it uncovered.
+                    sufficient = False
+                    if reads >= budget.reads or halted():
                         continue
-                    if item.key in known:
-                        repeated += 1
-                    elif added < self.limits.evidence:
-                        added += 1
-                        fresh += 1
-                    else:
+                    read = self._read(
+                        entry, toolbox, held, adopt, seen, steps, done, emit, accounting,
+                        current_refs,
+                    )
+                    if read:
+                        # Opening can bind a legacy quote to a block, changing its key.
+                        all_known.clear()
+                        all_known.update((item.key, item) for item in pool if item.ref is not None)
+                        all_known.update((item.key, item) for item in held)
+                        if steps[-1].tool == "read_source" and not steps[-1].error:
+                            last_read = current_refs[-1]
+                    reads += read
+                    ran += read
+                    continue
+                tool, query, label = entry.tool, entry.query, entry.label
+                if not entry.launched:
+                    cancelled = Step(tool.name, label, query, 0, "Stopped before searching.")
+                    emit({"type": "step", "state": "done", **cancelled.out()})
+                    continue
+                if entry.error is not None:
+                    steps.append(Step(tool.name, label, query, 0, entry.error))
+                    emit({"type": "step", "state": "done", **steps[-1].out()})
+                    done.append(f"- {tool.name}({query!r}) failed: {entry.error}")
+                    continue
+                fresh = repeated = 0
+                for item in entry.found:
+                    accepted = id(item) in kept
+                    if accepted:
+                        if item.key in all_known:
+                            repeated += 1
+                        elif added < self.limits.evidence:
+                            added += 1
+                            fresh += 1
+                        else:
+                            accepted = sufficient = False
+                    searched.append(SearchHit(item, query, accepted))
+                    if not accepted:
                         continue
                     pooled = adopt(item)
+                    current_refs.append(pooled.ref)
                     says, serves = kept[id(item)]
                     if says:
                         work.findings = [f for f in work.findings if f.ref != pooled.ref]
                         work.findings.append(
                             Finding(pooled.ref or 0, pooled.title, serves, says, pooled.source_key)
                         )
-                label = f"Searched {tool.where} for “{query}”"
                 steps.append(Step(tool.name, label, query, fresh + repeated))
                 emit({"type": "step", "state": "done", **steps[-1].out()})
                 result_kind = "ungraded" if ungraded or stopped else "relevant"
@@ -621,6 +1105,8 @@ class AskAgent(ClaimChecks, AskResearch):
                     f"- {tool.name}({query!r}) "
                     + (outcome if fresh or repeated else "found nothing relevant")
                 )
+            covered = all(work.status(sub.id) == "covered" for sub in work.sub_questions)
+            return finished or not ran, sufficient and covered
 
         def research_state(state: str) -> dict[str, Any]:
             # The budget in use is the one asked for, else the skill's first.
@@ -639,7 +1125,7 @@ class AskAgent(ClaimChecks, AskResearch):
             the web for those it left thin. A result means there is nothing to research
             yet: the user is asked, or framing failed."""
 
-            nonlocal calls, researching
+            nonlocal calls, researching, sufficient
             researching = True
             if skill is None or halted():
                 return None
@@ -647,7 +1133,10 @@ class AskAgent(ClaimChecks, AskResearch):
             emit({"type": "step", "state": "running", "tool": "frame", "label": label})
             calls += 1
             try:
-                framed = self.frame(model, question, recent, brief, skill, budget, toolbox)
+                framed = self.frame(
+                    model, question, recent, brief, skill, budget, toolbox, cache_key=cache_key,
+                    earlier=earlier, stopping=halted, can_retry=can_retry,
+                )
             except ModelError as error:
                 # No research without a plan, and no plan made up in its place.
                 logger.info("The framing step failed: %s", error)
@@ -718,18 +1207,17 @@ class AskAgent(ClaimChecks, AskResearch):
             )
             # Wide first: the library for every sub-question, one grading round.
             library = toolbox.get("search_library")
-            round_: list[tuple[Tool, str, list[Evidence]]] = []
-            for sub in work.sub_questions if library else []:
-                if not halted():
-                    search(library, sub.query, round_)
-            settle(round_)
+            if library:
+                _, sufficient = gather(
+                    Action(action=library.name, query=sub.query) for sub in work.sub_questions
+                )
             # The web fills only what the library left thin.
             web = toolbox.get("search_web")
-            round_ = []
-            for sub in work.sub_questions if web else []:
-                if work.status(sub.id) != "covered" and not halted():
-                    search(web, sub.query, round_)
-            settle(round_)
+            if web and not sufficient and can_retry():
+                _, sufficient = gather(
+                    Action(action=web.name, query=sub.query)
+                    for sub in work.sub_questions if work.status(sub.id) != "covered"
+                )
             return None
 
         if skill is not None and skill.frame and (early := open_research()) is not None:
@@ -738,7 +1226,10 @@ class AskAgent(ClaimChecks, AskResearch):
         final_plan = Plan()
         # Gathering ends when a plan says "answer", when a round runs nothing, or when the
         # budget is spent: model calls, or both searches and reads.
-        while calls < budget.calls and (searches < budget.searches or reads < budget.reads):
+        while (
+            not sufficient and calls < budget.calls and can_retry()
+            and (searches < budget.searches or reads < budget.reads)
+        ):
             if halted():
                 break
             left = (
@@ -751,16 +1242,40 @@ class AskAgent(ClaimChecks, AskResearch):
                 "plan", "Deciding the next step" if steps else "Deciding what to look up"
             ) as planning:
                 calls += 1
+
+                def planning_prompt(
+                    visible: list[Evidence], level: int, left: str = left,
+                ) -> str:
+                    attempts = done
+                    if level:
+                        actions = [s for s in steps if s.tool not in {"frame", "grade"}]
+                        latest = next((
+                            i for i in reversed(range(len(actions)))
+                            if actions[i].tool in {"read_source", "open_source"}
+                        ), None)
+                        attempts = [
+                            entry if i == latest else f"- {step.tool}({step.query!r})"
+                            for i, (entry, step) in enumerate(zip(done, actions, strict=True))
+                        ]
+                    return _plan_prompt(
+                        question, toolbox, attempts, visible, work, left, brief,
+                        glance_chars=(None, None, 200, 90)[level], show_findings=not level,
+                    )
+
                 try:
-                    plan, planned = self.gateway.complete_json(
-                        model,
-                        Plan,
-                        system=system,
-                        prompt=_plan_prompt(question, toolbox, done, held, work, left, brief),
-                        history=recent,
-                        effort=self.plan_effort,
+                    plan, planned = self._decide(
+                        model, Plan, system, recent, earlier, planning_prompt, cache_key,
+                        halted, can_retry, pool=held, priorities=priorities(),
                     )
                     notes.extend(n for n in planned.notes if n not in notes and "refused" in n)
+                except ContextLengthError as error:
+                    trace.update(planning, failed=str(error))
+                    if not held and not steps:
+                        raise
+                    notes.append(
+                        "Planning reached the context limit. Used the evidence already held."
+                    )
+                    break
                 except ModelError as error:
                     logger.info("The planning step failed: %s", error)
                     trace.update(planning, failed=str(error))
@@ -782,33 +1297,8 @@ class AskAgent(ClaimChecks, AskResearch):
                     actions=[f"{a.action}: {a.query}" if a.query else a.action for a in chosen],
                     new_facts=plan.new_facts,
                 )
-            ran = 0
-            finished = False
-            results: list[tuple[Tool, str, list[Evidence]]] = []
-            for action in chosen:
-                if action.action == "answer":
-                    finished = True
-                    break
-                if halted():
-                    break
-                if action.action == "read_source":
-                    if toolbox.reader is None or reads >= budget.reads:
-                        continue
-                    read = self._read(
-                        action.query, toolbox.reader, held, known, seen, steps, done, emit
-                    )
-                    reads += read
-                    if accounting:
-                        accounting.reads += read
-                    ran += read
-                    continue
-                tool = toolbox.get(action.action)
-                if tool is None:
-                    continue
-                query = " ".join(action.query.split()) or question[:300]
-                ran += search(tool, query, results)
-            settle(results)
-            if finished or not ran:
+            finished, sufficient = gather(chosen)
+            if finished:
                 break
 
         if researching:
@@ -827,12 +1317,47 @@ class AskAgent(ClaimChecks, AskResearch):
         )
         if accounting:
             accounting.phase = "finalize"
-        key_results = key_result_refs(matches.values(), held)
-        written = _write_prompt(
-            question, toolbox, held, steps, rework, brief, work if researching else None,
-            orientation=key_result_lines(key_results),
-        )
-        turns = [*recent, Turn("user", written)]
+        writer_system = with_method(writer_prompt(style), skill, "write")
+        transform = final_plan.mode == "transform"
+        transform_target = ""
+        if transform:
+            copied = set(citation_numbers(question))
+            if history and history[-1].role == "assistant":
+                previous = history[-1]
+                copied.update(citation_numbers(previous.content))
+                if earlier and earlier[-1] is previous:
+                    # An excerpt cannot serve as the input to a rewrite.
+                    transform_target = previous.content
+                    earlier = earlier[:-1]
+            for item in all_known.values():
+                if item.ref in copied:
+                    pinned.add(item.ref)
+                    adopt(item)
+
+        def writer_prompt_for(visible: list[Evidence], level: int) -> str:
+            return _write_prompt(
+                question, toolbox, visible, steps, rework, brief,
+                work if researching else None,
+                orientation=() if level else key_result_lines(
+                    key_result_refs(matches.values(), visible),
+                ),
+                omitted=len(visible) < len(held), show_steps=not level,
+                transform_target=transform_target,
+            )
+
+        def build_writer(target: int | None):
+            turns, visible, retired, level = self._project(
+                model, writer_system, None, effort, target, recent, earlier, writer_prompt_for,
+                pool=held, priorities=priorities(),
+                protect_latest=transform and not transform_target,
+            )
+            view = WriterView(
+                turns, {item.ref: item for item in visible},
+                {} if level else key_result_refs(matches.values(), visible),
+                len(held) - len(visible), retired,
+            )
+            return view, writer_system, turns
+
         try:
             with trace.step(
                 "write",
@@ -840,15 +1365,15 @@ class AskAgent(ClaimChecks, AskResearch):
                 style=style or "balanced",
                 sources=[f"[{item.ref}] {item.title}" for item in held],
             ):
-                completion = self.gateway.complete(
-                    model,
-                    system=with_method(writer_prompt(style), skill, "write"),
-                    messages=turns,
-                    effort=effort,
-                    preserve_markdown=True,
-                    on_text=(lambda piece: emit({"type": "text", "text": piece}))
-                    if events
-                    else None,
+                completion, writer_view = run_fitted(
+                    self.gateway, model, build=build_writer, effort=effort,
+                    soft_cap=SOFT_INPUT_TOKENS, stopping=halted, can_retry=can_retry,
+                    send=lambda _, system, turns: self.gateway.complete(
+                        model, system=system, messages=turns, effort=effort,
+                        cache_key=cache_key, preserve_markdown=True,
+                        on_text=(lambda piece: emit({"type": "text", "text": piece}))
+                        if events else None,
+                    ),
                 )
         except ModelError as error:
             return AgentResult(
@@ -864,6 +1389,18 @@ class AskAgent(ClaimChecks, AskResearch):
                 if researching
                 else None,
             )
+        by_ref = writer_view.by_ref.copy()
+        if pinned - by_ref.keys():
+            notes.append("Some copied citations could not be preserved within the context window.")
+        if writer_view.omitted_passages or writer_view.omitted_turns:
+            summary = []
+            if writer_view.omitted_passages:
+                summary.append(f"used {len(by_ref)} of {len(held)} passages")
+            if writer_view.omitted_turns:
+                summary.append(f"compacted {writer_view.omitted_turns} earlier messages")
+            notes.append("To fit the model's context window, I " + " and ".join(summary) + ".")
+        if completion.truncated:
+            notes.append("The answer may be incomplete because the model reached its output limit.")
         text = collapse_citations(completion.text)
         checked = False
         support_notes: list[str] = []
@@ -879,42 +1416,95 @@ class AskAgent(ClaimChecks, AskResearch):
             # Checks follow the same decision as searching: nothing is checked or looked up.
             trace.note("check", "Skipped: the reply reworks earlier text")
         else:
-            drafted = text
+            drafted = completion.text
             # A research answer is checked against the plan too (each sub-question answered).
             asked = "\n".join([question, *_research_lines(work)]) if researching else question
-            text, check, support_notes, facts = self.check_sentences(
-                model,
-                asked,
-                text,
-                {item.ref: item for item in held},
-                checklist=skill.checklist if skill else (),
-                notes=notes,
-                limit=budget.check_sentences,
+
+            def check_answer(
+                answer: str, check_notes: list[str], *, checklist: Sequence[str] = (),
+                prior: Check | None = None,
+            ) -> tuple[str, Check, list[str], list[str]]:
+                # Citation progress is live only. Method results have their own saved step.
+                label = "Checked the revision" if prior is not None else "Checked citations"
+                step = {"type": "step", "tool": "check", "label": label}
+                report = bool(sentence_spans(answer))
+                if report:
+                    emit({**step, "state": "running"})
+                error = "Citation checking was unavailable."
+                try:
+                    result = self.check_sentences(
+                        model, asked, answer, writer_view.by_ref, checklist=checklist,
+                        notes=check_notes, limit=budget.check_sentences, cache_key=cache_key,
+                        prior=prior,
+                    )
+                    status = result[1]._coverage["status"]
+                    error = (
+                        f"Citation checking was {status}."
+                        if status in {"partial", "unavailable"} else None
+                    )
+                    return result
+                except Stopped:
+                    report = False
+                    raise
+                finally:
+                    if report:
+                        emit({**step, "state": "done", "query": "", "found": 0, "error": error})
+
+            draft_check_notes: list[str] = []
+            text, check, support_notes, facts = check_answer(
+                text, draft_check_notes, checklist=skill.checklist if skill else (),
             )
+            accepted_check_notes = draft_check_notes
             coverage = check._coverage if check else coverage
             checked = coverage.get("status") == "complete"
             failed = self._failed_items(skill, check, steps, emit)
             if failed and skill is not None:
-                revised = self._revise(model, turns, drafted, failed, steps, notes, emit)
+                revised = self._revise(
+                    model, writer_view.turns,
+                    Turn("assistant", drafted, model.ref, completion.reasoning),
+                    failed, steps, notes, emit,
+                    writer_system=writer_system, effort=effort, cache_key=cache_key,
+                    accounting=accounting, stopping=halted,
+                )
                 if revised is not None:
-                    # Revised once, never twice: the new text is checked, without the checklist.
-                    text, check, support_notes, facts = self.check_sentences(
-                        model,
-                        asked,
-                        revised,
-                        {item.ref: item for item in held},
-                        notes=notes,
-                        limit=budget.check_sentences,
+                    recheck_notes = []
+                    replacement = check_answer(
+                        collapse_citations(revised.text), recheck_notes,
+                        prior=check,
                     )
-                    coverage = check._coverage if check else coverage
-                    checked = coverage.get("status") == "complete"
+                    recheck = replacement[1]
+                    incomplete = (
+                        recheck._incomplete or recheck._coverage.get("status") != "complete"
+                        or recheck._coverage.get("unchecked", 0) != 0
+                    )
+                    steps.append(Step(
+                        "revise", "Revised to follow the method", "",
+                        0 if incomplete else len(failed),
+                        "The revision could not be checked" if incomplete else None,
+                    ))
+                    emit({"type": "step", "state": "done", **steps[-1].out()})
+                    if incomplete:
+                        notes.append("Kept the draft because rechecking the revision failed.")
+                    else:
+                        notes.extend(completion.notes)
+                        accepted_check_notes = recheck_notes
+                        completion = revised
+                        text, check, support_notes, facts = replacement
+                        coverage = check._coverage
+                        checked = coverage.get("status") == "complete"
+            notes.extend(accepted_check_notes)
         if not rework:
+            def adopt_lookup(item: Evidence) -> Evidence:
+                selected = adopt(item)
+                by_ref[selected.ref] = selected
+                return selected
+
             lookup_tools = tuple(track_search(tool, searched) for tool in toolbox.tools)
             text = self.look_up(
                 model,
                 text,
                 replace(toolbox, tools=lookup_tools),
-                adopt,
+                adopt_lookup,
                 steps,
                 notes,
                 emit,
@@ -923,11 +1513,12 @@ class AskAgent(ClaimChecks, AskResearch):
                 admit_search=lambda tool, query: (
                     not halted() and (accounting.admit_search(tool, query) if accounting else True)
                 ),
-                pool=held,
+                pool=list(writer_view.by_ref.values()),
+                known=all_known,
                 coverage=coverage,
+                cache_key=cache_key,
             )
             checked = coverage.get("status") == "complete"
-        by_ref = {item.ref: item for item in held}
         before = text
         text, used = check_citations(collapse_citations(text), set(by_ref))
         support_notes = list(_aligned_notes(before, support_notes, text))
@@ -969,9 +1560,9 @@ class AskAgent(ClaimChecks, AskResearch):
             research=research_state("stopped_early" if stopped else "done")
             if researching
             else None,
-            searched=pack_searched(searched, cited, known.keys()),
+            searched=pack_searched(searched, cited, all_known.keys()),
             key_results_used=[
-                result for result in pack_key_results(key_results, cited) if result.refs
+                result for result in pack_key_results(writer_view.key_results, cited) if result.refs
             ],
         )
 
@@ -985,10 +1576,13 @@ class AskAgent(ClaimChecks, AskResearch):
         failed = [
             (skill.checklist[result.item - 1], result.why)
             for result in check.checklist
-            if not result.passed and 1 <= result.item <= len(skill.checklist)
+            if not result.passed
         ]
-        label = "Checked the method"
-        steps.append(Step("check", label, "", len(skill.checklist) - len(failed)))
+        missing = len(skill.checklist) - len(check.checklist)
+        steps.append(Step(
+            "check", "Checked the method", "", sum(row.passed for row in check.checklist),
+            f"{missing} checklist items unavailable" if missing else None,
+        ))
         emit({"type": "step", "state": "done", **steps[-1].out()})
         return failed
 
@@ -996,12 +1590,18 @@ class AskAgent(ClaimChecks, AskResearch):
         self,
         model: ModelInfo,
         turns: list[Turn],
-        text: str,
+        draft: Turn,
         failed: Sequence[tuple[str, str]],
         steps: list[Step],
         notes: list[str],
         emit: Events,
-    ) -> str | None:
+        *,
+        writer_system: str,
+        effort: Effort | None,
+        cache_key: str | None,
+        accounting: RunBudget | None,
+        stopping: Callable[[], bool],
+    ) -> Completion | None:
         """Rewrite the answer once so that it passes the items it failed, or None.
 
         ``turns`` are what the writer was given (the pool and so on), so the reviser sees
@@ -1011,94 +1611,139 @@ class AskAgent(ClaimChecks, AskResearch):
         label = "Revised to follow the method"
         emit({"type": "step", "state": "running", "tool": "revise", "label": label})
         listing = "\n".join(f"- {item}: {why}" if why else f"- {item}" for item, why in failed)
-        prompt = f"{turns[-1].content}\n\nAnswer:\n{text}\n\nItems not passed:\n{listing}"
+        feedback = f"{REVISER}\n\nItems not passed:\n{listing}"
+        def room_for_recheck() -> bool:
+            return accounting is None or accounting.remaining_model_calls() >= 2
+
+        def skip(reason: str) -> None:
+            notes.append(f"Kept the checked draft because {reason}.")
+            steps.append(Step("revise", label, "", 0, reason))
+            emit({"type": "step", "state": "done", **steps[-1].out()})
+
+        if not room_for_recheck():
+            skip("the call budget did not leave room for revision and rechecking")
+            return None
+
+        def build(target: int | None):
+            messages = [*turns, draft, Turn("user", feedback)]
+            if target is not None:
+                original = len(messages)
+                for group in _exchanges(turns[:-1]):
+                    size = self.gateway.measure(
+                        model, system=writer_system, messages=messages, effort=effort,
+                    ).input
+                    if size <= target:
+                        break
+                    messages = messages[len(group):]
+                trace.note("compaction", "Fitted revision", retired=original - len(messages))
+                if self.gateway.measure(
+                    model, system=writer_system, messages=messages, effort=effort,
+                ).input > target:
+                    raise ContextLengthError("Revision exceeds context", model_ref=model.ref)
+            return None, writer_system, messages
+
         try:
             with trace.step("revise", label, items=[item for item, _ in failed]):
-                completion = self.gateway.complete(
-                    model,
-                    system=REVISER,
-                    messages=[*turns[:-1], Turn("user", prompt)],
-                    effort=self.check_effort,
-                    preserve_markdown=True,
+                completion, _ = run_fitted(
+                    self.gateway, model, build=build, effort=effort, soft_cap=SOFT_INPUT_TOKENS,
+                    stopping=stopping, can_retry=room_for_recheck, max_retries=1,
+                    send=lambda _, system, messages: self.gateway.complete(
+                        model, system=system, messages=messages, effort=effort,
+                        cache_key=cache_key, preserve_markdown=True,
+                    ),
                 )
+        except ContextLengthError:
+            skip("revising it exceeded this model's context window")
+            return None
         except ModelError as error:
             logger.info("The revising step failed: %s", error)
             notes.append(f"The answer was not revised to follow the method: {error}")
             steps.append(Step("revise", label, "", 0, str(error)))
             emit({"type": "step", "state": "done", **steps[-1].out()})
             return None
-        revised = collapse_citations(completion.text)
-        if not revised:
-            notes.append("The answer was not revised to follow the method: the model sent nothing")
-            steps.append(Step("revise", label, "", 0, "nothing came back"))
-            emit({"type": "step", "state": "done", **steps[-1].out()})
+        if completion.truncated or not completion.text.strip():
+            reason = (
+                "the revision was cut short" if completion.truncated else "the model sent nothing"
+            )
+            skip(reason)
             return None
-        steps.append(Step("revise", label, "", len(failed)))
-        emit({"type": "step", "state": "done", **steps[-1].out()})
-        return revised
+        return completion
 
     def _read(
         self,
-        query: str,
-        reader: Callable[[Evidence], str | ReadResult],
+        action: Action,
+        toolbox: Toolbox,
         held: list[Evidence],
-        known: dict[tuple[str, str, str], Evidence],
+        adopt: Callable[[Evidence], Evidence],
         seen: set[tuple[str, str]],
         steps: list[Step],
         done: list[str],
         emit: Events,
+        accounting: RunBudget | None,
+        current_refs: list[int],
     ) -> bool:
-        """Read more of one pool source, by its number, and keep what was read with it.
+        """Inspect or expand one numbered source. A failed attempt also spends a read."""
 
-        Only a source already in the pool can be read; the number is all the model gives.
-        Returns whether a step was recorded (a read that failed is one too).
-        """
-
-        text = query.strip().strip("[]")
-        marker = ("read_source", text)
-        if marker in seen:
+        tool = action.action
+        opening = tool == "open_source"
+        if opening and not toolbox.inspector:
+            return False
+        if not opening and not (toolbox.reader or toolbox.targeted_reader):
+            return False
+        query = " ".join(action.query.split())
+        number, focus = _read_query(query)
+        if number is not None:
+            query = f"{number}: {focus}" if focus else str(number)
+        marker = (tool, query.casefold())
+        if marker in seen or (accounting and not accounting.admit_read()):
             return False
         seen.add(marker)
-        number = int(text) if text.isdigit() else None
         at = next((i for i, item in enumerate(held) if item.ref == number), None)
-        if at is None:
-            label = f"Read source [{text[:20]}]"
-            error = f"No source [{text[:20]}] in this conversation"
-            steps.append(Step("read_source", label, text[:20], 0, error))
-            emit({"type": "step", "state": "done", **steps[-1].out()})
-            done.append(f"- read_source({text[:20]!r}) failed: {error}")
-            return True
-        item = held[at]
-        label = (
-            f"Read the page {item.locator or item.url or item.title}"
-            if item.kind == "web"
-            else f"Read more of “{item.title}”"
-        )
-        emit({"type": "step", "state": "running", "tool": "read_source", "label": label})
+        label = f"{'Open' if opening else 'Read'} source [{query[:20]}]"
         try:
-            more = reader(item)
+            if at is None or (opening and focus):
+                raise ToolFailure(f"No source [{query[:20]}] in this conversation")
+            item = held[at]
+            if opening:
+                label = f"Opened contents of “{item.title}”"
+            elif focus:
+                label = f"Read “{item.title}” · {focus}"
+            elif item.kind == "web":
+                label = f"Read the page {item.locator or item.url or item.title}"
+            else:
+                label = f"Read more of “{item.title}”"
+            emit({"type": "step", "state": "running", "tool": tool, "label": label})
+            if opening:
+                assert toolbox.inspector is not None
+                contents = toolbox.inspector(item)
+                trace.note("open", label, ref=number, chars=len(contents))
+                done.append(f"- {tool}({number}) {label}\n{contents}")
+            else:
+                if not focus and toolbox.reader:
+                    more = toolbox.reader(item)
+                elif toolbox.targeted_reader:
+                    more = toolbox.targeted_reader(item, focus)
+                else:
+                    raise ToolFailure("This source cannot be read by section.")
+                result = more if isinstance(more, ReadResult) else ReadResult(more)
+                if not result.text.strip():
+                    raise ToolFailure("No readable text was found in that passage.")
+                destination = _read_destination(item, result)
+                if destination is not item:
+                    destination = adopt(destination)
+                    at = next(i for i, entry in enumerate(held) if entry.ref == destination.ref)
+                read = _expanded(destination, result)
+                held[at] = read
+                current_refs.append(read.ref)
+                trace.note("read", label, ref=read.ref, chars=len(read.context),
+                           truncated=len(result.text) > CONTEXT_CHARS)
+                excerpt = _excerpt(result.text, READ_NOTE_CHARS)
+                done.append(f"- {tool}({query}) {label}: [{read.ref}] {excerpt}")
         except ToolFailure as error:
             trace.note("read", label, ref=number, error=str(error))
-            steps.append(Step("read_source", label, text, 0, str(error)))
-            emit({"type": "step", "state": "done", **steps[-1].out()})
-            done.append(f"- read_source({number}) failed: {error}")
-            return True
-        result = more if isinstance(more, ReadResult) else ReadResult(more)
-        context = result.text[:CONTEXT_CHARS]
-        trace.note(
-            "read", label, ref=number, chars=len(context), truncated=len(result.text) > len(context)
-        )
-        payload = item.payload
-        citation = payload[0] if isinstance(payload, tuple) and payload else None
-        if citation is not None and hasattr(citation, "model_copy"):
-            snapshot = citation.model_copy(
-                update={"support_text": context, "support_spans": result.spans}
-            )
-            payload = (snapshot, *payload[1:])
-        read = replace(item, context=context, payload=payload)
-        held[at] = read
-        known[read.key] = read
-        steps.append(Step("read_source", label, text, 1))
+            steps.append(Step(tool, label, query, 0, str(error)))
+            done.append(f"- {tool}({query!r}) failed: {error}")
+        else:
+            steps.append(Step(tool, label, query, 1))
         emit({"type": "step", "state": "done", **steps[-1].out()})
-        done.append(f"- read_source({number}) read more of “{item.title}”")
         return True

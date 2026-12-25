@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from fake_models import FakeProvider, gateway, is_writing
+from fake_models import FakeProvider, gateway, is_writing, studio_task
 from test_outputs import (
     app_for,
     body,
@@ -197,9 +197,9 @@ def test_studio_revises_a_saved_skills_version_and_keeps_its_approach(tmp_path: 
             json={"clientRequestId": "edit_request_0001", "content": second["content"] + "\n"},
         ).json()
 
-    rewriting = next(r for r in fake.requests if is_writing(r))
-    assert "Rewrite section 2" in rewriting["messages"][0]["content"]
-    assert "Shorter" in rewriting["messages"][0]["content"] and changed in second["content"]
+    rewriting = next(studio_task(r) for r in fake.requests if is_writing(r))
+    assert "Rewrite section 2" in rewriting
+    assert "Shorter" in rewriting and changed in second["content"]
     for version in (second, edited):
         assert version["provenance"]["skill"]["name"] == "studio"
         assert version["provenance"]["approach"] == first["provenance"]["approach"] | {
@@ -244,7 +244,7 @@ def test_studio_can_revise_an_older_slide_layout_and_keeps_the_titles_accent(
     assert (middle[0], middle[2]) == (old[0], old[2])
     assert last[0] == "<!-- layout: title; accent: blue; design: v1 -->\n# Markers\n\nA new message"
     assert (last[1], last[2]) == (middle[1], middle[2])
-    asked = [r["messages"][0]["content"] for r in fake.requests if is_writing(r)]
+    asked = [studio_task(r) for r in fake.requests if is_writing(r)]
     assert "layout: cards" in asked[0] and "accent: blue" in asked[1]
     assert [row["ref"] for row in fourth["citations"]] == [1, 2]
     assert fourth["provenance"]["approach"] == first["provenance"]["approach"] | {

@@ -5,11 +5,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    pass
-
+from typing import Any
 
 EVIDENCE_CHARS = 900
 # What the writer and the checker read of a source that was read further.
@@ -112,6 +108,25 @@ def key_result_block(lines: Sequence[str]) -> list[str]:
 class ReadResult:
     text: str
     spans: list[dict[str, object]] = field(default_factory=list)
+    # A targeted read may start at a different block from the original card.
+    locator: str = ""
+
+    def pieces(self) -> list[tuple[dict[str, object], str]]:
+        """Recover complete block slices from a read_snapshot, including internal blank lines."""
+        parts = []
+        offset = 0
+        for span in self.spans:
+            if not isinstance(span.get("blockId"), str):
+                return []
+            start, end = span.get("start"), span.get("end")
+            if not isinstance(start, int) or not isinstance(end, int) or not 0 <= start <= end:
+                return []
+            part = self.text[offset : offset + end - start]
+            if len(part) != end - start:
+                return []
+            parts.append((span, part))
+            offset += len(part) + 2
+        return parts if "\n\n".join(part for _, part in parts) == self.text else []
 
 
 class ToolFailure(RuntimeError):
@@ -142,6 +157,9 @@ class Toolbox:
     # Reads more of a source in the pool (the text around a passage, or the whole page).
     # Raises ToolFailure with a plain reason when it cannot.
     reader: Callable[[Evidence], str | ReadResult] | None = None
+    # Library navigation is scoped to the same numbered evidence as the default read.
+    inspector: Callable[[Evidence], str] | None = None
+    targeted_reader: Callable[[Evidence, str], str | ReadResult] | None = None
 
     def get(self, name: str) -> Tool | None:
         return next((tool for tool in self.tools if tool.name == name), None)

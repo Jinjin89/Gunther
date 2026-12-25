@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Composer, ConversationMessage } from "../../pages/SessionWorkspace";
-import { SearchComposer } from "./SearchComposer";
+import { type HomeComposerMode, SearchComposer } from "./SearchComposer";
 import { forgetAskSkills, matchSkills } from "./skills";
 
 const api = vi.hoisted(() => ({ askSkills: vi.fn() }));
@@ -20,22 +20,26 @@ beforeEach(() => {
   api.askSkills.mockResolvedValue(skills);
 });
 
-function Home({ onAsk, onSubmit }: { onAsk: () => void; onSubmit: () => void }) {
+function Home({ onSubmit }: { onSubmit?: (mode: HomeComposerMode, value: string, skill: string | null) => void }) {
+  const [mode, setMode] = useState<HomeComposerMode>("search");
   const [value, setValue] = useState("");
   const [skill, setSkill] = useState<string | null>(null);
   return <>
-    <SearchComposer bases={[]} value={value} mentionIds={[]} web={false} searching={false} onValueChange={setValue} onMentionsChange={() => undefined} onWebChange={() => undefined} onSubmit={onSubmit} onAsk={onAsk} onClear={() => { setValue(""); setSkill(null); }} skill={skill} onSkillChange={setSkill} />
+    <SearchComposer bases={[]} mode={mode} onModeChange={setMode} busy={false} value={value} mentionIds={[]} web={false}
+      onValueChange={setValue} onMentionsChange={() => undefined} onWebChange={() => undefined}
+      onSubmit={() => onSubmit?.(mode, value, skill)} onClear={() => { setValue(""); setSkill(null); }}
+      skill={skill} onSkillChange={setSkill} />
     <output aria-label="skill">{skill}</output>
   </>;
 }
 
-const box = () => screen.getByRole("textbox", { name: "Search your knowledge or the web" });
+const box = () => screen.getByRole("textbox", { name: "Search your workspace" });
+const askBox = () => screen.getByRole("textbox", { name: "Ask Gunther" });
 
 describe("the / menu in the Home composer", () => {
   it("opens only when / is the first character", async () => {
     const user = userEvent.setup();
-    render(<Home onAsk={vi.fn()} onSubmit={vi.fn()} />);
-    await screen.findByRole("textbox");
+    render(<Home />);
     await user.type(box(), "what is a/");
     expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
     await user.clear(box());
@@ -47,7 +51,7 @@ describe("the / menu in the Home composer", () => {
 
   it("lists the skills that match what is typed, by command or title", async () => {
     const user = userEvent.setup();
-    render(<Home onAsk={vi.fn()} onSubmit={vi.fn()} />);
+    render(<Home />);
     await user.type(box(), "/deep");
     const menu = await screen.findByRole("listbox", { name: "Skills" });
     expect(menu).toHaveTextContent("Deep research");
@@ -56,31 +60,31 @@ describe("the / menu in the Home composer", () => {
 
   it("picks with the arrow keys and Enter, takes the typed /word out, and shows a chip", async () => {
     const user = userEvent.setup();
-    render(<Home onAsk={vi.fn()} onSubmit={vi.fn()} />);
+    render(<Home />);
     await user.type(box(), "/");
     await screen.findByRole("listbox", { name: "Skills" });
     await user.keyboard("{ArrowDown}{Enter}");
     expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Remove /research" })).toBeVisible();
     expect(screen.getByLabelText("skill")).toHaveTextContent("research");
-    expect(box()).toHaveValue("");
+    expect(askBox()).toHaveValue("");
   });
 
   it("picks with Tab and keeps the text that follows", async () => {
     const user = userEvent.setup();
-    render(<Home onAsk={vi.fn()} onSubmit={vi.fn()} />);
+    render(<Home />);
     await user.type(box(), "/comp");
     await screen.findByRole("option", { name: /Compare sources/ });
     await user.keyboard("{Tab}");
     expect(screen.getByRole("button", { name: "Remove /compare" })).toBeVisible();
-    await user.type(box(), "Harlow and Okafor");
-    expect(box()).toHaveValue("Harlow and Okafor");
+    await user.type(askBox(), "Harlow and Okafor");
+    expect(askBox()).toHaveValue("Harlow and Okafor");
     expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
   });
 
   it("closes on Escape without picking", async () => {
     const user = userEvent.setup();
-    render(<Home onAsk={vi.fn()} onSubmit={vi.fn()} />);
+    render(<Home />);
     await user.type(box(), "/");
     await screen.findByRole("listbox", { name: "Skills" });
     await user.keyboard("{Escape}");
@@ -91,32 +95,31 @@ describe("the / menu in the Home composer", () => {
 
   it("takes the skill off with Backspace at the start, or with the ×", async () => {
     const user = userEvent.setup();
-    render(<Home onAsk={vi.fn()} onSubmit={vi.fn()} />);
+    render(<Home />);
     await user.type(box(), "/comp{Enter}");
     expect(screen.getByRole("button", { name: "Remove /compare" })).toBeVisible();
     await user.keyboard("{Backspace}");
     expect(screen.queryByRole("button", { name: "Remove /compare" })).not.toBeInTheDocument();
 
-    await user.type(box(), "/comp{Enter}");
+    await user.type(askBox(), "/comp{Enter}");
     await user.click(screen.getByRole("button", { name: "Remove /compare" }));
     expect(screen.getByLabelText("skill")).toBeEmptyDOMElement();
   });
 
-  it("asks, instead of searching, while a skill is chosen", async () => {
-    const onAsk = vi.fn();
+  it("switches to Ask on skill selection and waits for a second Enter to send", async () => {
     const onSubmit = vi.fn();
     const user = userEvent.setup();
-    render(<Home onAsk={onAsk} onSubmit={onSubmit} />);
+    render(<Home onSubmit={onSubmit} />);
     await user.type(box(), "/comp{Enter}");
-    await user.type(box(), "Compare Harlow and Okafor{Enter}");
-    expect(onAsk).toHaveBeenCalledOnce();
     expect(onSubmit).not.toHaveBeenCalled();
+    await user.type(askBox(), "Compare Harlow and Okafor{Enter}");
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith("ask", "Compare Harlow and Okafor", "compare");
   });
 
   it("says so when no skill matches, and works with no skills at all", async () => {
     const user = userEvent.setup();
     api.askSkills.mockRejectedValue(new Error("offline"));
-    render(<Home onAsk={vi.fn()} onSubmit={vi.fn()} />);
+    render(<Home />);
     await user.type(box(), "/");
     expect(await screen.findByText("No skills yet.")).toBeVisible();
   });

@@ -108,7 +108,9 @@ function runs(raw: string, base: Base, ink: Ink, last = true, extra: Record<stri
       else if (token.t === "bold") walk(tokens(token.v), { ...inherit, bold: true });
       else if (token.t === "em") walk(tokens(token.v), { ...inherit, italic: true });
       else if (token.t === "code") add(token.v, { ...inherit, fontFace: "Courier New" });
-      else add(token.unverified ? "?" : token.n.join(","), { ...inherit, superscript: true, color: hex(token.unverified ? ink.muted : ink.accent), bold: true });
+      else add(token.unverified ? "✦" : token.n.join(","), {
+        ...inherit, superscript: true, color: hex(token.unverified ? ink.muted : ink.accent), bold: !token.unverified,
+      });
     }
   };
   for (const [at, line] of raw.split("\n").entries()) {

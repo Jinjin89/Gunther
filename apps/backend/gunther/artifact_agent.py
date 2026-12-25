@@ -41,11 +41,12 @@ from gunther.artifact_turn_result import (
     require_write,
 )
 from gunther.artifact_view import (
+    DECISION_RESERVE,
     AgentLimits,
     Numbering,
     View,
     _brief_json,
-    build_view,
+    build_view_fitted,
     ranges,
     resolve_passage,
 )
@@ -61,9 +62,10 @@ from gunther.artifact_workspace import (
     pool_from,
     store_pool,
 )
-from gunther.evidence import Evidence, Tool, ToolFailure
+from gunther.context import ContextLimits
+from gunther.evidence import Evidence, EvidenceKey, Tool, ToolFailure
 from gunther.library_lookup import SearchHit
-from gunther.llm import ModelError, ModelGateway, ModelInfo
+from gunther.llm import ContextLengthError, ModelError, ModelGateway, ModelInfo
 from gunther.model_profiles import Effort
 from gunther.output_types import SHAPES, output_type_for
 from gunther.outputs import (
@@ -84,6 +86,7 @@ from gunther.schemas import (
     PlanPartOut,
     PlanProposalOut,
 )
+from gunther.studio.requests import studio_cache_key
 from gunther.studio.work import StudioWorkAgents, load_built
 
 if TYPE_CHECKING:
@@ -246,15 +249,19 @@ class ArtifactAgent(ArtifactActions, ArtifactTurnResults):
 
     def __init__(self, ctx: TurnContext) -> None:
         self.ctx = ctx
+        self.cache_key = studio_cache_key(ctx.authority.conversation_id if ctx.authority else None)
         self.workspace = ctx.workspace
         self.brief = ctx.brief
         self.pool: Pool = pool_from(self.workspace)
         for seed in ctx.seeds:
             if ctx.evidence_allowed is None or ctx.evidence_allowed(seed):
                 self.pool.adopt(seed)
+        self.opening_pool_top = self.pool.top
         self.plan_key: str | None = None
         self.decisions = 0
+        self.view_levels: dict[str, int] = {}
         self.notes: list[str] = []
+        self.reads: dict[EvidenceKey, str] = {}
         self.not_done: list[str] = []
         self.done: set[tuple[str, str]] = set()
         self.steps: list[dict[str, Any]] = []
@@ -350,10 +357,16 @@ class ArtifactAgent(ArtifactActions, ArtifactTurnResults):
             searched=c.searched,
         )
 
-    def _view(self) -> str:
+    def _view(self, window: int | None = None, *, limits: ContextLimits | None = None) -> str:
+        return self._view_fitted(limits=limits, window=window)[0]
+
+    def _view_fitted(
+        self, limits: ContextLimits | None = None, output: int | None = None,
+        *, window: int | None = None,
+    ) -> tuple[str, int]:
         c = self.ctx
         revising = matches_parent(c.authority, active_work(self.workspace))
-        return build_view(
+        return build_view_fitted(
             View(
                 library=c.library,
                 web=c.web_tool is not None,
@@ -372,7 +385,12 @@ class ArtifactAgent(ArtifactActions, ArtifactTurnResults):
                 asked=self.asked,
                 material=c.notes,
                 revising=revising,
-            )
+                opening_pool_top=self.opening_pool_top,
+                evidence_allowed=c.evidence_allowed if revising else None,
+                reads=self.reads,
+            ),
+            window=window, limits=limits, system=ORCHESTRATOR, levels=self.view_levels,
+            output=output,
         )
 
     # The loop --------------------------------------------------------------------------------
@@ -414,18 +432,26 @@ class ArtifactAgent(ArtifactActions, ArtifactTurnResults):
 
     def _decide(self) -> Decision:
         c = self.ctx
-        view = self._view()
-        for attempt in range(2):
-            if attempt:
-                view += "\nNot done:\n- Choose at least one action."
-            self.decisions += 1
+
+        def send(view: str) -> Decision:
             decision, _ = c.gateway.complete_json(
                 c.model,
                 Decision,
                 system=ORCHESTRATOR,
                 prompt=view,
                 effort=c.effort_for_decisions,
+                cache_key=self.cache_key,
             )
+            return decision
+
+        for attempt in range(2):
+            if attempt:
+                self.not_done.append("Choose at least one action.")
+            decision = self._fitted_call(
+                self._view_fitted, send, system=ORCHESTRATOR, reserve=DECISION_RESERVE,
+                effort=c.effort_for_decisions, retry=not attempt,
+            )
+            self.decisions += 1
             if decision.actions:
                 return decision
         raise ModelError(f"{c.model.display} chose no action.")
@@ -537,6 +563,9 @@ class ArtifactAgent(ArtifactActions, ArtifactTurnResults):
             try:
                 outcome = self._run(m)
             except (ValueError, ToolFailure, ModelError) as error:
+                if act.do == "answer" and isinstance(error, ContextLengthError) and error.emitted:
+                    # A new decision must not start a second answer after a partial reply.
+                    raise
                 if "modelCalls" in c.budget.exhausted:
                     self.spent = True
                 self._event(aid, "failed", label, str(error))

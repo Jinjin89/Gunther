@@ -16,8 +16,9 @@ from gunther.outputs import BuiltOutput, Events, Planned, Pool, split_document
 from gunther.studio import format as fmt
 from gunther.studio import prompts as P
 from gunther.studio import science as S
+from gunther.studio.material import Material, figure_references
 from gunther.studio.reference import DECK_FORMAT, READ_NOTE, STUDY_DECK_FORMAT, report_format
-from gunther.studio.requests import WORKERS, material_request, warm_map
+from gunther.studio.requests import WORKERS, warm_map
 from gunther.studio.state import (
     DeckStory,
     Memo,
@@ -91,7 +92,7 @@ def report_exhibit_counts(run: Run) -> list[int]:
 class StudioDrafting:
     # 2. Memo ------------------------------------------------------------------------------
 
-    def memo(self, model, effort, run: Run, material: str, emit: Events) -> Memo:
+    def memo(self, model, effort, run: Run, material: Material | str, emit: Events) -> Memo:
         self._stage(emit, "memo", "Finding what is worth saying", "running")
         spec = run.spec
         shape = SHAPES[spec.kind]
@@ -102,7 +103,7 @@ class StudioDrafting:
             use_line=f"Use: {run.use}." if run.use else "",
             kind=shape.name,
         )
-        memo = self._json(model, Memo, *material_request(material, system, spec), effort)
+        memo = self._material_json(model, Memo, material, system, spec, effort)
         self._stage(emit, "memo", "Finding what is worth saying", "done", memo.answer[:200])
         emit({"type": "memo", "memo": memo.model_dump()})
         return memo
@@ -144,7 +145,7 @@ class StudioDrafting:
         return "as long as the argument needs, usually 1,500–3,000 words in 4–7 sections"
 
     def storyline(
-        self, model, effort, run: Run, material: str, emit: Events, *,
+        self, model, effort, run: Run, material: Material | str, emit: Events, *,
         previous_outline: Sequence[Planned] = (), instruction: str = "",
         preview_outline: bool = True, reviewed_inputs: str = "",
     ) -> DeckStory | ReportStory:
@@ -218,9 +219,8 @@ class StudioDrafting:
             system += "\nRequested change to the outline: " + instruction
         if run.reviewed:
             system += "\n" + P.OUTLINED_PROPOSAL + reviewed_inputs
-        figures = self._figures(material)
-        system, prompt = material_request(material, system + figures, spec)
-        story = self._json(model, schema, system, prompt, effort)
+        task = system + self._figures(material)
+        story = self._material_json(model, schema, material, task, spec, effort)
         length = story.model_dump(include={"requested_count", "requested_minutes"})
         run.reviews = []
         for round_ in range(CRITIC_ROUNDS):
@@ -245,14 +245,13 @@ class StudioDrafting:
                 review="\n".join(f"- [{p.where}] {p.problem} → {p.fix}" for p in review.problems)
             )
             try:
-                story = self._json(
-                    model,
-                    schema,
-                    system,
-                    prompt + "\n\nYour storyline:\n" + story.model_dump_json() + "\n\n" + again,
-                    "low",
+                followup = "\n\nYour storyline:\n" + story.model_dump_json() + "\n\n" + again
+                story = self._material_json(
+                    model, schema, material, task, spec, "low", followup=followup,
                 )
             except ModelError as error:
+                if self._can_reread(model, run, error):
+                    raise
                 logger.info("Revising the storyline failed: %s", error)
                 self.skipped.append({
                     "step": "story", "label": "Storyline revision unavailable",
@@ -296,13 +295,15 @@ class StudioDrafting:
                 slides[index] = replace_layout(slide, "statement")
         return story.model_copy(update={"slides": slides})
 
-    def critique(self, model, run: Run, story, material: str) -> Review:
+    def critique(self, model, run: Run, story, material: Material | str) -> Review:
         spec = run.spec
         output_type = run.output_type
         if run.study:
             try:
                 return self.scientific_review(model, run, story.model_dump_json(), material)
             except ModelError as error:
+                if self._can_reread(model, run, error):
+                    raise
                 logger.info("The storyline review failed: %s", error)
                 self.skipped.append(
                     {"step": "story", "label": "Storyline review unavailable", "reason": str(error)}
@@ -324,11 +325,12 @@ class StudioDrafting:
             recipe=f"\n\n{output_type.plan}" if output_type.plan else "",
         )
         try:
-            return self._json(
-                model, Review,
-                *material_request(material, system + "\n\nReview it now.", spec), "low",
+            return self._material_json(
+                model, Review, material, system + "\n\nReview it now.", spec, "low",
             )
         except ModelError as error:
+            if self._can_reread(model, run, error):
+                raise
             logger.info("The storyline review failed: %s", error)
             self.skipped.append(
                 {"step": "story", "label": "Storyline review unavailable", "reason": str(error)}
@@ -336,15 +338,17 @@ class StudioDrafting:
             return Review(verdict="unavailable")
 
     @staticmethod
-    def _figures(material: str) -> str:
-        found = re.findall(r"!\[[^\]]*\]\(gunther-asset:[A-Za-z0-9_-]+\)", material)
+    def _figures(material: Material | str) -> str:
+        found = material.figures if isinstance(material, Material) else figure_references(material)
         if not found:
             return "\n\nNo figures are available: do not use the figure layout."
-        return "\n\nFigures available (copy exactly):\n" + "\n".join(sorted(set(found)))
+        return "\n\nFigures available (copy exactly):\n" + found
 
     # 4. Writing ---------------------------------------------------------------------------
 
-    def write_deck(self, model, effort, run: Run, pool: Pool, material: str, emit: Events) -> str:
+    def write_deck(
+        self, model, effort, run: Run, pool: Pool, material: Material | str, emit: Events,
+    ) -> str:
         spec = run.spec
         story = run.story
         assert isinstance(story, DeckStory)
@@ -384,21 +388,18 @@ class StudioDrafting:
             )
         if run.study:
             system += "\n" + S.PANEL_ASSIGNMENTS
-        system, prompt = material_request(material, system + self._figures(material), spec)
-        text = self._text(model, system, prompt, effort, max_tokens=24_000)
+        task = system + self._figures(material)
+        text = self._material_text(model, material, task, spec, effort)
         deck = _unfence(text)
         slides = fmt.split_slides(deck)
         if len(slides) < len(run.plan or story.slides):
             # Ran out of room: ask for the rest, from where it stopped.
-            more = self._text(
-                model,
-                system,
-                prompt
-                + "\n\nYou wrote these slides so far:\n\n"
-                + deck
-                + f"\n\nContinue with slide {len(slides) + 1}. Output only the remaining slides.",
-                effort,
-                max_tokens=16_000,
+            followup = (
+                "\n\nYou wrote these slides so far:\n\n" + deck
+                + f"\n\nContinue with slide {len(slides) + 1}. Output only the remaining slides."
+            )
+            more = self._material_text(
+                model, material, task, spec, effort, followup=followup, max_tokens=16_000,
             )
             slides += fmt.split_slides(_unfence(more))
         slides = self._title_marker([fmt.strip_labels(slide) for slide in slides], theme)
@@ -546,7 +547,9 @@ class StudioDrafting:
                 problems.append(problem)
         return problems
 
-    def write_report(self, model, effort, run: Run, pool: Pool, material: str, emit: Events) -> str:
+    def write_report(
+        self, model, effort, run: Run, pool: Pool, material: Material | str, emit: Events,
+    ) -> str:
         spec = run.spec
         output_type = run.output_type
         story = run.story
@@ -575,8 +578,8 @@ class StudioDrafting:
                 )
             if run.reviewed:
                 system += "\n" + P.APPROVED_OUTLINE
-        system, prompt = material_request(material, system + self._figures(material), spec)
-        text = _unfence(self._text(model, system, prompt, effort, max_tokens=24_000))
+        task = system + self._figures(material)
+        text = _unfence(self._material_text(model, material, task, spec, effort))
 
         def format_problems(report: str) -> list[str]:
             return SHAPES[spec.kind].format_check(
@@ -588,18 +591,15 @@ class StudioDrafting:
             # One revision of the whole report for what its form gets wrong.
             fix = P.FIX_REPORT.format(problems="\n".join(f"- {p}" for p in problems))
             try:
-                fixed = _unfence(
-                    self._text(
-                        model,
-                        system,
-                        prompt + "\n\n" + fix + "\n\nYour report:\n\n" + text,
-                        effort,
-                        max_tokens=24_000,
-                    )
-                )
+                fixed = _unfence(self._material_text(
+                    model, material, task, spec, effort,
+                    followup="\n\n" + fix + "\n\nYour report:\n\n" + text,
+                ))
                 if not self._report_plan_problems(run, *split_document(fixed, "report")):
                     text = fixed
             except ModelError as error:
+                if self._can_reread(model, run, error):
+                    raise
                 logger.info("Fixing the report's form failed: %s", error)
                 self.skipped.append({
                     "step": "format", "label": "Report format repair unavailable",

@@ -30,6 +30,7 @@ from gunther.checks import (
     verdicts_of,
 )
 from gunther.citations import citation_numbers
+from gunther.context import input_budget, tokens
 from gunther.evidence import Evidence
 from gunther.llm import ModelError
 from gunther.llm import unfence as _unfence
@@ -59,8 +60,10 @@ from gunther.studio import format as fmt
 from gunther.studio import prompts as P
 from gunther.studio import science as S
 from gunther.studio.drafting import source_images_kept
+from gunther.studio.material import model_limits, snapshot
 from gunther.studio.pipeline import StudioAgents
 from gunther.studio.reference import DECK_FORMAT, READ_NOTE, STUDY_DECK_FORMAT, report_format
+from gunther.studio.requests import material_request, text_limit
 from gunther.studio.stages import decode_stage
 from gunther.studio.state import DeckStory, Insight, Memo, Run
 
@@ -130,11 +133,6 @@ You are the best writer at a top consulting firm, working on one {unit} of an ex
 {what}. The whole document is shown so the {unit} fits it: same voice, no repetition, the \
 right link to its neighbours.
 
-Brief: {brief}
-Audience: {audience}.{use_line}
-
-{task}
-
 {voice}
 
 {truth}
@@ -149,21 +147,18 @@ You are working on one slide of an existing scientific explanation deck: it teac
 to someone who wants to understand it. The whole deck is shown so the slide fits it: same \
 voice, no repetition, the right link to its neighbours.
 
-Brief: {brief}
-Audience: {audience}. Use: {use}.
-
-{task}
-
 {voice}
 
 {truth}
 
 {format}
 
-The study map and the figure readings (a figure without a reading was not looked at):
-{study}
-
 Reply with only the slide, complete, in the format above."""
+
+
+def _slide_guide(scientific: Run | None, use: str) -> str:
+    guide = STUDY_DECK_FORMAT if scientific else DECK_FORMAT
+    return guide + ("\n\n" + READ_NOTE if use == "read" else "")
 
 
 class ReviewAsk(BaseModel):
@@ -192,10 +187,11 @@ Reply with a JSON object: {{"understood": "the core message in one sentence", "c
 class StudioWorkAgents(StudioAgents):
     def __init__(
         self, gateway, kind: str, limits=None, *, tools=(),
-        asset_reader=None, reusable_figures=None,
+        asset_reader=None, reusable_figures=None, cache_key: str | None = None,
     ) -> None:
         super().__init__(
             gateway, limits, asset_reader=asset_reader, reusable_figures=reusable_figures,
+            cache_key=cache_key,
         )
         self.kind = kind
         self.tools = {tool.name: tool for tool in tools}
@@ -253,9 +249,7 @@ class StudioWorkAgents(StudioAgents):
                 model, effort, spec, pool, notes, manifest={}, resume=None,
                 emit=emit, checkpoint=None, purpose=saved.get("purpose"),
             )
-            run, material = prepared.run, prepared.material
-        else:
-            material = self._notes_text(notes) + self._material(pool.items)
+            run = prepared.run
         if run is None:
             memo = decode_stage(Memo, saved.get("memo")) or Memo(
                 answer=saved.get("answer", ""),
@@ -268,10 +262,21 @@ class StudioWorkAgents(StudioAgents):
                 spec, (self.use or "talk") if spec.kind == "slides" else "",
                 memo=memo,
             )
-        run.story = self.storyline(
-            model, effort, run, material, emit, previous_outline=outline, instruction=instruction,
-            preview_outline=False,
-        )
+        if run.material is None:
+            # The same reference can carry a different reading after an edit.
+            kept = saved.get("read") if (
+                saved.get("read_pool") == S.pool_print(pool.items, full=True)
+                and saved.get("question") == spec.brief
+            ) else None
+            run.material = self.read(model, run, pool, notes, emit, kept=kept)
+
+        def plan():
+            return self.storyline(
+                model, effort, run, run.material, emit, previous_outline=outline,
+                instruction=instruction, preview_outline=False,
+            )
+
+        run.story = self._within_window(model, run, pool, notes, emit, {}, None, plan)
         if isinstance(run.story, DeckStory):
             planned = [
                 Planned(s.title.strip(), s.job, id=s.id or "", layout=s.layout or "",
@@ -377,6 +382,7 @@ class StudioWorkAgents(StudioAgents):
             lines = None
         _, active = output_claim_inventory(
             self.kind, text, by_ref, rest="", scientific=bool(self.scientific_context),
+            snapshot=snapshot,
         )
         if has_stage(prior, "audit"):
             active |= verdicts_of(audit_verdict(body, "unchecked"))
@@ -419,18 +425,22 @@ class StudioWorkAgents(StudioAgents):
             return text
         scientific = self._science_run(spec)
         system = P.FIX_SLIDES.format(
-            format=(STUDY_DECK_FORMAT if scientific else DECK_FORMAT)
-            + ("\n\n" + READ_NOTE if use == "read" else ""),
-            problems=f"Slide {index + 1} problems:\n"
-            + "\n".join(f"- {p}" for p in problems)
-            + f"\n\nSlide {index + 1} as written:\n{text}",
-        )
+            format=_slide_guide(scientific, use), problems="",
+        ) + P.STUDIO_BASE
         if scientific:
-            system += "\n" + P.SCIENCE_TRUTH
+            system += "\n\n" + P.SCIENCE_TRUTH
+        task = (
+            f"Slide {index + 1} problems:\n"
+            + "\n".join(f"- {p}" for p in problems)
+            + f"\n\nSlide {index + 1} as written:\n{text}\n\nRewrite it now."
+        )
+        sources = pool.by_ref()
+        cited = {ref: sources[ref] for ref in citation_numbers(text) if ref in sources}
         try:
-            fixed = _unfence(self._text(
-                model, system, P.with_preferences("Rewrite it now.", spec), effort, 4000,
-            ))
+            system, prompt = self._part_request(
+                model, effort, spec, system, task, cited, max_tokens=4000,
+            )
+            fixed = _unfence(self._text(model, system, prompt, effort, 4000))
             candidate = _single_part(fmt.strip_labels(fixed), spec.kind, index)
         except ModelError as error:
             _single_part(text, spec.kind, index)
@@ -495,7 +505,6 @@ class StudioWorkAgents(StudioAgents):
         if writer_notes:
             task += "\nWriter notes: " + writer_notes
         cited = [*refs, *citation_numbers(shape.markup(whole), bare_only=True)]
-        material = self._part_material(pool, cited, f"{headings[index]} {goal} {instruction or ''}")
         scientific = self._science_run(spec)
         model_language = (
             scientific.model_language if scientific
@@ -504,7 +513,7 @@ class StudioWorkAgents(StudioAgents):
         voice = f"{P.VOICE} {P.language_instruction(spec.language, model_language)}"
         output_type = output_type_for(spec.kind, spec.output_type)
         if deck:
-            guide = DECK_FORMAT + ("\n\n" + READ_NOTE if use == "read" else "")
+            guide = _slide_guide(scientific, use)
         elif shape.pipeline == "direct":
             guide = output_type.write + (
                 f"\nReturn the selected {unit} and its complete replacement subtree only. "
@@ -513,36 +522,32 @@ class StudioWorkAgents(StudioAgents):
             )
         else:
             guide = report_format(output_type.summary_box) + "\n\n" + output_type.write
-        system = PART_WRITE.format(
-            unit=unit,
-            what=self._what(spec),
-            brief=spec.brief or "(none)",
-            audience=spec.audience,
-            use_line=f" Use: {use}." if deck else "",
-            task=task,
-            voice=voice,
-            truth=P.TRUTH,
+        brief = f"Brief: {spec.brief or '(none)'}\nAudience: {spec.audience}."
+        if deck:
+            brief += f" Use: {use}."
+        if scientific:
+            brief += (
+                "\n\nThe study map and the figure readings "
+                "(a figure without a reading was not looked at):\n" + self._study_text(scientific)
+            )
+        system = (SCIENCE_PART_WRITE if scientific else PART_WRITE).format(
+            unit=unit, what=self._what(spec), voice=voice,
+            truth=P.TRUTH + ("\n\n" + P.SCIENCE_TRUTH if scientific else ""),
             format=guide,
         )
-        if scientific:
-            system = SCIENCE_PART_WRITE.format(
-                brief=spec.brief or "(none)",
-                audience=spec.audience,
-                use=use,
-                task=task,
-                voice=voice,
-                truth=P.TRUTH + "\n\n" + P.SCIENCE_TRUTH,
-                format=STUDY_DECK_FORMAT + ("\n\n" + READ_NOTE if use == "read" else ""),
-                study=self._study_text(scientific),
-            )
         context = "\n".join(_notes_block(notes)) if notes else ""
-        prompt = (
-            f"The whole {self._what(spec)[2:]}:\n\n{whole}\n{context}"
-            f"\n\nThe material:\n\n{material}"
+        document = f"\n\nThe whole {self._what(spec)[2:]}:\n\n{whole}"
+        outline = "\n\nDocument outline:\n" + "\n".join(
+            f"[{unit} {n}] {heading}" for n, heading in enumerate(headings, 1)
         )
-        prompt = P.with_preferences(prompt, spec)
 
-        def written(prompt: str) -> str:
+        def written(followup: str = "") -> str:
+            _, prompt = self._part_request(
+                model, effort, spec, system, task, pool.by_ref(), max_tokens=6000,
+                cited=cited, about=f"{headings[index]} {goal} {instruction or ''}",
+                document=document, outline=outline, context=f"\n{context}\n\n{brief}",
+                followup=followup,
+            )
             text = _unfence(self._text(model, system, prompt, effort, 6000, on_text=on_text))
             if instruction and current and text.upper() == UNCHANGED:
                 return current
@@ -560,15 +565,14 @@ class StudioWorkAgents(StudioAgents):
                 text = fmt.with_marker(text, "title", **fmt.parse_slide(current).attrs)
             return text
 
-        text = written(prompt)
+        text = written()
         # What code checks on a whole deck, on this slide: damaged values left out and images
         # from the build's material. Asked again once, then the edit fails.
         if scientific and text != current and (
             found := self._science_problems(text, pool, scientific)
         ):
             text = written(
-                prompt
-                + f"\n\nYour {unit}:\n{text}\n\nFix this and reply with the whole {unit}:\n"
+                f"\n\nYour {unit}:\n{text}\n\nFix this and reply with the whole {unit}:\n"
                 + "\n".join(f"- {p}" for p in found)
             )
             if found := self._science_problems(text, pool, scientific):
@@ -578,35 +582,89 @@ class StudioWorkAgents(StudioAgents):
     def rewrite_passage(self, model, effort, spec: Spec, schema, *, system: str, prompt: str):
         """Return the checked replacement for a selected passage."""
 
-        replacement, _ = self.gateway.complete_json(
-            model, schema, system=system, prompt=P.with_preferences(prompt, spec), effort=effort,
+        return self._json(
+            model, schema, system, P.with_preferences(prompt, spec), effort, schema_at="system",
         )
-        return replacement
 
-    def _part_material(self, pool: Pool, cited: list[int], about: str) -> str:
-        """The passages a part may need: those the document cites, then the ones sharing the
-        most words with what the part is about, within the writer's budget."""
+    def _part_request(
+        self, model, effort, spec, system, task, by_ref, *, max_tokens,
+        cited=(), about="", document="", outline="", context="", followup="",
+    ):
+        """Keep the edited unit and instructions intact. Shorten surrounding work first."""
+        limits = model_limits(self.gateway, model)
+        budget = None
+        if limits.effective_window is not None:
+            _, fixed = material_request(
+                "", task, spec, system=system, extra_suffix=context, followup=followup,
+            )
+            cost = self.gateway.measure(
+                model, system=system, messages=fixed, effort=effort,
+                max_tokens=text_limit(max_tokens),
+            )
+            budget = input_budget(limits, cost) - cost.input
+            if budget < 0:
+                raise ModelError("The selected edit and its instructions exceed the model limit.")
+            if document:
+                # Leave space for the first requested passage before surrounding sections.
+                first = next((by_ref[n] for n in cited if n in by_ref), None)
+                reserve = tokens(self._passage(first, 3000)) if first else 0
+                if tokens(document) + reserve > budget:
+                    document = outline if tokens(outline) + reserve <= budget else ""
+                budget -= tokens(document)
+        material, task = self._part_material(by_ref, task, cited, about, budget=budget)
+        return material_request(
+            material if material or context else None, task, spec, system=system,
+            extra_suffix=document + context, followup=followup,
+        )
 
-        by_ref = pool.by_ref()
-        words = {w for w in re.findall(r"\w{4,}", about.casefold())}
+    def _part_material(
+        self, by_ref: dict[int, Evidence], task: str, cited: Sequence[int] = (), about: str = "",
+        *, budget: int | None = None,
+    ) -> tuple[str, str]:
+        """Keep the 60,000-character cache layout when the measured input fits."""
+        passages = {ref: self._passage(by_ref[ref], 3000) for ref in sorted(by_ref)}
+        whole = "\n\n".join(passages.values())
+        large = sum(map(len, passages.values())) > 60_000
+        if not large and (budget is None or tokens(whole) <= budget):
+            return whole, task
 
-        def score(item: Evidence) -> int:
-            return len(words & set(re.findall(r"\w{4,}", item.text.casefold())))
+        words = set(re.findall(r"\w{4,}", about.casefold()))
 
-        order = list(dict.fromkeys(r for r in cited if r in by_ref))
-        order += [
-            item.ref
-            for item in sorted(pool.items, key=score, reverse=True)
-            if item.ref not in order
-        ]
-        chosen, size = [], 0
+        def score(ref: int) -> int:
+            return len(words & set(re.findall(r"\w{4,}", by_ref[ref].text.casefold())))
+
+        ranked = sorted(passages, key=score, reverse=True) if words else list(passages)
+        order = [r for r in dict.fromkeys([*cited, *ranked]) if r in passages]
+        char_room = 60_000
+        selected = {}
+        separate = large and (about or cited)
+        prefix = "Selected passages follow the document."
+        instruction = "Passages for this part:\n"
+        if budget is not None and separate:
+            overhead = tokens(prefix) + tokens(instruction + "\n\n")
+            separate = budget > overhead
+            if separate:
+                budget -= overhead
         for ref in order:
-            text = self._passage(by_ref[ref], 3000)
-            if size + len(text) > 60_000:
+            text = passages[ref]
+            if len(text) > char_room:
                 break
-            chosen.append(ref)
-            size += len(text)
-        return "\n\n".join(self._passage(by_ref[ref], 3000) for ref in sorted(chosen))
+            if budget is not None:
+                separator = tokens("\n\n") if selected else 0
+                if tokens(text) + separator > budget:
+                    # Keep a labelled opening when even one cited passage is too large.
+                    if ref not in cited and about:
+                        continue
+                    text = self._passage(by_ref[ref], 200) + " (excerpt)"
+                    if tokens(text) + separator > budget:
+                        continue
+                budget -= tokens(text) + separator
+            selected[ref] = text
+            char_room -= len(text)
+        material = "\n\n".join(selected[ref] for ref in sorted(selected))
+        if separate and material:
+            return prefix, f"{instruction}{material}\n\n{task}"
+        return material, task
 
     def review_parts(
         self, model, effort, spec: Spec, parts: list[str], most: int = 4
@@ -632,9 +690,9 @@ class StudioWorkAgents(StudioAgents):
                 + self._study_text(scientific)
             )
         try:
-            plan, _ = self.gateway.complete_json(
-                model, ReviewPlan, system=system, prompt=P.with_preferences(whole, spec),
-                effort="medium",
+            plan = self._json(
+                model, ReviewPlan, system, P.with_preferences(whole, spec), "medium",
+                schema_at="system",
             )
         except ModelError as error:
             self.skipped.append({

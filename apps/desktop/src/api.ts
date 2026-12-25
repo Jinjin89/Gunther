@@ -39,6 +39,9 @@ import type {
   InboxItemType,
   FileNotebookNoteResult,
   FileSourceResult,
+  HomeSearchKind,
+  HomeSearchResponse,
+  HomeSummary,
   KeyResult,
   KeyResultJob,
   KnowledgeGraph,
@@ -66,7 +69,6 @@ import type {
   UpdateNotebookNoteInput,
   WebCaptureInput,
   WebCaptureResult,
-  WebSearchResult,
   KnowledgeTopic,
   LibraryContents,
   LibraryOverview,
@@ -497,6 +499,7 @@ const turnTerminal: RunTerminal = {
 };
 
 const outputsPath = (baseId: string) => `/knowledge-bases/${encodeURIComponent(baseId)}`;
+const libraryParams = (ids: readonly string[]) => ids.map((id) => `&knowledgeBaseId=${encodeURIComponent(id)}`).join("");
 const keyResultsPath = (baseId: string) => `/knowledge-bases/${encodeURIComponent(baseId)}/key-results`;
 const keyResultOriginPath = (baseId: string, origin: Pick<KeyResultJob, "originKind" | "originId">) =>
   `${keyResultsPath(baseId)}/origins/${origin.originKind}/${encodeURIComponent(origin.originId)}`;
@@ -624,10 +627,22 @@ export const knowledgeApi = {
   /** Search local knowledge, optionally only inside the given libraries. */
   search: (query: string, limit = 20, knowledgeBaseIds: readonly string[] = []) =>
     request<KnowledgeSearchResult[]>(
-      `/search?q=${encodeURIComponent(query)}&limit=${limit}${knowledgeBaseIds.map((id) => `&knowledgeBaseId=${encodeURIComponent(id)}`).join("")}`,
+      `/search?q=${encodeURIComponent(query)}&limit=${limit}${libraryParams(knowledgeBaseIds)}`,
     ),
-  webSearch: (query: string) =>
-    request<WebSearchResult>(`/search/web?q=${encodeURIComponent(query)}`),
+  homeSummary: (expectedWorkspaceId?: string, signal?: AbortSignal) =>
+    request<HomeSummary>("/home/summary", signal ? { signal } : undefined, expectedWorkspaceId),
+  homeSearch: (query: string, {
+    kind = "all", limit = 24, knowledgeBaseIds = [], expectedWorkspaceId, signal,
+  }: {
+    kind?: HomeSearchKind;
+    limit?: number;
+    knowledgeBaseIds?: readonly string[];
+    expectedWorkspaceId?: string;
+    signal?: AbortSignal;
+  } = {}) => request<HomeSearchResponse>(
+    `/home/search?q=${encodeURIComponent(query)}&kind=${kind}&limit=${limit}${libraryParams(knowledgeBaseIds)}`,
+    signal ? { signal } : undefined, expectedWorkspaceId,
+  ),
   summarizeLecture: (payload: CreateLectureSummaryInput) =>
     request<LectureSummary>("/lectures/summarize", {
       method: "POST",
@@ -867,14 +882,15 @@ export const knowledgeApi = {
     request<KnowledgeSessionSummary[]>(
       `/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/sessions${includeArchived ? "?includeArchived=true" : ""}`,
     ),
-  createSession: (knowledgeBaseId: string, payload: CreateKnowledgeSessionInput = { selectedSourceIds: [] }) =>
+  createSession: (knowledgeBaseId: string, payload: CreateKnowledgeSessionInput = { selectedSourceIds: [] }, expectedWorkspaceId?: string) =>
     request<KnowledgeSession>(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/sessions`, {
       method: "POST",
       body: JSON.stringify(payload),
-    }),
+    }, expectedWorkspaceId),
   /** The skills the composer's `/` menu offers. */
   askSkills: () => request<AskSkill[]>("/ask/skills"),
-  session: (id: string) => request<KnowledgeSession>(`/sessions/${encodeURIComponent(id)}`),
+  session: (id: string, expectedWorkspaceId?: string) =>
+    request<KnowledgeSession>(`/sessions/${encodeURIComponent(id)}`, undefined, expectedWorkspaceId),
   branchSession: (sessionId: string, messageId: string) =>
     request<KnowledgeSession>(`/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/branch`, {
       method: "POST",
@@ -885,42 +901,48 @@ export const knowledgeApi = {
       body: JSON.stringify(payload),
     }),
   /** Send a message and hear the agent at work; resolves with the saved turn. */
-  sendMessageStream: (id: string, payload: CreateSessionMessageInput, onEvent: (event: AnswerEvent) => void, signal?: AbortSignal) =>
-    startRun<ConversationTurn, AnswerEvent>(`/sessions/${encodeURIComponent(id)}/messages/stream`, payload, onEvent, answerTerminal, signal),
+  sendMessageStream: (
+    id: string, payload: CreateSessionMessageInput, onEvent: (event: AnswerEvent) => void, signal?: AbortSignal, expectedWorkspaceId?: string,
+  ) => startRun<ConversationTurn, AnswerEvent>(
+    `/sessions/${encodeURIComponent(id)}/messages/stream`, payload, onEvent, answerTerminal, signal, expectedWorkspaceId,
+  ),
   /**
    * Follow an answer still being written in this conversation: what it did so far, then live.
    * Null when none is. Aborting only stops listening; the answer is still saved.
    */
-  followAnswer: async (id: string, onEvent: (event: AnswerEvent) => void, signal?: AbortSignal): Promise<ConversationTurn | null> => {
+  followAnswer: async (
+    id: string, onEvent: (event: AnswerEvent) => void, signal?: AbortSignal, expectedWorkspaceId?: string,
+  ): Promise<ConversationTurn | null> => {
     const response = await requestResponse(`/sessions/${encodeURIComponent(id)}/answer/stream`,
-      signal ? { signal } : {}, { logErrors: false, jsonHeader: false });
+      signal ? { signal } : {}, { expectedWorkspaceId, logErrors: false, jsonHeader: false });
     if (response.status === 204 || !response.body) return null;
     return readRunEvents<ConversationTurn, AnswerEvent>(response.body, onEvent, answerTerminal);
   },
   /** Stop the answer being written; its stream then ends with AnswerStoppedError. */
+  stopAnswer: (id: string, expectedWorkspaceId?: string) =>
+    request<void>(`/sessions/${encodeURIComponent(id)}/answer/stop`, { method: "POST" }, expectedWorkspaceId),
   /** Fold the last answer into the conversation's brief; a failure comes back as `error`. */
-  refreshBrief: (id: string) =>
-    request<ConversationBrief>(`/sessions/${encodeURIComponent(id)}/brief/refresh`, { method: "POST" }),
-  editBrief: (id: string, brief: ConversationBriefInput) =>
+  refreshBrief: (id: string, expectedWorkspaceId?: string) =>
+    request<ConversationBrief>(`/sessions/${encodeURIComponent(id)}/brief/refresh`, { method: "POST" }, expectedWorkspaceId),
+  editBrief: (id: string, brief: ConversationBriefInput, expectedWorkspaceId?: string) =>
     request<ConversationBrief>(`/sessions/${encodeURIComponent(id)}/brief`, {
       method: "PATCH",
       body: JSON.stringify(brief),
-    }),
-  stopAnswer: (id: string) => request<void>(`/sessions/${encodeURIComponent(id)}/answer/stop`, { method: "POST" }),
-  fileSession: (id: string, knowledgeBaseId: string) =>
+    }, expectedWorkspaceId),
+  fileSession: (id: string, knowledgeBaseId: string, expectedWorkspaceId?: string) =>
     request<KnowledgeSessionSummary>(`/sessions/${encodeURIComponent(id)}/file`, {
       method: "POST",
       body: JSON.stringify({ knowledgeBaseId }),
-    }),
+    }, expectedWorkspaceId),
   proposals: (knowledgeBaseId: string, status?: KnowledgeProposal["status"]) =>
     request<KnowledgeProposal[]>(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/proposals${status ? `?status=${status}` : ""}`),
   knowledgeUnits: (knowledgeBaseId: string) =>
     request<KnowledgeUnit[]>(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/units`),
-  keyResults: (baseId: string, signal?: AbortSignal, sourceIds?: readonly string[]) =>
+  keyResults: (baseId: string, signal?: AbortSignal, sourceIds?: readonly string[], expectedWorkspaceId?: string) =>
     request<KeyResult[]>(keyResultsPath(baseId), {
       ...(signal ? { signal } : {}),
       ...(sourceIds === undefined ? {} : { method: "POST", body: JSON.stringify({ sourceIds }) }),
-    }),
+    }, expectedWorkspaceId),
   pendingSavedAnswers: (baseId: string, signal: AbortSignal) =>
     request<PendingSavedAnswer[]>(`${keyResultsPath(baseId)}/pending-saved-answers`, { signal }),
   keyResultOrigin: (baseId: string, origin: Pick<KeyResultJob, "originKind" | "originId">, signal: AbortSignal) =>

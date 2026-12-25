@@ -51,8 +51,9 @@ function markCitations(root: ParentNode, numbers: number[], sources: string[] | 
         if (one[1] === undefined) {
           const mark = document.createElement("sup");
           mark.className = "dk-cite is-unverified";
+          mark.setAttribute("aria-label", "Model knowledge");
           mark.title = "From the model's own knowledge; no source was found for it";
-          mark.textContent = "?";
+          mark.textContent = "✦";
           parts.push(mark);
           verified = null;
           continue;

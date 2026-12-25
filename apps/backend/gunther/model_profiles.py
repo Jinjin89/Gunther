@@ -27,6 +27,10 @@ EFFORT_LABELS = {"off": "Off", "low": "Low", "medium": "Medium", "high": "High",
 
 ProviderKind = Literal["deepseek", "kimi", "glm", "qwen", "openai", "anthropic", "compatible"]
 
+# These Chat Completions endpoints can accept an explicit cache routing key.
+# A compatible server may opt out on its first request for a particular model.
+PROMPT_CACHE_KEY_PROVIDERS: frozenset[ProviderKind] = frozenset({"openai", "compatible"})
+
 
 @dataclass(frozen=True)
 class Params:
@@ -73,6 +77,38 @@ class Dialect:
         )
         applied = effort if effort in candidates else nearest(effort, candidates)
         return applied, self.params[applied]
+
+    def thinking_budget(self, effort: Effort | None) -> int:
+        if effort is None:
+            return 0
+        _, params = self.resolve(effort)
+        body = params.body
+        thinking = body.get("thinking")
+        for value in (
+            body.get("thinking_budget"),
+            body.get("budget_tokens"),
+            thinking.get("budget_tokens") if isinstance(thinking, dict) else None,
+        ):
+            if type(value) is int and value > 0:
+                return value
+        return 0
+
+    def effective_max_tokens(self, max_tokens: int | None) -> int | None:
+        if self.min_max_tokens and (max_tokens is None or max_tokens < self.min_max_tokens):
+            return self.min_max_tokens
+        return max_tokens
+
+    def reserve_tokens(
+        self, effort: Effort | None, max_tokens: int | None = None, *, default_reply: int = 4_096,
+        window: int | None = None,
+    ) -> int:
+        """An explicit output allowance already includes the thinking budget."""
+        if allowance := self.effective_max_tokens(max_tokens):
+            return allowance
+        # Leave most of a small window for input while allowing a short reply.
+        if window is not None:
+            default_reply = min(default_reply, max(512, window // 4))
+        return self.thinking_budget(effort) + default_reply
 
 
 def nearest(effort: Effort, levels: tuple[Effort, ...]) -> Effort:

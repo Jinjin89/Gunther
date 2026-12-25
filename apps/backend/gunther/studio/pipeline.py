@@ -13,6 +13,7 @@ import json
 import logging
 import time
 from collections.abc import Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from threading import Lock
 from typing import Any
@@ -21,7 +22,7 @@ from uuid import uuid4
 from gunther import usage
 from gunther.checks import read_verdicts
 from gunther.citations import check_citations
-from gunther.llm import ModelError, ModelInfo
+from gunther.llm import ContextLengthError, ModelError, ModelInfo, TruncatedOutputError
 from gunther.llm import unfence as _unfence
 from gunther.model_profiles import Effort
 from gunther.output_document import assemble_output, number_output_part
@@ -58,8 +59,21 @@ from gunther.studio import prompts as P
 from gunther.studio import science as S
 from gunther.studio.drafting import StudioDrafting
 from gunther.studio.look import look, vision_model
-from gunther.studio.material import StudioMaterial, tokens
-from gunther.studio.requests import WORKERS, material_request
+from gunther.studio.material import (
+    WRITE_TOKENS,
+    Material,
+    StudioMaterial,
+    model_limits,
+    tighter_limits,
+    tokens,
+)
+from gunther.studio.requests import (
+    WORKERS,
+    material_request,
+    material_send,
+    studio_cache_key,
+    text_limit,
+)
 from gunther.studio.stages import Checkpoint, checkpoint_stage, decode_stage, stage_event
 from gunther.studio.state import (
     DeckStory,
@@ -78,6 +92,8 @@ from gunther.studio.study import StudioStudy
 from gunther.studio.verification import StudioVerification
 
 logger = logging.getLogger(__name__)
+# Workers inherit eligibility only for the first attempt of a material-backed step.
+_reading: ContextVar[Run | None] = ContextVar("studio_reading", default=None)
 
 # Every slide of a deck is also designed as HTML (studio/design.py); False: the template draws.
 DESIGN_SLIDES = True
@@ -95,9 +111,15 @@ _WRITE_FIELDS = (
 @dataclass
 class Prepared:
     run: Run
-    material: str
     pool: Pool
     progress: dict[str, Any]
+    notes: Notes
+
+    @property
+    def material(self) -> Material:
+        # The read can change during proposal or writing after a window refusal.
+        assert self.run.material is not None
+        return self.run.material
 
 
 def _drop_stages(state: dict[str, Any], fields: Sequence[str]) -> None:
@@ -187,8 +209,10 @@ class StudioAgents(StudioMaterial, StudioStudy, StudioDrafting, StudioVerificati
         design: bool | None = None,
         asset_reader=None,
         reusable_figures: list[dict[str, Any]] | None = None,
+        cache_key: str | None = None,
     ) -> None:
         super().__init__(gateway, limits)
+        self._cache_key = cache_key
         self.design = DESIGN_SLIDES if design is None else design
         # Draws slides with the real renderer for the "look" step; None: that step is skipped.
         self.renderer = renderer
@@ -241,45 +265,60 @@ class StudioAgents(StudioMaterial, StudioStudy, StudioDrafting, StudioVerificati
         with self._counter_lock:
             self._stage_calls[stage] = self._stage_calls.get(stage, 0) + 1
 
-    def _json(self, model, schema, system, prompt, effort):
-        if self._active_stages:
-            self._count_model_call(self._active_stages[-1])
-        # A reply in the wrong shape (twice, inside the gateway) is asked for once more from
-        # scratch before the step fails: one bad reply should not cost the whole build.
-        try:
+    def _effective_cache_key(self) -> str | None:
+        # A restyle opens its outputs job after creating the agents. Workers inherit it.
+        return self._cache_key or studio_cache_key()
+
+    def _json(self, model, schema, system, prompt, effort, *, schema_at="end"):
+        # The gateway owns the single schema repair and raises StructuredOutputError
+        # if that correction fails.
+        self._count_model_call()
+        with material_send(prompt):
             result, _ = self.gateway.complete_json(
-                model, schema, system=system, prompt=prompt, effort=effort, schema_at="end"
-            )
-        except ModelError as error:
-            if "could not read" not in str(error):
-                raise
-            logger.info("Asking again from scratch after an unreadable reply")
-            self._count_model_call()
-            result, _ = self.gateway.complete_json(
-                model, schema, system=system, prompt=prompt, effort=effort, schema_at="end"
+                model, schema, system=system, prompt=prompt, effort=effort, schema_at=schema_at,
+                cache_key=self._effective_cache_key(),
             )
         return result
 
+    def _material_json(self, model, schema, material, task, spec, effort, *, followup=""):
+        system, prompt = material_request(
+            material, task, spec, gateway=self.gateway, model=model, schema=schema,
+            effort=effort, followup=followup,
+        )
+        return self._json(model, schema, system, prompt, effort)
+
+    def _material_text(
+        self, model, material, task, spec, effort, *, followup="", max_tokens=WRITE_TOKENS,
+    ):
+        system, prompt = material_request(
+            material, task, spec, gateway=self.gateway, model=model, effort=effort,
+            max_tokens=text_limit(max_tokens), followup=followup,
+        )
+        return self._text(model, system, prompt, effort, max_tokens=max_tokens)
+
     def _text(self, model, system, prompt, effort, max_tokens=16_000, *, on_text=None) -> str:
-        if self._active_stages:
-            self._count_model_call(self._active_stages[-1])
-        # A thinking model spends its budget thinking first: never ask for less than this.
-        room = max(max_tokens, 16_000)
-        try:
-            completion = self.gateway.complete(
-                model, system=system, messages=prompt, effort=effort, max_tokens=room,
-                on_text=on_text,
-            )
-        except ModelError as error:
-            if "ran out of room" not in str(error) or effort in (None, "off", "low"):
-                raise
-            logger.info("Out of room while thinking; asking again with less thinking")
+        room = text_limit(max_tokens)
+
+        def write(level: Effort | None) -> str:
             self._count_model_call()
-            completion = self.gateway.complete(
-                model, system=system, messages=prompt, effort="low", max_tokens=room,
-                on_text=on_text,
-            )
-        return completion.text
+            with material_send(prompt):
+                completion = self.gateway.complete(
+                    model, system=system, messages=prompt, effort=level, max_tokens=room,
+                    on_text=on_text, cache_key=self._effective_cache_key(),
+                )
+            if completion.truncated:
+                raise TruncatedOutputError(
+                    f"{model.display} reached its output limit before finishing the text."
+                )
+            return completion.text
+
+        try:
+            return write(effort)
+        except TruncatedOutputError:
+            if on_text is not None or effort in (None, "off", "low"):
+                raise
+            logger.info("Retrying a truncated Studio request at low effort")
+            return write("low")
 
     @staticmethod
     def _checked_progress(run: Run, drafts: list[Draft], *, refit_pending: bool) -> dict[str, Any]:
@@ -341,6 +380,45 @@ class StudioAgents(StudioMaterial, StudioStudy, StudioDrafting, StudioVerificati
         return [replace(d, text=text) for d, text in zip(drafts, designed, strict=True)]
 
     # The whole run ------------------------------------------------------------------------
+
+    def _can_reread(self, model, run: Run | None, error: ModelError) -> bool:
+        active = _reading.get()
+        if (
+            active is None or not isinstance(error, ContextLengthError)
+            or error.emitted or error.repair or error.model_ref != model.ref
+            or not getattr(error, "studio_material", False)
+        ):
+            return False
+        material = (run or active).material
+        if not material or not material.items or material is not active.material:
+            return False
+        learned = model_limits(self.gateway, model)
+        return learned.effective_window is not None and (
+            material.form == "whole" or tighter_limits(material.limits, learned) != material.limits
+        )
+
+    def _within_window(self, model, run, pool, notes, emit, state, checkpoint, step):
+        """Reopen only the reading stage on a newly learned limit, then retry once."""
+        depth = len(self._active_stages)
+        token = _reading.set(run)
+        try:
+            return step()
+        except ContextLengthError as error:
+            if not self._can_reread(model, run, error):
+                raise
+        finally:
+            _reading.reset(token)
+        material = run.material
+        del self._active_stages[depth:]
+        kept = material.saved if material.form == "notes" else None
+        with checkpoint_stage(emit, state, checkpoint, "read") as publish:
+            # The actual request can exceed the estimate even when the
+            # pool alone would qualify for a whole read.
+            run.material = self.read(
+                model, run, pool, notes, publish, kept=kept, force_notes=kept is None,
+            )
+            state["read"] = run.material.saved
+        return step()
 
     @usage.job("outputs")
     def prepare(
@@ -454,82 +532,88 @@ class StudioAgents(StudioMaterial, StudioStudy, StudioDrafting, StudioVerificati
 
         with checkpoint_stage(emit, state, checkpoint, "read") as publish:
             read = state.get("read")
-            extra = self._notes_text(notes)
-            if not isinstance(read, dict) or read.get("notes") != extra or not isinstance(
-                read.get("digest"), str,
-            ):
+            if not Material.valid_read(read, self._notes_text(notes)):
                 if read is not None or resumed.get("format") == PROGRESS_FORMAT:
                     discard("memo", "study_map", "coverage_plan")
                 read = None
-            material = self.read(model, run, pool, notes, publish, kept=read)
-            state["read"] = {"notes": extra, "digest": run.read_digest}
+            run.material = self.read(model, run, pool, notes, publish, kept=read)
+            state["read"] = run.material.saved
 
-        if run.purpose and run.purpose.purpose == "explain_study":
-            with checkpoint_stage(emit, state, checkpoint, "study") as publish:
-                run.study = decode_stage(S.StudyMap, state.get("study_map"))
-                if run.study is None or S.map_problems(run.study, pool.items):
-                    discard("coverage_plan")
-                    run.study = self.study_map(model, effort, run, pool, material, publish)
-                    state["study_map"] = run.study.model_dump()
-            with checkpoint_stage(emit, state, checkpoint, "figures") as publish:
-                figures = state.get("figure_readings")
-                kept = (
-                    [decode_stage(S.FigureReading, row) for row in figures]
-                    if isinstance(figures, list) else None
-                )
-                figure_notes = state.get("figure_limitations")
-                wanted = set(S.figure_inventory(pool.items))
-                valid_figures = kept is not None and all(
-                    reading is not None and reading.asset_id in wanted for reading in kept
-                )
-                if valid_figures and isinstance(figure_notes, list):
-                    run.figure_readings = kept
-                    run.limitations = _saved_strings(figure_notes)
-                else:
-                    # Literal figure readings can survive changes to the brief or planning model.
-                    prior = resumed.get("figure_readings")
-                    run.limitations = []
-                    run.figure_readings = self.read_figures(
-                        model, effort, run, pool, publish,
-                        retained=[row for row in prior if isinstance(row, dict)]
-                        if isinstance(prior, list) else (),
-                    )
-                    if warned := [item.ref for item in pool.items if S.warnings_of(item)]:
-                        self._science_limit(
-                            run,
-                            f"{len(warned)} passages have extraction warnings; a value from "
-                            "them is stated only when clean text or a figure reading confirms it.",
-                        )
-                    current = [reading.model_dump() for reading in run.figure_readings]
-                    if not legacy_matches and (
-                        current != figures or run.limitations != figure_notes
-                    ):
+        def understand() -> None:
+            material = run.material
+            if run.purpose and run.purpose.purpose == "explain_study":
+                with checkpoint_stage(emit, state, checkpoint, "study") as publish:
+                    run.study = decode_stage(S.StudyMap, state.get("study_map"))
+                    if run.study is None or S.map_problems(run.study, pool.items):
                         discard("coverage_plan")
-                    state["figure_readings"] = current
-                    state["figure_limitations"] = list(run.limitations)
-            with checkpoint_stage(emit, state, checkpoint, "coverage") as publish:
-                run.coverage_plan = decode_stage(S.CoveragePlan, state.get("coverage_plan"))
-                if legacy_matches and resumed.get("coverage_key") != digest(self._study_text(run)):
-                    run.coverage_plan = None
-                if run.coverage_plan is None or S.coverage_problems(run.coverage_plan, pool.items):
-                    discard()
-                    run.coverage_plan = self.coverage_plan(
-                        model, effort, run, pool, material, publish,
+                        run.study = self.study_map(model, effort, run, pool, material, publish)
+                        state["study_map"] = run.study.model_dump()
+                with checkpoint_stage(emit, state, checkpoint, "figures") as publish:
+                    figures = state.get("figure_readings")
+                    kept = (
+                        [decode_stage(S.FigureReading, row) for row in figures]
+                        if isinstance(figures, list) else None
                     )
-                    state["coverage_plan"] = run.coverage_plan.model_dump()
-                if "limitations" not in state:
-                    state["limitations"] = list(run.limitations or [])
-            self.scientific_context = self._saved_approach(run, pool)
-        else:
-            with checkpoint_stage(emit, state, checkpoint, "memo") as publish:
-                run.memo = decode_stage(Memo, state.get("memo"))
-                if run.memo is None:
-                    discard()
-                    run.memo = self.memo(model, effort, run, material, publish)
-                    state["memo"] = run.memo.model_dump()
+                    figure_notes = state.get("figure_limitations")
+                    wanted = set(S.figure_inventory(pool.items))
+                    valid_figures = kept is not None and all(
+                        reading is not None and reading.asset_id in wanted for reading in kept
+                    )
+                    if valid_figures and isinstance(figure_notes, list):
+                        run.figure_readings = kept
+                        run.limitations = _saved_strings(figure_notes)
+                    else:
+                        # Literal readings can survive a new brief or planning model.
+                        prior = resumed.get("figure_readings")
+                        run.limitations = []
+                        run.figure_readings = self.read_figures(
+                            model, effort, run, pool, publish,
+                            retained=[row for row in prior if isinstance(row, dict)]
+                            if isinstance(prior, list) else (),
+                        )
+                        if warned := [item.ref for item in pool.items if S.warnings_of(item)]:
+                            self._science_limit(
+                                run,
+                                f"{len(warned)} passages have extraction warnings; a value from "
+                                "them is stated only when clean text or a figure reading "
+                                "confirms it.",
+                            )
+                        current = [reading.model_dump() for reading in run.figure_readings]
+                        if not legacy_matches and (
+                            current != figures or run.limitations != figure_notes
+                        ):
+                            discard("coverage_plan")
+                        state["figure_readings"] = current
+                        state["figure_limitations"] = list(run.limitations)
+                with checkpoint_stage(emit, state, checkpoint, "coverage") as publish:
+                    run.coverage_plan = decode_stage(S.CoveragePlan, state.get("coverage_plan"))
+                    if legacy_matches and resumed.get("coverage_key") != digest(
+                        self._study_text(run)
+                    ):
+                        run.coverage_plan = None
+                    if run.coverage_plan is None or S.coverage_problems(
+                        run.coverage_plan, pool.items,
+                    ):
+                        discard()
+                        run.coverage_plan = self.coverage_plan(
+                            model, effort, run, pool, material, publish,
+                        )
+                        state["coverage_plan"] = run.coverage_plan.model_dump()
+                    if "limitations" not in state:
+                        state["limitations"] = list(run.limitations or [])
+                self.scientific_context = self._saved_approach(run, pool)
+            else:
+                with checkpoint_stage(emit, state, checkpoint, "memo") as publish:
+                    run.memo = decode_stage(Memo, state.get("memo"))
+                    if run.memo is None:
+                        discard()
+                        run.memo = self.memo(model, effort, run, material, publish)
+                        state["memo"] = run.memo.model_dump()
+
+        self._within_window(model, run, pool, notes, emit, state, checkpoint, understand)
         if applying_preferences:
             self._stage(emit, "preferences", "Applying your preferences", "done")
-        return Prepared(run, material, pool, state)
+        return Prepared(run, pool, state, notes)
 
     @staticmethod
     def _legacy_prepare_matches(
@@ -602,40 +686,47 @@ class StudioAgents(StudioMaterial, StudioStudy, StudioDrafting, StudioVerificati
         ):
             return kept
 
-        with checkpoint_stage(emit, state, checkpoint, "story") as publish:
-            _drop_stages(state, _WRITE_FIELDS)
-            if item.capabilities.pipeline == "direct":
-                plan = self._propose_direct(
-                    prepared, model, effort, options, previous, coverage_fixed, request, publish,
+        def propose_story() -> PlanDraftOut:
+            with checkpoint_stage(emit, state, checkpoint, "story") as publish:
+                _drop_stages(state, _WRITE_FIELDS)
+                if item.capabilities.pipeline == "direct":
+                    plan = self._propose_direct(
+                        prepared, model, effort, options, previous, coverage_fixed,
+                        request, publish,
+                    )
+                    state.pop("storyline", None)
+                else:
+                    previous_rows = previous.outline or [] if previous else []
+                    story = self.storyline(
+                        model, effort, run, prepared.material, publish,
+                        previous_outline=[_planned(row) for row in previous_rows],
+                        instruction=feedback, preview_outline=False,
+                        reviewed_inputs=json.dumps(
+                            {"options": request["options"], "fixed_rows": request["fixed_rows"],
+                             "order_fixed": order_fixed},
+                            ensure_ascii=False,
+                        ),
+                    )
+                    plan, story = self._project_story(
+                        prepared, options, story, previous, fixed_rows, order_fixed,
+                    )
+                    state["storyline"] = story.model_dump()
+                    publish({
+                        "type": "outline", "title": plan.proposal.title,
+                        "sections": [row.model_dump(mode="json") for row in plan.outline or []],
+                    })
+                state.pop("story_annotations", None)
+                state.update(
+                    story_key=_story_digest(item, state["prepare_key"], request, plan),
+                    story_inputs=request,
+                    plan_draft=plan.model_dump(mode="json"),
                 )
-                state.pop("storyline", None)
-            else:
-                previous_rows = previous.outline or [] if previous else []
-                story = self.storyline(
-                    model, effort, run, prepared.material, publish,
-                    previous_outline=[_planned(row) for row in previous_rows],
-                    instruction=feedback, preview_outline=False,
-                    reviewed_inputs=json.dumps(
-                        {"options": request["options"], "fixed_rows": request["fixed_rows"],
-                         "order_fixed": order_fixed},
-                        ensure_ascii=False,
-                    ),
-                )
-                plan, story = self._project_story(
-                    prepared, options, story, previous, fixed_rows, order_fixed,
-                )
-                state["storyline"] = story.model_dump()
-                publish({
-                    "type": "outline", "title": plan.proposal.title,
-                    "sections": [row.model_dump(mode="json") for row in plan.outline or []],
-                })
-            state.pop("story_annotations", None)
-            state.update(
-                story_key=_story_digest(item, state["prepare_key"], request, plan),
-                story_inputs=request,
-                plan_draft=plan.model_dump(mode="json"),
-            )
-        return plan
+            return plan
+
+        return self._within_window(
+            model, prepared.run, prepared.pool, prepared.notes, emit, state, checkpoint,
+            propose_story,
+        )
 
     def _propose_direct(
         self, prepared, model, effort, options, previous, coverage_fixed, request, emit,
@@ -660,8 +751,8 @@ class StudioAgents(StudioMaterial, StudioStudy, StudioDrafting, StudioVerificati
         )
         label = "Planning the coverage"
         self._stage(emit, "story", label, "running")
-        proposal = self._json(
-            model, DirectProposal, *material_request(prepared.material, task, run.spec), effort,
+        proposal = self._material_json(
+            model, DirectProposal, prepared.material, task, run.spec, effort,
         )
         plan = PlanDraftOut(
             proposal=PlanProposalOut(
@@ -922,15 +1013,22 @@ class StudioAgents(StudioMaterial, StudioStudy, StudioDrafting, StudioVerificati
                 [revision, contract, options.model_dump(mode="json"), model.ref, effort, parent],
             )
         self.scientific_context = self._saved_approach(run, prepared.pool) if run.study else None
-        if item.capabilities.pipeline == "direct":
-            built, count = self._make_direct(
-                model, effort, run, prepared.pool, prepared.material, emit, state,
-                checkpoint, plan.proposal,
+
+        def write() -> BuiltOutput:
+            run.material = prepared.material
+            if item.capabilities.pipeline == "direct":
+                built, count = self._make_direct(
+                    model, effort, run, prepared.pool, prepared.material, emit, state,
+                    checkpoint, plan.proposal,
+                )
+                return self._finish_build(run, prepared.pool, built, count)
+            return self._write_outlined(
+                model, effort, run, prepared.pool, prepared.material, emit, state, checkpoint,
+                plan.outline,
             )
-            return self._finish_build(run, prepared.pool, built, count)
-        return self._write_outlined(
-            model, effort, run, prepared.pool, prepared.material, emit, state, checkpoint,
-            plan.outline,
+
+        return self._within_window(
+            model, prepared.run, prepared.pool, prepared.notes, emit, state, checkpoint, write,
         )
 
     def _write_key(self, prepared: Prepared, run: Run, inputs: Any) -> None:
@@ -944,7 +1042,7 @@ class StudioAgents(StudioMaterial, StudioStudy, StudioDrafting, StudioVerificati
             state["write_key"] = key
 
     def _make_direct(
-        self, model, effort, run: Run, pool: Pool, material: str, emit: Events,
+        self, model, effort, run: Run, pool: Pool, material: Material, emit: Events,
         state: dict, checkpoint: Checkpoint, proposal: PlanProposalOut,
     ) -> tuple[BuiltOutput, int]:
         spec, item = run.spec, run.output_type
@@ -970,7 +1068,6 @@ class StudioAgents(StudioMaterial, StudioStudy, StudioDrafting, StudioVerificati
                                                       "target_minutes"}),
             ensure_ascii=False,
         )
-        system, prompt = material_request(material, task, spec)
 
         def problems(text: str) -> list[str]:
             found = item.direct_problems(text)
@@ -984,7 +1081,7 @@ class StudioAgents(StudioMaterial, StudioStudy, StudioDrafting, StudioVerificati
             text = state.get("direct_text")
             if not isinstance(text, str) or problems(text):
                 self._stage(publish, "write", label, "running")
-                text = _unfence(self._text(model, system, prompt, effort, max_tokens=24_000))
+                text = _unfence(self._material_text(model, material, task, spec, effort))
                 self._stage(publish, "write", label, "done")
             else:
                 self._stage(publish, "write", label, "done", "kept from before")
@@ -996,10 +1093,12 @@ class StudioAgents(StudioMaterial, StudioStudy, StudioDrafting, StudioVerificati
                     problems="\n".join(f"- {p}" for p in found), draft=text,
                 )
                 try:
-                    text = _unfence(self._text(
-                        model, system, f"{prompt}\n\n{repair}", effort, max_tokens=24_000,
+                    text = _unfence(self._material_text(
+                        model, material, task, spec, effort, followup="\n\n" + repair,
                     ))
                 except ModelError as error:
+                    if self._can_reread(model, run, error):
+                        raise
                     self._stage(publish, "format", label, "failed", str(error))
                     raise ModelError(f"{found[0]} Format repair failed: {error}") from error
                 found = problems(text)
@@ -1058,7 +1157,7 @@ class StudioAgents(StudioMaterial, StudioStudy, StudioDrafting, StudioVerificati
         )
 
     def _write_outlined(
-        self, model, effort, run: Run, pool: Pool, material: str, emit: Events,
+        self, model, effort, run: Run, pool: Pool, material: Material, emit: Events,
         state: dict[str, Any], checkpoint: Checkpoint, rows: list[PlanPartOut],
     ) -> BuiltOutput:
         spec, plan = run.spec, run.plan
@@ -1179,7 +1278,7 @@ class StudioAgents(StudioMaterial, StudioStudy, StudioDrafting, StudioVerificati
                     built, looked, snapshot = look(
                         self, built, drafts, model=model, effort=effort, use=run.use, pool=pool,
                         assemble=assemble_deck, emit=emit, unfence=_unfence,
-                        material=run.evidence_material or material,
+                        material=run.material or material,
                         spec=spec, approved=plan,
                     )  # fmt: skip
                 except Exception:  # noqa: BLE001 - looking never fails a build
@@ -1208,7 +1307,7 @@ class StudioAgents(StudioMaterial, StudioStudy, StudioDrafting, StudioVerificati
                     preamble, _ = check_citations(preamble, set(by_ref))
                     opening = Draft(
                         preamble, self._claims(
-                            model, preamble, by_ref, material=run.evidence_material or material,
+                            model, preamble, by_ref, material=run.material or material,
                         ),
                     )
             with checkpoint_stage(emit, state, None):
@@ -1291,8 +1390,12 @@ class StudioAgents(StudioMaterial, StudioStudy, StudioDrafting, StudioVerificati
         ]
 
     def _finish_build(self, run, pool, built, count, looked=None, snapshot=None) -> BuiltOutput:
+        notes = built.notes
+        if run.material and run.material.form == "notes":
+            notes += ("Studio read the material in parts and used notes to fit this model.",)
         return replace(
             built,
+            notes=notes,
             approach=self._saved_approach(run, pool, count) | {
                 "question": run.spec.brief,
                 "ref_map": {str(ref): n for n, ref in enumerate(built.pool_refs, 1)},
@@ -1311,6 +1414,8 @@ class StudioAgents(StudioMaterial, StudioStudy, StudioDrafting, StudioVerificati
     def _saved_approach(run: Run, pool: Pool, pages: int | None = None) -> dict[str, Any]:
         return {
             "method": "studio",
+            **({"read": run.material.saved, "read_pool": S.pool_print(pool.items, full=True)}
+               if run.material and run.material.form == "notes" else {}),
             # The fields an approach has everywhere (Approach.saved_as reads them).
             "question": run.spec.brief,
             "purpose": run.purpose.purpose if run.purpose else "general",

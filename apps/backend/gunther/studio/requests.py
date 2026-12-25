@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import contextvars
+from collections.abc import Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from itertools import islice
 from threading import Lock, local
+from typing import TYPE_CHECKING, Literal
 
+from gunther import usage
 from gunther.answer_runs import check_stop
+from gunther.context import tokens
+from gunther.llm import ContextLengthError
 from gunther.outputs import Spec
 from gunther.studio import prompts as P
+
+if TYPE_CHECKING:
+    from gunther.studio.material import Material
 
 WORKERS = 12
 _worker = local()
@@ -29,12 +38,67 @@ def _in_context(function):
     return lambda *args: context.copy().run(function, *args)
 
 
-def material_request(material: str, task: str, spec: Spec | None = None) -> tuple[str, str]:
+def studio_cache_key(conversation_id: str | None = None) -> str | None:
+    """Artifact turns bind the conversation ID to the outputs job, including planning."""
+
+    if not conversation_id:
+        job = usage.current()
+        if job["job"] == "outputs":
+            conversation_id = job["ref"]
+    return f"studio:{conversation_id}" if conversation_id else None
+
+
+MATERIAL_PREFIX = "The material:\n\n"
+
+
+def text_limit(max_tokens: int) -> int:
+    # Text calls leave room for thinking even on a short reply.
+    return max(max_tokens, 16_000)
+
+
+@contextmanager
+def material_send(prompt: str):
+    """Identify the failed wire request even when a worker propagates the error."""
+    try:
+        yield
+    except ContextLengthError as error:
+        error.studio_material = prompt.startswith(MATERIAL_PREFIX)
+        raise
+
+
+def material_request(
+    material: Material | str | None, task: str, spec: Spec | None = None, *,
+    system: str = P.STUDIO_BASE, room: int = 0,
+    view: Literal["read", "check", "list"] = "read", cited: Sequence[int] = (),
+    extra_suffix: str = "", followup: str = "",
+    gateway=None, model=None, effort=None, max_tokens=None, schema=None,
+) -> tuple[str, str]:
     """One opening for every step reading the same build's material."""
 
     if spec is not None:
         task = P.with_preferences(task, spec)
-    return P.STUDIO_BASE, "The material:\n\n" + material + P.TASK_BOUNDARY + task
+    task += followup
+    suffix = extra_suffix + P.TASK_BOUNDARY + task
+    if material is None:
+        return system, suffix
+    if not isinstance(material, str):
+        beside = 0
+        if material.form == "notes" and material.limits.effective_window is not None:
+            fixed = MATERIAL_PREFIX + suffix
+            if gateway is not None and model is not None:
+                cost = gateway.measure(
+                    model, system=system, messages=fixed, effort=effort,
+                    max_tokens=max_tokens, schema=schema, schema_at="end",
+                )
+                beside, room = cost.input, cost.reserve
+            else:
+                beside = tokens(system) + tokens(fixed)
+                if model is not None:
+                    room = model.profile.dialect.reserve_tokens(
+                        effort, max_tokens, window=material.limits.window,
+                    )
+        material = material.text(beside=beside, view=view, cited=cited, room=room)
+    return system, MATERIAL_PREFIX + material + suffix
 
 
 def request_map(function, items, workers: int):

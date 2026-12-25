@@ -6,7 +6,7 @@ import json
 import re
 
 import pytest
-from fake_models import FakeProvider, gateway, is_writing, model, orchestrator_replies
+from fake_models import FakeProvider, gateway, is_writing, model, orchestrator_replies, studio_task
 from test_studio_pipeline import (
     DECK,
     PASSAGES,
@@ -249,8 +249,8 @@ def test_revision_saves_only_valid_writer_text_when_the_formatter_is_unavailable
     def inner(request):
         if is_writing(request):
             return writer_text if valid_writer else f"{writer_text}\n---\n{writer_text}"
-        system = request["messages"][0]["content"]
-        if "Slide 2 as written:" in system and writer_text in system:
+        task = studio_task(request)
+        if "Slide 2 as written:" in task and writer_text in task:
             fits.append(request)
             raise ModelError("The formatter is unavailable.")
         return studio_inner(request)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints
 
@@ -13,6 +13,9 @@ from gunther.output_types import SHAPES, OutputType, output_type_for
 from gunther.outputs import Planned, Spec, heading_of
 from gunther.studio import format as fmt
 from gunther.studio import science as S
+
+if TYPE_CHECKING:
+    from gunther.studio.material import Material
 
 
 class Insight(BaseModel):
@@ -159,9 +162,7 @@ class Run:
     limitations: list[str] | None = None
     # The scientific review's outcome: "ready", "open_problems" or "unavailable".
     review_status: str | None = None
-    # The notes made when the material was too long to give whole and was read part by part.
-    read_digest: str = ""
-    evidence_material: str = ""
+    material: Material | None = None
     plan: tuple[Planned, ...] = ()
     reviewed: bool = False
     # Latest request errors by one-based slide position in the accepted deck.

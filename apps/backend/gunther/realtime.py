@@ -24,6 +24,7 @@ from websockets.protocol import State
 from gunther import listen_copy, vad
 from gunther.qwen_stream import (
     BYTES_PER_MS,
+    CONTEXT_TURN_CHARS,
     LIVE_RATE,
     Pcm16Resampler,
     context_turns,
@@ -32,7 +33,7 @@ from gunther.qwen_stream import (
     split_sentences,
     stream_url,
 )
-from gunther.speech_registry import Choice, qwen_live_id
+from gunther.speech_registry import Choice, is_duplex_stream, qwen_live_id, qwen_upload_id
 from gunther.transcription import (
     CONTEXT_CHARS,
     AsrHttpConfigurationError,
@@ -40,6 +41,7 @@ from gunther.transcription import (
     sensevoice_health,
     sensevoice_root,
     transcribe_segment,
+    transcribe_upload,
 )
 
 logger = logging.getLogger(__name__)
@@ -56,8 +58,12 @@ async def _accept(websocket: WebSocket) -> None:
 TASK_START_TIMEOUT = 10.0
 # Leave time within the desktop's 30 s ready deadline for cleanup and upload fallback.
 LIVE_SETUP_TIMEOUT = 10.0
-# How long to wait for a task to finish after finish-task.
-TASK_END_TIMEOUT = 10.0
+# Idle seconds after finish-task before treating the live task as stalled (matches try_qwen_live).
+TASK_END_TIMEOUT = 5.0
+# Cap active-result extensions after finish-task so 20 s + upload recovery stays within 30 s.
+TASK_END_MAX_MULTIPLIER = 4
+# Bound the single-shot HTTP upload fallback when finish-task is never confirmed.
+FINISH_UPLOAD_TIMEOUT = 10.0
 # How long one frame may take to go out before the live socket counts as stalled.
 SEND_TIMEOUT = 10.0
 CONNECT_TIMEOUT = 30.0
@@ -75,7 +81,7 @@ LIVE_PROXY = None
 FRAME_BYTES = 100 * BYTES_PER_MS  # 100 ms of audio per binary frame
 
 
-def _task_event(message: str | bytes, task_id: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
+def _parse_event(message: str | bytes) -> tuple[dict[str, Any], dict[str, Any]] | None:
     if isinstance(message, bytes):
         return None
     try:
@@ -83,9 +89,21 @@ def _task_event(message: str | bytes, task_id: str) -> tuple[dict[str, Any], dic
     except ValueError:
         return None
     header = data.get("header") if isinstance(data, dict) else None
-    if isinstance(header, dict) and header.get("task_id") == task_id:
-        return header, data
-    return None
+    return (header, data) if isinstance(header, dict) else None
+
+
+def _matches_task(header: dict[str, Any], task_id: str) -> bool:
+    """Only one task runs per socket; accept omitted/empty task_id, reject other tasks."""
+
+    return header.get("task_id") in (None, "", task_id)
+
+
+def _task_event(message: str | bytes, task_id: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    parsed = _parse_event(message)
+    if parsed is None:
+        return None
+    header, data = parsed
+    return (header, data) if _matches_task(header, task_id) else None
 
 
 def _task_error(header: dict[str, Any]) -> str:
@@ -638,8 +656,10 @@ class _Task:
     number: int
     start_byte: int | None = None  # exact recording-clock origin once audio is submitted
     ended: asyncio.Event = field(default_factory=asyncio.Event)
+    activity: asyncio.Event = field(default_factory=asyncio.Event)
     outcome: str = ""  # "finished", or "failed" with ``error``
     error: str = ""
+    last_event: str = ""
     finish_sent: bool = False
     submitted_until: int = 0  # recording-clock bytes
     confirmed_until_byte: int = 0  # provider-confirmed recording-clock bytes
@@ -673,11 +693,13 @@ class _LiveStream:
         listen: listen_copy.ListenCopy | None = None,
         check_again: bool = False,
         group_paragraphs: bool = False,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.websocket = websocket
         self.listen = listen
         self.check_again = check_again
         self.group_paragraphs = group_paragraphs
+        self.transport = transport
         upstream, task = prepared
         self.up: ClientConnection | None = upstream
         self.choice = choice
@@ -913,11 +935,22 @@ class _LiveStream:
         self.wake.set()
 
     async def _on_upstream(self, task: _Task, message: str | bytes) -> None:
-        matching = _task_event(message, task.id)
-        if matching is None:
+        parsed = _parse_event(message)
+        if parsed is None:
             return
-        header, data = matching
-        event = header.get("event")
+        header, data = parsed
+        event = str(header.get("event") or "")
+        if not _matches_task(header, task.id):
+            if event in ("task-finished", "task-failed"):
+                logger.warning(
+                    "Ignoring %s for task %s while waiting on %s",
+                    event,
+                    header.get("task_id"),
+                    task.id,
+                )
+            return
+        if event:
+            task.last_event = event
         if event == "task-finished":
             if task.finish_sent:
                 task.end("finished")
@@ -931,7 +964,10 @@ class _LiveStream:
             output = (data.get("payload") or {}).get("output") or {}
             sentence = output.get("sentence") or {}
             if sentence and not sentence.get("heartbeat"):
+                task.activity.set()
                 await self._on_result(task, sentence)
+        elif event and event not in ("task-started", "result-generated"):
+            logger.warning("Ignoring unexpected Qwen event %r for task %s", event, task.id)
 
     async def _on_result(self, task: _Task, sentence: dict[str, Any]) -> None:
         assert task.start_byte is not None
@@ -1033,18 +1069,132 @@ class _LiveStream:
                 task.end("failed", f"the connection closed ({error})")
                 await self._close_upstream()
             if task.finish_sent and not task.ended.is_set():
-                try:
-                    await asyncio.wait_for(task.ended.wait(), TASK_END_TIMEOUT)
-                except TimeoutError:
-                    if not task.ended.is_set():
-                        raise _Fatal(
-                            "finish_unconfirmed",
-                            "Qwen did not confirm the end of the audio "
-                            f"within {TASK_END_TIMEOUT:g} seconds.",
-                        ) from None
+                if not await self._wait_task_end(task):
+                    await self._close_upstream()
+                    if task.ended.is_set() and task.outcome == "finished":
+                        self.task = None
+                        self._remove_front(self.sent)
+                        continue
+                    self.task = None
+                    logger.warning(
+                        "Qwen did not confirm finish-task for task %s within %gs "
+                        "(submitted=%dB, confirmed=%dB, drafts=%d, last_event=%s)",
+                        task.id,
+                        TASK_END_TIMEOUT,
+                        task.submitted_until - (task.start_byte or 0),
+                        max(0, task.confirmed_until_byte - (task.start_byte or 0)),
+                        len(task.drafts),
+                        task.last_event or "none",
+                    )
+                    if await self._recover_finish_via_upload(task, self.flush_marks[0][0]):
+                        continue
+                    raise _Fatal(
+                        "finish_unconfirmed",
+                        f"Qwen did not confirm finish within {TASK_END_TIMEOUT:g} s.",
+                    ) from None
                 continue
             if not task.ended.is_set():
                 return
+
+    async def _wait_task_end(self, task: _Task) -> bool:
+        """Wait for ``task`` to end; each non-heartbeat result resets the idle window."""
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(TASK_END_TIMEOUT, 0.0) * TASK_END_MAX_MULTIPLIER
+        while not task.ended.is_set():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return False
+            task.activity.clear()
+            ended = asyncio.create_task(task.ended.wait())
+            activity = asyncio.create_task(task.activity.wait())
+            try:
+                await asyncio.wait(
+                    (ended, activity),
+                    timeout=min(TASK_END_TIMEOUT, remaining),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                await _cancel_tasks(ended, activity)
+            if task.ended.is_set():
+                return True
+            if not task.activity.is_set():
+                return False
+        return True
+
+    async def _retract_drafts(self, task: _Task) -> None:
+        confirmed_ms = self.client_ack_ms
+        for piece_id in task.drafts:
+            await self.send(_piece_event(piece_id, confirmed_ms, confirmed_ms, ""))
+        task.drafts.clear()
+
+    def _contiguous_unconfirmed(self, task: _Task, boundary: int) -> tuple[int, bytes] | None:
+        if task.start_byte is None or boundary <= 0:
+            return None
+        resume = max(task.start_byte, task.confirmed_until_byte)
+        pcm = bytearray()
+        cursor = resume
+        for chunk in self.chunks[: self.sent]:
+            if chunk.end <= resume:
+                continue
+            if chunk.start > cursor:
+                return None
+            pcm.extend(chunk.data[cursor - chunk.start :])
+            cursor = chunk.end
+        if cursor != boundary or len(pcm) < 2:
+            return None
+        return resume, bytes(pcm)
+
+    async def _recover_finish_via_upload(self, task: _Task, boundary: int) -> bool:
+        """Finish retained unconfirmed audio via the paired HTTP upload model after a hang."""
+
+        if is_duplex_stream(self.choice.kind, qwen_upload_id(self.choice.model)):
+            return False
+        unconfirmed = self._contiguous_unconfirmed(task, boundary)
+        if unconfirmed is None:
+            return False
+        resume, pcm = unconfirmed
+        context = [
+            self.context.strip()[:CONTEXT_TURN_CHARS],
+            self.recent.strip()[-CONTEXT_TURN_CHARS:],
+        ]
+        try:
+            async with asr_http_client(FINISH_UPLOAD_TIMEOUT, self.transport) as client:
+                heard = await transcribe_upload(
+                    client,
+                    self.choice,
+                    pcm,
+                    prompt="",
+                    context=context,
+                )
+        except (httpx.HTTPError, ValueError, TypeError) as error:
+            logger.warning("Upload recovery after finish-task timeout failed: %s", error)
+            return False
+        if self.gone:
+            return False
+        await self._retract_drafts(task)
+        resume_ms = resume // BYTES_PER_MS
+        boundary_ms = max(resume_ms, boundary // BYTES_PER_MS)
+        sentences = split_sentences(heard.words, resume_ms) if heard.words else []
+        if not sentences and heard.text.strip():
+            sentences = [{"start_ms": resume_ms, "end_ms": boundary_ms, "text": heard.text.strip()}]
+        if sentences:
+            start_ms, end_ms = sentences[0]["start_ms"], sentences[-1]["end_ms"]
+            spoken = " ".join(item["text"] for item in sentences)
+            self.recent = f"{self.recent} {spoken}".strip()[-2 * CONTEXT_TURN_CHARS :]
+            piece_id = f"{self.tag}-{task.number}-upload"
+            await self.send(_piece_event(piece_id, start_ms, end_ms, spoken, sentences))
+            if not self.gone:
+                self.client_ack_ms = max(self.client_ack_ms, end_ms)
+        self.failures = 0
+        self._remove_front(self.sent)
+        logger.warning(
+            "Recovered %d ms for task %s via %s after finish-task timeout",
+            len(pcm) // BYTES_PER_MS,
+            task.id,
+            qwen_upload_id(self.choice.model),
+        )
+        return True
 
     async def _settle(self, task: _Task) -> None:
         await self._stop_reader()
@@ -1069,9 +1219,7 @@ class _LiveStream:
         self.sent = 0
         if task is not None:
             assert task.start_byte is not None
-            confirmed_ms = self.client_ack_ms
-            for piece_id in task.drafts:
-                await self.send(_piece_event(piece_id, confirmed_ms, confirmed_ms, ""))
+            await self._retract_drafts(task)
             resume = max(task.start_byte, task.confirmed_until_byte)
             while self.chunks and self.chunks[0].end <= resume:
                 self._remove_front(1)
@@ -1196,6 +1344,7 @@ async def proxy_realtime_transcription(
                     listen=listen,
                     check_again=check_again,
                     group_paragraphs=group_paragraphs,
+                    transport=transport,
                 )
                 await live.run(frames)
                 return

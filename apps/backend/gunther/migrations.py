@@ -739,6 +739,118 @@ def _create_artifact_audio(connection: Connection, metadata: MetaData) -> None:
         metadata.tables["artifact_audio"].create(bind=connection, checkfirst=True)
 
 
+# Lineages and conversations can have identical client-provided IDs. Plans live
+# under the conversation owner and use their own sub-ID and field.
+HOME_LINEAGE = "lineage:"
+HOME_CONVERSATION = "conv:"
+_HOME_OWNERS = {
+    "knowledge_bases": ("library", "id", ""),
+    "sources": ("source", "id", ""),
+    "notebook_notes": ("note", "id", ""),
+    "knowledge_sessions": ("chat", "id", ""),
+    "artifacts": ("output", "lineage_id", HOME_LINEAGE),
+    "artifact_conversations": ("output", "id", HOME_CONVERSATION),
+    "knowledge_units": ("saved_answer", "id", ""),
+}
+_HOME_WRITERS = _HOME_OWNERS | {
+    "session_messages": ("chat", "session_id", ""),
+    "artifact_messages": ("output", "conversation_id", HOME_CONVERSATION),
+    "knowledge_unit_revisions": ("saved_answer", "unit_id", ""),
+    "key_result_jobs": ("saved_answer", "origin_id", ""),
+}
+_HOME_EVENTS = {"insert": ("NEW",), "update": ("OLD", "NEW"), "delete": ("OLD",)}
+
+
+def home_search_schema_complete(connection: Connection) -> bool:
+    names = set(connection.exec_driver_sql(
+        "SELECT name FROM sqlite_schema WHERE type IN ('table','trigger','index')"
+    ).scalars())
+    required = {
+        "home_search_fts", "home_search_dirty", "home_search_rows", "idx_home_search_rows_owner",
+    }
+    required.update(
+        f"home_search_{table}_{event}"
+        for table in _HOME_WRITERS if table in names for event in _HOME_EVENTS
+    )
+    return required <= names
+
+
+def home_search_purge_sql(predicate: str) -> tuple[str, str]:
+    """Use the owner index to delete by FTS rowid, including from SQLite triggers."""
+    return (
+        "DELETE FROM home_search_fts WHERE rowid IN "
+        f"(SELECT fts_rowid FROM home_search_rows WHERE {predicate})",
+        f"DELETE FROM home_search_rows WHERE {predicate}",
+    )
+
+
+def _create_home_search_index(connection: Connection, metadata: MetaData) -> None:
+    connection.exec_driver_sql(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS home_search_fts USING fts5("
+        "kind UNINDEXED, entity_id UNINDEXED, sub_id UNINDEXED, field UNINDEXED, tokens)"
+    )
+    connection.exec_driver_sql(
+        "CREATE TABLE IF NOT EXISTS home_search_dirty (kind TEXT NOT NULL, "
+        "entity_id TEXT NOT NULL, PRIMARY KEY (kind, entity_id))"
+    )
+    connection.exec_driver_sql(
+        "CREATE TABLE IF NOT EXISTS home_search_rows (fts_rowid INTEGER PRIMARY KEY, "
+        "kind TEXT NOT NULL, entity_id TEXT NOT NULL, sub_id TEXT NOT NULL, field TEXT NOT NULL)"
+    )
+    connection.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS idx_home_search_rows_owner "
+        "ON home_search_rows(kind, entity_id)"
+    )
+    # Reinstalling a partial schema must not leave stale or unmapped tokens. Only
+    # derived rows are cleared. Queue IDs now and tokenize in bounded batches later.
+    for table in ("home_search_fts", "home_search_rows", "home_search_dirty"):
+        connection.exec_driver_sql(f"DELETE FROM {table}")
+    tables = set(inspect(connection).get_table_names())
+    for table, (kind, key, prefix) in _HOME_WRITERS.items():
+        if table not in tables:
+            continue
+        if table in _HOME_OWNERS:
+            connection.exec_driver_sql(
+                f"INSERT OR IGNORE INTO home_search_dirty "
+                f"SELECT '{kind}', '{prefix}' || {key} FROM {table}"
+            )
+        for event, refs in _HOME_EVENTS.items():
+            statements = []
+            for ref in refs:
+                owner = f"'{prefix}' || {ref}.{key}"
+                condition = (
+                    f" AND {ref}.origin_kind = 'saved_answer'" if table == "key_result_jobs"
+                    else ""
+                )
+                if event == "delete":
+                    # Purge the entire owner now, even when a child deletion reveals
+                    # an older version. The marker below rebuilds any remaining fields.
+                    statements.extend(home_search_purge_sql(
+                        f"kind='{kind}' AND entity_id=({owner}){condition}"
+                    ))
+                statements.append(
+                    "INSERT OR IGNORE INTO home_search_dirty(kind, entity_id) "
+                    f"SELECT '{kind}', {owner} WHERE 1{condition}"
+                )
+                if table == "artifacts":
+                    # A sealed version can also change the visible plan and messages.
+                    conversation = (
+                        f"CASE WHEN json_valid({ref}.provenance_json) THEN "
+                        f"json_extract({ref}.provenance_json, '$.conversation_id') END"
+                    )
+                    statements.append(
+                        "INSERT OR IGNORE INTO home_search_dirty(kind, entity_id) "
+                        f"SELECT 'output', '{HOME_CONVERSATION}' || {conversation} "
+                        f"WHERE {conversation} IS NOT NULL"
+                    )
+            name = f"home_search_{table}_{event}"
+            connection.exec_driver_sql(f"DROP TRIGGER IF EXISTS {name}")
+            connection.exec_driver_sql(
+                f"CREATE TRIGGER {name} AFTER {event} ON {table} "
+                f"BEGIN {'; '.join(statements)}; END"
+            )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "baseline_current_schema", _create_current_schema),
     Migration(2, "durable_recording_lifecycle", _create_recording_lifecycle_tables),
@@ -774,6 +886,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(32, "key_results", _create_key_results),
     Migration(33, "key_result_indexes", _create_key_result_indexes),
     Migration(34, "artifact_audio", _create_artifact_audio),
+    Migration(35, "home_search_index", _create_home_search_index),
 )
 
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1].version

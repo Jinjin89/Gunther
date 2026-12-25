@@ -8,6 +8,7 @@ from gunther import (
     artifact_conversations_api,
     artifact_read_api,
     ask_api,
+    home_api,
     key_results_api,
     knowledge_units_api,
     library_api,
@@ -22,6 +23,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 router.include_router(system_api.router)
 router.include_router(library_api.search_router)
+router.include_router(home_api.router)
 router.include_router(source_api.capture_router)
 router.include_router(recording_api.router)
 router.include_router(library_api.router)

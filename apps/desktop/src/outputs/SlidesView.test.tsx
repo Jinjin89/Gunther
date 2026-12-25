@@ -134,6 +134,21 @@ describe("the slide viewer", () => {
     expect(screen.queryByText("Not re-checked")).not.toBeInTheDocument();
   });
 
+  it("identifies model knowledge in the slide check summary and details", async () => {
+    const artifact = deck();
+    const claim = "It sits on the cell surface";
+    artifact.sections[1] = {
+      ...artifact.sections[1]!, checked: true, issues: [{ claim, verdict: "unverified", note: "" }],
+    };
+    await show(artifact);
+    await userEvent.click(screen.getByRole("button", { name: "Go to slide 2" }));
+    const summary = screen.getByRole("button", { name: "1 model knowledge" });
+    expect(summary).not.toHaveClass("is-severe");
+    const check = within(screen.getByRole("region", { name: "Slide source check" }));
+    expect(check.getByText("Model knowledge")).toBeVisible();
+    expect(check.getByText(claim, { selector: "q" })).toBeVisible();
+  });
+
   it("lets both rows of slide controls wrap within the deck track", async () => {
     const { container } = await show(deck(), vi.fn(), { onAsk: vi.fn(), onAccent: vi.fn(), onTheme: vi.fn() });
     const tools = screen.getByRole("button", { name: "Present" }).closest(".outputs-slides-tools");

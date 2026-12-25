@@ -42,6 +42,7 @@ from gunther.llm import ModelError
 from gunther.outputs import Notes, Pool, layout_of, section_hash, split_document, with_layout
 from gunther.schemas import ConversationCitationOut, PreferenceLineOut
 from gunther.studio import format as fmt
+from gunther.studio.prompts import TASK_BOUNDARY
 from gunther.studio.work import StudioWorkAgents
 
 
@@ -290,9 +291,10 @@ def test_studio_makes_a_deck_and_writes_the_cover_without_research(use) -> None:
     ]
     assert not any(event.get("tool") == "search_library" for event in events)
     expected_use = use or Line(text="talk", mark="guessed")
-    cover_call = next(r for r in fake.requests if "Write slide 1." in r["messages"][0]["content"])
-    assert f"Use: {expected_use.text}." in cover_call["messages"][0]["content"]
-    assert all(item.text in cover_call["messages"][-1]["content"] for item in LIBRARY)
+    cover_call = next(r for r in fake.requests if "Write slide 1." in studio_task(r))
+    shared, _ = cover_call["messages"][-1]["content"].split(TASK_BOUNDARY)
+    assert f"Use: {expected_use.text}." in shared
+    assert all(item.text in shared for item in LIBRARY)
     assert "[1][2]" in steps.work.parts["p1"].text
     assert steps.write(["p2", "p3"]) == ["p2", "p3"]
     built, mapping = steps.assemble()
@@ -715,9 +717,10 @@ def test_writing_one_part_updates_only_that_part_and_its_stamp(no_change) -> Non
 
     calls = fake.requests[start:]
     (writer,) = [request for request in calls if is_writing(request)]
-    assert "Rewrite section 1" in writer["messages"][0]["content"]
-    assert "Clarify the first sentence" in writer["messages"][0]["content"]
-    assert "[section 2]\n" + REPORT[1] in writer["messages"][-1]["content"]
+    shared, task = writer["messages"][-1]["content"].split(TASK_BOUNDARY)
+    assert "Rewrite section 1" in task
+    assert "Clarify the first sentence" in task
+    assert "[section 2]\n" + REPORT[1] in shared
     if no_change:
         assert calls == [writer]
         assert steps.work.parts == before and states(steps) == ["out_of_date"] * 3
@@ -749,10 +752,10 @@ def test_writing_an_inserted_part_researches_its_goal_and_keeps_its_place() -> N
     item = steps.plan_insert(1, heading, goal)
     assert states(steps) == ["ok", "not_written", "ok", "ok"]
     assert steps.write([item.id], "For existing text only") == [item.id]
-    (writer,) = [r for r in fake.requests if "Write section 2." in r["messages"][0]["content"]]
-    system, prompt = (writer["messages"][at]["content"] for at in (0, -1))
-    assert heading in system and goal in system and "For existing text only" not in system
-    assert "[section 1]\n" + REPORT[0] in prompt
+    (writer,) = [r for r in fake.requests if "Write section 2." in studio_task(r)]
+    shared, task = writer["messages"][-1]["content"].split(TASK_BOUNDARY)
+    assert heading in task and goal in task and "For existing text only" not in task
+    assert "[section 1]\n" + REPORT[0] in shared
     assert len(queries) == 1 and queries[0].startswith(f"{heading} {goal}")
     assert [(e["index"], e["state"]) for e in events if e["type"] == "section"] == [
         (1, "writing"), (1, "checking"), (1, "done"),
@@ -773,7 +776,7 @@ def test_rewriting_a_legacy_slide_fits_its_table_without_requesting_a_design() -
 
     def reply(request):
         system = request["messages"][0]["content"]
-        if "Slide 2 as written:" in system:
+        if "Slide 2 as written:" in studio_task(request):
             return fitted
         assert "world-class presentation designer" not in system
         return replies(request)
@@ -784,7 +787,7 @@ def test_rewriting_a_legacy_slide_fits_its_table_without_requesting_a_design() -
     assert steps.write(["p2"], "Make the comparison clearer") == ["p2"]
     assert steps.work.parts["p2"].text == fmt.with_marker(fitted, "compare")
     assert steps.work.parts["p1"] == before["p1"] and steps.work.parts["p3"] == before["p3"]
-    assert sum("Slide 2 as written:" in r["messages"][0]["content"] for r in fake.requests) == 1
+    assert sum("Slide 2 as written:" in studio_task(r) for r in fake.requests) == 1
 
 
 @pytest.mark.parametrize("kind", ["report", "slides"])
@@ -926,7 +929,7 @@ def test_review_only_rewrites_requested_parts_and_keeps_stale_stamps(
     revised = steps.review(scope)
 
     assert revised == [f"p{index}" for index in expected]
-    writes = [r["messages"][0]["content"] for r in fake.requests if is_writing(r)]
+    writes = [studio_task(r) for r in fake.requests if is_writing(r)]
     assert all(f"Rewrite section {index} as" in prompt
                for index, prompt in zip(expected, writes, strict=True))
     assert all(part == steps.work.parts[identity] for identity, part in before.items()

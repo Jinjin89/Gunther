@@ -1021,6 +1021,7 @@ export interface UsedKeyResult {
 }
 
 export interface ConversationContext {
+  knowledgeBaseIds?: string[] | null;
   sourcesConsidered: number;
   assertionsConsidered: number;
   verifiedAssertions: number;
@@ -2094,20 +2095,113 @@ export interface KnowledgeSearchResult {
   sourceMessageId: string | null;
 }
 
-export type SearchScope = "knowledge" | "web" | "both";
+export type HomeRowKind =
+  | "chat"
+  | "output"
+  | "capture"
+  | "key_result"
+  | "library"
+  | "saved_answer";
 
-export interface WebSearchSource {
+export type HomeSearchKind =
+  | "all"
+  | "library"
+  | "source"
+  | "note"
+  | "chat"
+  | "output"
+  | "key_result"
+  | "saved_answer";
+
+export interface HomeLibraryRef {
+  id: string;
   title: string;
-  url: string;
-  snippet: string | null;
 }
 
-export interface WebSearchResult {
+export type HomeTarget =
+  | { kind: "home_chat"; sessionId: string; messageId?: string | null }
+  | { kind: "library_chat"; libraryId: string; sessionId: string; answerId?: string | null }
+  | {
+      kind: "output";
+      libraryId: string;
+      conversationId?: string | null;
+      typeId?: string | null;
+      lineageId?: string | null;
+      artifactId?: string | null;
+      planId?: string | null;
+    }
+  | { kind: "item"; itemType: "source" | "note"; id: string }
+  | { kind: "key_result"; libraryId: string; resultId: string }
+  | { kind: "library"; libraryId: string }
+  | {
+      kind: "saved_answer";
+      libraryId: string;
+      unitId: string;
+      sessionId?: string | null;
+      answerId?: string | null;
+    };
+
+export interface HomeRow {
+  kind: HomeRowKind;
+  id: string;
+  title: string;
+  preview: string;
+  previewKind: "summary" | "excerpt" | "status";
+  at: string;
+  libraries: HomeLibraryRef[];
+  detail: string;
+  state?: string | null;
+  sourceKind?: SourceKind | null;
+  meta?: string | null;
+  target: HomeTarget;
+}
+
+export interface HomeInboxSummary {
+  unfiled: number;
+  needsReview: number;
+  total: number;
+  latestTitle: string | null;
+}
+
+export interface HomeSectionIssue {
+  section: "chats" | "outputs" | "captures" | "key_results" | "inbox";
+  message: string;
+}
+
+export interface HomeSummary {
+  workspaceId: string;
+  asOf: string;
+  chats: HomeRow[];
+  outputs: HomeRow[];
+  captures: HomeRow[];
+  keyResults: HomeRow[];
+  inbox: HomeInboxSummary;
+  issues: HomeSectionIssue[];
+}
+
+export interface HomeMatchSegment {
+  text: string;
+  match: boolean;
+}
+
+export interface HomeSearchMatch {
+  field: "title" | "body" | "passage" | "summary" | "plan" | "sentence";
+  method: "exact" | "keyword" | "semantic" | "hybrid";
+  locator: string | null;
+  segments: HomeMatchSegment[];
+}
+
+export interface HomeSearchHit {
+  row: HomeRow;
+  match: HomeSearchMatch;
+}
+
+export interface HomeSearchResponse {
   query: string;
-  answer: string;
-  sources: WebSearchSource[];
-  mode: "tavily" | "not_configured" | "failed";
-  message: string | null;
+  items: HomeSearchHit[];
+  hasMore: boolean;
+  indexState: "ready" | "indexing" | "lexical_only";
+  countsByKind: Partial<Record<Exclude<HomeSearchKind, "all">, number>>;
 }
 
 export interface LectureSummary {

@@ -10,9 +10,11 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import openai
 import pytest
 from fake_models import (
     FakeProvider,
+    api_error,
     gateway,
     is_answering,
     is_orchestrating,
@@ -47,11 +49,19 @@ from test_outputs import (
     output_replies as staged_output_replies,
 )
 
+from gunther import trace
 from gunther.answer_runs import AnswerRun, Stopped
-from gunther.artifact_actions import Act, Gate, Mapped, validate
-from gunther.artifact_agent import ArtifactAgent, TurnContext
+from gunther.artifact_actions import ANSWERER, Act, Gate, Mapped, validate
+from gunther.artifact_agent import ORCHESTRATOR, ArtifactAgent, TurnContext
 from gunther.artifact_manifest import artifact_manifest_hash
-from gunther.artifact_view import AgentLimits, Numbering, View, build_view, ranges
+from gunther.artifact_view import (
+    AgentLimits,
+    Numbering,
+    View,
+    build_view,
+    build_view_fitted,
+    ranges,
+)
 from gunther.artifact_workspace import (
     CONVERSATION_PENDING,
     ConversationBrief,
@@ -61,12 +71,14 @@ from gunther.artifact_workspace import (
     Work,
     Workspace,
     WorkSpec,
+    digest_part_inputs,
     dump_workspace,
     evidence_from_citation,
 )
-from gunther.checks import claim_text
+from gunther.checks import claim_text, finding, verdicts_of
 from gunther.claim_checks import checker_inventory
-from gunther.llm import ModelError
+from gunther.context import ContextLimits, budget_for_limits, tokens
+from gunther.llm import ContextLengthError, ModelError
 from gunther.models import (
     Artifact,
     ArtifactCheck,
@@ -87,7 +99,7 @@ from gunther.outputs import (
     section_hash,
     split_document,
 )
-from gunther.run_budget import RunBudget
+from gunther.run_budget import BudgetedGateway, RunBudget
 from gunther.schemas import ConversationCitationOut, PlanDraftOut, PlanPartOut, PreferenceLineOut
 from gunther.service import KnowledgeService
 
@@ -312,7 +324,7 @@ def calls(fake: FakeProvider, before: int) -> int:
 
 def part_writes(fake: FakeProvider, before: int) -> list[str]:
     return [
-        request["messages"][0]["content"] for request in fake.requests[before:]
+        studio_task(request) for request in fake.requests[before:]
         if "working on one slide" in request["messages"][0]["content"]
     ]
 
@@ -820,7 +832,7 @@ def test_imported_parts_use_only_the_selected_evidence_for_writes(tmp_path: Path
 
         def rewrite(index: int, prompt: str) -> str:
             assert index == 1
-            material = prompt.split("The material:\n\n", 1)[1]
+            material = prompt.split("The material:\n\n", 1)[1].split("\n\nThe whole ", 1)[0]
             assert selected["sourceTitle"] in material and excluded["sourceTitle"] not in material
             if result == "unchanged":
                 return "UNCHANGED"
@@ -1073,7 +1085,7 @@ def test_just_start_turns_off_asking_for_that_message(tmp_path: Path) -> None:
         assert end["outcome"] == "replied"
         assert "use current settings" in failures(events)[0]
         views = seen_by_the_orchestrator(fake, start)
-        assert views[0].endswith("Latest message (use current settings):\nJust start")
+        assert "Latest message (use current settings):\nJust start\nBudget left:" in views[0]
         assert "Not done:\n- Asking you a question: The user chose" in views[1]
         stored, _ = kept(client, "talk")
         assert stored.pending is None
@@ -1400,10 +1412,10 @@ Brief (you said = the user's words; edited = the user typed it; guessed = yours)
 - goal: Explain the Velmora trial (you said)
 - audience: lab members (you said)
 - constraint: at most 3 bullets (you said)
-Artifacts: [1] deck "The trial" version 2 (active)
+Pool:
+  [1] Harlow 2024 (library)
+  [2] Brandt 2022 (library)
 The active deck "The trial": use talk (guessed) · length 10 minutes (guessed)
-Approach: up to date.
-  Question: What did the trial find? / Answer: A 3 degree drop (2 sources found since it was written)
 Parts:
   1 [title] The trial · ok
       ## The trial
@@ -1415,28 +1427,163 @@ Parts:
   3 [bar_chart] Labour costs most · out of date: what it was made from changed · sources 1 · cards C2
       ## Labour costs most
       It is so [1].
+Conversation:
+You: Shorten 2
+Gunther: Shortened slide 2.
+Artifacts: [1] deck "The trial" version 2 (active)
+Approach: up to date.
+  Question: What did the trial find? / Answer: A 3 degree drop (2 sources found since it was written)
+Changes so far:
+- v1 (deck): First version. · added 1–3
+- v2 (deck): Heat on a big number. · changed 2
+This turn so far:
+- Wrote slide 3
+Not done:
+- Writing slide 9: There is no slide 9; there are 3.
 Pointed at (selected): part 2, in full; selected text: “Heat”
       ## Heat fell
 
       **3 °C** [2]
 
       Note: {words}
-Pool: 2 sources; newest: [1] Harlow 2024 (library) · [2] Brandt 2022 (library)
-Changes so far:
-- v1 (deck): First version. · added 1–3
-- v2 (deck): Heat on a big number. · changed 2
-Conversation:
-You: Shorten 2
-Gunther: Shortened slide 2.
-This turn so far:
-- Wrote slide 3
-Not done:
-- Writing slide 9: There is no slide 9; there are 3.
-Budget left: 9 decisions · 150 model calls · 6 searches
 Latest message (message):
-No, the one before it"""
+No, the one before it
+Budget left: 9 decisions · 150 model calls · 6 searches"""
     # The sources a part cites are the version's numbers: pool 1 is [2], pool 2 is [1].
     assert build_view(a_view()) == expected
+    assert build_view_fitted(a_view(), window=100_000, system=ORCHESTRATOR) == (expected, 0)
+
+
+def _window_for(room: int, system: str = ORCHESTRATOR, reserve: int = 2_000) -> int:
+    """Leave exactly this many tokens for the view after the shared safety margin."""
+    available = ((room + tokens(system)) * 8 + 6) // 7
+    # A quarter of a small window for the reply is a third of its remaining input.
+    output = min(reserve, max(512, available // 3))
+    window = available + output
+    assert budget_for_limits(ContextLimits(window=window), system, output=output) == room
+    return window
+
+
+def test_view_cuts_the_growing_tail_before_the_prefix_and_recent_readings_last() -> None:
+    from test_artifact_steps import passage
+
+    view = a_view(
+        material=Notes(
+            sources=(("Study", "D" * 500), ("Appendix", "A" * 500)),
+            knowledge=(("Result", "R" * 500),), discussions=(("Discussion", "S" * 500),),
+        ),
+        asked=Pending(question="Which trial?", options=["A", "B"], message_id="prev"),
+        history=[(f"Question {i} " + "Q" * 700, f"Reply {i} " + "R" * 700) for i in range(4)],
+        notes=[f"Action {i} " + "N" * 400 for i in range(9)],
+        opening_pool_top=2,
+    )
+    view.workspace.log = [f"Change {i} " + "L" * 120 for i in range(12)]
+    work = view.workspace.works[0]
+    work.outline[0].notes = "Keep the title."
+    cover = work.parts["p1"]
+    cover.inputs = digest_part_inputs(view.brief, work, work.outline[0])
+    cover.text = "## The trial\n\nPreview " + "P" * 400 + " [1]"
+    cover.checked = section_hash(cover.text)
+    work.parts["p2"].text = "## Results\n\n" + "B" * 900 + "\n\nHeat fell [1].\n\n" + "E" * 900
+    for i in range(10):
+        source = passage(f"Trial {i}", f"Source text {i}")
+        view.pool.adopt(replace(source, context=f"Stored {i} " + "X" * 600))
+    # Read in reverse display order, so the highest number is the oldest reading.
+    for item in reversed(view.pool.items[-5:]):
+        view.reads[item.key] = f"Reading {item.ref} " + "Y" * 600
+
+    full = build_view(view)
+    assert build_view_fitted(view, window=_window_for(tokens(full)), system=ORCHESTRATOR) == (full, 0)
+    assert full.count("Passages from the pool:") == 1
+    assert full.index("Reading 8 ") < full.index("Reading 12 ") < full.index("Stored 0 ")
+    levels, expected, stages = {}, {}, {}
+    text = full
+    # Ask for one token less than the last rendering at each step. Each version here
+    # saves enough to cover the notice itself, so exactly one level should advance.
+    for section, count in (
+        ("turn notes", 3), ("change log", 2), ("restored", 2), ("material", 3),
+        ("part previews", 1), ("history", 5), ("pointed text", 1), ("readings", 2),
+    ):
+        for level in range(1, count + 1):
+            room = tokens(text) - 1
+            text, overflow = build_view_fitted(
+                view, window=_window_for(room), system=ORCHESTRATOR, levels=levels,
+            )
+            assert overflow == 0 and tokens(text) <= room
+            expected[section] = level
+            assert {k: n for k, n in levels.items() if n} == expected
+            assert text.splitlines()[-1].startswith(
+                "Budget left: 9 decisions · 150 model calls · 6 searches · view cut to fit this model: "
+            )
+            stages[section, level] = text
+    assert "Action 2 " not in stages["turn notes", 1] and "Action 3 " in stages["turn notes", 1]
+    assert "Action 5 " not in stages["turn notes", 2] and "Action 6 " in stages["turn notes", 2]
+    assert "N" * 120 not in stages["turn notes", 3]
+    assert "Change 7 " not in stages["change log", 1] and "Change 8 " in stages["change log", 1]
+    assert "Changes so far:" not in stages["change log", 2]
+    assert "Stored 3 " in stages["restored", 1] and "Stored 4 " not in stages["restored", 1]
+    tail_cut = stages["restored", 2]
+    assert tail_cut.startswith(full.split("Conversation:")[0])
+    assert "Stored 0 " not in tail_cut and "Passages from the pool:\n  [8] Reading 8 " in tail_cut
+    assert "D" * 99 + "…" in stages["material", 1]
+    assert "- Document: Study\n" in stages["material", 2]
+    assert "Material available: 2 documents, 1 saved answer, 1 discussion" in stages["material", 3]
+    assert "Preview " not in text and "1 [title] The trial · ok · sources 2" in text
+    assert "Writer notes: Keep the title." in text and "## Labour costs most" in text
+    for level in range(1, 6):
+        history = stages["history", level]
+        assert "Q" * 200 not in history
+        assert [i for i in range(4) if f"Question {i} " in history] == list(range(level - 1, 4))
+    assert "(earlier exchanges omitted to fit this model)" in text
+    assert "B" * 900 in stages["history", 5].split("Pointed at")[1]
+    assert "B" * 900 not in text.split("Pointed at")[1]
+    assert "Reading 12 " not in stages["readings", 1] and "Y" * 500 in stages["readings", 1]
+    assert "Y" * 250 not in text and all(f"[{n}] Reading {n} " in text for n in range(8, 12))
+    assert "4 exchanges omitted" in text and "5 earlier passages omitted" in text
+    for required in (
+        "- goal: Explain the Velmora trial (you said)", "[1] Harlow 2024 (library)",
+        'You asked: "Which trial?" Options: A | B (pending)', "Added to the pool this turn:",
+        "Artifacts: [1] deck", "Approach: up to date.", "Not done:\n- " + view.not_done[0],
+        "Pointed at (selected): part 2, in full; selected text: “Heat”\n      Heat fell [2].",
+        "Latest message (message):\n" + view.text,
+    ):
+        assert required in text
+    assert build_view(view, levels=levels) == text
+
+
+def test_view_omits_the_passage_heading_with_the_last_restored_passage() -> None:
+    from test_artifact_steps import passage
+
+    view = a_view(focus={"section": 2}, text="")
+    view.pool.adopt(replace(passage("Restored", "Source"), context="Earlier reading"))
+    view.workspace.works[0].parts["p2"].text = "## Results\n\n" + "X" * 2000
+    full = build_view(view)
+    assert "Passages from the pool:\n  [3] Earlier reading" in full
+    assert "Latest message (message):\n\nBudget left:" in full
+    reduced, overflow = build_view_fitted(view, window=1)
+    assert "Passages from the pool:" not in reduced and "[3] Restored (library)" in reduced
+    assert reduced.split("Pointed at")[1].count("X") == 1500 - len("## Results\n\n")
+    assert overflow == tokens(reduced)
+
+
+def test_the_view_bounds_restored_excerpts_and_keeps_the_current_read() -> None:
+    from test_artifact_steps import passage
+
+    from gunther.evidence import CONTEXT_CHARS
+
+    view = a_view()
+    for index in range(20):
+        card = passage(f"Source {index}", f"Card {index}")
+        view.pool.adopt(replace(card, context=f"Stored passage {index}. " + "x" * 1000))
+    current = view.pool.items[-1]
+    view.reads[current.key] = "Just read this passage. " + "y" * 1000
+    text = build_view(view)
+    excerpts = text.split("Passages from the pool:\n", 1)[1].split("\nArtifacts:", 1)[0]
+    assert excerpts.startswith(f"  [{current.ref}] Just read this passage.")
+    assert "Stored passage 0." in excerpts and "Stored passage 19." not in excerpts
+    passages = [row.split("] ", 1)[1] for row in excerpts.splitlines()]
+    assert all(len(p) <= 600 for p in passages)
+    assert sum(map(len, passages)) <= CONTEXT_CHARS
 
 
 def test_a_reports_view_numbers_its_paragraphs_and_a_question_is_shown_with_its_answer() -> None:
@@ -1610,6 +1757,238 @@ def planning_agent(gate: Gate, fake: FakeProvider, **overrides: Any) -> Artifact
         reply_id="message_1", limits=gate.limits, authority=gate.authority,
     )
     return ArtifactAgent(replace(context, **overrides))
+
+
+def _refusal(limit: int) -> Exception:
+    return api_error(openai.BadRequestError, 400, f"The maximum context length is {limit} tokens.")
+
+
+def test_input_only_cap_leaves_the_full_input_budget_for_decision_and_answer(monkeypatch) -> None:
+    fake = FakeProvider('{"actions":[{"do":"answer","about":"The title"}]}', "The trial.")
+    agent = planning_agent(a_gate(), fake, text="What is the title?")
+    limits = ContextLimits(input=4096)
+    monkeypatch.setattr(agent.ctx.gateway, "context_limits", lambda _model: limits)
+    # This note fits the input cap but would be cut if a quarter were reserved for output.
+    agent.notes.append("Background " + "A" * 2000)
+    original = agent._view()
+    assert agent._view(limits=limits) == original
+    assert agent.run().reply == "The trial."
+    decision, answer = fake.requests
+    assert decision["messages"][-1]["content"] == original
+    assert is_answering(answer) and "## The trial" in answer["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize("refusal", [
+    "maximum input tokens is 4096",
+    "Input length (9000) exceeds maximum input tokens (8192)",
+], ids=["lower-input-cap", "higher-density"])
+def test_answer_retries_when_the_input_budget_shrinks_without_a_window(refusal: str) -> None:
+    gate = a_gate()
+    gate.work.parts["p2"].text = "## Heat fell\n\nLong preview " + "P" * 17000
+    fake = FakeProvider(
+        api_error(openai.BadRequestError, 400, "maximum input tokens is 8192"),
+        api_error(openai.BadRequestError, 400, refusal),
+        "The trial.",
+    )
+    agent = planning_agent(gate, fake, text="What is the title?")
+    c = agent.ctx
+    with pytest.raises(ContextLengthError):
+        c.gateway.complete(c.model, system="", messages="文" * 9000)
+    assert c.gateway.context_limits(c.model) == ContextLimits(input=8192)
+    result = agent._do_answer(Mapped(Act(do="answer", about="The title"), []))
+    assert result.result.reply == "The trial."
+    first, second = [r["messages"][-1]["content"] for r in fake.requests if is_answering(r)]
+    assert "Long preview" in first and "Long preview" not in second
+    assert "The question: What is the title?" in second and "[big_number] Heat fell" in second
+    learned = c.gateway.context_limits(c.model)
+    assert learned.window is None and (learned.input == 4096 or learned.density > 1)
+
+
+def test_decision_learns_the_window_once_and_keeps_the_cut_prefix_for_the_turn() -> None:
+    fake = FakeProvider()
+    gate = a_gate()
+    budget = RunBudget(8, 8, 200, 200, phase="turn")
+    agent = planning_agent(
+        gate, fake, budget=budget, gateway=BudgetedGateway(gateway(fake), budget),
+        notes=Notes(sources=tuple((f"Document {n}", "A" * 400) for n in range(60))),
+    )
+    original = agent._view()
+    limit = _window_for(tokens(original) // 2)
+    reply = '{"actions":[{"do":"reply","text":"Ready."}]}'
+    fake.replies[:] = [_refusal(limit), reply]
+    recorded = trace.Trace()
+    with trace.tracing(recorded):
+        assert agent._decide().actions[0].text == "Ready."
+    assert agent.ctx.gateway.context_limits(agent.ctx.model).window == limit
+    assert agent.decisions == 1 and budget.model_calls == 2
+    assert not agent.not_done and agent.view_levels["material"] > 0
+    [retry] = [step for step in recorded.steps if step["kind"] == "compaction"]
+    assert retry["before"] > retry["after"]
+    before = agent.view_levels.copy()
+    agent.notes.append("A new result.")
+    assert agent._decide().actions[0].text == "Ready."
+    assert agent.decisions == 2 and budget.model_calls == len(fake.requests) == 3
+    assert all(agent.view_levels[key] >= level for key, level in before.items())
+    first, second, third = seen_by_the_orchestrator(fake)
+    assert first == original and "A" * 400 in first and "A" * 400 not in second
+    assert "Choose at least one action" not in second and "A new result." in third
+    prefix = second.split("Conversation:")[0]
+    assert third.startswith(prefix) and agent._view(window=100_000).startswith(prefix)
+    assert all(request["messages"][0] == fake.requests[0]["messages"][0] for request in fake.requests)
+    assert planning_agent(gate, fake, notes=agent.ctx.notes)._view() == original
+
+
+def test_decision_never_sends_a_required_message_larger_than_the_window(monkeypatch) -> None:
+    fake = FakeProvider()
+    agent = planning_agent(a_gate(), fake, text="文" * 6000)
+    limit = _window_for(1000)
+    monkeypatch.setattr(agent.ctx.gateway, "context_limits", lambda _model: ContextLimits(window=limit))
+    with pytest.raises(ContextLengthError) as raised:
+        agent._decide()
+    assert not fake.requests and agent.decisions == 0
+    assert raised.value.limit == limit and raised.value.requested_input >= 6000
+    assert str(limit) in str(raised.value) and str(raised.value.requested_input) in str(raised.value)
+
+
+def test_decision_does_not_retry_just_because_the_call_count_lost_a_digit() -> None:
+    fake = FakeProvider(_refusal(100_000))
+    budget = RunBudget(8, 8, 200, 200, model_calls=190, phase="turn")
+    agent = planning_agent(a_gate(), fake, budget=budget, gateway=BudgetedGateway(gateway(fake), budget))
+    # Put the view just over a four-character token boundary before 10 calls becomes 9.
+    agent.ctx.text += "x" * ((1 - len(agent._view())) % 4)
+    original = agent._view()
+    with pytest.raises(ContextLengthError):
+        agent._decide()
+    assert tokens(agent._view()) < tokens(original)
+    assert len(fake.requests) == 1
+
+
+@pytest.mark.parametrize("case", ["same", "still too long", "second refusal", "repair"])
+def test_decision_propagates_a_refusal_without_repeating_unusable_context(case: str) -> None:
+    fake = FakeProvider()
+    agent = planning_agent(a_gate(), fake)
+    agent.notes = ["N" * 8000]
+    limit = _window_for(tokens(agent._view()) // 2)
+    if case == "second refusal":
+        fake.replies[:] = [_refusal(limit), _refusal(limit - 1)]
+    elif case == "repair":
+        fake.replies[:] = ["invalid JSON", _refusal(limit)]
+    else:
+        fake.replies[:] = [_refusal(100_000 if case == "same" else 100)]
+    with pytest.raises(ContextLengthError) as raised:
+        agent._decide()
+    assert raised.value.repair == (case == "repair")
+    assert len(fake.requests) == (2 if case in ("repair", "second refusal") else 1)
+    assert not agent.not_done and agent.decisions == 0
+
+
+@pytest.mark.parametrize("window", [None, 100_000])
+def test_answer_preserves_the_original_prompt_when_it_fits(window, monkeypatch) -> None:
+    from test_artifact_steps import passage
+
+    fake = FakeProvider("Confirmed [2].")
+    gate = a_gate()
+    gate.work.version_map = [2, 1]
+    agent = planning_agent(
+        gate, fake, text="Which source?", focus={"section": 2},
+        seeds=[passage("Heat", "Cooler."), passage("Cost", "Higher.")],
+    )
+    monkeypatch.setattr(agent.ctx.gateway, "context_limits", lambda _model: ContextLimits(window=window))
+    result = agent._do_answer(Mapped(Act(do="answer", about="Temperature"), []))
+    assert result.result.reply == "Confirmed [2]."
+    [request] = fake.requests
+    assert request["messages"][-1]["content"] == """\
+The question: Which source?
+What to answer: Temperature
+
+The deck:
+  1 [title] The trial · ok
+      ## The trial
+      It is so [2].
+  2 [big_number] Heat fell · ok
+      ## Heat fell
+      It is so [2].
+  3 [bar_chart] Labour costs most · ok
+      ## Labour costs most
+      It is so [1].
+
+What the Checker found:
+- (nothing)
+
+The sources:
+[2] (library) Heat: Cooler.
+[1] (library) Cost: Higher."""
+
+
+def test_answer_can_shorten_parts_named_by_the_model_without_a_user_selection(monkeypatch) -> None:
+    gate = a_gate()
+    gate.work.parts["p2"].text = "## Heat fell\n\nLong preview " + "P" * 5000
+    fake = FakeProvider("Done.")
+    agent = planning_agent(gate, fake, text="Summarize the headings.")
+    limit = _window_for(400, ANSWERER.format(what="their work", kind="deck"), 4096)
+    monkeypatch.setattr(agent.ctx.gateway, "context_limits", lambda _model: ContextLimits(window=limit))
+    agent._do_answer(Mapped(Act(do="answer", about="Headings"), gate.view_ids))
+    [request] = fake.requests
+    prompt = request["messages"][-1]["content"]
+    assert "[big_number] Heat fell" in prompt and "Long preview" not in prompt
+    assert tokens(prompt) <= 400
+
+
+def test_answer_retries_with_the_selected_part_findings_and_source_numbers_intact() -> None:
+    from test_artifact_steps import passage
+
+    gate = a_gate()
+    work = gate.work
+    work.version_map = [2, 1]
+    work.parts["p1"].text = "## The trial\n\nOther preview " + "P" * 5000 + " [2]"
+    for item_id in ("p1", "p2", "p3"):
+        work.parts[item_id].verdicts = verdicts_of(*(
+            finding({"claim": f"Finding {item_id} {i}", "verdict": "unsupported", "note": "Check."})
+            for i in range(1 if item_id == "p2" else 12)
+        ))
+    limit = _window_for(500, ANSWERER.format(what="their work", kind="deck"), 4096)
+    fake = FakeProvider(_refusal(limit), "Cited [2][1].")
+    events = []
+    agent = planning_agent(
+        gate, fake, text="What changed?", focus={"section": 2}, emit=events.append,
+        seeds=[passage("Heat", "A" * 800), passage("Cost", "B" * 800)],
+    )
+    recorded = trace.Trace()
+    with trace.tracing(recorded):
+        answer = agent._do_answer(Mapped(Act(do="answer", about="Compare findings"), gate.view_ids))
+    first, second = [r["messages"][-1]["content"] for r in fake.requests]
+    assert "Other preview" in first and "Finding p1 11" in first and "B" * 699 in first
+    assert "Other preview" not in second and "Finding p1" not in second and "(library) Cost" not in second
+    assert tokens(second) <= 500 and "24 findings omitted" in second and "1 source omitted" in second
+    assert any(step.get("omittedSources") == [1] for step in recorded.steps)
+    for required in (
+        "The question: What changed?\nWhat to answer: Compare findings",
+        "## Heat fell\n      It is so [2].", "Finding p2 0", "[2] (library) Heat: " + "A" * 199,
+    ):
+        assert required in first and required in second
+    assert answer.result.reply == "Cited [2]."
+    assert "".join(event["text"] for event in events if event["type"] == "reply") == "Cited [2][1]."
+
+
+def test_answer_refusal_after_a_streamed_piece_ends_the_turn_without_replaying() -> None:
+    from test_artifact_steps import passage
+
+    class Interrupted(FakeProvider):
+        def create(self, **request):
+            yield from super().create(**request)
+            if is_answering(request):
+                raise _refusal(5_000)
+
+    fake = Interrupted('{"actions":[{"do":"answer","about":"Sources"}]}', "Partial")
+    events = []
+    agent = planning_agent(
+        a_gate(), fake, emit=events.append,
+        seeds=[passage("First", "A" * 800), passage("Second", "B" * 800)],
+    )
+    with pytest.raises(ContextLengthError) as raised:
+        agent.run()
+    assert raised.value.emitted and len(fake.requests) == 2
+    assert [event["text"] for event in events if event["type"] == "reply"] == ["Partial"]
 
 
 @pytest.mark.parametrize("kind", ["message", "answer", "start"])

@@ -7,8 +7,8 @@ import re
 from collections import Counter
 from uuid import uuid4
 
-from sqlalchemy import and_, func, or_, select, true
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
 from gunther.database import session_scope
 from gunther.models import (
@@ -17,8 +17,6 @@ from gunther.models import (
     KnowledgeBaseRecord,
     KnowledgeBaseSource,
     KnowledgeSession,
-    KnowledgeUnit,
-    KnowledgeUnitRevision,
     NotebookNote,
     Revision,
     Source,
@@ -38,11 +36,8 @@ from gunther.schemas import (
     SourceSummaryOut,
     UpdateKnowledgeBaseInput,
 )
-from gunther.service_records import HOME_SCOPE, _id, _timestamp
-from gunther.trash import live_membership_source_ids, trashed_library_ids
-
-# Sources found by meaning, added after the exact matches of a search.
-MEANING_RESULTS = 6
+from gunther.service_records import _id, _timestamp
+from gunther.trash import live_membership_source_ids
 
 
 def _slug(value: str) -> str:
@@ -50,8 +45,18 @@ def _slug(value: str) -> str:
     return normalized[:120] or "knowledge-base"
 
 
-def _count_label(count: int, singular: str, plural: str | None = None) -> str:
-    return f"{count} {singular if count == 1 else plural or f'{singular}s'}"
+def inbox_queries():
+    """The three disjoint queues shared by Inbox and the Home counters."""
+    live = select(Source).where(Source.trashed_at.is_(None))
+    filed = Source.id.in_(live_membership_source_ids())
+    provisional = select(Assertion.source_id).where(Assertion.status == "provisional")
+    return (
+        live.where(~filed),
+        live.where(filed, Source.id.in_(provisional)),
+        select(NotebookNote).where(
+            NotebookNote.status == "inbox", NotebookNote.trashed_at.is_(None)
+        ),
+    )
 
 
 class LibraryService:
@@ -229,23 +234,9 @@ class LibraryService:
                 ).all()
             }
 
-            # Filed means filed in a library that is not in Trash.
-            unfiled_sources = session.scalars(
-                select(Source).where(
-                    Source.id.not_in(live_membership_source_ids()),
-                    Source.trashed_at.is_(None),
-                )
-            ).all()
-            review_sources = session.scalars(
-                select(Source)
-                .join(Assertion, Assertion.source_id == Source.id)
-                .where(
-                    Source.id.in_(live_membership_source_ids()),
-                    Source.trashed_at.is_(None),
-                    Assertion.status == "provisional",
-                )
-                .distinct()
-            ).all()
+            unfiled, review, inbox_notes = inbox_queries()
+            unfiled_sources = session.scalars(unfiled).all()
+            review_sources = session.scalars(review).all()
 
             source_ids = {source.id for source in (*unfiled_sources, *review_sources)}
             provisional_counts: dict[str, int] = {}
@@ -314,11 +305,7 @@ class LibraryService:
                     )
                 )
 
-            notes = session.scalars(
-                select(NotebookNote).where(
-                    NotebookNote.status == "inbox", NotebookNote.trashed_at.is_(None)
-                )
-            ).all()
+            notes = session.scalars(inbox_notes).all()
             for note in notes:
                 note_knowledge_bases = []
                 if note.knowledge_base_id and note.knowledge_base_id in knowledge_bases:
@@ -376,298 +363,15 @@ class LibraryService:
             library = session.get(KnowledgeBaseRecord, base_id)
             return library.title if library else base_id
 
-    @staticmethod
-    def _search_tokens(query: str) -> list[str]:
-        raw_tokens = list(dict.fromkeys(re.findall(r"[\w-]+", query.casefold(), re.UNICODE)))
-        if len(raw_tokens) <= 1:
-            return raw_tokens[:8]
-        intent_words = {
-            "about",
-            "are",
-            "compare",
-            "find",
-            "for",
-            "have",
-            "i",
-            "in",
-            "latest",
-            "learned",
-            "me",
-            "my",
-            "notes",
-            "our",
-            "search",
-            "show",
-            "tell",
-            "the",
-            "what",
-            "we",
-            "where",
-            "with",
-        }
-        topical = [token for token in raw_tokens if token not in intent_words]
-        return (topical or raw_tokens)[:8]
-
-    @staticmethod
-    def _search_snippet(content: str, query: str, limit: int = 220) -> str:
-        from gunther.service import KnowledgeService
-
-        compact = re.sub(r"\s+", " ", content).replace("**", "").replace("`", "").strip()
-        index = compact.casefold().find(query.casefold())
-        if index < 0:
-            index = next(
-                (
-                    candidate
-                    for token in KnowledgeService._search_tokens(query)
-                    if (candidate := compact.casefold().find(token.casefold())) >= 0
-                ),
-                -1,
-            )
-        start = max(0, index - 70) if index >= 0 else 0
-        snippet = compact[start : start + limit]
-        if start:
-            snippet = f"…{snippet}"
-        if start + limit < len(compact):
-            snippet = f"{snippet}…"
-        return snippet
-
     def search_knowledge(
         self,
         query: str,
         limit: int = 20,
         knowledge_base_ids: list[str] | None = None,
     ) -> list[KnowledgeSearchResultOut]:
-        """Search accepted knowledge, sources, notes and sessions.
+        from gunther.home_service import search_for_devices
 
-        ``knowledge_base_ids`` narrows every result type to those knowledge bases;
-        unfiled material (Inbox sources, unfiled notes) is then excluded.
-        """
-        needle = query.strip()
-        tokens = self._search_tokens(needle)
-        if not tokens:
-            return []
-        scoped = knowledge_base_ids is not None
-        patterns = [
-            f"%{token.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')}%"
-            for token in tokens
-        ]
-
-        def match_all(*columns):
-            return and_(
-                *(
-                    or_(*(column.ilike(pattern, escape="\\") for column in columns))
-                    for pattern in patterns
-                )
-            )
-
-        with session_scope(self.sessions) as session:
-            results: list[KnowledgeSearchResultOut] = []
-            units = (
-                session.scalars(
-                    select(KnowledgeUnit)
-                    .options(selectinload(KnowledgeUnit.revisions))
-                    .join(KnowledgeUnitRevision)
-                    .where(match_all(KnowledgeUnit.title, KnowledgeUnitRevision.content))
-                    .where(KnowledgeUnit.status != "deprecated")
-                    .where(KnowledgeUnit.knowledge_base_id.not_in(trashed_library_ids()))
-                    .where(
-                        KnowledgeUnit.knowledge_base_id.in_(knowledge_base_ids)
-                        if scoped
-                        else true()
-                    )
-                    .order_by(KnowledgeUnit.updated_at.desc())
-                    .limit(limit)
-                )
-                .unique()
-                .all()
-            )
-            for unit in units:
-                detail = self._knowledge_unit_out(session, unit)
-                results.append(
-                    KnowledgeSearchResultOut(
-                        id=unit.id,
-                        knowledge_base_id=unit.knowledge_base_id,
-                        kind="knowledge_unit",
-                        title=unit.title,
-                        snippet=self._search_snippet(detail.content, needle),
-                        meta=f"{unit.status} · {_count_label(detail.revision_count, 'revision')}",
-                        updated_at=_timestamp(unit.updated_at),
-                        source_session_id=detail.source_session_id,
-                        source_message_id=detail.source_message_id,
-                    )
-                )
-
-            # Unfiled captures still wait in Inbox, but they are the user's material and
-            # must be findable; they come back without a library (knowledge_base_id=None).
-            source_query = select(Source, KnowledgeBaseSource.knowledge_base_id)
-            source_query = (
-                source_query.join(
-                    KnowledgeBaseSource,
-                    and_(
-                        KnowledgeBaseSource.source_id == Source.id,
-                        KnowledgeBaseSource.knowledge_base_id.in_(knowledge_base_ids),
-                        KnowledgeBaseSource.knowledge_base_id.not_in(trashed_library_ids()),
-                    ),
-                )
-                if scoped
-                else source_query.outerjoin(
-                    KnowledgeBaseSource,
-                    and_(
-                        KnowledgeBaseSource.source_id == Source.id,
-                        KnowledgeBaseSource.knowledge_base_id.not_in(trashed_library_ids()),
-                    ),
-                )
-            )
-            source_rows = session.execute(
-                source_query.where(match_all(Source.title, Source.content))
-                .where(Source.trashed_at.is_(None))
-                .order_by(Source.created_at.desc())
-                .limit(limit)
-            ).all()
-            for source, knowledge_base_id in source_rows:
-                summary = self._source_summary(session, source)
-                results.append(
-                    KnowledgeSearchResultOut(
-                        id=source.id,
-                        knowledge_base_id=knowledge_base_id,
-                        kind="source",
-                        title=source.title,
-                        snippet=self._search_snippet(source.content, needle),
-                        meta=(
-                            f"{_count_label(summary.assertion_count, 'claim')} · "
-                            f"{_count_label(summary.entity_count, 'entity', 'entities')}"
-                        ),
-                        updated_at=_timestamp(source.created_at),
-                    )
-                )
-
-            # Passages found by meaning (and by several words at once): a sentence such as
-            # "which marker identifies T cells?" rarely has every word in one note.
-            meaning = self._sources_by_meaning(
-                session, needle, knowledge_base_ids, {item.id for item in results}
-            )
-
-            notebook_notes = session.scalars(
-                select(NotebookNote)
-                .where(
-                    match_all(NotebookNote.title, NotebookNote.content),
-                    NotebookNote.status != "archived",
-                    NotebookNote.trashed_at.is_(None),
-                    or_(
-                        NotebookNote.knowledge_base_id.is_(None),
-                        NotebookNote.knowledge_base_id.not_in(trashed_library_ids()),
-                    ),
-                    NotebookNote.knowledge_base_id.in_(knowledge_base_ids) if scoped else true(),
-                )
-                .order_by(NotebookNote.updated_at.desc())
-                .limit(limit)
-            ).all()
-            for note in notebook_notes:
-                results.append(
-                    KnowledgeSearchResultOut(
-                        id=note.id,
-                        knowledge_base_id=note.knowledge_base_id,
-                        kind="note",
-                        title=note.title,
-                        snippet=self._search_snippet(note.content or note.title, needle),
-                        meta="Notebook · " + ("filed" if note.status == "filed" else "unfiled"),
-                        updated_at=_timestamp(note.updated_at),
-                    )
-                )
-
-            knowledge_sessions = session.scalars(
-                select(KnowledgeSession)
-                .where(
-                    match_all(KnowledgeSession.title, KnowledgeSession.summary),
-                    KnowledgeSession.archived.is_(False),
-                    KnowledgeSession.knowledge_base_id != HOME_SCOPE,
-                    KnowledgeSession.knowledge_base_id.not_in(trashed_library_ids()),
-                    KnowledgeSession.knowledge_base_id.in_(knowledge_base_ids)
-                    if scoped
-                    else true(),
-                )
-                .order_by(KnowledgeSession.updated_at.desc())
-                .limit(limit)
-            ).all()
-            for knowledge_session in knowledge_sessions:
-                results.append(
-                    KnowledgeSearchResultOut(
-                        id=knowledge_session.id,
-                        knowledge_base_id=knowledge_session.knowledge_base_id,
-                        kind="session",
-                        title=knowledge_session.title,
-                        snippet=self._search_snippet(
-                            knowledge_session.summary or knowledge_session.title,
-                            needle,
-                        ),
-                        meta="Conversation session",
-                        updated_at=_timestamp(knowledge_session.updated_at),
-                    )
-                )
-
-            ranked = sorted(
-                results,
-                key=lambda item: (
-                    needle.casefold() in item.title.casefold(),
-                    sum(
-                        token.casefold() in f"{item.title} {item.snippet}".casefold()
-                        for token in tokens
-                    ),
-                    item.updated_at,
-                ),
-                reverse=True,
-            )[:limit]
-            # Exact matches first, then up to a few more the words alone did not find.
-            return [*ranked, *meaning[:MEANING_RESULTS]]
-
-    def _sources_by_meaning(
-        self,
-        session: Session,
-        query: str,
-        knowledge_base_ids: list[str] | None,
-        already: set[str],
-    ) -> list[KnowledgeSearchResultOut]:
-        """Sources whose passages match the query by meaning or by most of its words.
-
-        Uses the retrieval Ask uses: keyword and, when Search by meaning is on,
-        vector matches together. The best passage of each source is its snippet.
-        """
-
-        source_ids = self._home_source_ids(session, [], knowledge_base_ids)
-        found: list[KnowledgeSearchResultOut] = []
-        for hit in self.index.retrieve(session, source_ids, query, limit=MEANING_RESULTS * 3):
-            source = hit.source
-            if source.id in already or source.trashed_at is not None:
-                continue
-            already.add(source.id)
-            library_id = session.scalar(
-                select(KnowledgeBaseSource.knowledge_base_id)
-                .join(
-                    KnowledgeBaseRecord,
-                    KnowledgeBaseRecord.id == KnowledgeBaseSource.knowledge_base_id,
-                )
-                .where(
-                    KnowledgeBaseSource.source_id == source.id,
-                    KnowledgeBaseRecord.trashed_at.is_(None),
-                )
-                .limit(1)
-            )
-            summary = self._source_summary(session, source)
-            found.append(
-                KnowledgeSearchResultOut(
-                    id=source.id,
-                    knowledge_base_id=library_id,
-                    kind="source",
-                    title=source.title,
-                    snippet=self._search_snippet(hit.block.content, query),
-                    meta=(
-                        f"{_count_label(summary.assertion_count, 'claim')} · related by "
-                        + ("meaning" if hit.method != "keyword" else "its words")
-                    ),
-                    updated_at=_timestamp(source.created_at),
-                )
-            )
-        return found
+        return search_for_devices(self, query, limit=limit, knowledge_base_ids=knowledge_base_ids)
 
     def get_graph(self) -> KnowledgeGraphOut:
         with session_scope(self.sessions) as session:

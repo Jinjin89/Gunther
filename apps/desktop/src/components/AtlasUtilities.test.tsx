@@ -67,7 +67,6 @@ vi.mock("../api", async (importOriginal) => ({
       summaryMode: "off",
     }),
     search: vi.fn().mockResolvedValue([]),
-    webSearch: vi.fn().mockResolvedValue({ query: "", answer: "", sources: [], mode: "not_configured" }),
     pairedDevices: vi.fn().mockResolvedValue([]),
     mobileGatewayStatus: vi.fn().mockResolvedValue(null),
     refreshMobileGateway: vi.fn().mockResolvedValue(null),

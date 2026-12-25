@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from copy import copy
 from dataclasses import replace
 from itertools import accumulate
@@ -33,7 +33,8 @@ from gunther.studio import format as fmt
 from gunther.studio import prompts as P
 from gunther.studio import science as S
 from gunther.studio.drafting import report_exhibit_counts, source_images_kept
-from gunther.studio.requests import WORKERS, material_request, warm_map
+from gunther.studio.material import Material, model_limits, snapshot, tighter_limits
+from gunther.studio.requests import WORKERS, material_request, material_send, text_limit, warm_map
 from gunther.studio.state import Run, _keeps_heading, _matches_plan, _no_events
 
 logger = logging.getLogger("gunther.studio.pipeline")
@@ -59,15 +60,64 @@ FIXABLE = ("unsupported", "contradicted", "unsourced")
 class _MaterialCheckerGateway:
     """Adapt only the studio's sentence checks, keeping Ask's checking logic intact."""
 
-    def __init__(self, agents, material: str) -> None:
+    def __init__(
+        self, agents, material: Material | str, *, cited: Sequence[int] = (), extra_suffix="",
+    ) -> None:
         self.agents, self.material = agents, material
+        self.cited, self.extra_suffix = cited, extra_suffix
+        self.budget = getattr(agents.gateway, "budget", None)
+
+    def for_refs(self, refs: Sequence[int]) -> _MaterialCheckerGateway:
+        return _MaterialCheckerGateway(
+            self.agents, self.material, cited=tuple(refs), extra_suffix=self.extra_suffix,
+        )
+
+    def _request(self, model, system: str, prompt: str, schema, effort) -> tuple[str, str]:
+        material = self.material
+        if isinstance(material, Material):
+            # A refusal of the parent batch may have taught us a smaller ceiling.
+            limits = self.context_limits(model)
+            if limits != material.limits:
+                if material.form == "whole":
+                    material = Material.of(material.items, limits, notes=material.notes)
+                else:
+                    material = replace(material, limits=limits)
+        return material_request(
+            material, system + "\n\n" + prompt, view="check", cited=self.cited,
+            extra_suffix=self.extra_suffix, gateway=self.agents.gateway,
+            model=model, schema=schema, effort=effort,
+        )
+
+    def context_limits(self, model):
+        limits = model_limits(self.agents.gateway, model)
+        if isinstance(self.material, Material):
+            return tighter_limits(self.material.limits, limits)
+        return limits
+
+    def context_window(self, model):
+        return self.context_limits(model).effective_window
+
+    def measure(self, model, *, system, messages, **kwargs):
+        text = messages if isinstance(messages, str) else messages[-1].content
+        system, prompt = self._request(
+            model, system, text, kwargs.get("schema"), kwargs.get("effort"),
+        )
+        messages = prompt if isinstance(messages, str) else [
+            *messages[:-1], replace(messages[-1], content=prompt),
+        ]
+        kwargs["schema_at"] = "end"
+        return self.agents.gateway.measure(model, system=system, messages=messages, **kwargs)
 
     def complete_json(self, model, schema, *, system, prompt, **kwargs):
-        system, prompt = material_request(self.material, system + "\n\n" + prompt)
+        system, prompt = self._request(model, system, prompt, schema, kwargs.get("effort"))
+        kwargs["schema_at"] = "end"
+        if kwargs.get("cache_key") is None:
+            kwargs["cache_key"] = self.agents._effective_cache_key()
         self.agents._count_model_call()
-        return self.agents.gateway.complete_json(
-            model, schema, system=system, prompt=prompt, schema_at="end", **kwargs
-        )
+        with material_send(prompt):
+            return self.agents.gateway.complete_json(
+                model, schema, system=system, prompt=prompt, **kwargs,
+            )
 
 
 def _chart_rows_supported(
@@ -150,7 +200,7 @@ class StudioVerification:
         parts: list[str],
         pool: Pool,
         emit: Events,
-        material: str | None = None,
+        material: Material | str | None = None,
     ) -> list[Draft]:
         """Warm with the first part, then check and repair the remaining parts in parallel."""
 
@@ -160,16 +210,18 @@ class StudioVerification:
         units = unit if len(parts) == 1 else f"{unit}s"
         self._stage(emit, "verify", label, "running", f"{len(parts)} {units}")
         by_ref = pool.by_ref()
-        evidence = run.evidence_material or material
+        evidence = run.material or material
         valid = set(by_ref)
         if shape.batch_checks:
             texts = [check_citations(shape.markup(text), valid)[0] for text in parts]
+            cited = sorted({n for text in texts for n in citation_numbers(text) if n in by_ref})
             checked = check_projected_parts(
-                self._checker(by_ref, evidence), model, shape.id, shape.units(texts), by_ref,
-                limit=self.limits.sentences,
+                self._checker(model, by_ref, evidence, cited=cited),
+                model, shape.id, shape.units(texts), by_ref,
+                limit=self.limits.sentences, snapshot=snapshot,
             )
             drafts = [Draft(text, state) for text, state in zip(texts, checked, strict=True)]
-            self._stage(emit, "verify", label, "done", f"{len(parts)} {units} checked")
+            self._verification_done(emit, label, drafts, f"{len(parts)} {units} checked")
             return drafts
 
         rest = "\n".join(parts[1:])
@@ -182,7 +234,8 @@ class StudioVerification:
             text, _ = check_citations(shape.markup(text), valid)
             claim = replace(unit, text=text) if unit.ancestors else text
             return Draft(text, self._claims(
-                model, claim, by_ref, rest, material=evidence, kind=shape.id,
+                model, claim, by_ref, rest if _marked(text).layout == "title" else "",
+                material=evidence, kind=shape.id,
             ))
 
         def check_and_fix(section: tuple[int, OutputUnit]) -> Draft:
@@ -193,7 +246,7 @@ class StudioVerification:
                 return draft
             title = fmt.MARK.match(text) and fmt.parse_slide(text).layout == "title"
             fixed = self._fix_claims(
-                model, [draft], by_ref, rest if title else "", material=material, spec=run.spec,
+                model, [draft], by_ref, rest if title else "", material=evidence, spec=run.spec,
             )
             if not fixed:
                 return draft
@@ -242,14 +295,23 @@ class StudioVerification:
             for i in d.issues or []
             if i.verdict in ("unsupported", "contradicted")
         )
-        self._stage(
-            emit,
-            "verify",
-            label,
-            "done",
-            f"{left} claim(s) still flagged" if left else "all claims supported",
-        )
+        detail = f"{left} claim(s) still flagged" if left else "all claims supported"
+        self._verification_done(emit, label, drafts, detail)
         return drafts
+
+    def _verification_done(self, emit, label, drafts, detail):
+        unchecked = [
+            row for draft in drafts for row in (draft.verdicts or {}).values()
+            if row["verdict"] == "unchecked"
+        ]
+        if unchecked:
+            detail = f"{len(unchecked)} claim(s) unchecked"
+            reason = next((row["reason"] for row in unchecked if row.get("reason")), "")
+            self.skipped.append({
+                "step": "verify", "label": "Some claims could not be checked",
+                "reason": f"{detail}. {reason}".strip(),
+            })
+        self._stage(emit, "verify", label, "done", detail)
 
     def _claims(
         self,
@@ -258,7 +320,7 @@ class StudioVerification:
         by_ref: dict[int, Evidence],
         rest: str = "",
         *,
-        material: str | None = None,
+        material: Material | str | None = None,
         prior: Verdicts | None = None,
         inventory: Verdicts | None = None,
         kind: str = "report",
@@ -270,18 +332,21 @@ class StudioVerification:
         follow from cited facts are the author's judgement, not findings; what is flagged is a
         cited claim its passages do not state, and a specific fact (a number) with no source."""
 
-        marked = _marked(text.text if isinstance(text, OutputUnit) else text)
+        raw = text.text if isinstance(text, OutputUnit) else text
+        cited = sorted((set(citation_numbers(raw)) | set(citation_numbers(rest))) & by_ref.keys())
+        marked = _marked(raw)
         body = marked.body
         projected, active = output_claim_inventory(
             kind, text, by_ref, prior, rest=rest, scientific=bool(self.scientific_context),
+            snapshot=snapshot,
         )
         direct = SHAPES[kind].pipeline == "direct"
         checked = check_part(
-            self._checker(by_ref, material), model,
+            self._checker(model, by_ref, material, cited=cited), model,
             STUDIO_CHECK + ("\n" + P.SCIENCE_TRUTH if self.scientific_context else ""),
             projected,
             by_ref, limit=self.limits.sentences, prior=prior or {},
-            inventory=active if inventory is None else inventory,
+            inventory=active if inventory is None else inventory, snapshot=snapshot,
         )
         for claim in checked.values():
             label = claim.get("label", claim["verdict"])
@@ -312,21 +377,24 @@ class StudioVerification:
                 findings.append(finding(issue.out()))
         return checked | verdicts_of(*findings)
 
-    def _checker(self, by_ref: dict[int, Evidence], material: str | None):
-        checker = copy(self.ask)
-        checker.gateway = _MaterialCheckerGateway(
-            self, material if material is not None else self._material(list(by_ref.values())),
-        )
+    def _checker(
+        self, model, by_ref: dict[int, Evidence], material: Material | str | None, *, cited=(),
+    ):
+        if material is None:
+            material = Material.of(list(by_ref.values()), limits=model_limits(self.gateway, model))
+        suffix = ""
         if self.scientific_context:
-            checker.gateway.material += (
+            suffix = (
                 "\nActual image readings (linked asset IDs identify the source figures above):\n"
                 + json.dumps(self.scientific_context.get("figure_readings", []), ensure_ascii=False)
             )
+        checker = copy(self.ask)
+        checker.gateway = _MaterialCheckerGateway(self, material, cited=cited, extra_suffix=suffix)
         return checker
 
     def _cover(
-        self, model, drafts: list[Draft], pool: Pool, material: str | None = None, *,
-        spec: Spec | None = None, evidence: str | None = None,
+        self, model, drafts: list[Draft], pool: Pool, material: Material | str | None = None, *,
+        spec: Spec | None = None,
     ) -> list[Draft]:
         """The subtitle is the deck's core message: after the slides are final, it is made to
         state what their titles say (claim fixes can move a title away from it), then the
@@ -351,13 +419,18 @@ class StudioVerification:
             titles="\n".join(f"{n}. {t}" for n, t in enumerate(titles, 2)),
             cited="\n".join(cited) or "(none)",
         )
+        if material is None:
+            material = Material.of(pool.items, limits=model_limits(self.gateway, model))
         system, prompt = material_request(
-            material if material is not None else self._material(list(pool.by_ref().values())),
-            P.with_preferences(system + "\n\nReply now.", spec),
+            material, P.with_preferences(system + "\n\nReply now.", spec), view="list",
+            gateway=getattr(self, "gateway", None), model=model, effort="low",
+            max_tokens=text_limit(2_000),
         )
         try:
             line = _unfence(self._text(model, system, prompt, "low", 2000)).strip()
         except ModelError as error:
+            if self._can_reread(model, None, error):
+                raise
             logger.info("Aligning the subtitle failed: %s", error)
             self.skipped.append(
                 {"step": "verify", "label": "Subtitle alignment unavailable", "reason": str(error)}
@@ -370,7 +443,7 @@ class StudioVerification:
         text = drafts[0].text.replace(body[0], line, 1)
         by_ref = pool.by_ref()
         text, _ = check_citations(text, set(by_ref))
-        draft = Draft(text, self._claims(model, text, by_ref, rest, material=evidence or material))
+        draft = Draft(text, self._claims(model, text, by_ref, rest, material=material))
         if any(i.verdict in ("unsupported", "contradicted") for i in draft.issues or []):
             logger.info("The aligned subtitle is not supported; keeping the old one")
             return drafts
@@ -383,7 +456,7 @@ class StudioVerification:
         run: Run,
         drafts: list[Draft],
         pool: Pool,
-        material: str | None = None,
+        material: Material | str | None = None,
     ) -> list[Draft]:
         """Claim fixes can lengthen a slide past its budget: the format is checked again, and a
         slide that changed is checked against its sources once more."""
@@ -405,7 +478,8 @@ class StudioVerification:
 
         def check(text: str) -> Draft:
             return Draft(text, self._claims(
-                model, text, by_ref, rest, material=run.evidence_material or material,
+                model, text, by_ref, rest if _marked(text).layout == "title" else "",
+                material=run.material or material,
             ))
 
         again = warm_map(check, [fitted[i] for i in changed], WORKERS)
@@ -458,7 +532,7 @@ class StudioVerification:
         by_ref,
         rest: str = "",
         *,
-        material: str | None = None,
+        material: Material | str | None = None,
         spec: Spec | None = None,
     ) -> list[str] | None:
         parts = []
@@ -486,15 +560,20 @@ class StudioVerification:
                 + "\nPassages:\n"
                 + passages
             )
+        if material is None:
+            material = Material.of(list(by_ref.values()), limits=model_limits(self.gateway, model))
         system, prompt = material_request(
-            material if material is not None else self._material(list(by_ref.values())),
-            P.with_preferences(system + "\n\nRewrite them now.", spec),
+            material, P.with_preferences(system + "\n\nRewrite them now.", spec),
+            view="list", gateway=self.gateway, model=model, effort="low",
+            max_tokens=text_limit(16_000),
         )
         try:
             # Repairing listed sentences from given passages is constrained work: on DeepSeek
             # "medium" rounds up to high thinking, which this does not need.
             text = _unfence(self._text(model, system, prompt, "low", 16_000))
         except ModelError as error:
+            if self._can_reread(model, None, error):
+                raise
             logger.info("Fixing unsupported claims failed: %s", error)
             self.skipped.append(
                 {"step": "verify", "label": "Claim repair unavailable", "reason": str(error)}
@@ -527,7 +606,7 @@ class StudioVerification:
         return out
 
     def _fit_checked(
-        self, model, effort, run: Run, drafts: list[Draft], pool: Pool, material: str,
+        self, model, effort, run: Run, drafts: list[Draft], pool: Pool, material: Material | str,
     ) -> list[Draft]:
         """Refit verified slides and record any remaining scientific problems."""
 
@@ -535,7 +614,7 @@ class StudioVerification:
             # The subtitle restates what the action titles claim; a scientific deck's
             # titles may name topics, so its subtitle stays as written and reviewed.
             aligned = self._cover(
-                model, drafts, pool, material, spec=run.spec, evidence=run.evidence_material,
+                model, drafts, pool, run.material or material, spec=run.spec,
             )
             if _matches_plan(run, [d.text for d in aligned]):
                 drafts = aligned

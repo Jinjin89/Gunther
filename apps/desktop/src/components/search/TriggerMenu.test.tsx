@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { makeBase } from "../../test/fixtures";
-import { SearchComposer } from "./SearchComposer";
+import { type HomeComposerMode, SearchComposer } from "./SearchComposer";
 
 vi.mock("../../api", () => ({
   knowledgeApi: { askSkills: async () => [
@@ -19,11 +19,12 @@ const bases = [
 ];
 
 function Composer({ onEdit }: { onEdit?: (value: string) => void }) {
+  const [mode, setMode] = useState<HomeComposerMode>("search");
   const [value, setValue] = useState("");
   const [mentions, setMentions] = useState<string[]>([]);
   const [skill, setSkill] = useState<string | null>(null);
   return <SearchComposer bases={bases} value={value} onValueChange={(next) => { onEdit?.(next); setValue(next); }} mentionIds={mentions}
-    onMentionsChange={setMentions} skill={skill} onSkillChange={setSkill} web={false} searching={false}
+    onMentionsChange={setMentions} skill={skill} onSkillChange={setSkill} web={false} mode={mode} onModeChange={setMode} busy={false}
     onWebChange={vi.fn()} onSubmit={vi.fn()} onClear={() => setValue("")} />;
 }
 
@@ -157,6 +158,7 @@ describe("Composer option lists", () => {
     expect(field).not.toHaveAttribute("aria-activedescendant", outline.id);
     await act(async () => { fireEvent.click(outline); });
     expect(screen.getByRole("button", { name: "Remove /outline" })).toBeVisible();
+    expect(field).toHaveAccessibleName("Ask Gunther");
     expect(field).toHaveFocus();
     expect(field).not.toHaveAttribute("aria-controls");
   });

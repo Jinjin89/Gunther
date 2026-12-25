@@ -7,7 +7,7 @@ import { CitationButton } from "../../components/evidence/CitationButton";
 
 function Cite({ token, collapse }: { token: Extract<Token, { t: "cite" }>; collapse: boolean }) {
   const { numbers, onCite } = useSlide();
-  if (token.unverified) return <sup className="dk-cite is-unverified" title="From the model's own knowledge; no source was found for it">?</sup>;
+  if (token.unverified) return <sup className="dk-cite is-unverified" aria-label="Model knowledge" title="From the model's own knowledge; no source was found for it">✦</sup>;
   const more = collapse ? token.n.slice(2) : [];
   const shown = more.length ? token.n.slice(0, 2) : token.n;
   return <sup className="dk-cite">{shown.map((n, at) => <Fragment key={at}>{at > 0 && ","}{onCite

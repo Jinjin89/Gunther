@@ -1,31 +1,31 @@
-import { persistentStorage } from "../persistentStorage";
-import type { AskRetryOptions, KnowledgeSearchResult, SourceSummary } from "@gunther/contracts";
+import type {
+  ActivityItem, ActivityOpen, AskRetryOptions, ConversationCitation, HomeInboxSummary, HomeRow,
+  HomeSearchKind, HomeSectionIssue, HomeSummary,
+} from "@gunther/contracts";
 import {
-  ArrowRight,
-  Camera,
-  Check,
-  FileText,
-  Link2,
-  Mic,
-  MoreHorizontal,
-  NotebookPen,
-  Plus,
-  Search,
-  Table2,
+  ArrowRight, BookPlus, CircleAlert, CircleCheck, Clock3, FileText, Globe2, LoaderCircle,
+  MessageSquareText, Plus, Presentation,
 } from "lucide-react";
-import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+import { kickActivity } from "../activity/events";
+import { isActive } from "../activity/summary";
+import { useActivity } from "../activity/useActivity";
+import { ApiRequestError, knowledgeApi } from "../api";
 import type { AtlasMode, KnowledgeBase } from "../atlas";
-import { knowledgeApi } from "../api";
-import { HomeAsk, RecentQuestions } from "../components/search/HomeAsk";
-import { SearchComposer, SearchWebToggle, type SearchComposerHandle } from "../components/search/SearchComposer";
-import { useAskSkills, type SkillBudget } from "../components/search/skills";
+import { isWebCitation } from "../components/evidence/citationKind";
+import { EvidencePanel } from "../components/evidence/EvidencePanel";
+import { HomeAsk } from "../components/search/HomeAsk";
+import { SearchComposer, type HomeComposerMode, type SearchComposerHandle } from "../components/search/SearchComposer";
 import { SearchResults } from "../components/search/SearchResults";
-import { useKnowledgeSearch } from "../components/search/useKnowledgeSearch";
+import { useAskSkills } from "../components/search/skills";
+import { useKnowledgeSearch, type SubmittedSearch } from "../components/search/useKnowledgeSearch";
+import { kindIcon } from "../contents/ContentsRow";
 import { LibraryGlyph } from "../design/LibraryGlyph";
-import { refFromSearch, type ItemRef } from "../items/itemRef";
-import { readAnswerStyle, usableChoice, useDeviceChoice, useModelMenu, WEB_PREFERENCE_KEY } from "../models/askModel";
+import type { ItemRef } from "../items/itemRef";
+import { keyResultCitation } from "../keyResults/KeyResultsGroup";
+import { readAnswerStyle, usableChoice, useDeviceChoice, useModelMenu, WEB_SEARCH_HINT } from "../models/askModel";
 import { ModelPicker } from "../models/ModelPicker";
-import { withShortcut } from "../shortcuts/shortcuts";
+import { persistentStorage } from "../persistentStorage";
 import { useHomeAsk } from "./useHomeAsk";
 
 export type HomeCaptureKind = "note" | "link" | "file" | "image" | "recording" | "table";
@@ -35,464 +35,710 @@ interface HomePageProps {
   /** False until the first library list has loaded, so empty states never flash. */
   basesReady?: boolean;
   inboxCount: number;
-  profileName?: string;
   /** Increment to move keyboard focus into the search composer. */
   focusRequest?: number;
   onCapture: (kind?: HomeCaptureKind) => void;
   onOpenBase: (id: string, mode?: AtlasMode) => void;
-  onAskBase: (id: string, question: string) => void;
+  onOpenActivity?: (target: ActivityOpen) => void;
   onOpenNote: (id: string) => void;
   /** Open a note or source in its own page; `queue` is what J / K step through. */
   onOpenItem?: (item: ItemRef, queue: ItemRef[]) => void;
-  /** Coming back from an opened result: restore the search it came from. */
+  /** Coming back from an item, restore the search or conversation it came from. */
   resumeSearch?: boolean;
-  onOpenLibraries: () => void;
   onCreateBase: () => void;
   onOpenInbox: () => void;
   onNotify: (message: string) => void;
   resolveWorkspaceId: () => Promise<string>;
 }
 
+/** One trip to the item reader. Never carry Web consent or an Ask draft across pages. */
+let homeReturn: ({ workspaceId: string } & (SubmittedSearch | { sessionId: string })) | null = null;
 
-const captureActions = [
-  { id: "note", label: "Note", title: "Quick note — write a thought before it disappears", icon: NotebookPen, tone: "clay" },
-  { id: "file", label: "Document", title: "Document — PDF, paper, slides, or text", icon: FileText, tone: "blue" },
-  { id: "image", label: "Photo", title: "Photo or scan — a page, board, or diagram", icon: Camera, tone: "violet" },
-  { id: "link", label: "Web page", title: "Web page — save a link with your own context", icon: Link2, tone: "amber" },
-  { id: "recording", label: "Recording", title: "Recording — live transcript or imported audio", icon: Mic, tone: "rose" },
-  { id: "table", label: "Table", title: "Table or data — paste rows with their header", icon: Table2, tone: "green" },
-] as const;
+function useHomeSummary(resolveWorkspaceId: HomePageProps["resolveWorkspaceId"], items: ActivityItem[]) {
+  const [workspaceId, setWorkspaceId] = useState<string | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [summary, setSummary] = useState<HomeSummary | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [revision, setRevision] = useState(0);
+  const scheduled = useRef<number | null>(null);
+  const resolving = useRef<Promise<string> | null>(null);
 
-const sourceLabel = (source: SourceSummary) => ({
-  note: "Note",
-  paper: "Paper",
-  link: "Web page",
-  file: "Document",
-  image: "Photo or scan",
-  table: "Dataset",
-  recording: "Recording",
-  course: "Course",
-}[source.kind]);
+  // A capture announces both sources and Inbox. Focus and visibility also arrive together.
+  const refresh = useCallback(() => {
+    if (scheduled.current !== null) return;
+    scheduled.current = window.requestAnimationFrame(() => {
+      scheduled.current = null;
+      setRevision((value) => value + 1);
+    });
+  }, []);
 
-const sourceIcon = (source: SourceSummary) => ({
-  note: NotebookPen,
-  paper: FileText,
-  link: Link2,
-  file: FileText,
-  image: Camera,
-  table: Table2,
-  recording: Mic,
-  course: Mic,
-}[source.kind]);
+  // A 409 can also mean the conversation was filed. Keep its draft bound to
+  // the old ID until bootstrap tells us whether the workspace really changed.
+  const rebootstrap = useCallback(() => {
+    homeReturn = null;
+    setSummary(null);
+    setError(null);
+    setChecking(true);
+    setRevision((value) => value + 1);
+  }, []);
 
-const greetingFor = (date: Date) => {
-  const hour = date.getHours();
-  if (hour < 5) return "Still up";
-  if (hour < 12) return "Good morning";
-  if (hour < 18) return "Good afternoon";
-  return "Good evening";
-};
+  const load = useEffectEvent(async (signal: AbortSignal) => {
+    let id = checking ? null : workspaceId;
+    try {
+      if (!id) {
+        resolving.current ??= resolveWorkspaceId().finally(() => { resolving.current = null; });
+        id = await resolving.current;
+      }
+      if (signal.aborted) return;
+      if (!id) throw new Error("The workspace could not be identified.");
+      if (workspaceId && id !== workspaceId) {
+        // Refresh the app-owned library list, Inbox count and activity feed too.
+        window.dispatchEvent(new CustomEvent("gunther:sources-updated"));
+        window.dispatchEvent(new CustomEvent("gunther:inbox-updated"));
+        kickActivity();
+      }
+      setWorkspaceId(id);
+      const next = await knowledgeApi.homeSummary(id, signal);
+      if (signal.aborted) return;
+      if (next.workspaceId !== id) throw new ApiRequestError("The workspace changed. Refresh Home to try again.", 409);
+      setSummary(next);
+      setError(null);
+    } catch (reason) {
+      if (signal.aborted) return;
+      const conflict = reason instanceof ApiRequestError && reason.status === 409;
+      // Retry once. A second mismatch needs an explicit retry, never a fetch loop.
+      if (conflict && !checking) return rebootstrap();
+      if (!id || conflict) setWorkspaceId(null);
+      setError(reason instanceof Error ? reason.message : "Home could not be refreshed.");
+    } finally {
+      if (checking && !signal.aborted) setChecking(false);
+    }
+  });
+  useEffect(() => {
+    const controller = new AbortController();
+    void load(controller.signal);
+    return () => controller.abort();
+  }, [revision]);
 
-const formatDay = (value: string) => new Date(value).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  useEffect(() => {
+    if (checking) return;
+    const visible = () => { if (document.visibilityState === "visible") refresh(); };
+    window.addEventListener("gunther:sources-updated", refresh);
+    window.addEventListener("gunther:inbox-updated", refresh);
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", visible);
+    return () => {
+      window.removeEventListener("gunther:sources-updated", refresh);
+      window.removeEventListener("gunther:inbox-updated", refresh);
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", visible);
+      if (scheduled.current !== null) window.cancelAnimationFrame(scheduled.current);
+      scheduled.current = null;
+    };
+  }, [checking, refresh]);
 
-const plural = (count: number, singular: string) => `${count} ${singular}${count === 1 ? "" : "s"}`;
+  const previous = useRef(items);
+  useEffect(() => {
+    const before = new Map(previous.current.map((item) => [item.id, item.state]));
+    previous.current = items;
+    if (!checking && items.some((item) => !isActive(item) && before.get(item.id) !== item.state)) refresh();
+  }, [checking, items, refresh]);
 
-/** The search a result was opened from, so Back returns to the same results. */
-let rememberedSearch: { query: string; mentionIds: string[]; web: boolean } | null = null;
-
-function RowSkeletons() {
-  return <>{[0, 1, 2].map((index) => <div className="gx-row-skeleton" key={index} aria-hidden="true"><i /><span><b /><b /></span></div>)}</>;
+  return { workspaceId, checking, rebootstrap, summary, error, refresh };
 }
 
-/** Search-first home: find anything, point at a library with @, or capture something new. */
+const plural = (count: number, singular: string) => `${count} ${singular}${count === 1 ? "" : "s"}`;
+const shortDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+const issueLabel: Record<HomeSectionIssue["section"], string> = {
+  chats: "Chats", outputs: "Outputs", captures: "Recent captures", key_results: "Checked key results", inbox: "Inbox",
+};
+
+function inboxDetail(inbox?: HomeInboxSummary) {
+  if (!inbox) return null;
+  return [
+    inbox.unfiled && `${inbox.unfiled} unfiled`,
+    inbox.needsReview && `${plural(inbox.needsReview, "claim")} to review`,
+  ].filter(Boolean).join(" · ") || inbox.latestTitle;
+}
+
+function ActivityRow({ item, onOpen }: { item: ActivityItem; onOpen: HomePageProps["onOpenActivity"] }) {
+  const { state, open, progress } = item;
+  const Icon = state === "failed" ? CircleAlert : state === "waiting" ? Clock3 : LoaderCircle;
+  const content = <>
+    <span className="gx-desk-mark" aria-hidden="true"><Icon size={18} className={state === "running" ? "is-spinning" : ""} /></span>
+    <span className="gx-desk-copy">
+      <strong>{item.title}</strong>
+      <small>{[item.about, item.detail].filter(Boolean).join(" · ")}</small>
+      {item.error && <small className="gx-desk-failure">{item.error}</small>}
+      {progress !== null && <progress className="gx-desk-progress" value={progress} max={1} aria-label={item.title} />}
+    </span>
+  </>;
+  return open && onOpen
+    ? <button className="gx-desk-row" type="button" onClick={() => onOpen(open)}>{content}
+        <span className="gx-desk-action">Open <ArrowRight size={14} /></span>
+      </button>
+    : <div className="gx-desk-row">{content}</div>;
+}
+
+// Six keeps the other sections close. Reserve the last place for a missing kind.
+const CONTINUE_LIMIT = 6;
+function continueRows(rows: HomeRow[]) {
+  const first = rows.slice(0, CONTINUE_LIMIT);
+  if (rows.length > first.length && first.every((row) => row.kind === first[0]?.kind)) {
+    const other = rows.find((row) => row.kind !== first[0]?.kind);
+    if (other) first[first.length - 1] = other;
+  }
+  return first;
+}
+
+function DeskRow({ row, base, onOpen }: { row: HomeRow; base: KnowledgeBase | undefined; onOpen: () => void }) {
+  const capture = row.kind === "capture";
+  const result = row.kind === "key_result";
+  const Icon = capture ? (row.sourceKind ? kindIcon[row.sourceKind] : FileText)
+    : result ? CircleCheck : row.kind === "output" ? Presentation : MessageSquareText;
+  const libraries = row.libraries.map((library) => library.title).join(", ") || (capture ? "Inbox" : "");
+  const context = [libraries, !result && row.detail, row.meta].filter(Boolean).join(" · ");
+  const preview = !result && row.preview !== row.title && row.preview !== row.meta && row.preview;
+  const date = new Date(row.at);
+  return <button type="button" className="gx-desk-row" data-opens-evidence={result || undefined} onClick={onOpen}>
+    <span className="gx-desk-mark" aria-hidden="true">
+      {base ? <LibraryGlyph base={base} /> : <Icon size={18} />}
+      {base && (capture || result) && <span><Icon size={12} /></span>}
+    </span>
+    <span className="gx-desk-copy">
+      <strong>{row.title}</strong>
+      <small className="gx-desk-substance">
+        {context}
+        {preview && <>{context && " · "}{capture && row.previewKind === "summary" && <><em>Summary</em>{" "}</>}{preview}</>}
+      </small>
+    </span>
+    {!Number.isNaN(date.getTime()) && <time dateTime={row.at} title={date.toLocaleString()}>{shortDate.format(date)}</time>}
+  </button>;
+}
+
+function HomeDesk({
+  bases, basesReady, inboxCount, items, summary, error, refresh, onOpenActivity, onOpenInbox,
+  onOpenRow, onCapture, onCreateBase, onAskWithWeb, webAvailable,
+}: Pick<HomePageProps, "bases" | "basesReady" | "inboxCount" | "onOpenInbox" | "onCapture" | "onCreateBase"> & {
+  items: ActivityItem[];
+  summary: HomeSummary | null;
+  error: string | null;
+  refresh: () => void;
+  onOpenActivity: HomePageProps["onOpenActivity"];
+  onOpenRow: (row: HomeRow, queue: HomeRow[]) => void;
+  onAskWithWeb: () => void;
+  webAvailable: boolean;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const jobs = items.filter((item) => isActive(item) || item.state === "failed");
+  const waiting = summary?.inbox.total ?? inboxCount;
+  const attention = jobs.length > 0 || waiting > 0;
+  const recent = summary ? [...summary.chats, ...summary.outputs].sort((a, b) => Date.parse(b.at) - Date.parse(a.at)) : [];
+  const captures = summary?.captures ?? [];
+  const results = summary?.keyResults ?? [];
+  const fresh = summary && !error && !summary.issues.length && basesReady && !bases.length
+    && !attention && !recent.length && !captures.length && !results.length;
+
+  const rows = (queue: HomeRow[]) => queue.map((row) => <DeskRow key={`${row.kind}:${row.id}`} row={row}
+    base={bases.find((base) => base.id === row.libraries[0]?.id)} onOpen={() => onOpenRow(row, queue)} />);
+
+  return <div className="gx-desk">
+    {error && <div className="gx-desk-notice" role="alert">
+      <span>{error}</span>
+      <button className="gx-btn gx-btn-quiet gx-btn-sm" type="button" onClick={refresh}>Retry</button>
+    </div>}
+    {summary?.issues.map(({ section, message }) => <div key={section} className="gx-desk-notice" role="status">
+      <strong>{issueLabel[section]}</strong> {message}
+    </div>)}
+    {attention && <section className="gx-desk-section">
+      <h2>In progress &amp; needs attention</h2>
+      {jobs.map((item) => <ActivityRow key={item.id} item={item} onOpen={onOpenActivity} />)}
+      {waiting > 0 && <button className="gx-desk-row" type="button" onClick={onOpenInbox}>
+        <span className="gx-desk-count" aria-hidden="true">{waiting}</span>
+        <span className="gx-desk-copy">
+          <strong>{plural(waiting, "capture")} waiting in Inbox</strong>
+          <small>{inboxDetail(summary?.inbox)}</small>
+        </span>
+        <ArrowRight size={15} />
+      </button>}
+    </section>}
+    {!summary && !error && <div role="status" aria-label="Loading Home">
+      {[0, 1, 2].map((index) => <div className="gx-result-skeleton" key={index} aria-hidden="true"><i /><span><b /><b /></span></div>)}
+    </div>}
+    {recent.length > 0 && <section className="gx-desk-section">
+      <h2>Continue</h2>
+      {rows(expanded ? recent : continueRows(recent))}
+      {recent.length > CONTINUE_LIMIT && <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm"
+        aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? "Show less" : "Show more"}</button>}
+    </section>}
+    {captures.length > 0 && <section className="gx-desk-section">
+      <h2>Recent captures</h2>
+      {rows(captures)}
+    </section>}
+    {results.length > 0 && <section className="gx-desk-section">
+      <h2>Checked key results</h2>
+      {rows(results)}
+    </section>}
+    {fresh && <section className="gx-desk-section gx-desk-starters">
+      <h2>Start with one thing</h2>
+      <button className="gx-desk-row" type="button" onClick={() => onCapture()}>
+        <Plus size={18} />
+        <span className="gx-desk-copy"><strong>Capture</strong><small>PDF, note, web page, photo or recording</small></span>
+      </button>
+      <button className="gx-desk-row" type="button" onClick={onCreateBase}>
+        <BookPlus size={18} />
+        <span className="gx-desk-copy"><strong>Create a library</strong><small>Keep sources, questions and outputs together</small></span>
+      </button>
+      <button className="gx-desk-row" type="button" onClick={onAskWithWeb} disabled={!webAvailable}>
+        <Globe2 size={18} />
+        <span className="gx-desk-copy"><strong>Ask with Web</strong><small>{webAvailable ? "Get a cited answer even before capturing" : WEB_SEARCH_HINT}</small></span>
+      </button>
+    </section>}
+  </div>;
+}
+
 export function HomePage({
-  bases,
-  basesReady = true,
-  inboxCount,
-  profileName = "",
-  focusRequest = 0,
-  onCapture,
-  onOpenBase,
-  onAskBase,
-  onOpenNote,
-  onOpenItem,
-  resumeSearch = false,
-  onOpenLibraries,
-  onCreateBase,
-  onOpenInbox,
-  onNotify,
-  resolveWorkspaceId,
+  bases, basesReady = true, inboxCount, focusRequest = 0, resumeSearch = false,
+  onCapture, onOpenBase, onOpenActivity, onOpenNote, onOpenItem, onCreateBase,
+  onOpenInbox, onNotify, resolveWorkspaceId,
 }: HomePageProps) {
-  const [recentSources, setRecentSources] = useState<SourceSummary[]>([]);
-  const [sourcesReady, setSourcesReady] = useState(false);
-  const [query, setQuery] = useState("");
-  const [mentionIds, setMentionIds] = useState<string[]>([]);
-  // The skill chosen with `/`; it applies to the next question asked, then goes.
-  const [skill, setSkill] = useState<string | null>(null);
-  // How deep a skill with budgets (research) goes.
-  const [budget, setBudget] = useState<SkillBudget>("standard");
+  const { items } = useActivity();
+  const { summary, error, refresh, workspaceId, checking, rebootstrap } = useHomeSummary(resolveWorkspaceId, items);
+  const [mode, setMode] = useState<HomeComposerMode>("search");
+  const [searchDraft, setSearchDraft] = useState("");
+  const [searchKind, setSearchKind] = useState<HomeSearchKind>("all");
+  const [searchIds, setSearchIds] = useState<string[]>([]);
+  const [pendingScope, setPendingScope] = useState<string[] | null>(null);
+  const [match, setMatch] = useState<{ sessionId: string; messageId: string } | null>(null);
+  const [web, setWeb] = useState(false);
+  const [webAvailable, setWebAvailable] = useState(false);
   const askSkills = useAskSkills();
-  const [web, setWeb] = useState(() => persistentStorage.getItem(WEB_PREFERENCE_KEY) === "on");
-  const [savingResearch, setSavingResearch] = useState(false);
-  const [savedResearchQuery, setSavedResearchQuery] = useState<string | null>(null);
+  const home = useRef<HTMLDivElement>(null);
   const composer = useRef<SearchComposerHandle>(null);
-  const search = useKnowledgeSearch(bases);
-  // The model that answers when a search turns into a question (Ask this library).
-  const { menu: modelMenu } = useModelMenu();
-  const [deviceChoice, setDeviceChoice] = useDeviceChoice();
+  const search = useKnowledgeSearch(rebootstrap);
   const { submitted, run, reset } = search;
-  const homeAsk = useHomeAsk();
-  const asking = homeAsk.shown;
-  const restoreSearch = () => {
-    if (asking) homeAsk.close();
-    else composer.current?.focus();
-  };
-  const focusSearch = useEffectEvent(restoreSearch);
+  const homeAsk = useHomeAsk(workspaceId, rebootstrap);
+  const { shown, session, messages, pending, live, filing, draftState, setDraftState, open } = homeAsk;
+  const { skill, budget } = draftState;
+  const composerMode = shown ? "ask" : mode;
+  const asking = composerMode === "ask";
+  const hasResults = !shown && submitted !== null;
+  const queued = useRef(false);
+  const { menu } = useModelMenu();
+  const [deviceChoice, setDeviceChoice] = useDeviceChoice();
+  const choice = usableChoice(menu, deviceChoice);
+  const [evidence, setEvidence] = useState<ConversationCitation[]>([]);
+  const inspection = useRef<AbortController | null>(null);
+
+  // The composer can be used while the initial workspace bootstrap is in flight.
+  // Move any unbound edits into the first workspace before dispatching a queued Ask.
+  const initialDraft = useRef<Pick<typeof homeAsk, "draftState" | "setDraftState"> | null>(null);
+  useLayoutEffect(() => {
+    if (!workspaceId) initialDraft.current = { draftState, setDraftState };
+    else if (initialDraft.current) {
+      const initial = initialDraft.current.draftState;
+      if (initial.text || initial.mentionIds || initial.skill) {
+        setDraftState(initial);
+        initialDraft.current.setDraftState({ text: "", mentionIds: null, skill: null, budget: "standard" });
+      }
+      initialDraft.current = null;
+    }
+  }, [workspaceId, draftState, setDraftState]);
+
+  const clearSearch = useCallback(() => {
+    setSearchDraft("");
+    setSearchKind("all");
+    setSearchIds([]);
+    reset();
+  }, [reset]);
+
+  useLayoutEffect(() => {
+    if (!checking) return;
+    inspection.current?.abort();
+    setEvidence([]);
+    setMatch(null);
+    queued.current = false;
+    setWeb(false);
+    setMode("search");
+    clearSearch();
+  }, [checking, clearSearch]);
+
+  // Chips, wrapping controls and multiline drafts all change how much of the
+  // scrollport the sticky composer covers when focus moves between rows.
+  useLayoutEffect(() => {
+    const root = home.current;
+    const bar = root?.querySelector<HTMLElement>(".gx-home-hero, .gx-home-followup-wrap");
+    if (!root || !bar) return;
+    const measure = () => root.style.setProperty("--gx-home-bar-height", `${bar.offsetHeight}px`);
+    measure();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(bar);
+    return () => observer?.disconnect();
+  }, [shown, checking]);
 
   useEffect(() => {
     let active = true;
-    void knowledgeApi.sources()
-      .then((items) => { if (active) setRecentSources(items.slice(0, 4)); })
-      .catch(() => undefined)
-      .finally(() => { if (active) setSourcesReady(true); });
+    void Promise.resolve().then(async () => {
+      if (!active) return;
+      const health = await knowledgeApi.health();
+      if (active) setWebAvailable(health.webSearchMode === "tavily");
+    }).catch(() => { if (active) setWebAvailable(false); });
     return () => { active = false; };
   }, []);
 
-  useEffect(() => {
-    if (focusRequest > 0) focusSearch();
-  }, [focusRequest]);
+  const scopeAvailable = (ids: readonly string[]) =>
+    !ids.length || (basesReady && ids.every((id) => bases.some((base) => base.id === id)));
+  // A null draft scope follows the latest saved turn, including a history
+  // refresh after reconnecting. An explicit [] always means all libraries.
+  const inherited = shown ? (pending !== null && pendingScope ? pendingScope : homeAsk.sessionScopeIds) : searchIds;
+  const mentionIds = asking ? draftState.mentionIds ?? inherited : searchIds;
+  const unavailable = basesReady && !scopeAvailable(mentionIds);
 
-  // Returning from a result restores the search it was opened from.
-  useEffect(() => {
-    if (!resumeSearch || !rememberedSearch) return;
-    const { query: previous, mentionIds: previousMentions, web: previousWeb } = rememberedSearch;
-    setQuery(previous);
-    setMentionIds(previousMentions);
-    void run(previous, previousWeb ? "both" : "knowledge", previousMentions);
-    // Only on arrival.
-  }, []);
+  const runSearch = (query: string, ids: string[], kind: HomeSearchKind) => {
+    // Facets and restored searches bypass the composer. Apply the API's
+    // library count limit here too, and never drop a missing filter.
+    if (!workspaceId || checking || ids.length > 20 || !scopeAvailable(ids)) return;
+    void run(query, ids, kind, workspaceId);
+  };
+  const changeFilters = (ids: string[], kind: HomeSearchKind) => {
+    setSearchIds(ids);
+    setSearchKind(kind);
+    if (submitted && !shown) runSearch(submitted.query, ids, kind);
+  };
 
-  // A library that disappears (renamed away or deleted) must not stay as a hidden scope.
-  useEffect(() => {
-    setMentionIds((current) => {
-      const next = current.filter((id) => bases.some((base) => base.id === id));
-      return next.length === current.length ? current : next;
-    });
-  }, [bases]);
+  const openHomeChat = async (sessionId: string, messageId?: string | null) => {
+    if (!workspaceId || checking) return;
+    setMatch(messageId ? { sessionId, messageId } : null);
+    if (await open(sessionId)) return;
+    onNotify("This conversation could not be opened on Home. It may have been filed.");
+    refresh();
+  };
 
-  const scope = web ? "both" : "knowledge";
-
-  const submit = () => {
-    const needle = query.trim();
-    if (!needle && mentionIds.length === 1) {
-      onOpenBase(mentionIds[0]!);
+  const restoreReturn = useEffectEvent(() => {
+    if (!resumeSearch) homeReturn = null;
+    if (!homeReturn || !workspaceId || checking) return;
+    if ("query" in homeReturn && !basesReady) return;
+    const saved = homeReturn;
+    homeReturn = null;
+    if (workspaceId !== saved.workspaceId || shown || submitted || searchDraft || mode !== "search") return;
+    if ("sessionId" in saved) {
+      void openHomeChat(saved.sessionId);
       return;
     }
-    if (needle) void run(needle, scope, mentionIds);
-  };
+    setSearchDraft(saved.query);
+    setSearchIds(saved.baseIds);
+    setSearchKind(saved.kind);
+    runSearch(saved.query, saved.baseIds, saved.kind);
+  });
+  useEffect(() => { restoreReturn(); }, [resumeSearch, workspaceId, checking, basesReady]);
 
-  const changeWeb = (next: boolean) => {
-    setWeb(next);
-    persistentStorage.setItem(WEB_PREFERENCE_KEY, next ? "on" : "off");
-    if (submitted) void run(submitted.query, next ? "both" : "knowledge", submitted.baseIds);
-  };
+  // Web permission belongs to just one question, even across Activity handoffs.
+  useEffect(() => { setWeb(false); }, [session?.id]);
 
-  const changeMentions = (ids: string[]) => {
-    setMentionIds(ids);
-    if (submitted) void run(submitted.query, submitted.scope, ids);
-  };
+  const lastMessage = messages.at(-1);
+  const wasPending = useRef(false);
+  useEffect(() => {
+    if (!checking && wasPending.current && pending === null && shown && lastMessage) refresh();
+    if (pending === null) setPendingScope(null);
+    wasPending.current = pending !== null;
+  }, [checking, pending, shown, lastMessage, refresh]);
 
-  const focusFirstResult = () => {
-    const first = document.querySelector<HTMLElement>(".gx-results [data-result-item]");
-    first?.focus();
-    return Boolean(first);
-  };
-
-  const askNow = (question = query, retry?: AskRetryOptions) => {
-    const text = question.trim();
-    if (!text) return;
-    const choice = usableChoice(modelMenu, deviceChoice);
-    void homeAsk.ask(text, {
-      ...(choice.model && modelMenu?.models.length ? { model: choice.model, effort: choice.effort } : {}),
-      ...(retry ?? {
-        ...(web ? { web: true } : {}),
-        style: readAnswerStyle(),
-        ...(mentionIds.length ? { knowledgeBaseIds: mentionIds } : {}),
-        ...(skill ? { skill } : {}),
-        ...(skill && (askSkills.find((item) => item.command === skill)?.budgets.length ?? 0) > 1 ? { budget } : {}),
-      }),
-    });
-    setSkill(null);
-    setBudget("standard");
-  };
-
-  // Research that asked something first: the next question goes back to it, at the same depth.
-  const lastMessage = homeAsk.messages.at(-1);
+  // Only seed a clarification when the user has no edits to restore.
   useEffect(() => {
     const research = lastMessage?.role === "assistant" ? lastMessage.context.research : null;
     if (research?.state !== "asking") return;
-    setSkill(lastMessage?.context.skill?.name ?? "research");
-    if (research.budget) setBudget(research.budget);
-  }, [lastMessage?.id]);
+    setDraftState((draft) => draft.text || draft.skill || draft.mentionIds !== null ? {} : {
+      skill: lastMessage?.context.skill?.name ?? "research",
+      budget: research.budget || "standard",
+    });
+  }, [lastMessage?.id, setDraftState]);
 
-  const fileConversation = async (libraryId: string) => {
-    const sessionId = await homeAsk.file(libraryId);
-    if (!sessionId) return;
-    persistentStorage.setItem(`gunther:active-session:${libraryId}`, sessionId);
-    onNotify("Conversation filed in the library.");
-    onOpenBase(libraryId, "ask");
+  const returnToSearch = () => {
+    homeAsk.close();
+    queued.current = false;
+    setMatch(null);
+    setWeb(false);
+    setMode("search");
+    composer.current?.focus();
+  };
+  const focusSearch = useEffectEvent(returnToSearch);
+  useEffect(() => { if (focusRequest > 0) focusSearch(); }, [focusRequest]);
+  useEffect(() => { if (!shown) composer.current?.focus(); }, [shown, mode]);
+
+  const changeMode = (next: HomeComposerMode, query = searchDraft) => {
+    if (shown || mode === next) return;
+    if (next === "ask") {
+      if (!homeAsk.draft) {
+        setDraftState({ text: query, mentionIds: draftState.mentionIds?.length ? draftState.mentionIds : searchIds });
+      }
+    } else {
+      if (!searchDraft) {
+        setSearchDraft(homeAsk.draft);
+        if (!submitted && !searchIds.length) setSearchIds(mentionIds);
+      }
+      setWeb(false);
+    }
+    setMode(next);
   };
 
   const clear = () => {
-    homeAsk.close();
-    setQuery("");
-    setMentionIds([]);
-    setSkill(null);
-    rememberedSearch = null;
-    reset();
+    setWeb(false);
+    if (asking) {
+      setDraftState({ text: "", mentionIds: [], skill: null, budget: "standard" });
+    } else clearSearch();
   };
 
-  const openResult = useCallback((result: KnowledgeSearchResult) => {
-    const item = refFromSearch(result);
-    if (item && onOpenItem) {
-      if (submitted) rememberedSearch = { query: submitted.query, mentionIds: submitted.baseIds, web: submitted.scope !== "knowledge" };
-      const queue = search.indexedResults.map(refFromSearch).filter((ref): ref is ItemRef => ref !== null);
-      onOpenItem(item, queue);
+  const askNow = (question: string, retry?: AskRetryOptions) => {
+    const text = question.trim();
+    if (!workspaceId || checking || !text || pending !== null || filing || !scopeAvailable(mentionIds)) return;
+    if (retry?.knowledgeBaseIds && !scopeAvailable(retry.knowledgeBaseIds)) {
+      onNotify("This question used an unavailable library. Edit the question and choose its scope before sending.");
       return;
     }
-    if (result.kind === "note") {
-      onOpenNote(result.id);
-      return;
-    }
-    const baseId = result.knowledgeBaseId;
-    if (!baseId) {
-      // Unfiled captures live in Inbox until they are given a home.
-      onOpenInbox();
-      return;
-    }
-    if (result.kind === "session") {
-      persistentStorage.setItem(`gunther:active-session:${baseId}`, result.id);
-      onOpenBase(baseId, "ask");
-      return;
-    }
-    if (result.kind === "source") {
-      persistentStorage.setItem(`gunther:open-source:${baseId}`, result.id);
-      onOpenBase(baseId, "contents");
-      return;
-    }
-    if (result.kind === "knowledge_unit" && result.sourceSessionId) {
-      persistentStorage.setItem(`gunther:active-session:${baseId}`, result.sourceSessionId);
-      if (result.sourceMessageId) persistentStorage.setItem(`gunther:selected-message:${baseId}`, result.sourceMessageId);
-      onOpenBase(baseId, "ask");
-      return;
-    }
-    onOpenBase(baseId);
-  }, [onOpenBase, onOpenInbox, onOpenItem, onOpenNote, search.indexedResults, submitted]);
+    const budgeted = skill && (askSkills.find((item) => item.command === skill)?.budgets.length ?? 0) > 1;
+    const options: AskRetryOptions = retry ? { ...retry } : {
+      style: readAnswerStyle(),
+      ...(mentionIds.length ? { knowledgeBaseIds: mentionIds } : {}),
+      ...(skill ? { skill } : {}),
+      ...(budgeted ? { budget } : {}),
+    };
+    // A retry also requires Web consent for this turn.
+    if (web && webAvailable) options.web = true;
+    else delete options.web;
+    // A fast reply can be saved before React paints the pending state.
+    wasPending.current = true;
+    setMatch(null);
+    setPendingScope(options.knowledgeBaseIds ?? []);
+    void homeAsk.ask(text, {
+      ...options,
+      ...(choice.model && menu?.models.length ? { model: choice.model, effort: choice.effort } : {}),
+    });
+    setWeb(false);
+  };
 
-  const saveResearch = async () => {
-    const webResult = search.webResult;
-    if (!webResult || webResult.mode !== "tavily" || !(webResult.answer.trim() || webResult.sources.length)) return;
-    setSavingResearch(true);
-    const references = webResult.sources.map((source, index) => [
-      `${index + 1}. ${source.title}`,
-      source.url,
-      source.snippet?.trim() || null,
-    ].filter(Boolean).join("\n")).join("\n\n");
-    const content = [
-      `Search query: ${webResult.query}`,
-      "",
-      webResult.answer ? "Answer captured from web research:" : "",
-      webResult.answer,
-      references ? "\nReferenced pages:\n" + references : "",
-    ].join("\n").trim();
+  const submit = () => {
+    if (checking) return;
+    if (!workspaceId) {
+      queued.current = true;
+      if (error) refresh();
+      return;
+    }
+    if (asking) askNow(homeAsk.draft);
+    else runSearch(searchDraft, searchIds, searchKind);
+  };
+  // An edit or failed bootstrap cancels the pending submission. Enter only
+  // authorized the original draft, scope and Web choice.
+  useEffect(() => {
+    if (!workspaceId) queued.current = false;
+  }, [workspaceId, error, mode, searchDraft, searchIds, draftState, web, deviceChoice]);
+  const resumeSubmit = useEffectEvent(() => {
+    if (!queued.current || shown) return;
+    queued.current = false;
+    submit();
+  });
+  useEffect(() => {
+    if (!workspaceId || !queued.current) return;
+    let active = true;
+    queueMicrotask(() => { if (active) resumeSubmit(); });
+    return () => { active = false; };
+  }, [workspaceId]);
+
+  const openChat = (libraryId: string, sessionId: string, answerId?: string | null) => {
+    persistentStorage.setItem(`gunther:active-session:${libraryId}`, sessionId);
+    if (answerId) persistentStorage.setItem(`gunther:selected-message:${libraryId}`, answerId);
+    else persistentStorage.removeItem(`gunther:selected-message:${libraryId}`);
+    onOpenBase(libraryId, "ask");
+  };
+
+  const fileConversation = async (libraryId: string) => {
+    if (!workspaceId || checking || filing || pending !== null) return;
+    const sessionId = await homeAsk.file(libraryId);
+    if (!sessionId) return;
+    refresh();
+    onNotify("Conversation filed in the library.");
+    openChat(libraryId, sessionId);
+  };
+
+  const openItem = (item: ItemRef, queue: ItemRef[] = [item]) => {
+    if (!workspaceId || checking) return;
+    homeReturn = shown && session ? { workspaceId, sessionId: session.id }
+      : hasResults ? { workspaceId, ...submitted } : null;
+    if (onOpenItem) onOpenItem(item, queue);
+    else if (item.type === "note") onOpenNote(item.id);
+    else onOpenInbox();
+  };
+
+  useEffect(() => {
+    setEvidence([]);
+    return () => inspection.current?.abort();
+  }, [submitted, shown]);
+
+  const inspectResult = async (libraryId: string, resultId: string) => {
+    if (!workspaceId || checking) return;
+    const controller = new AbortController();
+    inspection.current = controller;
     try {
-      const expectedWorkspaceId = await resolveWorkspaceId();
-      await knowledgeApi.importSource({
-        title: `Web research · ${webResult.query}`.slice(0, 160),
-        kind: "link",
-        content,
-      }, expectedWorkspaceId);
-      setSavedResearchQuery(webResult.query);
-      window.dispatchEvent(new CustomEvent("gunther:inbox-updated"));
-      window.dispatchEvent(new CustomEvent("gunther:sources-updated"));
-      onNotify("Web research preserved in Inbox with its referenced URLs.");
+      const results = await knowledgeApi.keyResults(libraryId, controller.signal, undefined, workspaceId);
+      if (controller.signal.aborted) return;
+      const result = results.find((entry) => entry.id === resultId);
+      if (!result?.evidence.length) {
+        onNotify("This key result no longer has current evidence.");
+        refresh();
+        return;
+      }
+      setEvidence(result.evidence.map(keyResultCitation));
     } catch (reason) {
-      onNotify(reason instanceof Error ? `Research not saved: ${reason.message}` : "This research could not be saved.");
-    } finally {
-      setSavingResearch(false);
+      if (controller.signal.aborted) return;
+      if (reason instanceof ApiRequestError && reason.status === 409) return rebootstrap();
+      onNotify(reason instanceof Error ? reason.message : "The evidence could not be opened.");
+      refresh();
     }
   };
 
-  const hasResults = Boolean(submitted);
-  // While a conversation is open it has the page: the greeting, captures, recents and
-  // search results step aside (results can be brought back from the conversation's header).
-  const [resultsWhileAsking, setResultsWhileAsking] = useState(false);
-  useEffect(() => { if (!asking) setResultsWhileAsking(false); }, [asking]);
-  const firstName = profileName.trim().split(/\s+/)[0] ?? "";
-  const today = new Date();
-  const greeting = `${greetingFor(today)}${firstName ? `, ${firstName}` : ""}`;
-  const recentBases = bases.slice(0, 3);
-  const scopedLibraries = bases.filter((base) => mentionIds.includes(base.id));
-  const scopeSummary = scopedLibraries.length <= 1 ? scopedLibraries[0]?.title ?? "All libraries" : `${scopedLibraries.length} libraries`;
-  const modelPicker = <ModelPicker menu={modelMenu} choice={usableChoice(modelMenu, deviceChoice)} onChange={setDeviceChoice} placement="down" />;
+  const openHomeRow = (row: HomeRow, queue: HomeRow[]) => {
+    inspection.current?.abort();
+    setEvidence([]);
+    const { target } = row;
+    switch (target.kind) {
+      case "home_chat":
+        void openHomeChat(target.sessionId, target.messageId);
+        break;
+      case "library_chat":
+      case "saved_answer":
+        if (target.sessionId) openChat(target.libraryId, target.sessionId, target.answerId);
+        else onOpenBase(target.libraryId);
+        break;
+      case "output":
+        if (onOpenActivity) onOpenActivity({
+          view: "library", libraryId: target.libraryId, tab: "outputs",
+          conversationId: target.conversationId ?? null, typeId: target.typeId ?? null,
+          lineageId: target.lineageId ?? null, artifactId: target.artifactId ?? null, planId: target.planId ?? null,
+        });
+        else onOpenBase(target.libraryId);
+        break;
+      case "item":
+        openItem({ type: target.itemType, id: target.id }, queue.flatMap<ItemRef>(({ target: entry }) =>
+          entry.kind === "item" ? [{ type: entry.itemType, id: entry.id }] : []));
+        break;
+      case "key_result":
+        void inspectResult(target.libraryId, target.resultId);
+        break;
+      case "library":
+        onOpenBase(target.libraryId);
+        break;
+    }
+  };
 
-  return (
-    <div className={`gx-home ${hasResults || asking ? "has-results" : "is-idle"} ${asking ? "is-asking" : ""}`}>
-      <section className="gx-home-hero">
-        {!hasResults && !asking && (
-          <header className="gx-home-masthead">
-            <time dateTime={today.toISOString()}>{today.toLocaleDateString(undefined, { dateStyle: "full" })}</time>
-            <h1 className="gx-greeting">{greeting}</h1>
-          </header>
-        )}
-        {asking ? (
-          <div className="gx-home-ask-context" role="group" aria-label="Ask settings">
-            <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" onClick={restoreSearch} title={withShortcut("Search", "search")}>
-              <Search size={14} />Search
-            </button>
-            <span className="gx-home-ask-scope" title={scopedLibraries.length > 1 ? scopedLibraries.map((base) => base.title).join(", ") : scopeSummary}>{scopeSummary}</span>
-            <SearchWebToggle web={web} onWebChange={changeWeb} />
-            {modelPicker}
-          </div>
-        ) : <SearchComposer
-          ref={composer}
-          bases={bases}
-          value={query}
-          mentionIds={mentionIds}
-          web={web}
-          searching={search.searching}
-          placeholder="Search your knowledge, or type @ to pick a library"
-          onValueChange={setQuery}
-          onMentionsChange={changeMentions}
-          onWebChange={changeWeb}
-          onSubmit={submit}
-          onAsk={() => askNow()}
-          skill={skill}
-          onSkillChange={setSkill}
-          budget={budget}
-          onBudgetChange={setBudget}
-          onClear={clear}
-          onArrowDown={submitted ? focusFirstResult : undefined}
-          picker={modelPicker}
-        />}
-        {!hasResults && !asking && (
-          <div className="gx-capture-row" role="group" aria-label="Capture">
-            {captureActions.map(({ id, label, title, icon: Icon, tone }) => (
-              <button type="button" key={id} className={`gx-chip tone-${tone}`} onClick={() => onCapture(id)} title={title} aria-label={title.split(" — ")[0]}>
-                <Icon size={15} />
-                <span>{label}</span>
-              </button>
-            ))}
-            <button type="button" className="gx-chip gx-chip-icon" onClick={() => onCapture()} aria-label="All capture options" title="All capture options">
-              <MoreHorizontal size={15} />
-            </button>
-          </div>
-        )}
-      </section>
+  const focusFirstResult = () => {
+    const first = home.current?.querySelector<HTMLElement>(".gx-results [data-result-item]");
+    first?.focus();
+    return Boolean(first);
+  };
+  if (checking) return <div className="gx-home">
+    <div className="gx-desk" role="status"><h1 className="gx-desk-notice">Refreshing workspace…</h1></div>
+  </div>;
 
-      <HomeAsk
-        query={query}
+  const scopeSummary = !mentionIds.length ? "All libraries" : unavailable ? "Unavailable library"
+    : mentionIds.length > 1 ? `${mentionIds.length} libraries`
+    : bases.find((base) => base.id === mentionIds[0])?.title ?? "Loading library…";
+  const unifiedComposer = <>
+    <SearchComposer
+      ref={composer}
+      mode={composerMode}
+      inThread={shown}
+      onModeChange={changeMode}
+      bases={bases}
+      value={asking ? homeAsk.draft : searchDraft}
+      onValueChange={asking ? homeAsk.setDraft : setSearchDraft}
+      mentionIds={mentionIds}
+      onMentionsChange={(ids) => asking ? setDraftState({ mentionIds: ids }) : changeFilters(ids, searchKind)}
+      web={web}
+      webAvailable={webAvailable}
+      onWebChange={setWeb}
+      busy={asking ? pending !== null : search.searching}
+      disabled={filing || !scopeAvailable(mentionIds)}
+      stopLabel={live?.research && !live.text ? "Stop and write" : "Stop"}
+      onStop={homeAsk.cancel}
+      skill={asking ? skill : null}
+      onSkillChange={(skill) => setDraftState({ skill, budget: "standard" })}
+      budget={budget}
+      onBudgetChange={(budget) => setDraftState({ budget })}
+      onSubmit={submit}
+      onOpenLibrary={(id) => onOpenBase(id)}
+      onClear={clear}
+      onArrowDown={hasResults ? focusFirstResult : undefined}
+      picker={<ModelPicker menu={menu} choice={choice} onChange={setDeviceChoice} placement={shown ? "up" : "down"} />}
+    />
+    {unavailable && <div className="gx-inline-alert" role="alert">
+      <CircleAlert size={14} />Unavailable library — remove or choose another
+    </div>}
+  </>;
+
+  return <div ref={home} className={hasResults ? "gx-home has-results" : "gx-home"} data-mode={composerMode}>
+    {!shown && !hasResults && <h1 className="gx-sr-only">{asking ? "Ask Gunther" : "Home"}</h1>}
+    {shown ? <HomeAsk
+      session={session}
+      bases={bases}
+      messages={messages}
+      pending={pending}
+      live={live}
+      error={homeAsk.error}
+      active={shown}
+      composer={unifiedComposer}
+      scopeSummary={scopeSummary}
+      webUsedInSession={messages.some((message) => message.context.webSearched || message.citations.some(isWebCitation))}
+      workspaceId={workspaceId}
+      filing={filing}
+      focusMessageId={match && match.sessionId === session?.id ? match.messageId : null}
+      onAsk={askNow}
+      onBackToSearch={returnToSearch}
+      onNew={() => {
+        homeAsk.fresh();
+        setMatch(null);
+        setWeb(false);
+        setMode("ask");
+        clearSearch();
+      }}
+      onFile={(id) => void fileConversation(id)}
+      onOpenSource={openItem}
+      onNotify={onNotify}
+      brief={{
+        updating: homeAsk.briefUpdating,
+        save: homeAsk.saveBrief,
+        retry: () => void homeAsk.refreshBrief(),
+        ask: (text) => { homeAsk.setDraft(text); composer.current?.focus(); },
+      }}
+    /> : <>
+      <div className="gx-home-hero">{unifiedComposer}</div>
+      {submitted ? <SearchResults
         bases={bases}
-        messages={homeAsk.messages}
-        pending={homeAsk.pending}
-        live={homeAsk.live}
-        error={homeAsk.error}
-        active={asking}
-        skill={skill}
-        budget={budget}
-        onBudgetChange={setBudget}
-        onRemoveSkill={() => setSkill(null)}
-        onAsk={askNow}
-        onCancel={homeAsk.cancel}
-        onClose={homeAsk.close}
-        onNew={homeAsk.fresh}
-        onFile={(libraryId) => void fileConversation(libraryId)}
-        onOpenSource={(item) => onOpenItem?.(item, [item])}
-        results={hasResults ? { open: resultsWhileAsking, onToggle: () => setResultsWhileAsking((open) => !open) } : undefined}
-      />
-
-      {asking && !resultsWhileAsking ? null : hasResults && submitted ? (
-        <SearchResults
-          bases={bases}
-          submitted={submitted}
-          indexedResults={search.indexedResults}
-          libraryMatches={search.libraryMatches}
-          webResult={search.webResult}
-          searching={search.searching}
-          error={search.error}
-          savingResearch={savingResearch}
-          researchSaved={Boolean(search.webResult) && savedResearchQuery === search.webResult?.query}
-          onOpenResult={openResult}
-          onOpenBase={(id) => onOpenBase(id)}
-          onAsk={onAskBase}
-          onSaveResearch={() => void saveResearch()}
-          onExit={restoreSearch}
-        />
-      ) : (
-        <section className="gx-home-recent" aria-label="Jump back in">
-          <button type="button" className={`gx-inbox-line ${inboxCount ? "has-items" : ""}`} onClick={onOpenInbox}>
-            {inboxCount
-              ? <span className="gx-inbox-count">{inboxCount}</span>
-              : <span className="gx-inbox-check"><Check size={13} /></span>}
-            <span className="gx-inbox-copy">
-              <strong>{inboxCount ? `${plural(inboxCount, "item")} waiting in Inbox` : "Inbox is clear"}</strong>
-              <span>{inboxCount ? "Review captures and decide what to trust." : "New captures wait here until you file them."}</span>
-            </span>
-            <ArrowRight size={14} className="gx-nudge" />
-          </button>
-
-          {!homeAsk.shown && <RecentQuestions items={homeAsk.recent} onOpen={(id) => void homeAsk.open(id)} />}
-
-          <div className="gx-home-columns">
-            <div className="gx-home-column">
-              <header>
-                <h2>Libraries</h2>
-                <button type="button" className="gx-link" onClick={onOpenLibraries}>View all <ArrowRight size={13} /></button>
-              </header>
-              {recentBases.map((base) => (
-                <button type="button" className="gx-row" key={base.id} onClick={() => onOpenBase(base.id)}>
-                  <LibraryGlyph base={base} size="md" />
-                  <span className="gx-row-body">
-                    <strong>{base.title}</strong>
-                    <small>{plural(base.sourceCount, "source")}</small>
-                  </span>
-                  <ArrowRight size={14} className="gx-row-arrow" />
-                </button>
-              ))}
-              {!basesReady && <RowSkeletons />}
-              {basesReady && recentBases.length === 0 && (
-                <div className="gx-empty-inline">
-                  <span><strong>No libraries yet.</strong> Start one to keep your sources and questions together.</span>
-                  <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" onClick={onCreateBase}><Plus size={13} />New library</button>
-                </div>
-              )}
-            </div>
-
-            <div className="gx-home-column">
-              <header><h2>Recently captured</h2></header>
-              {recentSources.map((source) => {
-                const Icon = sourceIcon(source);
-                const queue = recentSources.map((item): ItemRef => ({ type: "source", id: item.id }));
-                return (
-                  <button type="button" className="gx-row" key={source.id} onClick={() => onOpenItem?.({ type: "source", id: source.id }, queue)}>
-                    <span className={`gx-kind-icon kind-${source.kind}`}><Icon size={15} /></span>
-                    <span className="gx-row-body">
-                      <strong>{source.title}</strong>
-                      <small>{sourceLabel(source)} · {formatDay(source.createdAt)}</small>
-                    </span>
-                    {source.assertionCount > 0 && <em>{plural(source.assertionCount, "claim")}</em>}
-                    <ArrowRight size={14} className="gx-row-arrow" />
-                  </button>
-                );
-              })}
-              {!sourcesReady && <RowSkeletons />}
-              {sourcesReady && recentSources.length === 0 && (
-                <div className="gx-empty-inline"><span>Your latest notes, files, web pages and recordings will appear here.</span></div>
-              )}
-            </div>
-          </div>
-        </section>
-      )}
-    </div>
-  );
+        submitted={submitted}
+        response={search.response}
+        searching={search.searching}
+        error={search.error}
+        onKindChange={(kind) => changeFilters(searchIds, kind)}
+        onOpenRow={openHomeRow}
+        onSwitchToAsk={() => { changeMode("ask", submitted.query); composer.current?.focus(); }}
+        onClearFilters={() => changeFilters([], "all")}
+        onExit={() => composer.current?.focus()}
+      /> : <HomeDesk
+        bases={bases}
+        basesReady={basesReady}
+        inboxCount={inboxCount}
+        items={items}
+        summary={summary}
+        error={error}
+        refresh={refresh}
+        onOpenActivity={onOpenActivity}
+        onOpenInbox={onOpenInbox}
+        onOpenRow={openHomeRow}
+        onCapture={() => { if (workspaceId) onCapture(); }}
+        onCreateBase={onCreateBase}
+        webAvailable={webAvailable}
+        onAskWithWeb={() => { changeMode("ask"); setWeb(true); composer.current?.focus(); }}
+      />}
+      {evidence[0] && <EvidencePanel citation={evidence[0]} passages={evidence} onClose={() => setEvidence([])}
+        onOpenSource={(id) => { setEvidence([]); openItem({ type: "source", id }); }} />}
+    </>}
+  </div>;
 }

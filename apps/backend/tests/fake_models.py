@@ -12,6 +12,7 @@ import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import closing
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from unittest.mock import patch
 
@@ -80,6 +81,7 @@ class FakeProvider:
         rule: Callable[[dict[str, Any]], None] | None = None,
         write_lock_path: Path | None = None,
     ):
+        self._lock = Lock()
         self.replies = list(replies)
         self.requests: list[dict[str, Any]] = []
         # Raises for a request this provider would refuse.
@@ -100,7 +102,12 @@ class FakeProvider:
         return self
 
     def create(self, **request: Any) -> Iterator[ChatCompletionChunk]:
-        self.requests.append(request)
+        # Reserve the reply in request order. Rules and replies can wait on other calls.
+        with self._lock:
+            self.requests.append(request)
+            reply: Any = (
+                self.replies.pop(0) if len(self.replies) > 1 else (self.replies or ["OK"])[0]
+            )
         if self.write_lock_path is not None:
             database = self.write_lock_path.resolve().as_uri() + "?mode=rw"
             try:
@@ -109,11 +116,10 @@ class FakeProvider:
                     connection.execute("BEGIN IMMEDIATE")
                     connection.rollback()
             except sqlite3.OperationalError as error:
-                self.write_lock_failures.append(str(error))
+                with self._lock:
+                    self.write_lock_failures.append(str(error))
         if self.rule:
             self.rule(request)
-        # Replies are used in turn; the last one keeps answering.
-        reply: Any = self.replies.pop(0) if len(self.replies) > 1 else (self.replies or ["OK"])[0]
         if callable(reply) and not isinstance(reply, Exception):
             reply = reply(request)
         if isinstance(reply, Exception):
@@ -225,11 +231,11 @@ def _quiet_sentence_check(request: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-REVISER_MARK = "You are the revising step"
+REVISER_MARK = "This answer did not pass the checks below."
 
 
 def is_revising(request: dict[str, Any]) -> bool:
-    return REVISER_MARK in str(request["messages"][0]["content"])
+    return str(request["messages"][-1]["content"]).startswith(REVISER_MARK)
 
 
 LOOKUP_MARK = "You are the look-up step"
@@ -254,7 +260,7 @@ def agent_replies(
     unmarked: list[str] | None = None,
     checked: dict[str, Any] | Callable[[dict[str, Any]], Any] | None = None,
     lookups: dict[str, Any] | Callable[[dict[str, Any]], Any] | None = None,
-    kept: list[dict[str, Any]] | Callable[[dict[str, Any]], Any] | None = None,
+    kept: list[dict[str, Any] | int] | Callable[[dict[str, Any]], Any] | None = None,
     brief: dict[str, Any] | Callable[[dict[str, Any]], Any] | None = None,
     revised: Reply | None = None,
     framed: dict[str, Any] | Callable[[dict[str, Any]], Any] | None = None,
@@ -266,8 +272,8 @@ def agent_replies(
     ``answer`` is a reply as FakeProvider takes them (text or a callable). The sentence
     checker finds nothing to change unless ``checked`` (a Check as a dict, or a function
     of the request) says so, and the look-up judges nothing unless ``lookups`` does.
-    The grading step keeps every result unless ``kept`` (a list of {"n", "serves", "says"},
-    or a function of the request) says otherwise; ``relevant`` still names the numbers to keep.
+    The grader accepts kept numbers or research notes, or a function of the request.
+    Without explicit selections it keeps the relevant results or all results by default.
     The memory step returns an empty brief unless ``brief`` (a Brief as a dict, or a
     function of the request, returning a dict or text) says otherwise.
     """
@@ -291,10 +297,12 @@ def agent_replies(
         if is_grading_notes(request):
             if callable(kept):
                 return kept(request)
-            if kept is None:
-                numbers = relevant if relevant is not None else list(range(1, 25))
-                return json.dumps({"keep": [{"n": n} for n in numbers]})
-            return json.dumps({"keep": kept})
+            rows = kept if kept is not None else relevant
+            if rows is None:
+                rows = list(range(1, 25))
+            if '"serves"' in request["messages"][0]["content"]:
+                return json.dumps({"keep": [r if isinstance(r, dict) else {"n": r} for r in rows]})
+            return json.dumps({"keep": [r["n"] if isinstance(r, dict) else r for r in rows]})
         if is_auditing(request):
             return json.dumps({"claims": unmarked or []})
         if is_checking(request):
@@ -350,7 +358,7 @@ WRITER_MARK = "as instructed, changing only what the instruction needs:"
 
 
 def is_writing(request: dict[str, Any]) -> bool:
-    return WRITER_MARK in str(request["messages"][0]["content"])
+    return WRITER_MARK in studio_task(request)
 
 
 SUPPORT_MARK = "You are the support-check step"
@@ -471,7 +479,7 @@ def output_replies(
                 }
             )
         asked = re.search(
-            r"^(Write|Rewrite) (?:section|slide) (\d+)(?:\.| as instructed)", system, re.M,
+            r"^(Write|Rewrite) (?:section|slide) (\d+)(?:\.| as instructed)", task, re.M,
         )
         if asked is None:
             # Anything else a model is asked while a library is set up (reading a source).

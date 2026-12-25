@@ -8,6 +8,7 @@ import { DeckSlide } from "./DeckSlide";
 import { DesignedSlide } from "./DesignedSlide";
 import { designCss } from "./designStyles";
 import { fixture } from "./fixtures";
+import { sourceLine } from "./inlineTokens";
 import { withDeckMarker } from "./marker";
 import { parseDeck } from "./parseDeck";
 import { safeStyle, sanitizeDesign } from "./sanitizeDesign";
@@ -123,13 +124,31 @@ describe("a designed slide", () => {
     await flush();
     const root = shadow(container);
     const marks = [...root.querySelectorAll("sup.dk-cite")];
-    expect(marks.map((mark) => mark.textContent)).toEqual(["1,6", "3,4", "?"]);
+    expect(marks.map((mark) => mark.textContent)).toEqual(["1,6", "3,4", "✦"]);
     expect(root.querySelector("h2")?.textContent).toBe("Savings halve1,6");
     expect(root.querySelector("svg text")?.textContent).toBe("[2]");
     expect(marks[2]!.classList.contains("is-unverified")).toBe(true);
+    expect(marks[2]).toHaveAttribute("aria-label", "Model knowledge");
+    expect(marks[2]).toHaveAttribute("title", "From the model's own knowledge; no source was found for it");
     expect(root.querySelector<HTMLElement>('button[aria-label="Inspect citation 6"]')?.title).toBe(SOURCES[5]);
     act(() => { root.querySelector<HTMLElement>('button[aria-label="Inspect citation 3"]')!.click(); });
     expect(onCite).toHaveBeenCalledWith(2);
+  });
+
+  it("labels model knowledge on template slides and explains the star in the source line", () => {
+    const body = "## Observations\n\nA finding [1]. **An additional claim [?].**";
+    const { container } = render(<DeckSlide body={body} layout="text" theme="paper" numbers={[1]} sources={["Report"]} />);
+    const mark = screen.getByLabelText("Model knowledge");
+    expect(mark).toHaveTextContent("✦");
+    expect(mark).toHaveClass("dk-cite", "is-unverified");
+    expect(mark).toHaveAttribute("title", "From the model's own knowledge; no source was found for it");
+    expect(container.querySelector(".dk-source")).toHaveTextContent("Sources: Report; ✦ model knowledge");
+  });
+
+  it("keeps the star legend separate from the count of omitted sources", () => {
+    expect(sourceLine("Context [?]", [], undefined)).toBe("Sources: ✦ model knowledge");
+    const line = sourceLine("Evidence [1][2][3]. More context [?].", NUMBERS, SOURCES, 320);
+    expect(line).toBe("Sources: Harlow 2024 +2 more; ✦ model knowledge");
   });
 
   it("previews a designed slide's citation outside the scaled slide", async () => {

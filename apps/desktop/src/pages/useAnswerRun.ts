@@ -12,6 +12,7 @@ interface PendingAnswer {
 
 interface Listener {
   controller: AbortController;
+  workspace: [string] | [];
   sessionId: string | null;
   pending: PendingAnswer | null;
   streamEnded?: boolean;
@@ -19,6 +20,7 @@ interface Listener {
 
 interface AnswerFailure {
   question: string;
+  reason: unknown;
   fresh: KnowledgeSession | null;
   readError: unknown;
   stopped: AnswerStoppedError | null;
@@ -26,6 +28,7 @@ interface AnswerFailure {
 }
 
 interface AnswerRunOptions {
+  expectedWorkspaceId?: string | undefined;
   readSession: (id: string) => Promise<KnowledgeSession>;
   refreshAfterFollow?: boolean;
   onStart?: () => void;
@@ -34,6 +37,10 @@ interface AnswerRunOptions {
 }
 
 const EMPTY: LiveAnswerState = { steps: [], text: "" };
+
+function newListener(sessionId: string | null, workspaceId?: string): Listener {
+  return { controller: new AbortController(), sessionId, pending: null, workspace: workspaceId ? [workspaceId] : [] };
+}
 
 /** The active listener owns progress, recovery and Stop for one conversation. */
 export function useAnswerRun(options: AnswerRunOptions) {
@@ -74,11 +81,17 @@ export function useAnswerRun(options: AnswerRunOptions) {
 
   const listen = useCallback(async (
     listener: Listener, stream: () => Promise<ConversationTurn | null>, following = false,
+    onIdle?: () => void,
   ) => {
     try {
       const turn = await stream().finally(() => { listener.streamEnded = true; });
       const id = listener.sessionId;
-      if (current.current !== listener || !listener.pending || !id) return;
+      if (current.current !== listener || !id) return;
+      if (!listener.pending) {
+        // A 204 has no resumed event. The caller's initial history may already be stale.
+        if (turn === null) onIdle?.();
+        return;
+      }
       const fresh = following && latest.current.refreshAfterFollow
         ? await latest.current.readSession(id) : null;
       if (current.current !== listener) return;
@@ -97,7 +110,7 @@ export function useAnswerRun(options: AnswerRunOptions) {
       const stopped = reason instanceof AnswerStoppedError ? reason : null;
       const message = stopped || hasSavedQuestion(fresh?.messages, reason) ? null
         : reason instanceof Error ? reason.message : "The answer could not be written.";
-      latest.current.onFailure({ question: listener.pending.question, fresh, readError, stopped, message });
+      latest.current.onFailure({ question: listener.pending.question, reason, fresh, readError, stopped, message });
     } finally {
       if (current.current === listener) clear();
     }
@@ -108,9 +121,7 @@ export function useAnswerRun(options: AnswerRunOptions) {
   ) => {
     if (current.current?.pending) return;
     detach();
-    const listener: Listener = {
-      controller: new AbortController(), sessionId: typeof target === "string" ? target : null, pending: null,
-    };
+    const listener = newListener(typeof target === "string" ? target : null, latest.current.expectedWorkspaceId);
     current.current = listener;
     show(listener, { question: payload.content, skill: payload.skill ?? null });
     await listen(listener, async () => {
@@ -118,25 +129,26 @@ export function useAnswerRun(options: AnswerRunOptions) {
       const id = typeof target === "string" ? target : await target(signal);
       if (current.current !== listener) return null;
       listener.sessionId = id;
-      return knowledgeApi.sendMessageStream(id, payload, (event) => hear(listener, event), signal);
+      return knowledgeApi.sendMessageStream(id, payload, (event) => hear(listener, event), signal, ...listener.workspace);
     });
   }, [detach, hear, listen, show]);
 
-  const follow = useCallback((id: string) => {
-    if (current.current?.sessionId === id) return;
+  const follow = useCallback((id: string, onIdle?: () => void) => {
+    // A second open can supersede an idle check before its 204 arrives.
+    if (current.current?.sessionId === id && (!onIdle || current.current.pending)) return;
     detach();
-    const listener: Listener = { controller: new AbortController(), sessionId: id, pending: null };
+    const listener = newListener(id, latest.current.expectedWorkspaceId);
     current.current = listener;
     void listen(listener, () => knowledgeApi.followAnswer(
-      id, (event) => hear(listener, event), listener.controller.signal,
-    ), true);
+      id, (event) => hear(listener, event), listener.controller.signal, ...listener.workspace,
+    ), true, onIdle);
   }, [detach, hear, listen]);
 
   const cancel = useCallback(() => {
     const listener = current.current;
     if (!listener?.pending || !listener.sessionId || listener.streamEnded) return;
     // Stop can ask Research to write from what it found. Keep the listener on success.
-    void knowledgeApi.stopAnswer(listener.sessionId).catch(() => {
+    void knowledgeApi.stopAnswer(listener.sessionId, ...listener.workspace).catch(() => {
       // The same listener can be refreshing history after its stream ends.
       if (current.current === listener && !listener.streamEnded) detach();
     });

@@ -607,7 +607,7 @@ enum Transition {
     Stop(DictationRequest),
     Dismiss {
         revision: u64,
-        outcome: VisibleOutcome,
+        outcome: Option<VisibleOutcome>,
     },
 }
 
@@ -723,12 +723,28 @@ impl Requests {
                 };
                 Some(Transition::Dismiss {
                     revision: self.begin_close(visible.take_id, visible.outcome.copied),
-                    outcome: visible.outcome,
+                    outcome: Some(visible.outcome),
                 })
             }
-            Phase::Stopping { queued_start, .. } | Phase::Finishing { queued_start, .. } => {
+            Phase::Stopping { queued_start, .. }
+            | Phase::Finishing {
+                queued_start,
+                writing_clipboard: true,
+                ..
+            } => {
                 *queued_start = false;
                 None
+            }
+            Phase::Finishing {
+                take_id,
+                writing_clipboard: false,
+                ..
+            } => {
+                let take_id = *take_id;
+                Some(Transition::Dismiss {
+                    revision: self.begin_close(take_id, false),
+                    outcome: None,
+                })
             }
             Phase::Idle | Phase::Closing { .. } => None,
         }
@@ -948,11 +964,16 @@ impl Requests {
             } if *active == take_id => *queued_start,
             Phase::Outcome(visible)
                 if visible.take_id == take_id
-                    && visible.outcome.kind == VisibleOutcomeKind::CopyFailed
+                    && matches!(
+                        visible.outcome.kind,
+                        VisibleOutcomeKind::CopyFailed | VisibleOutcomeKind::Error
+                    )
                     && matches!(
                         &completion.outcome,
                         DictationOutcome::Completed { text }
                             if visible.outcome.text.as_ref() == Some(text)
+                                && (visible.outcome.kind == VisibleOutcomeKind::CopyFailed
+                                    || !text.trim().is_empty())
                     ) =>
             {
                 false
@@ -1420,7 +1441,7 @@ fn present_transition(app: &tauri::AppHandle, transition: Transition) -> Result<
         }
         Transition::Dismiss { revision, outcome } => {
             if let Err(error) = schedule_close(app, revision, false) {
-                report_close_failure(&shell, revision, Some(outcome), |request| {
+                report_close_failure(&shell, revision, outcome, |request| {
                     publish_panel_state(app, request.notification());
                 })?;
                 return Err(error);
@@ -2165,16 +2186,57 @@ mod tests {
                 ..
             }
         ));
-        assert!(requests
-            .stop_for(stopped.take_id, stopped.revision)
-            .is_none());
-        assert!(matches!(
-            requests.phase,
-            Phase::Finishing {
-                queued_start: false,
-                ..
-            }
-        ));
+        let Some(Transition::Dismiss {
+            revision: close_revision,
+            outcome: restored,
+        }) = requests.stop_for(stopped.take_id, stopped.revision)
+        else {
+            panic!("the finishing take must be cancellable before a clipboard write");
+        };
+        assert!(restored.is_none());
+        assert!(requests.is_closing(close_revision));
+        assert!(requests.finish_close(close_revision).is_some());
+        drop(requests);
+        let late = complete_without_effects(&shell, second.take_id, completed("late text"));
+        assert_result(&late, CompleteStatus::Ignored, false);
+    }
+
+    #[test]
+    fn error_outcome_allows_copying_its_retained_text_only() {
+        let shell = DictationShell::default();
+        let take = start(&shell);
+        complete_without_effects(&shell, take.take_id, asr_error());
+        let mismatch = complete_without_effects(&shell, take.take_id, completed("other"));
+        assert_result(&mismatch, CompleteStatus::Ignored, false);
+
+        let copied = complete(
+            &shell,
+            take.take_id,
+            completed("partial text"),
+            |text| {
+                assert_eq!(text, "partial text");
+                Ok(())
+            },
+            no_presentation,
+            |revision| {
+                assert!(shell.lock().unwrap().finish_close(revision).is_some());
+                Ok(())
+            },
+        );
+        assert_result(&copied, CompleteStatus::Applied, true);
+        assert_eq!(current(&shell).action, DictationAction::Idle);
+
+        let empty = start(&shell);
+        complete_without_effects(
+            &shell,
+            empty.take_id,
+            DictationOutcome::Error {
+                text: "   ".into(),
+                message: "No audio".into(),
+            },
+        );
+        let blank = complete_without_effects(&shell, empty.take_id, completed("   "));
+        assert_result(&blank, CompleteStatus::Ignored, false);
     }
 
     #[test]
@@ -2224,8 +2286,9 @@ mod tests {
         let Some(Transition::Dismiss { revision, outcome }) = shell.lock().unwrap().stop() else {
             panic!("expected the failed copy to be dismissible");
         };
+        assert!(outcome.is_some());
         assert_eq!(current(&shell).action, DictationAction::Idle);
-        report_close_failure(&shell, revision, Some(outcome), |request| {
+        report_close_failure(&shell, revision, outcome, |request| {
             assert_eq!(request.take_id, first.take_id);
             assert_eq!(request.action, retained.action);
         })
