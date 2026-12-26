@@ -34,6 +34,36 @@ def test_passage_window_keeps_spans_at_the_character_bound():
     ]
 
 
+def test_passage_window_includes_block_ordinals_when_present():
+    blocks = [
+        ContentBlock(
+            id="one", revision_id="saved", ordinal=4, content="First", anchor_json='{"page":1}'
+        ),
+        ContentBlock(
+            id="two", revision_id="saved", ordinal=5, content="Second", anchor_json='{"page":2}'
+        ),
+    ]
+    read = read_snapshot(blocks, 10)
+    assert read.spans == [
+        {
+            "blockId": "one",
+            "revisionId": "saved",
+            "ordinal": 4,
+            "start": 0,
+            "end": 5,
+            "anchor": {"page": 1},
+        },
+        {
+            "blockId": "two",
+            "revisionId": "saved",
+            "ordinal": 5,
+            "start": 0,
+            "end": 3,
+            "anchor": {"page": 2},
+        },
+    ]
+
+
 def test_formula_without_transcription_survives_and_renders_from_page(tmp_path):
     raw = {
         "body": {"children": [{"$ref": "#/texts/0"}, {"$ref": "#/texts/1"}]},

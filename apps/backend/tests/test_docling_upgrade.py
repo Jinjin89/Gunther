@@ -266,3 +266,62 @@ def test_shutdown_leaves_layout_resumable_without_losing_native_revision(tmp_pat
         with session_scope(worker.sessions) as session:
             job = session.get(ProcessingJob, initial["processing"]["jobId"])
             assert job.state == "completed" and job.attempts == 2
+
+
+def test_parser_bundle_trimmers_drop_download_caches_and_cpp_build_files(tmp_path):
+    import importlib.util
+
+    script = Path(__file__).resolve().parents[3] / "scripts" / "build-document-parser.py"
+    spec = importlib.util.spec_from_file_location("build_document_parser", script)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+
+    models = tmp_path / "models"
+    layout_weights = models / "docling-project--docling-layout-heron" / "model.safetensors"
+    table_weights = (
+        models
+        / "docling-project--docling-models"
+        / "model_artifacts"
+        / "tableformer"
+        / "accurate"
+        / "tableformer_accurate.safetensors"
+    )
+    ocr_weights = models / "RapidOcr" / "model.onnx"
+    hf_cache = (
+        models
+        / "docling-project--docling-models"
+        / ".cache"
+        / "huggingface"
+        / "download"
+        / "tableformer_accurate.safetensors.metadata"
+    )
+    fast_table = (
+        models
+        / "docling-project--docling-models"
+        / "model_artifacts"
+        / "tableformer"
+        / "fast"
+        / "tableformer_fast.safetensors"
+    )
+    for file in (layout_weights, table_weights, ocr_weights, hf_cache, fast_table):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(b"ok")
+
+    module.trim_model_variants(models)
+    assert layout_weights.is_file() and table_weights.is_file() and ocr_weights.is_file()
+    assert not list(models.rglob(".cache"))
+    assert not fast_table.exists()
+
+    runtime = tmp_path / "runtime"
+    torch_lib = runtime / "_internal" / "torch" / "lib" / "libtorch.so"
+    torch_header = runtime / "_internal" / "torch" / "include" / "kai" / "kernel.h"
+    torch_cmake = runtime / "_internal" / "torch" / "share" / "cmake" / "TorchConfig.cmake"
+    for file in (torch_lib, torch_header, torch_cmake):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(b"ok")
+
+    module.trim_runtime_build_files(runtime)
+    assert torch_lib.is_file()
+    assert not (runtime / "_internal" / "torch" / "include").exists()
+    assert not (runtime / "_internal" / "torch" / "share" / "cmake").exists()

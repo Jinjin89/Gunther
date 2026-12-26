@@ -313,6 +313,43 @@ def test_nested_request_budgets_count_json_retries():
     assert outer.model_calls == inner.model_calls == len(fake.requests) == 2
 
 
+@pytest.mark.parametrize("outer_limit,inner_limit", [(1, 2), (2, 1)])
+def test_nested_request_budgets_reject_without_partial_charge(outer_limit, inner_limit):
+    candidate = deck()
+    fake = FakeProvider("not json", '{"findings": []}')
+    outer = RunBudget(0, 0, outer_limit, outer_limit)
+    inner = RunBudget(0, 0, inner_limit, inner_limit)
+    bounded = BudgetedGateway(BudgetedGateway(gateway(fake, candidate.model), inner), outer)
+    from gunther.slide_review import VisualReview
+
+    with pytest.raises(ModelError, match="budget"):
+        bounded.complete_json(candidate.model, VisualReview, system="review", prompt="test")
+    assert outer.model_calls == inner.model_calls == len(fake.requests) == 1
+    assert ("modelCalls" in outer.exhausted) is (outer_limit == 1)
+    assert ("modelCalls" in inner.exhausted) is (inner_limit == 1)
+
+
+def test_nested_request_budgets_meter_stand_in_gateway_once():
+    from gunther.llm import REQUEST_ADMISSION
+
+    calls: list[str] = []
+    admissions: list[str] = []
+
+    class StandIn:
+        def complete(self, *args, **kwargs):
+            calls.append("sent")
+            return "ok"
+
+    outer, inner = RunBudget(0, 0, 2, 2), RunBudget(0, 0, 2, 2)
+    bounded = BudgetedGateway(BudgetedGateway(StandIn(), inner), outer)
+    token = REQUEST_ADMISSION.set(lambda: admissions.append("admitted"))
+    try:
+        assert bounded.complete("m", system="", messages="hi") == "ok"
+    finally:
+        REQUEST_ADMISSION.reset(token)
+    assert outer.model_calls == inner.model_calls == len(calls) == len(admissions) == 1
+
+
 def test_visual_budget_stops_the_ninth_physical_request_and_keeps_previous_candidate(tmp_path):
     import json
 

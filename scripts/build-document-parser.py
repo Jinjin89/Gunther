@@ -57,6 +57,26 @@ def trim_model_variants(models: Path) -> None:
             shutil.rmtree(directory)
     for path in (models / "RapidOcr").glob("*.pth"):
         path.unlink()
+    # huggingface_hub writes download-resume metadata under .cache/, which is unused
+    # offline and pushes Windows installer source paths past MAX_PATH (260 chars).
+    for cache in sorted(
+        (path for path in models.rglob(".cache") if path.is_dir()),
+        key=lambda path: len(path.parts),
+        reverse=True,
+    ):
+        if cache.exists():
+            shutil.rmtree(cache)
+
+
+def trim_runtime_build_files(runtime: Path) -> None:
+    """Drop C/C++ build headers and CMake files from the frozen inference runtime."""
+    internal = runtime / "_internal"
+    for directory in (
+        internal / "torch" / "include",
+        internal / "torch" / "share" / "cmake",
+    ):
+        if directory.exists():
+            shutil.rmtree(directory)
 
 
 def copy_runtime(source: Path, destination: Path) -> None:
@@ -166,6 +186,7 @@ def build() -> None:
     )
     runtime = bundle / "runtime"
     copy_runtime(directory / "dist" / "gunther-docling", runtime)
+    trim_runtime_build_files(runtime)
     files = {}
     for path in sorted(bundle.rglob("*")):
         if not path.is_file() or path.name == "manifest.json":

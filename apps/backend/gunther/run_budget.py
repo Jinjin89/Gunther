@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from threading import Lock
 from typing import Any
 
@@ -116,14 +117,7 @@ class RunBudget:
             return self._remaining_model_calls()
 
     def admit_model(self) -> None:
-        with self._lock:
-            check_stop()
-            if not self._remaining_model_calls():
-                self._mark_exhausted("modelCalls")
-                raise ModelError("The run's model-call budget is exhausted.")
-            self._model_calls += 1
-            if self._phase == "gather":
-                self._gathering_calls += 1
+        _admit_models([self])
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -144,24 +138,63 @@ class RunBudget:
             }
 
 
+def _admit_models(budgets: list[RunBudget]) -> None:
+    """Admit one model request across all nested budgets without partial charges."""
+    unique: list[RunBudget] = []
+    seen: set[int] = set()
+    for budget in budgets:
+        if id(budget) not in seen:
+            seen.add(id(budget))
+            unique.append(budget)
+    with ExitStack() as stack:
+        for budget in sorted(unique, key=id):
+            stack.enter_context(budget._lock)
+        check_stop()
+        exhausted = [budget for budget in unique if not budget._remaining_model_calls()]
+        if exhausted:
+            for budget in exhausted:
+                budget._mark_exhausted("modelCalls")
+            raise ModelError("The run's model-call budget is exhausted.")
+        for budget in unique:
+            budget._model_calls += 1
+            if budget._phase == "gather":
+                budget._gathering_calls += 1
+
+
 class BudgetedGateway:
     """Admits stand-in gateways too; the real gateway also meters its repair request."""
 
     def __init__(self, gateway: Any, budget: RunBudget):
         self.gateway, self.budget = gateway, budget
 
+    def _unwrap(self) -> tuple[Any, list[RunBudget]]:
+        budgets = [self.budget]
+        target = self.gateway
+        while type(target) is BudgetedGateway:
+            budgets.append(target.budget)
+            target = target.gateway
+        return target, budgets
+
     def _call(self, method: str, *args: Any, **kwargs: Any) -> Any:
         check_stop()
-        send = getattr(self.gateway, method)
-        if not isinstance(self.gateway, ModelGateway):
+        target, budgets = self._unwrap()
+        send = getattr(target, method)
+        parent = REQUEST_CHARGE.get()
+
+        def charge() -> None:
+            if parent is not None:
+                parent()
+            _admit_models(budgets)
+
+        if not isinstance(target, ModelGateway):
             # A stand-in has no lower-level send hook. Its call is the request.
             if (admit := REQUEST_ADMISSION.get()) is not None:
                 admit()
-            self.budget.admit_model()
+            charge()
             return send(*args, **kwargs)
 
         # The provider gateway charges at dispatch, after any retry or cache-probe wait.
-        token = REQUEST_CHARGE.set(self.budget.admit_model)
+        token = REQUEST_CHARGE.set(charge)
         try:
             return send(*args, **kwargs)
         finally:

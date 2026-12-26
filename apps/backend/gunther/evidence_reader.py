@@ -146,16 +146,16 @@ def read_snapshot(blocks: Iterable[ContentBlock], limit: int = SECTION_CHARS) ->
         piece = block.content[:remaining]
         pieces.append(piece)
         size += len(piece) + (2 if len(pieces) > 1 else 0)
-        spans.append(
-            {
-                "blockId": block.id,
-                "ordinal": block.ordinal,
-                "revisionId": block.revision_id,
-                "start": 0,
-                "end": len(piece),
-                "anchor": json.loads(block.anchor_json),
-            }
-        )
+        span: dict[str, object] = {
+            "blockId": block.id,
+            "revisionId": block.revision_id,
+            "start": 0,
+            "end": len(piece),
+            "anchor": json.loads(block.anchor_json),
+        }
+        if block.ordinal is not None:
+            span["ordinal"] = block.ordinal
+        spans.append(span)
     return ReadResult("\n\n".join(pieces), spans, locator)
 
 
