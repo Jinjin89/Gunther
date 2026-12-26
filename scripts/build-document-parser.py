@@ -69,7 +69,7 @@ def trim_model_variants(models: Path) -> None:
 
 
 def trim_runtime_build_files(runtime: Path) -> None:
-    """Drop C/C++ build headers and CMake files from the frozen inference runtime."""
+    """Drop C/C++ build headers and flatten deep dist-info license trees."""
     internal = runtime / "_internal"
     for directory in (
         internal / "torch" / "include",
@@ -77,6 +77,24 @@ def trim_runtime_build_files(runtime: Path) -> None:
     ):
         if directory.exists():
             shutil.rmtree(directory)
+    # Deeply nested wheel license trees (e.g. third_party/.../license.rst) push
+    # Windows installer paths past MAX_PATH (260 chars). Preserve every license text
+    # in one flat file per package.
+    if internal.is_dir():
+        for licenses_dir in sorted(internal.glob("*.dist-info/licenses")):
+            if not licenses_dir.is_dir():
+                continue
+            files = sorted(path for path in licenses_dir.rglob("*") if path.is_file())
+            if files:
+                sections = [
+                    f"=== {path.relative_to(licenses_dir).as_posix()} ===\n"
+                    f"{path.read_bytes().decode('utf-8', errors='replace').rstrip()}\n"
+                    for path in files
+                ]
+                (licenses_dir.parent / "THIRD_PARTY_LICENSES.txt").write_text(
+                    "\n".join(sections), encoding="utf-8"
+                )
+            shutil.rmtree(licenses_dir)
 
 
 def copy_runtime(source: Path, destination: Path) -> None:
@@ -187,6 +205,9 @@ def build() -> None:
     runtime = bundle / "runtime"
     copy_runtime(directory / "dist" / "gunther-docling", runtime)
     trim_runtime_build_files(runtime)
+    for scratch in (directory / "work", directory / "dist"):
+        if scratch.exists():
+            shutil.rmtree(scratch)
     files = {}
     for path in sorted(bundle.rglob("*")):
         if not path.is_file() or path.name == "manifest.json":

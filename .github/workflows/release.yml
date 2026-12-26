@@ -77,6 +77,8 @@ jobs:
       - name: Install Linux system libraries
         if: runner.os == 'Linux'
         run: |
+          # Reclaim runner disk before bundling the offline layout parser and Chromium runtime.
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
             librsvg2-dev libxdo-dev libssl-dev patchelf file
@@ -131,7 +133,11 @@ jobs:
         run: uv run --frozen --project tools/document-parser scripts/build-document-parser.py
 
       - name: Build the installer (frontend, Rust shell and frozen backend)
-        run: npm run build:desktop
+        env:
+          # Ubuntu 22.04's binutils strip fails on .relr.dyn sections in modern bundled libraries.
+          NO_STRIP: "true"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: node scripts/build-desktop.mjs --verbose
 
       - name: Attach the installer to the draft release
         env:

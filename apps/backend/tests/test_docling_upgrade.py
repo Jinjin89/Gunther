@@ -317,11 +317,38 @@ def test_parser_bundle_trimmers_drop_download_caches_and_cpp_build_files(tmp_pat
     torch_lib = runtime / "_internal" / "torch" / "lib" / "libtorch.so"
     torch_header = runtime / "_internal" / "torch" / "include" / "kai" / "kernel.h"
     torch_cmake = runtime / "_internal" / "torch" / "share" / "cmake" / "TorchConfig.cmake"
+    nested_license = (
+        runtime
+        / "_internal"
+        / "torch-2.14.1+cpu.dist-info"
+        / "licenses"
+        / "third_party"
+        / "flash-attention"
+        / "third_party"
+        / "aiter"
+        / "3rdparty"
+        / "composable_kernel"
+        / "docs"
+        / "license.rst"
+    )
+    second_license = (
+        runtime / "_internal" / "torch-2.14.1+cpu.dist-info" / "licenses" / "LICENSE"
+    )
     for file in (torch_lib, torch_header, torch_cmake):
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_bytes(b"ok")
+    nested_license.parent.mkdir(parents=True, exist_ok=True)
+    nested_license.write_bytes(b"MIT License \xa9 2026")
+    second_license.write_text("BSD-3-Clause", encoding="utf-8")
 
+    module.trim_runtime_build_files(runtime)
     module.trim_runtime_build_files(runtime)
     assert torch_lib.is_file()
     assert not (runtime / "_internal" / "torch" / "include").exists()
     assert not (runtime / "_internal" / "torch" / "share" / "cmake").exists()
+    assert not nested_license.parent.exists()
+    flattened = runtime / "_internal" / "torch-2.14.1+cpu.dist-info" / "THIRD_PARTY_LICENSES.txt"
+    text = flattened.read_text(encoding="utf-8")
+    assert "BSD-3-Clause" in text
+    assert "composable_kernel/docs/license.rst" in text
+    assert "MIT License" in text

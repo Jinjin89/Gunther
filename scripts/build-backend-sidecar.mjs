@@ -185,6 +185,8 @@ runBuildStep("uv", [
     PYINSTALLER_CONFIG_DIR: join(pyinstallerRoot, "cache"),
   },
 });
+// PyInstaller always runs with --clean; drop intermediate build files before Tauri packages.
+rmSync(join(pyinstallerRoot, "build"), { recursive: true, force: true });
 
 // Carry the same local-network usage description onto the nested macOS helper bundle.
 if (isMac) {
