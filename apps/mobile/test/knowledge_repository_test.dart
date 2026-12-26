@@ -6,14 +6,89 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:gunther_mobile/data/models/capture.dart';
 import 'package:gunther_mobile/data/models/capture_outbox.dart';
 import 'package:gunther_mobile/data/models/knowledge_base.dart';
+import 'package:gunther_mobile/data/models/source.dart';
 import 'package:gunther_mobile/data/repositories/knowledge_repository.dart';
+import 'package:gunther_mobile/data/services/capture_device_service.dart';
 import 'package:gunther_mobile/data/services/capture_outbox_service.dart';
 import 'package:gunther_mobile/data/services/knowledge_api_service.dart';
+import 'package:gunther_mobile/data/services/recording_draft_store.dart';
 import 'package:gunther_mobile/features/capture/presentation/capture_view_model.dart';
 
-import 'app_test.dart' show FakeCaptureDevice, MemoryRecordingDraftStore;
+class _UnusedDevice extends Fake implements CaptureDevice {
+  @override
+  Future<void> dispose() async {}
+}
 
 void main() {
+  test(
+    'search and page capture allow time beyond the normal JSON deadline',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((request) async {
+        await request.drain<void>();
+        request.response.write(
+          request.method == 'GET'
+              ? '{"query":"q","mode":"web"}'
+              : '{"importResult":{"source":{"id":"source"}}}',
+        );
+        await request.response.close();
+      });
+      final api = KnowledgeApiService(
+        baseUrl: 'http://127.0.0.1:${server.port}/api/',
+        requestTimeout: Duration.zero,
+      );
+      addTearDown(api.close);
+      final repository = RemoteKnowledgeRepository(apiService: api);
+      expect((await repository.searchWeb('q')).query, 'q');
+      final receipt = await repository.captureWebSnapshot(
+        WebSnapshotDraft(url: 'https://example.com/'),
+      );
+      expect(receipt.sourceId, 'source');
+    },
+  );
+
+  test(
+    'notes and sources require their own non-empty server receipt',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      var payload = '{}';
+      server.listen((request) async {
+        await request.drain<void>();
+        request.response.write(payload);
+        await request.response.close();
+      });
+      final api = KnowledgeApiService(
+        baseUrl: 'http://127.0.0.1:${server.port}/api/',
+      );
+      addTearDown(api.close);
+      final repository = RemoteKnowledgeRepository(apiService: api);
+      const note = QuickNoteDraft(title: 'Title', content: 'Text');
+      const source = SourceDraft(title: 'Title', content: 'Text', kind: 'text');
+      for (final body in ['{}', '{"id":" ","source":{"id":""}}']) {
+        payload = body;
+        await expectLater(
+          repository.createQuickNote(note),
+          throwsFormatException,
+        );
+        await expectLater(
+          repository.importSource(source),
+          throwsFormatException,
+        );
+      }
+      payload = '{"id":"note"}';
+      await repository.createQuickNote(note);
+      await expectLater(repository.importSource(source), throwsFormatException);
+      payload = '{"source":{"id":"source"}}';
+      await repository.importSource(source);
+      await expectLater(
+        repository.createQuickNote(note),
+        throwsFormatException,
+      );
+    },
+  );
+
   test('a reopened file outbox waits for a complete queued receipt', () async {
     final directory = await Directory.systemTemp.createTemp(
       'queued-upload-test',
@@ -98,8 +173,10 @@ void main() {
     CaptureViewModel openCapture(CaptureOutboxService store) =>
         CaptureViewModel(
           repository,
-          FakeCaptureDevice(),
-          recordingDraftStore: MemoryRecordingDraftStore(),
+          _UnusedDevice(),
+          recordingDraftStore: FileRecordingDraftStore(
+            directoryProvider: () async => directory,
+          ),
           captureOutboxStore: store,
         );
 

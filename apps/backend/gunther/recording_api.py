@@ -88,6 +88,16 @@ async def _authorize_websocket(websocket: WebSocket) -> bool:
         if principal is None or not principal.has_scope("transcription:stream"):
             await websocket.close(code=1008)
             return False
+        expected = websocket.headers.get("x-gunther-workspace-id")
+        if expected is not None:
+            try:
+                actual = websocket.app.state.device_auth.workspace().workspace_id
+                matches = secrets.compare_digest(expected.encode("utf-8"), actual.encode("utf-8"))
+            except DeviceAuthError:
+                matches = False
+            if not matches:
+                await websocket.close(code=1008)
+                return False
         websocket.state.auth_principal = principal
         return True
 

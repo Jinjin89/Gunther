@@ -69,6 +69,9 @@ class RemoteKnowledgeRepository implements KnowledgeRepository {
 
   final KnowledgeApiService _apiService;
 
+  // Search can spend 20s upstream and page capture 15s. Allow WAN transit too.
+  static const _webTimeout = Duration(seconds: 30);
+
   @override
   Future<Overview> getOverview() async {
     final json = await _apiService.get('overview') as Map<String, Object?>;
@@ -109,18 +112,29 @@ class RemoteKnowledgeRepository implements KnowledgeRepository {
 
   @override
   Future<void> importSource(SourceDraft draft) async {
-    await _apiService.post('sources', draft.toJson());
+    final receipt = await _apiService.post('sources', draft.toJson());
+    if (receipt case {
+      'source': {'id': final String id},
+    } when id.trim().isNotEmpty)
+      return;
+    throw const FormatException('The server did not confirm the saved source.');
   }
 
   @override
   Future<void> createQuickNote(QuickNoteDraft draft) async {
-    await _apiService.post('notes', draft.toJson());
+    final receipt = await _apiService.post('notes', draft.toJson());
+    if (receipt case {'id': final String id} when id.trim().isNotEmpty) return;
+    throw const FormatException('The server did not confirm the saved note.');
   }
 
   @override
   Future<WebSnapshotReceipt> captureWebSnapshot(WebSnapshotDraft draft) async {
     final json =
-        await _apiService.post('captures/web', draft.toJson())
+        await _apiService.post(
+              'captures/web',
+              draft.toJson(),
+              timeout: _webTimeout,
+            )
             as Map<String, Object?>;
     return WebSnapshotReceipt.fromJson(json);
   }
@@ -279,7 +293,8 @@ class RemoteKnowledgeRepository implements KnowledgeRepository {
   Future<WebSearchResult> searchWeb(String query) async {
     final encoded = Uri.encodeQueryComponent(query);
     final json =
-        await _apiService.get('search/web?q=$encoded') as Map<String, Object?>;
+        await _apiService.get('search/web?q=$encoded', timeout: _webTimeout)
+            as Map<String, Object?>;
     return WebSearchResult.fromJson(json);
   }
 }

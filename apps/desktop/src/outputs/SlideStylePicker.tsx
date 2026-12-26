@@ -5,6 +5,7 @@ import { THEMES, type SlideTheme } from "./sections";
 import { SLIDE_THEMES } from "./slides/themes";
 import { themeAccentColour } from "./slides/accent";
 import { SlideFace } from "./SlideFace";
+import { isImeEvent } from "../shortcuts/ime";
 
 type PreviewSlide = Pick<ComponentProps<typeof SlideFace>, "body" | "title" | "layout" | "composition" | "scene">;
 
@@ -67,7 +68,7 @@ export function SlideStylePicker({ value, accent, disabled, onSelect, samples = 
   useEffect(() => {
     if (!open) return;
     const outside = (event: PointerEvent) => { if (!panel.current?.contains(event.target as Node) && !trigger.current?.contains(event.target as Node)) setOpen(false); };
-    const key = (event: KeyboardEvent) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); } };
+    const key = (event: KeyboardEvent) => { if (event.key === "Escape" && !isImeEvent(event)) { event.preventDefault(); event.stopPropagation(); close(); } };
     const scroll = () => setOpen(false);
     document.addEventListener("pointerdown", outside); document.addEventListener("keydown", key, true); document.addEventListener("scroll", scroll, true);
     return () => { document.removeEventListener("pointerdown", outside); document.removeEventListener("keydown", key, true); document.removeEventListener("scroll", scroll, true); };

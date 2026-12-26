@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:gunther_mobile/data/models/capture.dart';
 import 'package:gunther_mobile/data/models/capture_outbox.dart';
+import 'package:gunther_mobile/data/repositories/connection_aware_knowledge_repository.dart';
 import 'package:gunther_mobile/data/repositories/knowledge_repository.dart';
 import 'package:gunther_mobile/data/services/capture_device_service.dart';
 import 'package:gunther_mobile/data/services/capture_outbox_service.dart';
@@ -11,6 +12,8 @@ import 'package:gunther_mobile/data/services/live_transcription_service.dart';
 import 'package:gunther_mobile/data/services/lost_photo_recovery_service.dart';
 import 'package:gunther_mobile/data/services/recording_draft_store.dart';
 import 'package:gunther_mobile/data/services/system_share_ingress_service.dart';
+import 'package:gunther_mobile/data/services/workspace_snapshot_cache.dart';
+import 'package:gunther_mobile/data/stores/workspace_read_store.dart';
 import 'package:gunther_mobile/features/capture/presentation/capture_launcher.dart';
 import 'package:gunther_mobile/features/capture/presentation/capture_pages.dart';
 import 'package:gunther_mobile/features/capture/presentation/capture_view_model.dart';
@@ -33,6 +36,9 @@ class AppShell extends StatefulWidget {
     this.connectionController,
     this.systemShareIngress,
     this.lostPhotoIngress,
+    this.workspaceSnapshotCache,
+    this.workspaceResumeCooldown = const Duration(seconds: 30),
+    this.monotonicMs,
     super.key,
   });
 
@@ -44,6 +50,9 @@ class AppShell extends StatefulWidget {
   final ConnectionController? connectionController;
   final SystemShareIngress? systemShareIngress;
   final SystemShareIngress? lostPhotoIngress;
+  final WorkspaceSnapshotCache? workspaceSnapshotCache;
+  final Duration workspaceResumeCooldown;
+  final int Function()? monotonicMs;
 
   @override
   State<AppShell> createState() => _AppShellState();
@@ -51,6 +60,20 @@ class AppShell extends StatefulWidget {
 
 class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   int _selectedIndex = 0;
+  late final WorkspaceSnapshotCache _snapshotCache;
+  late final WorkspaceReadStore _workspaceStore;
+  Future<void> Function(String)? _previousRemovalHook;
+  late bool _canSync;
+  WorkspaceConnectionStatus? _lastStatus;
+  bool _capturesReady = false;
+  int _pendingDrains = 0;
+  bool _sharesReconciled = false;
+  int? _flushingEpoch;
+  bool _receivedShares = false;
+  int? _pausedAtMs;
+  final _uptime = Stopwatch()..start();
+  int get _nowMs => widget.monotonicMs?.call() ?? _uptime.elapsedMilliseconds;
+
   late final HomeViewModel _homeViewModel;
   late final LibrariesViewModel _librariesViewModel;
   late final InboxViewModel _inboxViewModel;
@@ -72,10 +95,59 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _homeViewModel = HomeViewModel(widget.repository);
-    _librariesViewModel = LibrariesViewModel(widget.repository);
-    _inboxViewModel = InboxViewModel(widget.repository);
-    unawaited(_refreshPrimaryViews());
+    _snapshotCache =
+        widget.workspaceSnapshotCache ?? FileWorkspaceSnapshotCache();
+    _workspaceStore = WorkspaceReadStore(
+      repository: widget.repository,
+      cache: _snapshotCache,
+      resumeCooldown: widget.workspaceResumeCooldown,
+      monotonicMs: widget.monotonicMs,
+    );
+    final controller = widget.connectionController;
+    bool awaitingConnection() =>
+        controller != null &&
+        controller.activeProfile != null &&
+        (controller.status == WorkspaceConnectionStatus.checking ||
+            controller.isChecking);
+    bool offline() => controller?.status == WorkspaceConnectionStatus.offline;
+    String? connectionError() {
+      if (controller == null || awaitingConnection()) return null;
+      return switch (controller.status) {
+        WorkspaceConnectionStatus.offline ||
+        WorkspaceConnectionStatus.authExpired ||
+        WorkspaceConnectionStatus.certificateChanged ||
+        WorkspaceConnectionStatus.incompatible => controller.statusMessage,
+        _ => null,
+      };
+    }
+
+    Future<void> retryConnection() async {
+      if (controller != null && !controller.canUseWorkspace) {
+        await controller.ensureVerified(force: true);
+      }
+    }
+
+    _homeViewModel = HomeViewModel(
+      _workspaceStore,
+      isAwaitingConnection: awaitingConnection,
+      isConnectionOffline: offline,
+      connectionErrorMessage: connectionError,
+      onRetryConnection: retryConnection,
+    );
+    _librariesViewModel = LibrariesViewModel(
+      _workspaceStore,
+      isAwaitingConnection: awaitingConnection,
+      isConnectionOffline: offline,
+      connectionErrorMessage: connectionError,
+      onRetryConnection: retryConnection,
+    );
+    _inboxViewModel = InboxViewModel(
+      _workspaceStore,
+      isAwaitingConnection: awaitingConnection,
+      isConnectionOffline: offline,
+      connectionErrorMessage: connectionError,
+      onRetryConnection: retryConnection,
+    );
     _captureOutboxStore = widget.captureOutboxStore ?? CaptureOutboxService();
     _ownsSystemShareIngress = widget.systemShareIngress == null;
     _systemShareIngress =
@@ -107,7 +179,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       recordingDraftStore: widget.recordingDraftStore,
       captureOutboxStore: _captureOutboxStore,
       liveTranscriptionFactory: widget.liveTranscriptionFactory,
-      onOutboxUploaded: _refreshPrimaryViews,
+      onOutboxUploaded: _onCaptured,
+      canSyncSharedEntries: () => _sharesReconciled && _pendingDrains == 0,
+      canSync: controller == null ? null : () => controller.canUseWorkspace,
       captureTargetProvider: widget.connectionController == null
           ? null
           : currentCaptureTarget,
@@ -116,7 +190,25 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           ? _systemShareIngress as SystemShareIngressMaintenanceSource
           : null,
     );
-    _systemShareIngress.setItemsAvailableHandler(_drainSystemShares);
+    if (controller == null) {
+      _canSync = true;
+      _workspaceStore.activateScope(
+        WorkspaceReadScope(
+          profileId: 'standalone',
+          workspaceId: 'standalone',
+          persistCache: widget.workspaceSnapshotCache != null,
+        ),
+        canFetch: true,
+      );
+    } else {
+      _previousRemovalHook = controller.onProfileRemoved;
+      controller.onProfileRemoved = _onProfileRemoved;
+      controller.addListener(_onConnectionChanged);
+      _lastStatus = controller.status;
+      _canSync = controller.canUseWorkspace;
+      _activateWorkspace(controller);
+    }
+    _systemShareIngress.setItemsAvailableHandler(_drainAndFlush);
     if (_systemShareIngress case final SystemShareIngressStatusSource status) {
       status.setStagingStateHandler(
         _captureViewModel.reportSystemShareStagingState,
@@ -128,30 +220,130 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       if (!mounted) return;
       unawaited(() async {
         await _captureViewModel.restoreRecordingDraft();
-        await _captureViewModel.restoreCaptureOutbox();
-        await _drainLostPhotos();
-        await _drainSystemShares();
+        if (!mounted) return;
+        await _captureViewModel.restoreCaptureOutbox(flush: false);
+        if (!mounted) return;
+        _capturesReady = true;
+        await _drainAndFlush();
       }());
     });
   }
 
+  Future<void> _onProfileRemoved(String profileId) async {
+    try {
+      await _snapshotCache.deleteProfile(profileId);
+    } finally {
+      await _previousRemovalHook?.call(profileId);
+    }
+  }
+
+  void _onConnectionChanged() {
+    _activateWorkspace(widget.connectionController!);
+    // The store may keep the same scope while a probe changes the tab feedback.
+    setState(() {});
+  }
+
+  void _activateWorkspace(ConnectionController controller) {
+    final profile = controller.activeProfile;
+    final wasUsable = _canSync;
+    final cameOnline =
+        _lastStatus != WorkspaceConnectionStatus.online &&
+        controller.status == WorkspaceConnectionStatus.online;
+    _lastStatus = controller.status;
+    _canSync = controller.canUseWorkspace;
+    _workspaceStore.activateScope(
+      profile == null
+          ? null
+          : WorkspaceReadScope(
+              profileId: profile.id,
+              workspaceId: profile.workspaceId,
+              sessionEpoch: controller.currentSession?.epoch ?? 0,
+            ),
+      canFetch: _canSync,
+    );
+    if (_canSync && (!wasUsable || cameOnline)) {
+      unawaited(_captureViewModel.reconcileRecoveredRecording());
+      unawaited(_flushPendingCaptures());
+    }
+  }
+
+  // Resume and a successful Check can overlap the verification listener.
+  // Join those triggers without losing a flush for a newly selected session.
+  Future<void> _flushPendingCaptures() async {
+    final epoch = widget.connectionController?.currentSession?.epoch ?? 0;
+    if (!_capturesReady ||
+        _pendingDrains > 0 ||
+        !_canSync ||
+        _flushingEpoch == epoch) {
+      return;
+    }
+    _flushingEpoch = epoch;
+    try {
+      do {
+        _receivedShares = false;
+        await _captureViewModel.flushCaptureOutbox();
+        // A share staged after the active upload listed its candidates
+        // needs a fresh pass, even if the session did not change.
+      } while (mounted &&
+          _canSync &&
+          _pendingDrains == 0 &&
+          _receivedShares &&
+          _flushingEpoch == epoch);
+    } finally {
+      if (_flushingEpoch == epoch) _flushingEpoch = null;
+    }
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      unawaited(() async {
-        await _drainLostPhotos();
-        await _drainSystemShares();
-        await _captureViewModel.flushCaptureOutbox();
-      }());
+    if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused) {
+      _pausedAtMs ??= _nowMs;
     }
+    if (state != AppLifecycleState.resumed) return;
+    final pausedAt = _pausedAtMs;
+    _pausedAtMs = null;
+    // Match the mobile HTTP client's idle timeout. Inactive overlays leave
+    // the pool alone, and rotation lets outstanding requests finish.
+    const idleTimeout = Duration(seconds: 4);
+    if (pausedAt != null && _nowMs - pausedAt >= idleTimeout.inMilliseconds) {
+      if (widget.repository
+          case final ConnectionAwareKnowledgeRepository repo) {
+        repo.rotateIdleConnections();
+      }
+    }
+    unawaited(_drainAndFlush());
+    unawaited(_resumeWorkspace());
+  }
+
+  Future<void> _resumeWorkspace() async {
+    final controller = widget.connectionController;
+    if (controller != null) {
+      if (controller.activeProfile == null) return;
+      final offline = controller.status == WorkspaceConnectionStatus.offline;
+      if (offline || controller.status == WorkspaceConnectionStatus.checking) {
+        // Verified offline sessions remain usable, so explicitly request a probe.
+        await controller.ensureVerified(force: offline, silent: true);
+      }
+      if (!mounted || !controller.canUseWorkspace) return;
+    }
+    await _workspaceStore.refreshIfStale();
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    final controller = widget.connectionController;
+    if (controller != null) {
+      controller.removeListener(_onConnectionChanged);
+      if (controller.onProfileRemoved == _onProfileRemoved) {
+        controller.onProfileRemoved = _previousRemovalHook;
+      }
+    }
     _homeViewModel.dispose();
     _librariesViewModel.dispose();
     _inboxViewModel.dispose();
+    _workspaceStore.dispose();
     _captureViewModel.dispose();
     _systemShareIngress.setItemsAvailableHandler(null);
     if (_systemShareIngress case final SystemShareIngressStatusSource status) {
@@ -164,7 +356,23 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     super.dispose();
   }
 
-  Future<void> _drainSystemShares() async {
+  // A staged share ID is the durable link to its native original. Keep it
+  // until both native queues have had a chance to acknowledge their copies.
+  Future<void> _drainAndFlush() async {
+    if (!_capturesReady) return; // Startup will drain both queues.
+    _pendingDrains++;
+    try {
+      final photos = await _drainIngress(_lostPhotoCoordinator);
+      if (!mounted) return;
+      final shares = await _drainSystemShares();
+      _sharesReconciled = photos && shares;
+    } finally {
+      _pendingDrains--;
+    }
+    if (mounted) await _flushPendingCaptures();
+  }
+
+  Future<bool> _drainSystemShares() async {
     try {
       if (_systemShareIngress
           case final SystemShareIngressStatusSource status) {
@@ -172,39 +380,32 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           await status.currentStagingState(),
         );
       }
-      final accepted = await _shareIngressCoordinator.drain();
-      if (accepted.isNotEmpty) {
-        await _captureViewModel.acceptSystemShareEntries(accepted);
-      }
-      if (_shareIngressCoordinator.lastError case final error?) {
-        _captureViewModel.reportSystemShareError(error);
-      }
     } on Object catch (exception) {
       _captureViewModel.reportSystemShareError(exception);
     }
+    return _drainIngress(_shareIngressCoordinator);
   }
 
-  Future<void> _drainLostPhotos() async {
+  Future<bool> _drainIngress(SystemShareIngressCoordinator coordinator) async {
     try {
-      final accepted = await _lostPhotoCoordinator.drain();
+      final accepted = await coordinator.drain();
       if (accepted.isNotEmpty) {
-        await _captureViewModel.acceptSystemShareEntries(accepted);
+        _receivedShares = true;
+        _captureViewModel.acceptSystemShareEntries(accepted);
       }
-      if (_lostPhotoCoordinator.lastError case final error?) {
+      if (coordinator.lastError case final error?) {
         _captureViewModel.reportSystemShareError(error);
+        return false;
       }
+      return true;
     } on Object catch (exception) {
       _captureViewModel.reportSystemShareError(exception);
+      return false;
     }
   }
 
-  Future<void> _refreshPrimaryViews() async {
-    if (!_hasWorkspace) return;
-    await Future.wait([
-      _homeViewModel.load(),
-      _librariesViewModel.load(),
-      _inboxViewModel.load(),
-    ]);
+  Future<void> _onCaptured() async {
+    _workspaceStore.invalidateAndRefresh();
   }
 
   Future<void> _openCapture() async {
@@ -229,7 +430,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         builder: (context) => CaptureFlowPage(
           kind: kind,
           viewModel: _captureViewModel,
-          onCaptured: _refreshPrimaryViews,
+          onCaptured: _onCaptured,
           onMinimizeRecording: () => Navigator.of(context).pop(),
         ),
       ),
@@ -269,8 +470,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       builder: (context) => ConnectionSettingsSheet(
         controller: controller,
         onConnectionChanged: () async {
-          await _captureViewModel.flushCaptureOutbox();
-          await _refreshPrimaryViews();
+          if (!mounted || !_canSync) return;
+          unawaited(_flushPendingCaptures());
+          unawaited(_workspaceStore.refresh(force: true));
         },
       ),
     );
@@ -283,19 +485,17 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         viewModel: _homeViewModel,
         onOpenLibraries: () => setState(() => _selectedIndex = 1),
         onOpenInbox: () => setState(() => _selectedIndex = 2),
+        onOpenInboxWithFilter: (filter) {
+          unawaited(_inboxViewModel.setFilter(filter));
+          setState(() => _selectedIndex = 2);
+        },
       ),
-      LibrariesView(
-        viewModel: _librariesViewModel,
-        onChanged: _refreshPrimaryViews,
-      ),
-      InboxView(viewModel: _inboxViewModel, onChanged: _refreshPrimaryViews),
+      LibrariesView(viewModel: _librariesViewModel),
+      InboxView(viewModel: _inboxViewModel),
     ];
 
     return AnimatedBuilder(
-      animation: Listenable.merge([
-        _captureViewModel,
-        if (widget.connectionController case final controller?) controller,
-      ]),
+      animation: _captureViewModel,
       builder: (context, _) => Scaffold(
         appBar: AppBar(
           title: Text(
@@ -308,7 +508,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                 key: const Key('workspace-connection-button'),
                 tooltip: controller.statusMessage ?? 'Knowledge workspace',
                 onPressed: _showConnectionSettings,
-                icon: Icon(_connectionIcon(controller.status)),
+                icon: controller.status.icon(context),
               ),
             if (_captureViewModel.hasCaptureAttention)
               IconButton(
@@ -352,7 +552,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
             ],
           ),
         ),
-        floatingActionButtonLocation: FloatingActionButtonLocation.centerFloat,
+        floatingActionButtonLocation: FloatingActionButtonLocation.endFloat,
         floatingActionButton: _captureViewModel.hasMinimizedRecording
             ? null
             : FloatingActionButton.extended(
@@ -427,16 +627,6 @@ class _WorkspaceConnectionPrompt extends StatelessWidget {
     ),
   );
 }
-
-IconData _connectionIcon(WorkspaceConnectionStatus status) => switch (status) {
-  WorkspaceConnectionStatus.online => Icons.cloud_done_outlined,
-  WorkspaceConnectionStatus.checking => Icons.sync,
-  WorkspaceConnectionStatus.unconfigured => Icons.cloud_off_outlined,
-  WorkspaceConnectionStatus.offline => Icons.cloud_off_outlined,
-  WorkspaceConnectionStatus.authExpired => Icons.lock_clock_outlined,
-  WorkspaceConnectionStatus.certificateChanged => Icons.gpp_bad_outlined,
-  WorkspaceConnectionStatus.incompatible => Icons.update_outlined,
-};
 
 class _PendingCapturesSheet extends StatelessWidget {
   const _PendingCapturesSheet({

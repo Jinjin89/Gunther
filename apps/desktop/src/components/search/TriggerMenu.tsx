@@ -1,5 +1,6 @@
 import { useId, useLayoutEffect, useState, type KeyboardEvent, type ReactNode } from "react";
 import { OptionList } from "../OptionList";
+import { isImeEvent } from "../../shortcuts/ime";
 
 /** Where a trigger character (`@`, `/`) is, and what has been typed after it up to the caret. */
 export interface Trigger {
@@ -60,6 +61,7 @@ export function useTriggerMenu<T extends { id: string }>({ text, caret, char, at
 
   /** Returns true when the key was the menu's. */
   const onKeyDown = (event: KeyboardEvent, pick: (option: T, trigger: Trigger) => void) => {
+    if (isImeEvent(event)) return false;
     if (!open || !trigger) return false;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();

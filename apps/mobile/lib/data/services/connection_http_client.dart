@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -33,13 +34,23 @@ HttpClient createTrustedHttpClient({
       expectedSha256: expectedSha256,
     );
     final context = SecurityContext(withTrustedRoots: false);
-    context.setTrustedCertificatesBytes(utf8.encode(certificate));
+    context.setTrustedCertificatesBytes(certificate);
     client = HttpClient(context: context);
   } else {
     client = HttpClient();
   }
+  return _configureClient(client);
+}
+
+HttpClient createDefaultHttpClient() => _configureClient(HttpClient());
+
+HttpClient _configureClient(HttpClient client) {
   client.connectionTimeout = const Duration(seconds: 10);
-  client.idleTimeout = const Duration(seconds: 30);
+  // Keep pooled sockets strictly shorter than Uvicorn's 5-second default
+  // keep-alive timeout so the phone closes idle connections first instead of
+  // racing server FINs across a relay (even against older desktop builds).
+  client.idleTimeout = const Duration(seconds: 4);
+  client.maxConnectionsPerHost = 4;
   return client;
 }
 
@@ -55,7 +66,7 @@ void verifyPinnedCaFingerprint({
   );
 }
 
-String _verifiedPinnedCertificate({
+Uint8List _verifiedPinnedCertificate({
   required String? caCertificatePem,
   required String? expectedSha256,
 }) {
@@ -70,7 +81,8 @@ String _verifiedPinnedCertificate({
     certificatePem: certificate,
     expectedSha256: fingerprint,
   );
-  return _encodePemCertificate(der);
+  // Fingerprint the DER, then feed the TLS loader a canonical PEM bundle.
+  return utf8.encode(_encodePemCertificate(der));
 }
 
 Uint8List _verifiedPinnedCaDer({
@@ -133,4 +145,99 @@ List<Uint8List> _pemCertificates(String bundle) {
     );
   }
   return certificates;
+}
+
+Uri validateApiBaseUri(Uri uri) {
+  const loopback = {'127.0.0.1', 'localhost', '::1'};
+  if (uri.scheme == 'http' && !loopback.contains(uri.host)) {
+    throw ArgumentError('Cleartext connections require a loopback host.');
+  }
+  try {
+    return ConnectionProfile.normalizeBaseUri(uri);
+  } on FormatException catch (error) {
+    throw ArgumentError(error.message);
+  }
+}
+
+bool isHttpInterruption(Object error) =>
+    error is! TlsException &&
+    (error is HttpException || error is SocketException);
+
+const workspaceControlBodyLimit = 512 * 1024;
+// Bound decompressed bytes before JSON decoding. Allow twice the 8 MiB
+// workspace snapshot budget for a single foreground response.
+const workspaceResponseBodyLimit = 16 * 1024 * 1024;
+
+class ResponseSizeLimitExceeded implements Exception {}
+
+/// One clock across queueing, connection, transfer and any eligible retry.
+class HttpDeadline {
+  HttpDeadline(this._budget, {this.progressTimeout});
+
+  final Duration? progressTimeout;
+  Duration get stepTimeout {
+    final left = remaining;
+    final stall = progressTimeout;
+    return stall != null && stall < left ? stall : left;
+  }
+
+  Duration _budget;
+  final _elapsed = Stopwatch()..start();
+  Duration get remaining => _budget - _elapsed.elapsed;
+  bool get expired => remaining <= Duration.zero;
+
+  void allowTransfer(int bytes) {
+    // Allow one extra second per 128 KiB (roughly 1 Mbit/s mobile uplink)
+    // beyond the fixed budget for connection and server processing.
+    _budget += Duration(seconds: bytes ~/ (128 * 1024));
+  }
+
+  Future<HttpClientRequest> open(HttpClient client, String method, Uri url) {
+    if (expired) throw TimeoutException('Request deadline exceeded');
+    var expiredOpen = false;
+    return client
+        .openUrl(method, url)
+        .then((request) {
+          if (expiredOpen || expired) {
+            abortHttpRequest(request);
+            throw TimeoutException('Request deadline exceeded');
+          }
+          request.followRedirects = false;
+          return request;
+        })
+        .timeout(
+          stepTimeout,
+          onTimeout: () {
+            expiredOpen = true;
+            throw TimeoutException('Request deadline exceeded');
+          },
+        );
+  }
+
+  Future<Uint8List> read(
+    HttpClientResponse response, {
+    int limit = workspaceResponseBodyLimit,
+  }) async {
+    final bytes = BytesBuilder(copy: false);
+    final chunks = StreamIterator(response);
+    try {
+      while (await chunks.moveNext().timeout(stepTimeout)) {
+        final chunk = chunks.current;
+        if (bytes.length + chunk.length > limit) {
+          throw ResponseSizeLimitExceeded();
+        }
+        bytes.add(chunk);
+        if (expired) throw TimeoutException('Request deadline exceeded');
+      }
+      return bytes.takeBytes();
+    } finally {
+      chunks.cancel().ignore();
+    }
+  }
+}
+
+void abortHttpRequest(HttpClientRequest request) {
+  // An abort before close completes the response future with an error.
+  request.done.ignore();
+  request.abort();
 }

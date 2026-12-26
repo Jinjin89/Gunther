@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gunther_mobile/data/services/live_transcription_service.dart';
 
@@ -100,6 +101,7 @@ void main() {
       final service = LiveTranscriptionService(
         baseUri: Uri.parse('http://127.0.0.1:${server.port}/api/'),
         apiToken: 'header-only-token',
+        workspaceId: 'bound-workspace',
         context: 'Course recording',
       );
       final events = <LiveTranscriptionEvent>[];
@@ -116,6 +118,10 @@ void main() {
 
         final request = await requestSeen.future;
         expect(request.uri.path, '/api/recordings/live');
+        expect(
+          request.headers.value('X-Gunther-Workspace-Id'),
+          'bound-workspace',
+        );
         expect(request.uri.queryParameters, <String, String>{
           'context': 'Course recording',
           'protocol': '2',
@@ -440,6 +446,170 @@ void main() {
     },
   );
 
+  test('stop and immediate restart discard a late upgrade', () async {
+    final first = Completer<LiveTranscriptionSocket>();
+    final lateSocket = _FakeLiveTranscriptionSocket();
+    final current = _FakeLiveTranscriptionSocket();
+    var calls = 0;
+    final service = LiveTranscriptionService(
+      baseUri: Uri.parse('https://workspace.example/api/'),
+      connector: (_, _) async => ++calls == 1 ? first.future : current,
+    );
+    addTearDown(lateSocket.dispose);
+    addTearDown(current.dispose);
+    addTearDown(service.dispose);
+    final connecting = service.connect();
+    final commit = service.commit();
+    await service.stop();
+    await connecting;
+    expect(await commit, isFalse);
+    expect(await service.commit(), isFalse);
+    await service.connect();
+    first.complete(lateSocket);
+    await _waitUntil(() => lateSocket.closed);
+    current.receive(_ready);
+    await _waitUntil(
+      () => service.state == LiveTranscriptionConnectionState.ready,
+    );
+    expect(calls, 2);
+    expect(current.closed, isFalse);
+  });
+
+  test(
+    'upgrade and ready deadlines abandon commits and close sockets',
+    () async {
+      for (final duringUpgrade in [true, false]) {
+        final socket = _FakeLiveTranscriptionSocket();
+        final gate = Completer<LiveTranscriptionSocket>();
+        final service = LiveTranscriptionService(
+          baseUri: Uri.parse('https://workspace.example/api/'),
+          connector: (_, _) async => duringUpgrade ? gate.future : socket,
+          connectTimeout: const Duration(milliseconds: 30),
+          readyTimeout: const Duration(milliseconds: 30),
+          reconnectDelay: (_) => const Duration(hours: 1),
+        );
+        addTearDown(socket.dispose);
+        addTearDown(service.dispose);
+        final connecting = service.connect();
+        final commit = service.commit();
+        await connecting;
+        expect(await commit.timeout(const Duration(seconds: 1)), isFalse);
+        gate.complete(socket);
+        await _waitUntil(() => socket.closed);
+        expect(service.state, LiveTranscriptionConnectionState.reconnecting);
+      }
+    },
+  );
+
+  test(
+    'trust, policy and configuration failures stop automatic reconnects',
+    () async {
+      for (final failure in [
+        'tls',
+        '401',
+        '403',
+        '409',
+        'policy',
+        'not_configured',
+      ]) {
+        final socket = _FakeLiveTranscriptionSocket();
+        var reconnects = 0;
+        final service = LiveTranscriptionService(
+          baseUri: Uri.parse('https://workspace.example/api/'),
+          connector: (_, _) async {
+            if (failure == 'tls') throw const TlsException();
+            final status = int.tryParse(failure);
+            if (status != null) throw WebSocketException('denied', status);
+            return socket;
+          },
+          reconnectDelay: (_) {
+            reconnects++;
+            return const Duration(hours: 1);
+          },
+        );
+        addTearDown(socket.dispose);
+        addTearDown(service.dispose);
+        await service.connect();
+        if (failure == 'policy') {
+          socket.closeCode = 1008;
+          await socket.dispose();
+        } else if (failure == 'not_configured') {
+          socket.receive({'type': 'service.error', 'code': failure});
+        }
+        await _waitUntil(
+          () => service.state == LiveTranscriptionConnectionState.offline,
+        );
+        expect(reconnects, 0);
+        expect(await service.commit(), isFalse);
+      }
+    },
+  );
+
+  test(
+    'authorization loss stops a live socket and permanently discards pending commits',
+    () async {
+      for (final listen in [true, false]) {
+        final authorized = ValueNotifier(true);
+        final socket = _FakeLiveTranscriptionSocket();
+        var attempts = 0;
+        final service = LiveTranscriptionService(
+          baseUri: Uri.parse('https://workspace.example/api/'),
+          authorizationListenable: listen ? authorized : null,
+          isAuthorized: () => authorized.value,
+          connector: (_, _) async {
+            attempts++;
+            return socket;
+          },
+        );
+        addTearDown(authorized.dispose);
+        addTearDown(socket.dispose);
+        addTearDown(service.dispose);
+        await service.connect();
+        socket.receive(_ready);
+        await _waitUntil(
+          () => service.state == LiveTranscriptionConnectionState.ready,
+        );
+        service.appendPcm(Uint8List(48));
+        final pending = service.commit();
+        final sent = socket.sent.length;
+        authorized.value = false;
+        if (listen) expect(socket.closed, isTrue);
+        service.appendPcm(Uint8List(48));
+        expect(await pending, isFalse);
+        expect(service.state, LiveTranscriptionConnectionState.stopped);
+        expect(socket.sent, hasLength(sent));
+        expect(socket.closed, isTrue);
+        authorized.value = true;
+        await service.connect();
+        expect(attempts, 1);
+      }
+    },
+  );
+
+  test(
+    'revoking authorization cancels the pending upgrade and closes a late socket',
+    () async {
+      final authorized = ValueNotifier(true);
+      final gate = Completer<LiveTranscriptionSocket>();
+      final socket = _FakeLiveTranscriptionSocket();
+      final service = LiveTranscriptionService(
+        baseUri: Uri.parse('https://workspace.example/api/'),
+        authorizationListenable: authorized,
+        isAuthorized: () => authorized.value,
+        connector: (_, _) => gate.future,
+      );
+      addTearDown(authorized.dispose);
+      addTearDown(socket.dispose);
+      addTearDown(service.dispose);
+      final pending = service.connect();
+      authorized.value = false;
+      await pending;
+      gate.complete(socket);
+      await _waitUntil(() => socket.closed);
+      expect(service.state, LiveTranscriptionConnectionState.stopped);
+    },
+  );
+
   test('default buffer is thirty seconds of 24 kHz mono PCM16', () {
     expect(defaultLiveTranscriptionBufferBytes, 30 * 24000 * 2);
   });
@@ -480,6 +650,10 @@ class _FakeLiveTranscriptionSocket implements LiveTranscriptionSocket {
   final List<String> sent = <String>[];
 
   @override
+  int? closeCode;
+  bool closed = false;
+
+  @override
   Stream<Object?> get messages => _messages.stream;
 
   @override
@@ -496,7 +670,9 @@ class _FakeLiveTranscriptionSocket implements LiveTranscriptionSocket {
       receive({'type': 'transcript.flushed', 'until_ms': untilMs});
 
   @override
-  Future<void> close([int? code, String? reason]) async {}
+  Future<void> close([int? code, String? reason]) async {
+    closed = true;
+  }
 
   Future<void> dispose() async {
     if (!_messages.isClosed) await _messages.close();

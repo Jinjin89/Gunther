@@ -87,7 +87,8 @@ void main() {
       activeProfileId: profile.id,
     );
 
-    await store.save(catalog);
+    await Future.wait(List.generate(8, (_) => store.save(catalog)));
+    expect(await root.list().length, 1);
 
     final file = File('${root.path}/profiles.json');
     final text = await file.readAsString();
@@ -204,6 +205,91 @@ void main() {
       expect(controller.statusMessage, contains('does not match'));
     },
   );
+  test('a keychain error blocks sync until a later successful check', () async {
+    final profile = _profile(
+      id: 'primary',
+      workspaceId: 'home',
+      baseUri: Uri.parse('https://home.example/api/'),
+    );
+    final store = _MemoryProfileStore(
+      ConnectionProfileCatalog(
+        profiles: [profile],
+        activeProfileId: profile.id,
+      ),
+    );
+    final secrets = _LockedSecretStore();
+    await secrets.write(profile.id, ConnectionSecrets(accessToken: 'a'));
+    final removed = <String>[];
+    final controller = ConnectionController(
+      profileStore: store,
+      secretStore: secrets,
+      probe: const _ImmediateProbe(
+        ConnectionProbeResult(
+          outcome: ConnectionProbeOutcome.online,
+          workspaceId: 'home',
+          protocolVersion: 1,
+        ),
+      ),
+      onProfileRemoved: (id) async {
+        removed.add(id);
+        throw StateError('Cache unavailable');
+      },
+    );
+    addTearDown(controller.dispose);
+    await controller.initialize();
+    expect(controller.currentSession, isNull);
+    expect(
+      controller.statusMessage,
+      isNot(contains('private keychain failure')),
+    );
+    expect(controller.isChecking, isFalse);
+    secrets.locked = false;
+    await controller.refresh();
+    expect(controller.canUseWorkspace, isTrue);
+    secrets.locked = true;
+    await controller.refresh();
+    expect(controller.canUseWorkspace, isTrue);
+    await controller.remove(profile.id);
+    expect(removed, [profile.id]);
+    expect(controller.currentSession, isNull);
+    expect(store.value.activeProfile, isNull);
+  });
+
+  test(
+    'a queued removal wins over a delayed connection timestamp save',
+    () async {
+      final profile = _profile(
+        id: 'primary',
+        workspaceId: 'home',
+        baseUri: Uri.parse('https://home.example/api/'),
+      );
+      final store = _DelayedTimestampStore();
+      final controller = ConnectionController(
+        profileStore: store,
+        secretStore: MemoryConnectionSecretStore(),
+        probe: const _ImmediateProbe(
+          ConnectionProbeResult(
+            outcome: ConnectionProbeOutcome.online,
+            workspaceId: 'home',
+            protocolVersion: 1,
+          ),
+        ),
+      );
+      addTearDown(controller.dispose);
+      final first = controller.upsertAndSelect(
+        profile,
+        ConnectionSecrets(accessToken: 'a'),
+      );
+      await store.started.future;
+      final removal = controller.remove(profile.id);
+      await Future<void>.delayed(Duration.zero);
+      expect(store.value.activeProfile, isNotNull);
+      store.release.complete();
+      await Future.wait([first, removal]);
+      expect(controller.currentSession, isNull);
+      expect(store.value.profiles, isEmpty);
+    },
+  );
 }
 
 ConnectionProfile _profile({
@@ -272,5 +358,29 @@ Future<void> _waitUntil(bool Function() condition) async {
       throw TimeoutException('Condition was not reached before timeout.');
     }
     await Future<void>.delayed(Duration.zero);
+  }
+}
+
+class _LockedSecretStore extends MemoryConnectionSecretStore {
+  bool locked = true;
+
+  @override
+  Future<ConnectionSecrets?> read(String profileId) async {
+    if (locked) throw StateError('private keychain failure');
+    return super.read(profileId);
+  }
+}
+
+class _DelayedTimestampStore extends _MemoryProfileStore {
+  final started = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<void> save(ConnectionProfileCatalog catalog) async {
+    if (catalog.activeProfile?.lastConnectedAt != null) {
+      started.complete();
+      await release.future;
+    }
+    await super.save(catalog);
   }
 }

@@ -26,6 +26,23 @@ const _testCaSha256 =
     'e19ef71aa2305ccf5e6c41494bcceaaaad1d57cc07706025f2bd15f1a2196e27';
 
 void main() {
+  test('all HTTP clients use the same mobile pool limits', () {
+    for (final client in [
+      createDefaultHttpClient(),
+      createTrustedHttpClient(trustMode: ConnectionTrustMode.system),
+      createTrustedHttpClient(
+        trustMode: ConnectionTrustMode.pinnedCertificate,
+        caCertificatePem: _testCaPem,
+        expectedSha256: _testCaSha256,
+      ),
+    ]) {
+      addTearDown(() => client.close(force: true));
+      expect(client.connectionTimeout, const Duration(seconds: 10));
+      expect(client.idleTimeout, const Duration(seconds: 4));
+      expect(client.maxConnectionsPerHost, 4);
+    }
+  });
+
   test('accepts exactly one certificate with the expected DER fingerprint', () {
     final der = List<int>.generate(64, (index) => index);
     final pem = _pem(der);
@@ -74,6 +91,14 @@ void main() {
 
   test('normalizes whitespace-altered PEM before configuring TLS trust', () {
     final flattened = _testCaPem.replaceAll('\n', ' ');
+    expect(
+      () => createTrustedHttpClient(
+        trustMode: ConnectionTrustMode.pinnedCertificate,
+        caCertificatePem: flattened,
+        expectedSha256: '00' * 32,
+      ),
+      throwsFormatException,
+    );
     final client = createTrustedHttpClient(
       trustMode: ConnectionTrustMode.pinnedCertificate,
       caCertificatePem: flattened,

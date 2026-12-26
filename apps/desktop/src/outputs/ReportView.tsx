@@ -7,6 +7,7 @@ import { OutputPartTools, SectionStatus, outputCitations, type OutputContentProp
 import { ReportBlocks } from "./deck/ReportV2";
 import { parseReport } from "./deck/parseReport";
 import { visible } from "./deck/units";
+import { isImeEvent } from "../shortcuts/ime";
 
 interface Picked { section: number; quote: string; x: number; y: number }
 const QUOTE_LIMIT = 500;
@@ -180,7 +181,7 @@ function Report({ artifact, type, presentation = "read", onCite, onAsk, onPart, 
           onClick={() => setExpanded(new Set(allExpanded ? [] : entries.map(({ position }) => position)))}>
           {allExpanded ? "Collapse all" : "Expand all"}
         </button> : <details className="rp-contents" onKeyDown={(event) => {
-          if (event.key !== "Escape") return;
+          if (event.key !== "Escape" || isImeEvent(event)) return;
           event.currentTarget.open = false;
           event.currentTarget.querySelector("summary")?.focus();
           event.stopPropagation();

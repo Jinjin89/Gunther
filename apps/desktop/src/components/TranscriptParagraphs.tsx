@@ -10,6 +10,7 @@ import {
   type TextPart,
   type TranscriptState,
 } from "../services/liveTranscript";
+import { isImeEvent } from "../shortcuts/ime";
 
 interface TranscriptParagraphsProps {
   state: TranscriptState;
@@ -123,6 +124,7 @@ export function TranscriptParagraphs({ state, active, onEdit, onRetry, onRetryGr
             onChange={(event) => setEditing({ id: row.id, value: event.target.value })}
             onBlur={() => finish(true)}
             onKeyDown={(event) => {
+              if (isImeEvent(event)) return;
               if (event.key === "Escape") {
                 event.preventDefault();
                 finish(false);
@@ -142,6 +144,7 @@ export function TranscriptParagraphs({ state, active, onEdit, onRetry, onRetryGr
               setEditing({ id: row.id, value: row.text });
             }}
             onKeyDown={(event) => {
+              if (isImeEvent(event)) return;
               if (event.key === "Enter") setEditing({ id: row.id, value: row.text });
             }}
           >{row.parts.map((part, index) => (part.changed

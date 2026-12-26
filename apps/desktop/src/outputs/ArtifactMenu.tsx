@@ -1,6 +1,7 @@
 import { MoreHorizontal, type LucideIcon } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { isImeEvent } from "../shortcuts/ime";
 import "../contents/contents.css";
 
 export interface MenuItem {
@@ -67,7 +68,7 @@ export function ArtifactMenu({ label, items, trigger, triggerLabel, triggerClass
       if (!button.current?.contains(event.target as Node) && !menu.current?.contains(event.target as Node)) setOpen(false);
     };
     const escape = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== "Escape" || event.isComposing) return;
+      if (event.key !== "Escape" || isImeEvent(event)) return;
       event.preventDefault();
       event.stopPropagation();
       close();

@@ -59,6 +59,9 @@ FORCED_TUNNEL_STOP_SECONDS = 0.5
 SERVICE_SETTINGS_FILE_NAME = "service-settings.json"
 MOBILE_GATEWAY_PORT = 8788
 MOBILE_GATEWAY_PKI_DIR_NAME = "mobile-gateway-pki"
+# Older mobile clients pool idle sockets for 30s. Allow WAN slack for the
+# response to reach the phone before its own idle timer starts.
+MOBILE_GATEWAY_KEEP_ALIVE_SECONDS = 65
 # Allow for application and TLS setup, the 8-second relay handshake, and failure cleanup.
 MOBILE_GATEWAY_START_SECONDS = 15.0
 MOBILE_GATEWAY_RETRY_DELAYS = (5.0, 10.0, 30.0, 60.0)
@@ -946,9 +949,10 @@ def _run_mobile_gateway(
             port=port,
             lifespan="on",
             timeout_graceful_shutdown=POLITE_STOP_SECONDS,
+            timeout_keep_alive=MOBILE_GATEWAY_KEEP_ALIVE_SECONDS,
             # Lines go to the app's log files (see app_log), not uvicorn's own handlers.
             log_config=None,
-            log_level="info",
+            log_level="warning",  # INFO logs WebSocket queries, including recording context.
             access_log=False,
             proxy_headers=False,
             server_header=False,
@@ -1224,7 +1228,7 @@ def _serve(args: argparse.Namespace) -> None:
                 timeout_graceful_shutdown=POLITE_STOP_SECONDS,
                 # Lines go to the app's log files (see app_log), not uvicorn's own handlers.
                 log_config=None,
-                log_level="info",
+                log_level="warning",  # INFO logs WebSocket queries, including recording context.
                 access_log=False,
                 proxy_headers=False,
                 server_header=False,

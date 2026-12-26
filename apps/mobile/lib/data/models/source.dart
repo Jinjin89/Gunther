@@ -25,6 +25,15 @@ class SourceSummary {
   final DateTime createdAt;
   final int assertionCount;
   final int entityCount;
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'title': title,
+    'kind': kind,
+    'createdAt': createdAt.toUtc().toIso8601String(),
+    'assertionCount': assertionCount,
+    'entityCount': entityCount,
+  };
 }
 
 class SourceDraft {

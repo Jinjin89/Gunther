@@ -5,6 +5,9 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show Listenable;
+import 'package:gunther_mobile/data/services/connection_http_client.dart';
+
 const int liveTranscriptionSampleRate = 24000;
 const int liveTranscriptionBytesPerSample = 2;
 const int _bytesPerMs =
@@ -100,6 +103,7 @@ class LiveTranscriptionErrorEvent extends LiveTranscriptionEvent {
 
 abstract interface class LiveTranscriptionSocket {
   Stream<Object?> get messages;
+  int? get closeCode;
 
   void send(String message);
 
@@ -141,6 +145,11 @@ class LiveTranscriptionService implements LiveTranscriptionSession {
     String apiToken = '',
     String bearerToken = '',
     String context = '',
+    this.workspaceId = '',
+    this.authorizationListenable,
+    this.isAuthorized,
+    this.connectTimeout = const Duration(seconds: 15),
+    this.readyTimeout = const Duration(seconds: 15),
     LiveTranscriptionSocketConnector? connector,
     HttpClient? httpClient,
     LiveTranscriptionReconnectDelay? reconnectDelay,
@@ -149,10 +158,7 @@ class LiveTranscriptionService implements LiveTranscriptionSession {
        _bearerToken = bearerToken,
        _httpClient = httpClient,
        _webSocketUri = _liveTranscriptionUri(baseUri, context),
-       _connector =
-           connector ??
-           ((uri, headers) =>
-               _connectDartIoWebSocket(uri, headers, httpClient)),
+       _connector = connector,
        _reconnectDelay = reconnectDelay ?? _defaultReconnectDelay {
     if (apiToken.isNotEmpty && bearerToken.isNotEmpty) {
       throw ArgumentError(
@@ -166,13 +172,30 @@ class LiveTranscriptionService implements LiveTranscriptionSession {
         'must be a positive, even PCM16 byte count',
       );
     }
+    authorizationListenable?.addListener(_authorizationChanged);
+    _authorizationChanged();
+  }
+
+  final Listenable? authorizationListenable;
+  final bool Function()? isAuthorized;
+  bool _revoked = false;
+
+  void _authorizationChanged() {
+    if (!_revoked && isAuthorized?.call() == false) {
+      _revoked = true;
+      unawaited(stop());
+    }
   }
 
   final String _apiToken;
   final String _bearerToken;
-  final HttpClient? _httpClient;
+  final String workspaceId;
+  final Duration connectTimeout;
+  final Duration readyTimeout;
+  HttpClient? _httpClient;
+  _UpgradeClient? _upgrade;
   final Uri _webSocketUri;
-  final LiveTranscriptionSocketConnector _connector;
+  final LiveTranscriptionSocketConnector? _connector;
   final LiveTranscriptionReconnectDelay _reconnectDelay;
   final int maxBufferedBytes;
   final ListQueue<({int offset, Uint8List pcm})> _retainedPcm = ListQueue();
@@ -182,7 +205,9 @@ class LiveTranscriptionService implements LiveTranscriptionSession {
 
   LiveTranscriptionSocket? _socket;
   StreamSubscription<Object?>? _socketSubscription;
-  Future<void>? _connectionAttempt;
+  Completer<void>? _connectionAttempt;
+  int _generation = 0;
+  Timer? _deadline;
   Timer? _reconnectTimer;
   LiveTranscriptionConnectionState _state =
       LiveTranscriptionConnectionState.idle;
@@ -222,7 +247,7 @@ class LiveTranscriptionService implements LiveTranscriptionSession {
   /// normally and are reported through [events].
   @override
   Future<void> connect() async {
-    if (_disposed) return;
+    if (_disposed || _revoked) return;
     _active = true;
     await _ensureConnected();
   }
@@ -231,7 +256,8 @@ class LiveTranscriptionService implements LiveTranscriptionSession {
   /// throwing a transport failure back into the recording path.
   @override
   void appendPcm(Uint8List pcm) {
-    if (_disposed || pcm.length < liveTranscriptionBytesPerSample) return;
+    if (_disposed || _revoked || pcm.length < liveTranscriptionBytesPerSample)
+      return;
     final alignedLength = pcm.length - (pcm.length % 2);
     final aligned = Uint8List.fromList(pcm.sublist(0, alignedLength));
     final offset = _offeredBytes;
@@ -249,7 +275,7 @@ class LiveTranscriptionService implements LiveTranscriptionSession {
   /// Returns true when the offered audio is flushed, or false if interrupted.
   @override
   Future<bool> commit() {
-    if (_disposed) return Future<bool>.value(false);
+    if (_disposed || !_active) return Future<bool>.value(false);
     final commit = _LiveCommit(
       _offeredBytes,
       math.max(_heardThrough, _reportedLostThrough),
@@ -266,27 +292,7 @@ class LiveTranscriptionService implements LiveTranscriptionSession {
       return;
     }
     _active = false;
-    _ready = false;
-    while (_commits.isNotEmpty) {
-      final commit = _commits.removeFirst();
-      if (!commit.done.isCompleted) commit.done.complete(false);
-    }
-    _reconnectTimer?.cancel();
-    _reconnectTimer = null;
-    final subscription = _socketSubscription;
-    _socketSubscription = null;
-    final socket = _socket;
-    _socket = null;
-    try {
-      await subscription?.cancel();
-    } on Object {
-      // The recording lifecycle must not depend on socket cleanup.
-    }
-    try {
-      await socket?.close(WebSocketStatus.normalClosure, 'stopped');
-    } on Object {
-      // The recording lifecycle must not depend on socket cleanup.
-    }
+    _detach(abandon: true);
     _setState(LiveTranscriptionConnectionState.stopped);
   }
 
@@ -294,25 +300,19 @@ class LiveTranscriptionService implements LiveTranscriptionSession {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    authorizationListenable?.removeListener(_authorizationChanged);
     await stop();
     _httpClient?.close(force: true);
     await _events.close();
   }
 
   Future<void> _ensureConnected() {
+    _authorizationChanged();
     if (!_active || _disposed || _socket != null) return Future<void>.value();
     final existing = _connectionAttempt;
-    if (existing != null) return existing;
-
-    late final Future<void> attempt;
-    attempt = _openConnection().whenComplete(() {
-      if (identical(_connectionAttempt, attempt)) _connectionAttempt = null;
-    });
-    _connectionAttempt = attempt;
-    return attempt;
-  }
-
-  Future<void> _openConnection() async {
+    if (existing != null) return existing.future;
+    final pending = _connectionAttempt = Completer<void>();
+    final generation = ++_generation;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     _setState(
@@ -320,44 +320,58 @@ class LiveTranscriptionService implements LiveTranscriptionSession {
           ? LiveTranscriptionConnectionState.connecting
           : LiveTranscriptionConnectionState.reconnecting,
     );
+    _deadline = Timer(connectTimeout, () => _fail(TimeoutException('upgrade')));
+    unawaited(_openConnection(generation));
+    return pending.future;
+  }
+
+  Future<void> _openConnection(int generation) async {
     try {
       final headers = <String, Object>{
         if (_apiToken.isNotEmpty) 'X-Gunther-Token': _apiToken,
         if (_bearerToken.isNotEmpty)
           HttpHeaders.authorizationHeader: 'Bearer $_bearerToken',
+        if (workspaceId.isNotEmpty) 'X-Gunther-Workspace-Id': workspaceId,
       };
       final startMs = _nextSend ~/ _bytesPerMs;
-      final socket = await _connector(webSocketUri, headers);
-      if (!_active || _disposed) {
-        try {
-          await socket.close(WebSocketStatus.normalClosure, 'inactive');
-        } on Object {
-          // Connection teardown remains best effort.
-        }
+      final connector = _connector;
+      final socket = connector != null
+          ? await connector(webSocketUri, headers)
+          : await _connectDartIoWebSocket(
+              webSocketUri,
+              headers,
+              _upgrade = _UpgradeClient(
+                _httpClient ??= createDefaultHttpClient(),
+              ),
+            );
+      if (_generation == generation) _authorizationChanged();
+      if (_generation != generation) {
+        _closeSocket(socket);
         return;
       }
+      _upgrade = null;
+      _deadline?.cancel();
+      _deadline = Timer(readyTimeout, () => _fail(TimeoutException('ready')));
       _socket = socket;
       _socketStartMs = startMs;
       _firstSentByte = null;
       _ready = false;
       _setState(LiveTranscriptionConnectionState.connected);
       _socketSubscription = socket.messages.listen(
-        (message) => _handleMessage(socket, message),
-        onError: (Object error, StackTrace stackTrace) {
-          _handleTransportFailure(socket, error);
+        (message) {
+          if (_generation == generation) _handleMessage(socket, message);
         },
-        onDone: () => _handleTransportClosed(socket),
-        cancelOnError: false,
+        onError: (Object error) {
+          if (_generation == generation) _fail(error);
+        },
+        onDone: () {
+          if (_generation == generation) _fail(null);
+        },
       );
-    } on Object {
-      _emitError(
-        code: 'connection_failed',
-        message: 'Live transcription is offline; the recording remains local.',
-        recoverable: true,
-      );
-      _scheduleReconnect();
-      // Deliberately absorb connector details, which can contain platform
-      // networking information and are not required by the recording path.
+      _connectionAttempt?.complete();
+      _connectionAttempt = null;
+    } on Object catch (error) {
+      if (_generation == generation) _fail(error);
     }
   }
 
@@ -390,6 +404,8 @@ class LiveTranscriptionService implements LiveTranscriptionSession {
 
     switch (payload) {
       case {'type': 'service.ready'}:
+        _deadline?.cancel();
+        _deadline = null;
         _ready = true;
         _reconnectAttempt = 0;
         _emit(
@@ -432,46 +448,69 @@ class LiveTranscriptionService implements LiveTranscriptionSession {
         _acknowledgeFlush(untilMs);
         _emit(LiveTranscriptionFlushedEvent(untilMs));
       case {'type': 'service.error'}:
+        final code = _string(payload['code']) ?? 'transcription_error';
+        if (code == 'not_configured') {
+          _fail(null, notConfigured: true);
+          return;
+        }
         _emitError(
-          code: _string(payload['code']) ?? 'transcription_error',
-          message:
-              _string(payload['message']) ??
-              'Live transcription failed; the recording remains local.',
+          code: code,
+          message: 'Live transcription failed. The recording remains local.',
           recoverable: true,
         );
     }
   }
 
-  void _handleTransportFailure(LiveTranscriptionSocket socket, Object _error) {
-    if (!identical(_socket, socket)) return;
+  void _fail(Object? error, {bool notConfigured = false}) {
+    final terminal =
+        notConfigured ||
+        error is TlsException ||
+        (error is WebSocketException &&
+            const {401, 403, 409}.contains(error.httpStatusCode)) ||
+        _socket?.closeCode == WebSocketStatus.policyViolation;
     _emitError(
-      code: 'connection_interrupted',
-      message:
-          'Live transcription was interrupted; the recording remains local.',
-      recoverable: true,
+      code: notConfigured
+          ? 'not_configured'
+          : (_socket == null ? 'connection_failed' : 'connection_interrupted'),
+      message: 'Live transcription is offline. The recording remains local.',
+      recoverable: !terminal,
     );
-    _detachSocket(socket);
+    if (terminal) _active = false;
+    _detach(abandon: terminal || error is TimeoutException);
+    _setState(LiveTranscriptionConnectionState.offline);
+    if (!terminal) _scheduleReconnect();
   }
 
-  void _handleTransportClosed(LiveTranscriptionSocket socket) {
-    if (!identical(_socket, socket)) return;
-    _detachSocket(socket);
+  void _closeSocket(LiveTranscriptionSocket socket) {
+    Future<void>.sync(
+      () => socket.close(WebSocketStatus.normalClosure, 'stopped'),
+    ).ignore();
   }
 
-  void _detachSocket(LiveTranscriptionSocket socket) {
-    if (!identical(_socket, socket)) return;
-    _socket = null;
+  void _detach({required bool abandon}) {
+    _generation++;
+    _deadline?.cancel();
+    _deadline = null;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _upgrade?.cancel();
+    _upgrade = null;
+    _connectionAttempt?.complete();
+    _connectionAttempt = null;
+    final subscription = _socketSubscription;
     _socketSubscription = null;
+    final socket = _socket;
+    _socket = null;
     _ready = false;
+    if (subscription != null) Future<void>.sync(subscription.cancel).ignore();
+    if (socket != null) _closeSocket(socket);
     _nextSend = _retainedStart;
     for (final commit in _commits) {
       commit.flushMs = null;
+      if (abandon && !commit.done.isCompleted) commit.done.complete(false);
     }
+    if (abandon) _commits.clear();
     _reportLostAudio();
-    if (_active && !_disposed) {
-      _setState(LiveTranscriptionConnectionState.offline);
-      _scheduleReconnect();
-    }
   }
 
   void _scheduleReconnect() {
@@ -562,13 +601,14 @@ class LiveTranscriptionService implements LiveTranscriptionSession {
   });
 
   bool _sendJson(Map<String, Object> payload) {
+    _authorizationChanged();
     final socket = _socket;
     if (!_ready || socket == null) return false;
     try {
       socket.send(jsonEncode(payload));
       return true;
     } on Object catch (error) {
-      _handleTransportFailure(socket, error);
+      _fail(error);
       return false;
     }
   }
@@ -637,6 +677,9 @@ class _DartIoLiveTranscriptionSocket implements LiveTranscriptionSocket {
   final WebSocket _socket;
 
   @override
+  int? get closeCode => _socket.closeCode;
+
+  @override
   Stream<Object?> get messages => _socket;
 
   @override
@@ -646,6 +689,36 @@ class _DartIoLiveTranscriptionSocket implements LiveTranscriptionSocket {
   Future<void> close([int? code, String? reason]) async {
     await _socket.close(code, reason);
   }
+}
+
+/// WebSocket.connect opens its own GET. Restrict that single operation and
+/// retain the request so a cancelled handshake cannot send credentials later.
+class _UpgradeClient implements HttpClient {
+  _UpgradeClient(this._client);
+  final HttpClient _client;
+  HttpClientRequest? _request;
+  bool _cancelled = false;
+
+  @override
+  Future<HttpClientRequest> openUrl(String method, Uri url) async {
+    final request = await _client.openUrl(method, url);
+    if (_cancelled) {
+      abortHttpRequest(request);
+      throw StateError('Upgrade cancelled.');
+    }
+    _request = request;
+    request.followRedirects = false;
+    return request;
+  }
+
+  void cancel() {
+    _cancelled = true;
+    final request = _request;
+    if (request != null) abortHttpRequest(request);
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 Future<LiveTranscriptionSocket> _connectDartIoWebSocket(
@@ -671,43 +744,9 @@ Duration liveTranscriptionReconnectDelay(int attempt) {
 }
 
 Uri _liveTranscriptionUri(Uri baseUri, String context) {
-  if (!baseUri.hasScheme || baseUri.host.isEmpty) {
-    throw ArgumentError.value(baseUri, 'baseUri', 'must be an absolute URI');
-  }
-  if (baseUri.userInfo.isNotEmpty) {
-    throw ArgumentError.value(baseUri, 'baseUri', 'must not contain user info');
-  }
-  if (baseUri.hasFragment) {
-    throw ArgumentError.value(
-      baseUri,
-      'baseUri',
-      'must not contain a fragment',
-    );
-  }
-  if (baseUri.hasQuery) {
-    throw ArgumentError.value(baseUri, 'baseUri', 'must not contain a query');
-  }
-
-  final scheme = baseUri.scheme.toLowerCase();
-  final webSocketScheme = switch (scheme) {
-    'https' => 'wss',
-    'http' when _isExactLoopback(baseUri.host) => 'ws',
-    'http' => throw ArgumentError.value(
-      baseUri,
-      'baseUri',
-      'cleartext is only allowed for an exact loopback host',
-    ),
-    _ => throw ArgumentError.value(
-      baseUri,
-      'baseUri',
-      'must use https, or loopback http for local development',
-    ),
-  };
-  final basePath = baseUri.path.endsWith('/')
-      ? baseUri.path
-      : '${baseUri.path}/';
-  final endpoint = baseUri
-      .replace(scheme: webSocketScheme, path: basePath)
+  final base = validateApiBaseUri(baseUri);
+  final endpoint = base
+      .replace(scheme: base.scheme == 'https' ? 'wss' : 'ws')
       .resolve('recordings/live');
   final normalizedContext = context.trim();
   return endpoint.replace(
@@ -717,13 +756,6 @@ Uri _liveTranscriptionUri(Uri baseUri, String context) {
       'sample_rate': '$liveTranscriptionSampleRate',
     },
   );
-}
-
-bool _isExactLoopback(String host) {
-  final normalized = host.toLowerCase();
-  return normalized == '127.0.0.1' ||
-      normalized == 'localhost' ||
-      normalized == '::1';
 }
 
 String? _string(Object? value) => value is String ? value : null;

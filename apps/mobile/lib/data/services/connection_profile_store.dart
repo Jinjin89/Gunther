@@ -71,6 +71,7 @@ class FileConnectionProfileStore implements ConnectionProfileStore {
           });
 
   static const _maximumCatalogBytes = 2 * 1024 * 1024;
+  static int _sequence = 0;
   static const _fileName = 'profiles.json';
   final Future<Directory> Function() _directoryProvider;
 
@@ -106,9 +107,20 @@ class FileConnectionProfileStore implements ConnectionProfileStore {
       throw const FormatException('The connection catalog is too large.');
     }
     final file = await _catalogFile(createDirectory: true);
-    final temporary = File('${file.path}.tmp');
-    await temporary.writeAsString(payload, flush: true);
-    await temporary.rename(file.path);
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    final temporary = File('${file.path}.$stamp.${_sequence++}.tmp');
+    await temporary.create(exclusive: true);
+    try {
+      await temporary.writeAsString(payload, flush: true);
+      await temporary.rename(file.path);
+    } on Object {
+      try {
+        await temporary.delete();
+      } on FileSystemException {
+        // Preserve the original write failure.
+      }
+      rethrow;
+    }
   }
 
   Future<File> _catalogFile({required bool createDirectory}) async {

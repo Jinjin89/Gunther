@@ -3,6 +3,7 @@ import { AudioLines, Check, ChevronRight, CircleAlert, Plug, Plus, Server, Trash
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { knowledgeApi } from "../api";
 import { ProviderKeyField, ServiceStatusBadge } from "../components/SettingsFields";
+import { isImeEvent } from "../shortcuts/ime";
 
 const message = (reason: unknown, fallback: string) => reason instanceof Error ? reason.message : fallback;
 
@@ -106,7 +107,7 @@ function ProviderEditor({ provider, onOverview, onRemoved, onNotify }: {
     if (!validUrl({ ...current.current, ...next }.baseUrl)) { change(next); return; }
     void store(next);
   };
-  const enter = (event: KeyboardEvent<HTMLInputElement>) => { if (event.key === "Enter") { event.preventDefault(); commit(); } };
+  const enter = (event: KeyboardEvent<HTMLInputElement>) => { if (event.key === "Enter" && !isImeEvent(event)) { event.preventDefault(); commit(); } };
   const addModel = (id: string) => {
     const clean = id.trim();
     if (!clean || /\s/.test(clean) || draft.models.some((model) => model.id === clean)) return;
@@ -194,7 +195,7 @@ function ProviderEditor({ provider, onOverview, onRemoved, onNotify }: {
             {draft.models.length === 0 && <p className="provider-models-empty">No models yet. Type the id of a model your provider offers.</p>}
           </div>
           <div className="provider-model-add">
-            <input type="text" className="is-mono" value={newModel} placeholder="Model id, e.g. whisper-1" spellCheck={false} aria-label="Model id to add" onChange={(event) => setNewModel(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); addModel(newModel); } }} />
+            <input type="text" className="is-mono" value={newModel} placeholder="Model id, e.g. whisper-1" spellCheck={false} aria-label="Model id to add" onChange={(event) => setNewModel(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !isImeEvent(event)) { event.preventDefault(); addModel(newModel); } }} />
             <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" disabled={!newModel.trim()} onClick={() => addModel(newModel)}><Plus size={13} />Add</button>
           </div>
         </div>
@@ -235,7 +236,7 @@ function RoleRow({ role, overview, onSave }: { role: SpeechRole; overview: Speec
           {provider.models.map((model) => <option key={model.ref} value={model.ref}>{model.label}{provider.keySet || provider.keyOptional ? "" : " (needs a key)"}</option>)}
         </optgroup>)}
       </select>
-      <input className="speech-language" type="text" value={language} maxLength={12} placeholder="Language" aria-label={`${role.label} language`} title="A code like en or zh. Empty lets the model detect it." spellCheck={false} onChange={(event) => setLanguage(event.target.value)} onBlur={commitLanguage} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); commitLanguage(); } }} />
+      <input className="speech-language" type="text" value={language} maxLength={12} placeholder="Language" aria-label={`${role.label} language`} title="A code like en or zh. Empty lets the model detect it." spellCheck={false} onChange={(event) => setLanguage(event.target.value)} onBlur={commitLanguage} onKeyDown={(event) => { if (event.key === "Enter" && !isImeEvent(event)) { event.preventDefault(); commitLanguage(); } }} />
     </div>
     {role.checkAgain !== undefined && <div className="tts-role-options">
       <label className="speech-live" title="Sends the audio a second time for better text.">

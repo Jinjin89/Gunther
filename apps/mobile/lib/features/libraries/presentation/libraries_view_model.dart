@@ -1,45 +1,54 @@
-import 'package:flutter/foundation.dart';
 import 'package:gunther_mobile/data/models/knowledge_base.dart';
-import 'package:gunther_mobile/data/repositories/knowledge_repository.dart';
+import 'package:gunther_mobile/features/home/presentation/home_view_model.dart';
+import 'package:gunther_mobile/shared/widgets/app_error_view.dart';
 
-class LibrariesViewModel extends ChangeNotifier {
-  LibrariesViewModel(this._repository);
+class LibrariesViewModel extends WorkspaceViewModel {
+  LibrariesViewModel(
+    super.store, {
+    super.isAwaitingConnection,
+    super.isConnectionOffline,
+    super.connectionErrorMessage,
+    super.onRetryConnection,
+  });
 
-  final KnowledgeRepository _repository;
-
-  List<KnowledgeBaseSummary> libraries = const [];
-  String? error;
-  bool loading = false;
   bool creating = false;
+  String? createError;
 
-  Future<void> load() async {
-    loading = true;
-    error = null;
-    notifyListeners();
-    try {
-      libraries = await _repository.getKnowledgeBases();
-    } on Object catch (exception) {
-      error = exception.toString();
-    } finally {
-      loading = false;
-      notifyListeners();
-    }
-  }
+  List<KnowledgeBaseSummary> get libraries => store.knowledgeBases;
+
+  @override
+  bool get hasLoaded => store.hasKnowledgeBases;
+  @override
+  String? get dataError => store.knowledgeBasesError;
+  @override
+  bool get dataErrorIsTransient => store.knowledgeBasesErrorIsTransient;
+  @override
+  DateTime? get updatedAt =>
+      store.knowledgeBasesUpdatedAt ?? store.lastCompleteSyncAt;
 
   Future<bool> create(KnowledgeBaseDraft draft) async {
+    if (creating) return false;
     creating = true;
-    error = null;
-    notifyListeners();
+    createError = null;
+    safeNotify();
     try {
-      final created = await _repository.createKnowledgeBase(draft);
-      libraries = [created, ...libraries];
+      await store.createKnowledgeBase(draft);
       return true;
     } on Object catch (exception) {
-      error = exception.toString();
+      createError = friendlyErrorMessage(exception);
       return false;
     } finally {
       creating = false;
-      notifyListeners();
+      safeNotify();
     }
+  }
+
+  @override
+  void clearDataErrors() => store.clearKnowledgeBasesError();
+
+  void clearCreateError() {
+    if (createError == null) return;
+    createError = null;
+    safeNotify();
   }
 }

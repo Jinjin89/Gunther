@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { isImeEvent } from "./ime";
 
 /**
  * Gunther's keyboard shortcuts.
@@ -149,7 +150,7 @@ export function useShortcut(combos: string | readonly string[], handler: (event:
     if (!enabled) return undefined;
     const parsed = signature.split("|");
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      if (event.defaultPrevented || isImeEvent(event)) return;
       const combo = parsed.find((candidate) => matchesCombo(event, candidate));
       if (!combo) return;
       const modified = combo.includes("mod+") || combo === "escape";
@@ -175,7 +176,7 @@ let escapeListening = false;
 let escapeCounter = 0;
 
 function onEscape(event: KeyboardEvent) {
-  if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+  if (event.key !== "Escape" || event.defaultPrevented || isImeEvent(event)) return;
   const top = escapeStack[escapeStack.length - 1];
   if (!top) return;
   event.preventDefault();

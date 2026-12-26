@@ -22,6 +22,13 @@ class OverviewCounts {
   final int entities;
   final int assertions;
   final int provisional;
+
+  Map<String, Object?> toJson() => {
+    'sources': sources,
+    'entities': entities,
+    'assertions': assertions,
+    'provisional': provisional,
+  };
 }
 
 class Overview {
@@ -46,4 +53,10 @@ class Overview {
   final OverviewCounts counts;
   final List<SourceSummary> recentSources;
   final List<Assertion> recentAssertions;
+
+  Map<String, Object?> toJson() => {
+    'counts': counts.toJson(),
+    'recentSources': recentSources.map((item) => item.toJson()).toList(),
+    'recentAssertions': recentAssertions.map((item) => item.toJson()).toList(),
+  };
 }

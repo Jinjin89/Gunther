@@ -183,7 +183,8 @@ def test_tunnel_passes_auth_in_child_env_and_reaps_an_unresponsive_client(
         assert os.environ['https_proxy'] == 'https://proxy.example.net'
         assert all(auth.split(':', 1)[1] not in argument for argument in sys.argv)
         assert sys.argv[1:] == [
-            'client', '--max-retry-count', '-1', '--keepalive', '20s',
+            'client', '--max-retry-count', '-1', '--max-retry-interval', '60s',
+            '--keepalive', '20s',
             {CONTROL_URL!r}, 'R:6100:127.0.0.1:8788',
         ]
         assert not sys.stdin.read()

@@ -38,7 +38,10 @@ import { installExternalLinkHandler } from "./externalLinks";
 import { StartupError } from "./StartupError";
 import { describeError, installLogForwarding, log } from "./log";
 import { initializePersistentStorage } from "./persistentStorage";
+import { installImeGuards } from "./shortcuts/ime";
 
+const removeImeGuards = installImeGuards(window);
+import.meta.hot?.dispose(removeImeGuards);
 document.documentElement.dataset.runtime = "__TAURI_INTERNALS__" in window ? "native" : "web";
 installLogForwarding();
 if ("__TAURI_INTERNALS__" in window) installExternalLinkHandler();

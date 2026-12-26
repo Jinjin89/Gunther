@@ -1,15 +1,39 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:gunther_mobile/data/services/connection_http_client.dart';
+
 class ApiException implements Exception {
-  const ApiException(this.message, this.statusCode);
+  const ApiException(this.message, this.statusCode, {this.errorCode});
 
   final String message;
   final int statusCode;
+  final String? errorCode;
 
   @override
   String toString() => message;
+}
+
+enum ApiRequestOutcome {
+  success,
+  unauthorized,
+  forbidden,
+  workspaceMismatch,
+  certificateError,
+  incompatible,
+  transportFailure,
+  serverError,
+}
+
+typedef ApiOutcomeCallback = void Function(ApiRequestOutcome outcome);
+
+class _ClientPool {
+  _ClientPool(this.client);
+  final HttpClient client;
+  int inFlight = 0;
+  bool retired = false;
 }
 
 class KnowledgeApiService {
@@ -17,13 +41,27 @@ class KnowledgeApiService {
     required String baseUrl,
     String apiToken = '',
     String bearerToken = '',
+    String workspaceId = '',
+    HttpClient Function()? clientFactory,
     HttpClient? client,
-  }) : _baseUrl = Uri.parse(baseUrl.endsWith('/') ? baseUrl : '$baseUrl/'),
+    ApiOutcomeCallback? onRequestOutcome,
+    ApiOutcomeCallback Function()? beginRequest,
+    Duration transferProgressTimeout = const Duration(seconds: 45),
+    Duration requestTimeout = const Duration(seconds: 15),
+    Duration transferTimeout = const Duration(minutes: 2),
+  }) : _baseUrl = validateApiBaseUri(Uri.parse(baseUrl)),
        _apiToken = apiToken,
        _bearerToken = bearerToken,
-       _client =
-           client ??
-           (HttpClient()..connectionTimeout = const Duration(seconds: 10)) {
+       _workspaceId = workspaceId,
+       _beginRequest =
+           beginRequest ??
+           (onRequestOutcome == null ? null : () => onRequestOutcome),
+       _transferProgressTimeout = transferProgressTimeout,
+       _requestTimeout = requestTimeout,
+       _transferTimeout = transferTimeout,
+       _clientFactory =
+           clientFactory ?? (client == null ? createDefaultHttpClient : null),
+       _currentPool = client == null ? null : _ClientPool(client) {
     if (apiToken.isNotEmpty && bearerToken.isNotEmpty) {
       throw ArgumentError(
         'Sidecar and device credentials cannot be used at the same time.',
@@ -34,7 +72,46 @@ class KnowledgeApiService {
   final Uri _baseUrl;
   final String _apiToken;
   final String _bearerToken;
-  final HttpClient _client;
+  final String _workspaceId;
+  // Capture request-specific context exactly once, before the first attempt.
+  final ApiOutcomeCallback Function()? _beginRequest;
+  final Duration _transferProgressTimeout;
+  final Duration _requestTimeout;
+  final Duration _transferTimeout;
+  final HttpClient Function()? _clientFactory;
+  _ClientPool? _currentPool;
+  final _retired = <_ClientPool>{};
+  final Map<(int, String), Future<Object?>> _inFlightGets = {};
+  int _readRevision = 0;
+  bool _closed = false;
+
+  Uri _endpoint(String path, Map<String, String> headers) {
+    const reserved = {
+      HttpHeaders.authorizationHeader,
+      HttpHeaders.hostHeader,
+      'x-gunther-token',
+      'x-gunther-workspace-id',
+    };
+    if (headers.keys.any((key) => reserved.contains(key.toLowerCase()))) {
+      throw ArgumentError('Cannot override workspace request headers.');
+    }
+    final relative = Uri.tryParse(path);
+    if (relative == null ||
+        relative.hasScheme ||
+        relative.hasAuthority ||
+        relative.hasAbsolutePath ||
+        relative.hasFragment ||
+        relative.pathSegments.any(
+          (part) => part.contains('/') || part.contains('\\'),
+        )) {
+      throw ArgumentError('Expected a relative workspace path.');
+    }
+    final uri = _baseUrl.resolveUri(relative);
+    if (uri.origin != _baseUrl.origin || !uri.path.startsWith(_baseUrl.path)) {
+      throw ArgumentError('Path escapes the workspace API.');
+    }
+    return uri;
+  }
 
   void _applyCommonHeaders(HttpClientRequest request) {
     request.headers.set(HttpHeaders.acceptHeader, 'application/json');
@@ -47,12 +124,28 @@ class KnowledgeApiService {
         'Bearer $_bearerToken',
       );
     }
+    if (_workspaceId.isNotEmpty) {
+      request.headers.set('X-Gunther-Workspace-Id', _workspaceId);
+    }
   }
 
-  Future<Object?> get(String path) => _request('GET', path);
+  Future<Object?> get(String path, {Duration? timeout}) {
+    final key = (_readRevision, path);
+    return _inFlightGets.putIfAbsent(
+      key,
+      () => _request('GET', path, timeout: timeout).whenComplete(() {
+        _inFlightGets.remove(key);
+      }),
+    );
+  }
 
-  Future<Object?> post(String path, Map<String, Object?> body) =>
-      _request('POST', path, body: body);
+  void invalidateReadCache() => _readRevision++;
+
+  Future<Object?> post(
+    String path,
+    Map<String, Object?> body, {
+    Duration? timeout,
+  }) => _request('POST', path, body: body, timeout: timeout);
 
   Future<Object?> patch(String path, Map<String, Object?> body) =>
       _request('PATCH', path, body: body);
@@ -66,60 +159,227 @@ class KnowledgeApiService {
     String path,
     Uint8List bytes, {
     Map<String, String> headers = const {},
-  }) async {
-    final request = await _client.openUrl('PUT', _baseUrl.resolve(path));
-    _applyCommonHeaders(request);
-    for (final entry in headers.entries) {
-      request.headers.set(entry.key, entry.value);
-    }
-    request.contentLength = bytes.length;
-    request.add(bytes);
-    return _readResponse(await request.close());
-  }
+  }) => _request('PUT', path, bytes: bytes, headers: headers);
 
   Future<Object?> uploadFile(
     String path,
     File file, {
     required String contentType,
-  }) async {
-    final request = await _client.openUrl('POST', _baseUrl.resolve(path));
-    _applyCommonHeaders(request);
-    request.headers.set(HttpHeaders.contentTypeHeader, contentType);
-    request.contentLength = await file.length();
-    await request.addStream(file.openRead());
-    return _readResponse(await request.close());
-  }
+  }) => _request(
+    'POST',
+    path,
+    file: file,
+    headers: {HttpHeaders.contentTypeHeader: contentType},
+  );
 
   Future<Object?> _request(
     String method,
     String path, {
     Map<String, Object?>? body,
+    Duration? timeout,
     Map<String, String> headers = const {},
+    Uint8List? bytes,
+    File? file,
   }) async {
-    final request = await _client.openUrl(method, _baseUrl.resolve(path));
-    _applyCommonHeaders(request);
-    for (final entry in headers.entries) {
-      request.headers.set(entry.key, entry.value);
+    if (_closed) throw StateError('Workspace client is closed.');
+    final transfer = file != null || bytes != null;
+    final deadline = HttpDeadline(
+      transfer ? _transferTimeout : timeout ?? _requestTimeout,
+      progressTimeout: transfer ? _transferProgressTimeout : null,
+    );
+    final safeHeaders = Map<String, String>.of(headers);
+    final uri = _endpoint(path, safeHeaders);
+    final observer = _beginRequest?.call();
+    final size = file == null
+        ? bytes?.length
+        : await file.length().timeout(
+            deadline.stepTimeout,
+            onTimeout: _localReadTimeout,
+          );
+    if (size != null) deadline.allowTransfer(size);
+    try {
+      for (var attempt = 0; ; attempt++) {
+        if (_closed) throw StateError('Workspace client is closed.');
+        final pool = _currentPool ??= _ClientPool(_clientFactory!());
+        pool.inFlight++;
+        HttpClientRequest? request;
+        HttpClientResponse? response;
+        try {
+          request = await deadline.open(pool.client, method, uri);
+          if (_closed) throw StateError('Workspace client is closed.');
+          _applyCommonHeaders(request);
+          safeHeaders.forEach(request.headers.set);
+          if (size != null) request.contentLength = size;
+          if (transfer) {
+            await _sendTransfer(
+              request,
+              file == null ? _byteChunks(bytes!) : _fileChunks(file),
+              deadline,
+            );
+          } else if (body != null) {
+            request.headers.contentType = ContentType.json;
+            request.write(jsonEncode(body));
+          }
+          response = await request.close().timeout(deadline.stepTimeout);
+          final result = await _readResponse(response, deadline, pool);
+          if (_closed) throw StateError('Workspace client is closed.');
+          if (method != 'GET') invalidateReadCache();
+          _report(observer, ApiRequestOutcome.success);
+          return result;
+        } on Object catch (error) {
+          if (request != null && response == null) abortHttpRequest(request);
+          final interrupted = isHttpInterruption(error);
+          if (!_closed &&
+              identical(pool, _currentPool) &&
+              (interrupted || error is TimeoutException)) {
+            rotateIdleConnections();
+          }
+          if (_closed ||
+              method != 'GET' ||
+              attempt != 0 ||
+              request == null ||
+              !interrupted ||
+              deadline.expired)
+            rethrow;
+        } finally {
+          pool.inFlight--;
+          _drain(pool);
+        }
+      }
+    } on Object catch (error) {
+      _report(observer, switch (error) {
+        ApiException(statusCode: 401) => ApiRequestOutcome.unauthorized,
+        ApiException(statusCode: 403) => ApiRequestOutcome.forbidden,
+        ApiException(
+          statusCode: 409,
+          errorCode: 'workspace_identity_mismatch',
+        ) =>
+          ApiRequestOutcome.workspaceMismatch,
+        ApiException(statusCode: 426) => ApiRequestOutcome.incompatible,
+        ApiException(statusCode: >= 500 && < 600) =>
+          ApiRequestOutcome.serverError,
+        TlsException() => ApiRequestOutcome.certificateError,
+        HttpException() ||
+        SocketException() ||
+        TimeoutException() => ApiRequestOutcome.transportFailure,
+        _ => null,
+      });
+      rethrow;
     }
-    if (body != null) {
-      request.headers.contentType = ContentType.json;
-      request.write(jsonEncode(body));
-    }
-
-    return _readResponse(await request.close());
   }
 
-  Future<Object?> _readResponse(HttpClientResponse response) async {
-    final text = await utf8.decoder.bind(response).join();
-    final decoded = text.isEmpty ? null : jsonDecode(text) as Object?;
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      final message = decoded is Map<String, Object?>
-          ? decoded['detail']?.toString() ?? 'Request failed'
-          : 'Request failed';
-      throw ApiException(message, response.statusCode);
+  void _report(ApiOutcomeCallback? observer, ApiRequestOutcome? outcome) {
+    if (outcome == null || _closed) return;
+    try {
+      observer?.call(outcome);
+    } on Object {
+      // Observation must not change a committed write or hide its failure.
     }
-    return decoded;
   }
 
-  void close() => _client.close(force: true);
+  Never _localReadTimeout() =>
+      throw const FileSystemException('Reading the local upload timed out.');
+
+  Stream<List<int>> _fileChunks(File file) async* {
+    try {
+      yield* file.openRead();
+    } on TimeoutException {
+      _localReadTimeout();
+    }
+  }
+
+  // Match File.openRead's chunk size so a PUT can also show progress
+  // without copying or waiting for the entire recording chunk to flush.
+  Stream<List<int>> _byteChunks(Uint8List bytes) async* {
+    const block = 64 * 1024;
+    for (var offset = 0; offset < bytes.length; offset += block) {
+      final end = offset + block;
+      yield Uint8List.sublistView(
+        bytes,
+        offset,
+        end < bytes.length ? end : bytes.length,
+      );
+    }
+  }
+
+  Future<void> _sendTransfer(
+    HttpClientRequest request,
+    Stream<List<int>> source,
+    HttpDeadline deadline,
+  ) async {
+    final chunks = StreamIterator(source);
+    try {
+      while (await chunks.moveNext().timeout(
+        deadline.stepTimeout,
+        onTimeout: _localReadTimeout,
+      )) {
+        request.add(chunks.current);
+        await request.flush().timeout(deadline.stepTimeout);
+      }
+    } finally {
+      chunks.cancel().ignore();
+    }
+  }
+
+  Future<Object?> _readResponse(
+    HttpClientResponse response,
+    HttpDeadline deadline,
+    _ClientPool pool,
+  ) async {
+    final status = response.statusCode;
+    if (status < 200 || status >= 300) {
+      final code = response.headers['X-Gunther-Error-Code']?.firstOrNull;
+      if (status == HttpStatus.unauthorized ||
+          status == HttpStatus.upgradeRequired ||
+          (status == HttpStatus.conflict &&
+              code == 'workspace_identity_mismatch')) {
+        // A peer must not delay credential revocation by stalling its body.
+        response.listen((_) {}).cancel().ignore();
+        if (identical(pool, _currentPool)) rotateIdleConnections();
+        throw ApiException('Request failed', status, errorCode: code);
+      }
+      var message = 'Request failed';
+      try {
+        final bytes = await deadline.read(
+          response,
+          limit: workspaceControlBodyLimit,
+        );
+        final decoded = jsonDecode(utf8.decode(bytes));
+        if (decoded case {'detail': final String detail}) message = detail;
+      } on Object {
+        // Even a truncated, malformed or stalled error page has a valid status.
+      }
+      throw ApiException(message, status, errorCode: code);
+    }
+    final bytes = await deadline.read(response);
+    return bytes.isEmpty ? null : jsonDecode(utf8.decode(bytes));
+  }
+
+  void rotateIdleConnections() {
+    final pool = _currentPool;
+    if (_clientFactory == null || pool == null || _closed) return;
+    _currentPool = null;
+    pool.retired = true;
+    _retired.add(pool);
+    _drain(pool);
+  }
+
+  void _drain(_ClientPool pool) {
+    // Even graceful HttpClient.close cancels pending opens.
+    if (pool.retired && pool.inFlight == 0 && _retired.remove(pool)) {
+      pool.client.close(force: false);
+    }
+  }
+
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    _inFlightGets.clear();
+    _currentPool?.client.close(force: true);
+    _currentPool = null;
+    for (final pool in _retired) {
+      pool.client.close(force: true);
+    }
+    _retired.clear();
+  }
 }

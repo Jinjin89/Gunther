@@ -2,6 +2,7 @@ import { Pause, Play, RotateCcw, RotateCw, Volume2, VolumeX } from "lucide-react
 import { useCallback, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { formatClock } from "../items/sourceContent";
 import { withShortcut } from "../shortcuts/shortcuts";
+import { isImeEvent } from "../shortcuts/ime";
 
 const SPEEDS = [1, 1.25, 1.5, 2, 0.75];
 const PLAYBACK_ERROR = "The audio file couldn’t be played.";
@@ -123,7 +124,7 @@ export function AudioPlayer({ player, trackMarks, actions, volumeControls = fals
   const playLabel = playing ? "Pause" : "Play";
   const muteLabel = muted ? "Unmute" : "Mute";
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (!enabled || event.defaultPrevented || event.nativeEvent.isComposing || event.altKey
+    if (!enabled || event.defaultPrevented || isImeEvent(event) || event.altKey
       || event.ctrlKey || event.metaKey || event.shiftKey || event.target !== event.currentTarget) return;
     switch (event.key) {
       case " ": player.toggle(); break;

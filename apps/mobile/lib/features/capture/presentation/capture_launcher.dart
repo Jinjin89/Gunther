@@ -64,21 +64,25 @@ class CaptureLauncher extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 16),
-                GridView.count(
+                GridView.builder(
                   shrinkWrap: true,
                   physics: const NeverScrollableScrollPhysics(),
-                  crossAxisCount: 2,
-                  mainAxisSpacing: 10,
-                  crossAxisSpacing: 10,
-                  childAspectRatio: 1.55,
-                  children: CaptureKind.values
-                      .map(
-                        (kind) => _CaptureCard(
-                          kind: kind,
-                          onTap: () => onSelected(kind),
-                        ),
-                      )
-                      .toList(growable: false),
+                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 2,
+                    mainAxisSpacing: 10,
+                    crossAxisSpacing: 10,
+                    mainAxisExtent: MediaQuery.textScalerOf(
+                      context,
+                    ).scale(78).clamp(78.0, 116.0),
+                  ),
+                  itemCount: CaptureKind.values.length,
+                  itemBuilder: (context, index) {
+                    final kind = CaptureKind.values[index];
+                    return _CaptureCard(
+                      kind: kind,
+                      onTap: () => onSelected(kind),
+                    );
+                  },
                 ),
               ],
             ),
@@ -100,7 +104,6 @@ class _CaptureCard extends StatelessWidget {
     return Card(
       child: InkWell(
         key: Key('capture-${kind.name}'),
-        borderRadius: BorderRadius.circular(18),
         onTap: onTap,
         child: Padding(
           padding: const EdgeInsets.all(13),
@@ -113,9 +116,14 @@ class _CaptureCard extends StatelessWidget {
                   mainAxisAlignment: MainAxisAlignment.center,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      kind.label,
-                      style: Theme.of(context).textTheme.titleSmall,
+                    Flexible(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          kind.label,
+                          style: Theme.of(context).textTheme.titleSmall,
+                        ),
+                      ),
                     ),
                     const SizedBox(height: 2),
                     Text(

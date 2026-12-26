@@ -1,6 +1,7 @@
 import type { ConversationCitation } from "@gunther/contracts";
 import { createContext, useContext, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { isImeEvent } from "../../shortcuts/ime";
 import "./citationPreview.css";
 
 export const CitationDetails = createContext<readonly ConversationCitation[]>([]);
@@ -39,7 +40,7 @@ export function CitationButton({ number, index, onCite, title, note, className, 
     };
     const dismiss = () => setDismissed(true);
     const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !isImeEvent(event)) {
         dismiss();
         event.stopPropagation();
       }

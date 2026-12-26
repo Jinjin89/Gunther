@@ -114,6 +114,19 @@ def test_gateway_surface_accepts_pairing_and_bearer_but_never_sidecar_token(
         assert exchanged.status_code == 201
         bearer = {"Authorization": f"Bearer {exchanged.json()['accessToken']}"}
 
+        for target in (b"another-workspace", "工作区".encode()):
+            wrong_target = {**bearer, "X-Gunther-Workspace-Id": target}
+            mismatch = gateway.get("/api/health", headers=wrong_target)
+            assert mismatch.status_code == 409
+            assert mismatch.json() == {"detail": "Workspace identity changed"}
+            assert mismatch.headers["X-Gunther-Error-Code"] == "workspace_identity_mismatch"
+            with (
+                pytest.raises(WebSocketDisconnect) as mismatch_close,
+                gateway.websocket_connect("/api/recordings/live", headers=wrong_target),
+            ):
+                pass
+            assert mismatch_close.value.code == 1008
+
         assert gateway.get("/api/health", headers=bearer).status_code == 200
         assert gateway.get("/api/mobile-gateway/status", headers=bearer).status_code == 403
         assert gateway.post("/api/mobile-gateway/refresh", headers=bearer).status_code == 403

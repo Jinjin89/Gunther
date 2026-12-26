@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:gunther_mobile/app.dart';
 import 'package:gunther_mobile/data/repositories/connection_aware_knowledge_repository.dart';
@@ -17,7 +19,9 @@ Future<void> main() async {
     secretStore: secretStore,
     probe: const WorkspaceConnectionProbe(),
   );
-  await connectionController.initialize();
+  // Load saved local credentials before the first frame, then probe the
+  // network in the background so launch never blocks on a slow mobile link.
+  await connectionController.loadSavedProfile();
 
   final repository = ConnectionAwareKnowledgeRepository(
     connections: connectionController,
@@ -28,19 +32,21 @@ Future<void> main() async {
       connectionController: connectionController,
       liveTranscriptionFactory: (context) {
         try {
-          final profile = connectionController.activeProfile;
-          final secrets = connectionController.activeSecrets;
-          if (profile != null &&
-              secrets != null &&
-              connectionController.canUseWorkspace) {
-            return LiveTranscriptionService(
-              baseUri: profile.baseUri,
-              bearerToken: secrets.accessToken,
-              httpClient: createConnectionHttpClient(profile, secrets),
-              context: context,
-            );
-          }
-          return null;
+          final session = connectionController.verifiedSession;
+          if (session == null) return null;
+          return LiveTranscriptionService(
+            baseUri: session.profile.baseUri,
+            bearerToken: session.secrets.accessToken,
+            workspaceId: session.profile.workspaceId,
+            authorizationListenable: connectionController,
+            isAuthorized: () =>
+                connectionController.isSessionAuthorized(session),
+            httpClient: createConnectionHttpClient(
+              session.profile,
+              session.secrets,
+            ),
+            context: context,
+          );
         } on ArgumentError {
           // Local recording remains available when the profile cannot start STT.
           return null;
@@ -50,4 +56,5 @@ Future<void> main() async {
       },
     ),
   );
+  unawaited(connectionController.ensureVerified(silent: true));
 }

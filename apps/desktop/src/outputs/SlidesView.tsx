@@ -18,6 +18,7 @@ import { deckStageStyle } from "./deck/theme";
 import { useBrandTheme } from "./deck/brandStore";
 import { DeckThemeMenu } from "./deck/DeckThemeMenu";
 import { DeckStyleMenu } from "./deck/DeckStyleMenu";
+import { isImeEvent } from "../shortcuts/ime";
 import "reveal.js/reveal.css";
 
 /** Reveal's settings: a 16:9 deck inside its box, moved by keys only while it has focus. */
@@ -152,7 +153,7 @@ export function SlidesView({ artifact, onCite, onSlide, onAsk, goTo, changed, on
     if (!presenting) return undefined;
     // Reveal takes Esc for its overview and cancels the event, so Esc has to be taken before it gets there.
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.isComposing || !layer.current?.contains(document.activeElement)) return;
+      if (event.key !== "Escape" || isImeEvent(event) || !layer.current?.contains(document.activeElement)) return;
       event.preventDefault();
       event.stopPropagation();
       leave();

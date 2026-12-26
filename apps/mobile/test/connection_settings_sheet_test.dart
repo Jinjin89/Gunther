@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gunther_mobile/data/models/connection_profile.dart';
@@ -7,6 +9,79 @@ import 'package:gunther_mobile/features/connection/presentation/connection_contr
 import 'package:gunther_mobile/features/connection/presentation/connection_settings_sheet.dart';
 
 void main() {
+  testWidgets(
+    'Check connection shows the port and verification time and resumes sync only when online',
+    (tester) async {
+      final paired = await const _FakePairingService().exchange(
+        baseUri: Uri.parse('https://knowledge.example:6100/api/'),
+        pairingId: 'pair',
+        pairingCode: 'code',
+        deviceName: 'Phone',
+        platform: 'ios',
+      );
+      final profile = paired.profile.copyWith(
+        lastConnectedAt: DateTime.now().toUtc().subtract(
+          const Duration(minutes: 5),
+        ),
+      );
+      final store = _MemoryProfileStore()
+        ..value = ConnectionProfileCatalog(
+          profiles: [profile],
+          activeProfileId: profile.id,
+        );
+      final secrets = MemoryConnectionSecretStore();
+      await secrets.write(profile.id, paired.secrets);
+      final probe = _PendingProbe();
+      final controller = ConnectionController(
+        profileStore: store,
+        secretStore: secrets,
+        probe: probe,
+      );
+      addTearDown(controller.dispose);
+      await controller.loadSavedProfile();
+      var changes = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ConnectionSettingsSheet(
+              controller: controller,
+              onConnectionChanged: () async {
+                changes++;
+              },
+            ),
+          ),
+        ),
+      );
+      expect(find.text('knowledge.example:6100'), findsOneWidget);
+      expect(find.text('Last verified 5m ago'), findsOneWidget);
+      final check = find.byKey(const Key('refresh-workspace-connection'));
+      await tester.tap(check);
+      await tester.pump();
+      expect(controller.isChecking, isTrue);
+      expect(tester.widget<OutlinedButton>(check).onPressed, isNull);
+      expect(changes, 0);
+      probe.result.complete(
+        const ConnectionProbeResult(outcome: ConnectionProbeOutcome.offline),
+      );
+      await tester.pumpAndSettle();
+      expect(controller.status, WorkspaceConnectionStatus.offline);
+      expect(tester.widget<OutlinedButton>(check).onPressed, isNotNull);
+      expect(changes, 0);
+
+      probe.result = Completer<ConnectionProbeResult>();
+      await tester.tap(check);
+      await tester.pump();
+      expect(changes, 0);
+      probe.result.complete(
+        await const _OnlineProbe().check(profile, paired.secrets),
+      );
+      await tester.pumpAndSettle();
+      expect(controller.status, WorkspaceConnectionStatus.online);
+      expect(find.text('Last verified Just now'), findsOneWidget);
+      expect(changes, 1);
+    },
+  );
+
   testWidgets('pairs, reports online, and disconnects without exposing token', (
     tester,
   ) async {
@@ -51,15 +126,20 @@ Pairing code: abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ''',
     await tester.tap(find.byKey(const Key('apply-pairing-bundle')));
     await tester.pump();
     expect(
-      find.textContaining('Review the workspace address and device name'),
-      findsOneWidget,
-    );
-    expect(
       tester
           .widget<TextField>(find.byKey(const Key('workspace-address')))
           .controller
           ?.text,
       'https://knowledge.example/api/',
+    );
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('connection-feedback')),
+      220,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(
+      find.textContaining('Review the workspace address and device name'),
+      findsOneWidget,
     );
     await tester.scrollUntilVisible(
       find.byKey(const Key('pair-workspace')),
@@ -207,4 +287,14 @@ class _OnlineProbe implements ConnectionProbe {
     workspaceId: profile.workspaceId,
     protocolVersion: profile.protocolVersion,
   );
+}
+
+class _PendingProbe implements ConnectionProbe {
+  var result = Completer<ConnectionProbeResult>();
+
+  @override
+  Future<ConnectionProbeResult> check(
+    ConnectionProfile profile,
+    ConnectionSecrets secrets,
+  ) => result.future;
 }

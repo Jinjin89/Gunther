@@ -8,6 +8,7 @@ import { ProgressRing } from "./ProgressRing";
 import { sendRecordingControl, useRecordingStatus, type RecordingStatus } from "./recordingStatus";
 import { activityProgress, ago, clock, earlierRows, failureKey, FLASH_MS, isActive, nowRows, pillView, type PillView } from "./summary";
 import { useActivity } from "./useActivity";
+import { isImeEvent } from "../shortcuts/ime";
 
 const OFFLINE_HINT = "The local knowledge service is not responding. New captures stay on this device and are sent when it returns.";
 const IDLE_HINT = "Everything is stored on this device";
@@ -175,7 +176,7 @@ function ActivityPanel({ anchor, items, recording, now: openedAt, onClose, onOpe
     return () => clearInterval(timer);
   }, []);
   useEffect(() => {
-    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") { event.stopPropagation(); onClose(); } };
+    const escape = (event: KeyboardEvent) => { if (event.key === "Escape" && !isImeEvent(event)) { event.stopPropagation(); onClose(); } };
     const outside = (event: MouseEvent) => {
       const target = event.target as Node;
       if (panel.current?.contains(target) || anchor.current?.contains(target)) return;

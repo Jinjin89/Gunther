@@ -6,6 +6,7 @@ import { ProviderKeyField, ServiceStatusBadge } from "../components/SettingsFiel
 import { useSavedDraft } from "../models/SpeechSettings";
 import { readAloud } from "./readAloud";
 import { allowSpeakerSound } from "./speakerAccess";
+import { isImeEvent } from "../shortcuts/ime";
 
 const message = (reason: unknown, fallback: string) => reason instanceof Error ? reason.message : fallback;
 const megabytes = (bytes: number) => bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
@@ -63,7 +64,7 @@ function OptionField({ option, value, onChange }: { option: TtsOption; value: st
   return <span className="tts-option" title={option.help || undefined}>
     <label htmlFor={id}>{option.label}</label>
     {custom
-      ? <input id={id} type="text" value={typed} maxLength={80} spellCheck={false} onChange={(event) => setTyped(event.target.value)} onBlur={commit} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); commit(); } }} />
+      ? <input id={id} type="text" value={typed} maxLength={80} spellCheck={false} onChange={(event) => setTyped(event.target.value)} onBlur={commit} onKeyDown={(event) => { if (event.key === "Enter" && !isImeEvent(event)) { event.preventDefault(); commit(); } }} />
       : <select id={id} value={value} onChange={(event) => { if (event.target.value === "\u0000custom") setCustom(true); else onChange(event.target.value); }}>
         {option.choices.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
         {option.allowCustom && <option value={"\u0000custom"}>Other…</option>}
@@ -156,7 +157,7 @@ function ProviderEditor({ provider, onOverview, onRemoved, onNotify, onChecked }
     if (!validUrl({ ...current.current, ...next }.baseUrl)) { edit(next); return; }
     void store(next);
   };
-  const enter = (event: KeyboardEvent<HTMLInputElement>) => { if (event.key === "Enter") { event.preventDefault(); commit(); } };
+  const enter = (event: KeyboardEvent<HTMLInputElement>) => { if (event.key === "Enter" && !isImeEvent(event)) { event.preventDefault(); commit(); } };
   const addModel = (id: string) => {
     const clean = id.trim();
     if (!clean || /\s/.test(clean) || draft.models.some((model) => model.id === clean)) return;
@@ -228,7 +229,7 @@ function ProviderEditor({ provider, onOverview, onRemoved, onNotify, onChecked }
             {draft.models.length === 0 && <p className="provider-models-empty">No models yet. Type the id of a model your supplier offers.</p>}
           </div>
           <div className="provider-model-add">
-            <input type="text" className="is-mono" value={newModel} placeholder="Model id, e.g. qwen-audio-3.1-tts-flash" spellCheck={false} aria-label="Model id to add" onChange={(event) => setNewModel(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); addModel(newModel); } }} />
+            <input type="text" className="is-mono" value={newModel} placeholder="Model id, e.g. qwen-audio-3.1-tts-flash" spellCheck={false} aria-label="Model id to add" onChange={(event) => setNewModel(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !isImeEvent(event)) { event.preventDefault(); addModel(newModel); } }} />
             <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" disabled={!newModel.trim()} onClick={() => addModel(newModel)}><Plus size={13} />Add</button>
           </div>
         </div>

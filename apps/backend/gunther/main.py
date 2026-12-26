@@ -492,10 +492,13 @@ def create_app(
                             status_code=503,
                             content={"detail": "Workspace identity is unavailable"},
                         )
-                    if not secrets.compare_digest(expected_workspace_id, actual_workspace_id):
+                    if not secrets.compare_digest(
+                        expected_workspace_id.encode("utf-8"), actual_workspace_id.encode("utf-8")
+                    ):
                         return JSONResponse(
                             status_code=409,
                             content={"detail": "Workspace identity changed"},
+                            headers={"X-Gunther-Error-Code": "workspace_identity_mismatch"},
                         )
                 return await call_next(request)
 

@@ -4,6 +4,7 @@ import { AudioLines, BookOpenText, Camera, ChevronRight, FileText, GripVertical,
 import type { SourceKind } from "@gunther/contracts";
 import { rowDetail, type ContentsRow as Row } from "./contentsTree";
 import { SectionMenu, SourceMenu, type SectionActions } from "./SectionMenu";
+import { isImeEvent } from "../shortcuts/ime";
 
 export const kindIcon: Record<SourceKind, LucideIcon> = {
   note: NotebookText, paper: BookOpenText, link: Link2, file: FileText, image: Camera, table: Table2, recording: AudioLines, course: AudioLines,
@@ -48,6 +49,7 @@ export function TitleEditor({ value, label, onSave, onCancel }: { value: string;
   };
   const keys = (event: KeyboardEvent) => {
     event.stopPropagation();
+    if (isImeEvent(event)) return;
     if (event.key === "Enter") { event.preventDefault(); finish(true); }
     if (event.key === "Escape") { event.preventDefault(); finish(false); }
   };

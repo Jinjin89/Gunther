@@ -866,3 +866,40 @@ def test_forced_parent_stop_reaps_chisel_while_refresh_is_busy(tmp_path: Path, m
             os.close(read_fd)
     finally:
         controller.stop()
+
+
+def test_mobile_gateway_sets_keep_alive_above_client_idle_pool(
+    tmp_path: Path, monkeypatch
+) -> None:
+    captured_configs: list[desktop_server.uvicorn.Config] = []
+
+    class FakeServer:
+        def __init__(self, config, _on_started) -> None:
+            captured_configs.append(config)
+            self.should_exit = False
+            self.startup_error = None
+
+        def run(self, sockets=None) -> None:
+            return None
+
+    class FakeListener:
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(desktop_server, "_bind_loopback_socket", lambda _port: FakeListener())
+    monkeypatch.setattr(desktop_server, "_GatewayUvicornServer", FakeServer)
+    store = ServiceSettingsStore(tmp_path / "service-settings.json")
+    store.save_relay(url="https://relay.example.net", token="synthetic-relay-token")
+    runtime = MobileGatewayRuntime(enabled=True)
+    handle = desktop_server._start_mobile_gateway(
+        tmp_path, settings_for(tmp_path), runtime, 19000, store
+    )
+    try:
+        assert handle.wait_settled()
+        assert len(captured_configs) == 1
+        assert (
+            captured_configs[0].timeout_keep_alive
+            == desktop_server.MOBILE_GATEWAY_KEEP_ALIVE_SECONDS
+        )
+    finally:
+        handle.stop()

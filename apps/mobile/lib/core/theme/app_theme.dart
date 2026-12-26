@@ -14,32 +14,33 @@ abstract final class AppTheme {
   static const lineStrong = Color(0x3D1A1A18);
 
   static ThemeData get light {
-    final colorScheme = ColorScheme.fromSeed(
-      seedColor: brand,
-      brightness: Brightness.light,
-    ).copyWith(
-      primary: ink,
-      onPrimary: Colors.white,
-      primaryContainer: active,
-      onPrimaryContainer: ink,
-      secondary: brand,
-      onSecondary: Colors.white,
-      secondaryContainer: hover,
-      onSecondaryContainer: ink,
-      tertiary: brand,
-      onTertiary: Colors.white,
-      surface: canvas,
-      onSurface: ink,
-      onSurfaceVariant: muted,
-      surfaceContainerLowest: canvas,
-      surfaceContainerLow: surfaceSoft,
-      surfaceContainer: surfaceSoft,
-      surfaceContainerHigh: hover,
-      surfaceContainerHighest: active,
-      surfaceTint: Colors.transparent,
-      outline: lineStrong,
-      outlineVariant: line,
-    );
+    final colorScheme =
+        ColorScheme.fromSeed(
+          seedColor: brand,
+          brightness: Brightness.light,
+        ).copyWith(
+          primary: ink,
+          onPrimary: Colors.white,
+          primaryContainer: active,
+          onPrimaryContainer: ink,
+          secondary: brand,
+          onSecondary: Colors.white,
+          secondaryContainer: hover,
+          onSecondaryContainer: ink,
+          tertiary: brand,
+          onTertiary: Colors.white,
+          surface: canvas,
+          onSurface: ink,
+          onSurfaceVariant: muted,
+          surfaceContainerLowest: canvas,
+          surfaceContainerLow: surfaceSoft,
+          surfaceContainer: surfaceSoft,
+          surfaceContainerHigh: hover,
+          surfaceContainerHighest: active,
+          surfaceTint: Colors.transparent,
+          outline: lineStrong,
+          outlineVariant: line,
+        );
     return ThemeData(
       colorScheme: colorScheme,
       scaffoldBackgroundColor: canvas,
@@ -64,6 +65,7 @@ abstract final class AppTheme {
         foregroundColor: Colors.white,
       ),
       cardTheme: CardThemeData(
+        clipBehavior: Clip.antiAlias,
         color: canvas,
         elevation: 0,
         margin: EdgeInsets.zero,
@@ -72,6 +74,15 @@ abstract final class AppTheme {
           borderRadius: BorderRadius.circular(16),
           side: const BorderSide(color: line),
         ),
+      ),
+      chipTheme: ChipThemeData(
+        backgroundColor: surfaceSoft,
+        selectedColor: active,
+        side: const BorderSide(color: line),
+        showCheckmark: false,
+        labelStyle: const TextStyle(color: ink),
+        secondaryLabelStyle: const TextStyle(color: ink),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
       ),
       dividerTheme: const DividerThemeData(color: line, thickness: 1),
       inputDecorationTheme: InputDecorationTheme(

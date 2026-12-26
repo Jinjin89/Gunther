@@ -10,6 +10,8 @@ class InboxKnowledgeBaseRef {
 
   final String id;
   final String title;
+
+  Map<String, Object?> toJson() => {'id': id, 'title': title};
 }
 
 class InboxItem {
@@ -72,4 +74,21 @@ class InboxItem {
 
   bool get canBeFiled =>
       state == 'unfiled' && (sourceId != null || noteId != null);
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'itemType': itemType,
+    'state': state,
+    'title': title,
+    'preview': preview,
+    'sourceKind': sourceKind,
+    'knowledgeBases': knowledgeBases.map((item) => item.toJson()).toList(),
+    'sourceId': sourceId,
+    'noteId': noteId,
+    'proposalId': proposalId,
+    'proposalStatus': proposalStatus,
+    'assertionCount': assertionCount,
+    'createdAt': createdAt.toUtc().toIso8601String(),
+    'updatedAt': updatedAt.toUtc().toIso8601String(),
+  };
 }

@@ -16,6 +16,8 @@ class EntityReference {
   final String id;
   final String label;
   final String type;
+
+  Map<String, Object?> toJson() => {'id': id, 'label': label, 'type': type};
 }
 
 class Evidence {
@@ -36,6 +38,12 @@ class Evidence {
   final String id;
   final String quote;
   final String locator;
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'quote': quote,
+    'locator': locator,
+  };
 }
 
 class Assertion {
@@ -77,4 +85,15 @@ class Assertion {
   final EntityReference object;
   final String sourceTitle;
   final List<Evidence> evidence;
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'predicate': predicate,
+    'confidence': confidence,
+    'status': status,
+    'subject': subject.toJson(),
+    'object': object.toJson(),
+    'source': {'title': sourceTitle},
+    'evidence': evidence.map((item) => item.toJson()).toList(),
+  };
 }

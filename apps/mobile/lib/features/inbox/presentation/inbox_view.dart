@@ -1,124 +1,130 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:gunther_mobile/core/theme/app_theme.dart';
 import 'package:gunther_mobile/data/models/inbox_item.dart';
 import 'package:gunther_mobile/data/models/knowledge_base.dart';
 import 'package:gunther_mobile/features/inbox/presentation/inbox_view_model.dart';
-import 'package:gunther_mobile/shared/widgets/app_error_view.dart';
+import 'package:gunther_mobile/features/libraries/presentation/libraries_view.dart';
+import 'package:gunther_mobile/shared/formatters/relative_time.dart';
 
 class InboxView extends StatelessWidget {
-  const InboxView({
-    required this.viewModel,
-    required this.onChanged,
-    super.key,
-  });
+  const InboxView({required this.viewModel, super.key});
 
   final InboxViewModel viewModel;
-  final Future<void> Function() onChanged;
 
   Future<void> _chooseLibrary(BuildContext context, InboxItem item) async {
-    if (viewModel.libraries.isEmpty) {
+    if (viewModel.filingId != null) return;
+    final libraries = viewModel.libraries;
+    if (libraries.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Create a library before filing this item.'),
+        SnackBar(
+          content: Text(
+            viewModel.hasLibraries
+                ? 'Create a library before filing this item.'
+                : 'Libraries haven’t loaded yet. Pull down to refresh.',
+          ),
         ),
       );
       return;
     }
-    final selected = await showModalBottomSheet<String>(
+    final chosen = await showModalBottomSheet<KnowledgeBaseSummary>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
-      builder: (context) =>
-          _LibraryPicker(item: item, libraries: viewModel.libraries),
+      showDragHandle: true,
+      builder: (context) => _LibraryPicker(item: item, libraries: libraries),
     );
-    if (selected == null) return;
-    final success = await viewModel.file(item, selected);
-    if (success) await onChanged();
+    if (chosen == null || !context.mounted) return;
+    // The snapshot can refresh while a sheet is open.
+    if (!viewModel.libraries.any((library) => library.id == chosen.id) ||
+        !viewModel.allItems.any(
+          (current) =>
+              current.id == item.id &&
+              current.sourceId == item.sourceId &&
+              current.noteId == item.noteId &&
+              current.canBeFiled,
+        )) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('The item or library is no longer available.'),
+        ),
+      );
+      return;
+    }
+    final success = await viewModel.file(item, chosen.id);
+    if (success && context.mounted) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Added to ${chosen.title}.')));
+    }
+  }
+
+  Future<void> _openDetail(BuildContext context, InboxItem item) async {
+    final shouldFile = await showModalBottomSheet<bool>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
+      builder: (context) => _InboxItemDetailSheet(item: item),
+    );
+    if (shouldFile == true && context.mounted) {
+      await _chooseLibrary(context, item);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: viewModel,
-      builder: (context, _) {
-        if (viewModel.loading && viewModel.items.isEmpty) {
-          return const Center(child: CircularProgressIndicator());
-        }
-        if (viewModel.error != null && viewModel.items.isEmpty) {
-          return AppErrorView(
-            message: viewModel.error!,
-            onRetry: viewModel.load,
-          );
-        }
-
-        return Column(
+    return WorkspaceTab(
+      viewModel: viewModel,
+      headerBuilder: (_) => SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+        child: Row(
           children: [
-            SizedBox(
-              height: 54,
-              child: ListView(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 8,
-                ),
-                children: [
-                  _FilterChip(
-                    label: 'All',
-                    selected: viewModel.filter == null,
-                    onTap: () => viewModel.setFilter(null),
-                  ),
-                  _FilterChip(
-                    label: 'Unfiled',
-                    selected: viewModel.filter == 'unfiled',
-                    onTap: () => viewModel.setFilter('unfiled'),
-                  ),
-                  _FilterChip(
-                    label: 'Review',
-                    selected: viewModel.filter == 'needs_review',
-                    onTap: () => viewModel.setFilter('needs_review'),
-                  ),
-                ],
-              ),
+            _FilterChip(
+              label: 'All',
+              count: viewModel.hasLoaded ? viewModel.allCount : null,
+              selected: viewModel.filter == null,
+              onTap: () => viewModel.setFilter(null),
             ),
-            if (viewModel.error != null)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: Theme.of(context).colorScheme.errorContainer,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Text(viewModel.error!),
-                  ),
-                ),
-              ),
-            Expanded(
-              child: RefreshIndicator(
-                onRefresh: viewModel.load,
-                child: viewModel.items.isEmpty
-                    ? const _EmptyInbox()
-                    : ListView.builder(
-                        key: const PageStorageKey('inbox-list'),
-                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 112),
-                        itemCount: viewModel.items.length,
-                        itemBuilder: (context, index) {
-                          final item = viewModel.items[index];
-                          return Padding(
-                            padding: const EdgeInsets.only(bottom: 12),
-                            child: _InboxCard(
-                              item: item,
-                              filing: viewModel.filingId == item.id,
-                              onFile: item.canBeFiled
-                                  ? () => _chooseLibrary(context, item)
-                                  : null,
-                            ),
-                          );
-                        },
-                      ),
-              ),
+            _FilterChip(
+              label: 'Unfiled',
+              count: viewModel.hasLoaded ? viewModel.unfiledCount : null,
+              selected: viewModel.filter == 'unfiled',
+              onTap: () => viewModel.setFilter('unfiled'),
+            ),
+            _FilterChip(
+              label: 'Review',
+              count: viewModel.hasLoaded ? viewModel.reviewCount : null,
+              selected: viewModel.filter == 'needs_review',
+              onTap: () => viewModel.setFilter('needs_review'),
             ),
           ],
+        ),
+      ),
+      builder: (_) {
+        final items = viewModel.items;
+        if (items.isEmpty) return _EmptyInbox(viewModel: viewModel);
+        return ListView.builder(
+          key: const PageStorageKey('inbox-list'),
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 112),
+          itemCount: items.length,
+          itemBuilder: (_, index) {
+            final item = items[index];
+            return Padding(
+              key: ValueKey(item.id),
+              padding: const EdgeInsets.only(bottom: 10),
+              child: _InboxCard(
+                item: item,
+                filing: viewModel.filingId == item.id,
+                onTap: () => _openDetail(context, item),
+                onFile: viewModel.filingId == null
+                    ? () => _chooseLibrary(context, item)
+                    : null,
+              ),
+            );
+          },
         );
       },
     );
@@ -128,11 +134,13 @@ class InboxView extends StatelessWidget {
 class _FilterChip extends StatelessWidget {
   const _FilterChip({
     required this.label,
+    required this.count,
     required this.selected,
     required this.onTap,
   });
 
   final String label;
+  final int? count;
   final bool selected;
   final VoidCallback onTap;
 
@@ -141,7 +149,21 @@ class _FilterChip extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.only(right: 8),
       child: ChoiceChip(
-        label: Text(label),
+        label: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(label),
+            if (count != null) ...[
+              const SizedBox(width: 6),
+              Text(
+                '$count',
+                style: Theme.of(
+                  context,
+                ).textTheme.labelSmall?.copyWith(color: AppTheme.muted),
+              ),
+            ],
+          ],
+        ),
         selected: selected,
         onSelected: (_) => onTap(),
       ),
@@ -153,72 +175,180 @@ class _InboxCard extends StatelessWidget {
   const _InboxCard({
     required this.item,
     required this.filing,
+    required this.onTap,
     required this.onFile,
   });
 
   final InboxItem item;
   final bool filing;
+  final VoidCallback onTap;
   final VoidCallback? onFile;
 
   @override
   Widget build(BuildContext context) {
     return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                _TypeIcon(item: item),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _ItemHeader(item: item),
+              if (item.preview.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(
+                  item.preview,
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(
+                    context,
+                  ).textTheme.bodyMedium?.copyWith(color: AppTheme.muted),
+                ),
+              ],
+              if (item.canBeFiled ||
+                  item.knowledgeBases.isNotEmpty ||
+                  item.assertionCount > 0) ...[
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Wrap(
+                    spacing: 10,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
-                      Text(
-                        item.title,
-                        style: Theme.of(context).textTheme.titleMedium,
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        _stateLabel(item.state),
-                        style: Theme.of(context).textTheme.labelMedium
-                            ?.copyWith(
-                              color: Theme.of(context).colorScheme.primary,
-                            ),
-                      ),
+                      if (item.canBeFiled)
+                        FilledButton.tonalIcon(
+                          style: FilledButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                          ),
+                          onPressed: onFile,
+                          icon: const Icon(Icons.drive_file_move_outline),
+                          label: Text(filing ? 'Filing…' : 'Add to library'),
+                        ),
+                      ..._itemDetails(context, item),
                     ],
                   ),
                 ),
               ],
-            ),
-            if (item.preview.isNotEmpty) ...[
-              const SizedBox(height: 12),
-              Text(item.preview, maxLines: 3, overflow: TextOverflow.ellipsis),
             ],
-            if (item.knowledgeBases.isNotEmpty) ...[
-              const SizedBox(height: 10),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ItemHeader extends StatelessWidget {
+  const _ItemHeader({required this.item, this.expanded = false});
+
+  final InboxItem item;
+  final bool expanded;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context).textTheme;
+    return Row(
+      children: [
+        InboxTypeIcon(item: item),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
               Text(
-                item.knowledgeBases.map((library) => library.title).join(' · '),
-                style: Theme.of(context).textTheme.labelSmall,
+                item.title,
+                style: expanded ? theme.titleLarge : theme.titleMedium,
+                maxLines: expanded ? null : 2,
+                overflow: expanded
+                    ? TextOverflow.visible
+                    : TextOverflow.ellipsis,
+              ),
+              const SizedBox(height: 2),
+              Text(
+                '${_stateLabel(item.state)} · ${formatRelativeTime(item.updatedAt)}',
+                style: theme.labelMedium?.copyWith(color: AppTheme.muted),
               ),
             ],
-            if (item.assertionCount > 0) ...[
-              const SizedBox(height: 8),
-              Text('${item.assertionCount} claims need review'),
-            ],
-            if (onFile != null) ...[
-              const SizedBox(height: 14),
-              Align(
-                alignment: Alignment.centerRight,
-                child: FilledButton.tonalIcon(
-                  onPressed: filing ? null : onFile,
-                  icon: const Icon(Icons.drive_file_move_outline),
-                  label: Text(filing ? 'Filing…' : 'Add to library'),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+List<Widget> _itemDetails(BuildContext context, InboxItem item) {
+  final style = Theme.of(context).textTheme.labelMedium;
+  return [
+    if (item.knowledgeBases.isNotEmpty)
+      Text(
+        item.knowledgeBases.map((library) => library.title).join(' · '),
+        style: style,
+      ),
+    if (item.assertionCount > 0)
+      Text('${item.assertionCount} claims need review', style: style),
+  ];
+}
+
+class _InboxItemDetailSheet extends StatelessWidget {
+  const _InboxItemDetailSheet({required this.item});
+
+  final InboxItem item;
+
+  @override
+  Widget build(BuildContext context) {
+    final text = item.preview.isNotEmpty ? item.preview : item.title;
+    final details = _itemDetails(context, item);
+    return DraggableScrollableSheet(
+      expand: false,
+      initialChildSize: 0.55,
+      minChildSize: 0.35,
+      maxChildSize: 0.9,
+      builder: (context, scrollController) => Padding(
+        padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(
+              child: ListView(
+                controller: scrollController,
+                children: [
+                  _ItemHeader(item: item, expanded: true),
+                  if (details.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    Wrap(spacing: 10, runSpacing: 4, children: details),
+                  ],
+                  const SizedBox(height: 14),
+                  SelectableText(
+                    item.preview.isNotEmpty ? item.preview : 'No preview text.',
+                    style: Theme.of(context).textTheme.bodyLarge,
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
+            Wrap(
+              spacing: 10,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    await Clipboard.setData(ClipboardData(text: text));
+                    if (!context.mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Copied to clipboard.')),
+                    );
+                  },
+                  icon: const Icon(Icons.content_copy, size: 18),
+                  label: const Text('Copy'),
                 ),
-              ),
-            ],
+                if (item.canBeFiled)
+                  FilledButton.icon(
+                    onPressed: () => Navigator.of(context).pop(true),
+                    icon: const Icon(Icons.drive_file_move_outline),
+                    label: const Text('Add to library'),
+                  ),
+              ],
+            ),
           ],
         ),
       ),
@@ -226,8 +356,8 @@ class _InboxCard extends StatelessWidget {
   }
 }
 
-class _TypeIcon extends StatelessWidget {
-  const _TypeIcon({required this.item});
+class InboxTypeIcon extends StatelessWidget {
+  const InboxTypeIcon({required this.item, super.key});
 
   final InboxItem item;
 
@@ -237,55 +367,109 @@ class _TypeIcon extends StatelessWidget {
       'recording' => Icons.graphic_eq,
       'link' => Icons.link,
       'paper' || 'file' => Icons.description_outlined,
+      'image' => Icons.image_outlined,
       _ =>
         item.itemType == 'knowledge_suggestion'
             ? Icons.auto_awesome_outlined
             : Icons.notes_outlined,
     };
     return CircleAvatar(
+      radius: 18,
       backgroundColor: Theme.of(context).colorScheme.primaryContainer,
-      child: Icon(icon),
+      child: Icon(icon, size: 20),
     );
   }
 }
 
-class _LibraryPicker extends StatelessWidget {
+class _LibraryPicker extends StatefulWidget {
   const _LibraryPicker({required this.item, required this.libraries});
 
   final InboxItem item;
   final List<KnowledgeBaseSummary> libraries;
 
   @override
+  State<_LibraryPicker> createState() => _LibraryPickerState();
+}
+
+class _LibraryPickerState extends State<_LibraryPicker> {
+  late final _libraries = [...widget.libraries]
+    ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+  String _query = '';
+
+  @override
   Widget build(BuildContext context) {
-    return DraggableScrollableSheet(
-      expand: false,
-      initialChildSize: 0.55,
-      minChildSize: 0.35,
-      maxChildSize: 0.9,
-      builder: (context, scrollController) => Padding(
-        padding: const EdgeInsets.fromLTRB(16, 18, 16, 12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'Add to library',
-              style: Theme.of(context).textTheme.titleLarge,
+    final matches = _query.isEmpty
+        ? _libraries
+        : _libraries
+              .where(
+                (library) =>
+                    library.title.toLowerCase().contains(_query) ||
+                    library.subtitle.toLowerCase().contains(_query),
+              )
+              .toList(growable: false);
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom;
+    return Padding(
+      padding: EdgeInsets.only(bottom: keyboard),
+      child: DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: keyboard > 0 ? 0.9 : 0.55,
+        minChildSize: 0.35,
+        maxChildSize: 0.9,
+        builder: (context, scrollController) => CustomScrollView(
+          controller: scrollController,
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          slivers: [
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Add to library',
+                      style: Theme.of(context).textTheme.titleLarge,
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      widget.item.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    // Longer lists extend past the first few visible picker rows.
+                    if (_libraries.length >= 6) ...[
+                      const SizedBox(height: 12),
+                      TextField(
+                        decoration: const InputDecoration(
+                          isDense: true,
+                          hintText: 'Search libraries',
+                          prefixIcon: Icon(Icons.search),
+                        ),
+                        textInputAction: TextInputAction.search,
+                        onChanged: (value) =>
+                            setState(() => _query = value.trim().toLowerCase()),
+                      ),
+                    ],
+                    if (matches.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.only(top: 16),
+                        child: Text('No matching libraries'),
+                      ),
+                  ],
+                ),
+              ),
             ),
-            const SizedBox(height: 4),
-            Text(item.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-            const SizedBox(height: 14),
-            Expanded(
-              child: ListView.builder(
-                controller: scrollController,
-                itemCount: libraries.length,
+            SliverSafeArea(
+              top: false,
+              sliver: SliverList.builder(
+                itemCount: matches.length,
                 itemBuilder: (context, index) {
-                  final library = libraries[index];
+                  final library = matches[index];
                   return ListTile(
                     key: Key('file-to-${library.id}'),
                     leading: const Icon(Icons.menu_book_outlined),
                     title: Text(library.title),
                     subtitle: Text('${library.sourceCount} sources'),
-                    onTap: () => Navigator.of(context).pop(library.id),
+                    onTap: () => Navigator.of(context).pop(library),
                   );
                 },
               ),
@@ -298,21 +482,45 @@ class _LibraryPicker extends StatelessWidget {
 }
 
 class _EmptyInbox extends StatelessWidget {
-  const _EmptyInbox();
+  const _EmptyInbox({required this.viewModel});
+
+  final InboxViewModel viewModel;
 
   @override
   Widget build(BuildContext context) {
+    final (title, body) = switch (viewModel.filter) {
+      'needs_review' => (
+        'Nothing needs review',
+        'Provisional claims from your sources will appear here when they need a check.',
+      ),
+      'unfiled' when viewModel.allItems.isNotEmpty => (
+        'No unfiled captures',
+        null,
+      ),
+      _ => (
+        'Nothing waiting here',
+        'New captures appear here when you choose Organize later.',
+      ),
+    };
     return ListView(
+      key: const PageStorageKey('inbox-list'),
+      physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(24, 60, 24, 112),
-      children: const [
-        Icon(Icons.inbox_outlined, size: 44),
-        SizedBox(height: 12),
-        Text('Nothing waiting here', textAlign: TextAlign.center),
-        SizedBox(height: 4),
-        Text(
-          'New captures appear here when you choose Organize later.',
-          textAlign: TextAlign.center,
-        ),
+      children: [
+        const Icon(Icons.inbox_outlined, size: 44),
+        const SizedBox(height: 12),
+        Text(title, textAlign: TextAlign.center),
+        const SizedBox(height: 4),
+        if (body != null)
+          Text(body, textAlign: TextAlign.center)
+        else
+          Center(
+            child: TextButton(
+              style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+              onPressed: () => viewModel.setFilter(null),
+              child: const Text('Show all items'),
+            ),
+          ),
       ],
     );
   }

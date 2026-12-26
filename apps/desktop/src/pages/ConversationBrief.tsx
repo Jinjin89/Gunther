@@ -3,6 +3,7 @@ import { Check, CheckCircle2, ChevronDown, CircleDashed, SlidersHorizontal, Targ
 import { useId, useRef, useState, type RefObject } from "react";
 import { persistentStorage } from "../persistentStorage";
 import { useAutosize } from "../services/useAutosize";
+import { isImeEvent } from "../shortcuts/ime";
 
 const STAGES = [
   { part: "goal", title: "Goal", label: "goal", add: "Set a goal…", icon: Target },
@@ -41,7 +42,7 @@ function BriefField({ value, label, cancelledRef, returnFocus, onChange, onFinis
     onChange={(event) => onChange(event.currentTarget.value)}
     onBlur={() => { if (!cancelledRef.current) onFinish(value.trim()); }}
     onKeyDown={(event) => {
-      if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+      if (isImeEvent(event)) return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
@@ -202,7 +203,7 @@ export function BriefPanel({ brief = EMPTY_BRIEF, selectedMessageId, updating, r
   };
 
   return <section className="brief-section" aria-label="Brief" onKeyDown={(event) => {
-    if (event.key !== "Escape" || event.nativeEvent.isComposing || !inEditMode) return;
+    if (event.key !== "Escape" || isImeEvent(event) || !inEditMode) return;
     event.preventDefault();
     event.stopPropagation();
     stopEditing();

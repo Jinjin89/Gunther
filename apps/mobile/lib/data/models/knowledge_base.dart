@@ -46,6 +46,22 @@ class KnowledgeBaseSummary {
   final int pendingProposalCount;
   final DateTime createdAt;
   final DateTime updatedAt;
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'title': title,
+    'eyebrow': eyebrow,
+    'subtitle': subtitle,
+    'question': question,
+    'description': description,
+    'color': color,
+    'status': status,
+    'sourceCount': sourceCount,
+    'sessionCount': sessionCount,
+    'pendingProposalCount': pendingProposalCount,
+    'createdAt': createdAt.toUtc().toIso8601String(),
+    'updatedAt': updatedAt.toUtc().toIso8601String(),
+  };
 }
 
 class KnowledgeBaseDraft {

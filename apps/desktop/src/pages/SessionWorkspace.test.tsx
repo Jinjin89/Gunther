@@ -1,5 +1,5 @@
 import type { ConversationTurn, KeyResultJob, KnowledgeSession, SessionMessage } from "@gunther/contracts";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AnswerStoppedError, ServiceUnavailableError, knowledgeApi, type AnswerEvent } from "../api";
@@ -125,6 +125,36 @@ describe("Library Chat actions", () => {
     vi.spyOn(knowledgeApi, "followAnswer").mockResolvedValue(null);
     vi.spyOn(knowledgeApi, "modelMenu").mockResolvedValue({ models: [], default: null, efforts: [] });
     vi.stubGlobal("fetch", vi.fn(async () => Response.json([])));
+  });
+
+  it.each([
+    { isComposing: true, keyCode: 13 },
+    { isComposing: false, keyCode: 229 },
+    { isComposing: false, keyCode: 13 },
+  ])("commits Chinese text without sending on IME Enter (composing=$isComposing, code=$keyCode)", async (key) => {
+    const content = "请解释这个观点";
+    const send = vi.spyOn(knowledgeApi, "sendMessageStream").mockResolvedValue({
+      session: first,
+      userMessage: { ...answer, id: "question", role: "user", content, citations: [] },
+      assistantMessage: { ...answer, id: "reply" },
+    });
+    vi.spyOn(knowledgeApi, "refreshBrief").mockResolvedValue(first.brief!);
+    renderWorkspace(base);
+    const composer = screen.getByRole("textbox", { name: "Message Gunther" });
+    await waitFor(() => expect(composer).toBeEnabled());
+    await userEvent.setup().click(composer);
+    fireEvent.compositionStart(composer);
+    fireEvent.change(composer, { target: { value: content } });
+    if (!key.isComposing) fireEvent.compositionEnd(composer, { data: content });
+    fireEvent.keyDown(composer, { key: "Enter", ...key });
+    if (key.isComposing) fireEvent.compositionEnd(composer, { data: content });
+    fireEvent.keyUp(composer, { key: "Enter" });
+    expect(send).not.toHaveBeenCalled();
+    expect(composer).toHaveValue(content);
+
+    fireEvent.keyDown(composer, { key: "Enter", keyCode: 13 });
+    await waitFor(() => expect(send).toHaveBeenCalledOnce());
+    expect(send.mock.calls[0]?.[1].content).toBe(content);
   });
 
   it("starts a new chat without a history action", async () => {

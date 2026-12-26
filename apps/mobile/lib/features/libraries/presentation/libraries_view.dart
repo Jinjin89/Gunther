@@ -1,80 +1,119 @@
 import 'package:flutter/material.dart';
 import 'package:gunther_mobile/data/models/knowledge_base.dart';
+import 'package:gunther_mobile/features/home/presentation/home_view_model.dart';
 import 'package:gunther_mobile/features/libraries/presentation/libraries_view_model.dart';
 import 'package:gunther_mobile/shared/widgets/app_error_view.dart';
 
-class LibrariesView extends StatelessWidget {
-  const LibrariesView({
+/// Keeps tab controls mounted while the first snapshot loads. Background
+/// refreshes leave the scrollable in place, including an empty result.
+class WorkspaceTab extends StatelessWidget {
+  const WorkspaceTab({
     required this.viewModel,
-    required this.onChanged,
+    required this.builder,
+    this.headerBuilder,
     super.key,
   });
 
-  final LibrariesViewModel viewModel;
-  final Future<void> Function() onChanged;
+  final WorkspaceViewModel viewModel;
+  final WidgetBuilder builder;
+  final WidgetBuilder? headerBuilder;
 
-  Future<void> _openCreate(BuildContext context) async {
-    final created = await showModalBottomSheet<bool>(
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: viewModel,
+      builder: (context, _) {
+        final loaded = viewModel.hasLoaded;
+        final error = viewModel.error;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (headerBuilder != null) headerBuilder!(context),
+            if (loaded && error != null)
+              AppErrorBanner(
+                message: viewModel.bannerMessage!,
+                calm: viewModel.errorIsCalm,
+                onRetry: viewModel.load,
+                onDismiss: viewModel.clearError,
+              ),
+            Expanded(
+              child: switch ((loaded, viewModel.loading, error)) {
+                (false, true, _) => const Center(
+                  child: CircularProgressIndicator(),
+                ),
+                (false, false, final String? message) => AppErrorView(
+                  message:
+                      message ??
+                      'Could not load updates right now. Please try again.',
+                  onRetry: viewModel.load,
+                ),
+                _ => RefreshIndicator(
+                  onRefresh: viewModel.load,
+                  child: builder(context),
+                ),
+              },
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class LibrariesView extends StatelessWidget {
+  const LibrariesView({required this.viewModel, super.key});
+
+  final LibrariesViewModel viewModel;
+
+  Future<void> _openCreate(BuildContext context) {
+    viewModel.clearCreateError();
+    return showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
+      showDragHandle: true,
       builder: (context) => _CreateLibrarySheet(viewModel: viewModel),
     );
-    if (created == true) await onChanged();
   }
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: viewModel,
-      builder: (context, _) {
-        if (viewModel.loading && viewModel.libraries.isEmpty) {
-          return const Center(child: CircularProgressIndicator());
-        }
-        if (viewModel.error != null && viewModel.libraries.isEmpty) {
-          return AppErrorView(
-            message: viewModel.error!,
-            onRetry: viewModel.load,
-          );
-        }
-
-        return RefreshIndicator(
-          onRefresh: viewModel.load,
-          child: ListView(
-            key: const PageStorageKey('libraries-list'),
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 112),
+    return WorkspaceTab(
+      viewModel: viewModel,
+      builder: (context) => ListView(
+        key: const PageStorageKey('libraries-list'),
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 112),
+        children: [
+          Row(
             children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      'Stable homes for the subjects you keep building.',
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  OutlinedButton.icon(
-                    key: const Key('new-library-button'),
-                    onPressed: () => _openCreate(context),
-                    icon: const Icon(Icons.add),
-                    label: const Text('New'),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 18),
-              if (viewModel.libraries.isEmpty)
-                const _EmptyLibraries()
-              else
-                ...viewModel.libraries.map(
-                  (library) => Padding(
-                    padding: const EdgeInsets.only(bottom: 12),
-                    child: _LibraryCard(library: library),
-                  ),
+              Expanded(
+                child: Text(
+                  'Stable homes for the subjects you keep building.',
+                  style: Theme.of(context).textTheme.titleMedium,
                 ),
+              ),
+              const SizedBox(width: 12),
+              OutlinedButton.icon(
+                key: const Key('new-library-button'),
+                onPressed: () => _openCreate(context),
+                icon: const Icon(Icons.add),
+                label: const Text('New'),
+              ),
             ],
           ),
-        );
-      },
+          const SizedBox(height: 18),
+          if (viewModel.libraries.isEmpty)
+            const _EmptyLibraries()
+          else
+            ...viewModel.libraries.map(
+              (library) => Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: _LibraryCard(library: library),
+              ),
+            ),
+        ],
+      ),
     );
   }
 }
@@ -88,10 +127,9 @@ class _LibraryCard extends StatelessWidget {
   Widget build(BuildContext context) {
     return Card(
       child: InkWell(
-        borderRadius: BorderRadius.circular(18),
         onTap: () => Navigator.of(context).push<void>(
           MaterialPageRoute(
-            builder: (context) => _LibraryDetailPage(library: library),
+            builder: (context) => LibraryDetailPage(library: library),
           ),
         ),
         child: Padding(
@@ -155,8 +193,8 @@ class _LibraryMetric extends StatelessWidget {
   }
 }
 
-class _LibraryDetailPage extends StatelessWidget {
-  const _LibraryDetailPage({required this.library});
+class LibraryDetailPage extends StatelessWidget {
+  const LibraryDetailPage({required this.library, super.key});
 
   final KnowledgeBaseSummary library;
 
@@ -236,7 +274,9 @@ class _CreateLibrarySheetState extends State<_CreateLibrarySheet> {
         description: _description.text.trim(),
       ),
     );
-    if (success && mounted) Navigator.of(context).pop(true);
+    if (success && mounted && ModalRoute.isCurrentOf(context) == true) {
+      Navigator.of(context).pop();
+    }
   }
 
   @override
@@ -288,10 +328,10 @@ class _CreateLibrarySheetState extends State<_CreateLibrarySheet> {
                   ),
                   validator: _threeCharacters,
                 ),
-                if (widget.viewModel.error != null) ...[
+                if (widget.viewModel.createError != null) ...[
                   const SizedBox(height: 10),
                   Text(
-                    widget.viewModel.error!,
+                    widget.viewModel.createError!,
                     style: TextStyle(
                       color: Theme.of(context).colorScheme.error,
                     ),

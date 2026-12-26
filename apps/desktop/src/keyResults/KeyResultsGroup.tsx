@@ -6,6 +6,7 @@ import { knowledgeApi } from "../api";
 import type { Notify } from "../App";
 import { persistentStorage } from "../persistentStorage";
 import { KEY_RESULTS_CHANGED_EVENT, keyResultsChanged, type KeyResultsChange } from "./events";
+import { isImeEvent } from "../shortcuts/ime";
 import "./keyResults.css";
 
 const SHORT_LIST = 3;
@@ -130,6 +131,7 @@ export function KeyResultsGroup({ baseId, outputs, sourceIds, onInspect, onNotif
     <div className="key-results-body" id={listId} hidden={!open}>
       {hasFilter && <input className="key-results-filter" value={filter} aria-label="Filter key results" placeholder="Filter key results"
         onChange={(event) => setFilter(event.target.value)} onKeyDown={(event) => {
+          if (isImeEvent(event)) return;
           if (event.key === "Escape" && filter) { event.stopPropagation(); setFilter(""); }
         }} />}
       {query && results && shown.length === 0 && <p className="key-results-empty">No matching key results.</p>}

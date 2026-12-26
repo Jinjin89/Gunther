@@ -37,7 +37,10 @@ class PairedWorkspace {
 }
 
 class WorkspacePairingService {
-  const WorkspacePairingService();
+  const WorkspacePairingService({
+    this.requestTimeout = const Duration(seconds: 15),
+  });
+  final Duration requestTimeout;
 
   Future<PairedWorkspace> exchange({
     required Uri baseUri,
@@ -51,9 +54,12 @@ class WorkspacePairingService {
   }) async {
     final Uri normalizedBaseUri;
     try {
-      normalizedBaseUri = ConnectionProfile.normalizeBaseUri(baseUri);
-    } on FormatException catch (error) {
-      throw PairingException(PairingFailure.invalidDetails, error.message);
+      normalizedBaseUri = validateApiBaseUri(baseUri);
+    } on ArgumentError {
+      throw const PairingException(
+        PairingFailure.invalidDetails,
+        'The workspace URL is invalid or insecure.',
+      );
     }
     final normalizedPairingId = pairingId.trim();
     final normalizedPairingCode = pairingCode.trim();
@@ -70,30 +76,23 @@ class WorkspacePairingService {
       );
     }
 
-    HttpClient? client;
     try {
-      client = createTrustedHttpClient(
-        trustMode: trustMode,
-        caCertificatePem: caCertificatePem,
-        expectedSha256: caFingerprint,
-      );
-      final request = await client
-          .postUrl(normalizedBaseUri.resolve('pairing/exchange'))
-          .timeout(const Duration(seconds: 12));
-      request.headers.contentType = ContentType.json;
-      request.write(
-        jsonEncode(<String, Object>{
+      final (status, payload) = await _exchange(
+        deadline: HttpDeadline(requestTimeout),
+        url: normalizedBaseUri.resolve('pairing/exchange'),
+        createClient: () => createTrustedHttpClient(
+          trustMode: trustMode,
+          caCertificatePem: caCertificatePem,
+          expectedSha256: caFingerprint,
+        ),
+        body: {
           'pairingId': normalizedPairingId,
           'pairingCode': normalizedPairingCode,
           'deviceName': normalizedDeviceName,
           'platform': normalizedPlatform,
-        }),
+        },
       );
-      final response = await request.close().timeout(
-        const Duration(seconds: 15),
-      );
-      final payload = await _readJsonObject(response);
-      switch (response.statusCode) {
+      switch (status) {
         case HttpStatus.created:
           return _decodeCredential(
             payload,
@@ -103,6 +102,7 @@ class WorkspacePairingService {
             caFingerprint,
           );
         case HttpStatus.unauthorized:
+        case HttpStatus.forbidden:
         case HttpStatus.notFound:
           throw const PairingException(
             PairingFailure.rejected,
@@ -124,10 +124,9 @@ class WorkspacePairingService {
             'This workspace requires a newer version of Gunther.',
           );
         default:
-          throw PairingException(
+          throw const PairingException(
             PairingFailure.unavailable,
-            _serverMessage(payload) ??
-                'The workspace could not complete pairing right now.',
+            'The workspace could not complete pairing right now.',
           );
       }
     } on PairingException {
@@ -149,13 +148,16 @@ class WorkspacePairingService {
         PairingFailure.unavailable,
         'The workspace is not reachable from this device.',
       );
+    } on ResponseSizeLimitExceeded {
+      throw const PairingException(
+        PairingFailure.invalidDetails,
+        'The pairing response is too large.',
+      );
     } on HttpException {
       throw const PairingException(
         PairingFailure.unavailable,
         'The workspace returned an invalid response.',
       );
-    } finally {
-      client?.close(force: true);
     }
   }
 
@@ -229,42 +231,38 @@ class WorkspacePairingService {
 }
 
 class WorkspaceConnectionProbe implements ConnectionProbe {
-  const WorkspaceConnectionProbe();
+  const WorkspaceConnectionProbe({
+    this.requestTimeout = const Duration(seconds: 15),
+  });
+  final Duration requestTimeout;
 
   @override
   Future<ConnectionProbeResult> check(
     ConnectionProfile profile,
     ConnectionSecrets secrets,
   ) async {
-    HttpClient? client;
     try {
-      client = createConnectionHttpClient(profile, secrets);
-      final request = await client
-          .getUrl(profile.baseUri.resolve('workspace/bootstrap'))
-          .timeout(const Duration(seconds: 12));
-      request.headers.set(
-        HttpHeaders.authorizationHeader,
-        'Bearer ${secrets.accessToken}',
+      final (status, payload) = await _exchange(
+        deadline: HttpDeadline(requestTimeout),
+        url: validateApiBaseUri(profile.baseUri).resolve('workspace/bootstrap'),
+        workspaceId: profile.workspaceId,
+        createClient: () => createConnectionHttpClient(profile, secrets),
+        bearer: secrets.accessToken,
       );
-      final response = await request.close().timeout(
-        const Duration(seconds: 15),
-      );
-      final payload = await _readJsonObject(response);
-      if (response.statusCode == HttpStatus.unauthorized ||
-          response.statusCode == HttpStatus.forbidden) {
+      if (status == HttpStatus.unauthorized || status == HttpStatus.forbidden) {
         return const ConnectionProbeResult(
           outcome: ConnectionProbeOutcome.authExpired,
         );
       }
-      if (response.statusCode == HttpStatus.upgradeRequired) {
+      if (status == HttpStatus.upgradeRequired ||
+          status == HttpStatus.conflict) {
         return const ConnectionProbeResult(
           outcome: ConnectionProbeOutcome.incompatible,
         );
       }
-      if (response.statusCode != HttpStatus.ok) {
-        return ConnectionProbeResult(
+      if (status != HttpStatus.ok) {
+        return const ConnectionProbeResult(
           outcome: ConnectionProbeOutcome.offline,
-          message: _serverMessage(payload),
         );
       }
 
@@ -276,13 +274,17 @@ class WorkspaceConnectionProbe implements ConnectionProbe {
       );
       final authKind = _requiredString(payload, 'authKind');
       final deviceId = payload['deviceId'];
-      if (authKind != 'device' || deviceId != profile.deviceId) {
+      final scopes = payload['scopes'];
+      if (authKind != 'device' ||
+          deviceId != profile.deviceId ||
+          scopes is! List ||
+          !scopes.contains('api:access')) {
         return const ConnectionProbeResult(
           outcome: ConnectionProbeOutcome.authExpired,
         );
       }
       if (minimumProtocolVersion > supportedWorkspaceProtocolVersion ||
-          protocolVersion < minimumProtocolVersion) {
+          protocolVersion != supportedWorkspaceProtocolVersion) {
         return ConnectionProbeResult(
           outcome: ConnectionProbeOutcome.incompatible,
           workspaceId: workspaceId,
@@ -297,6 +299,14 @@ class WorkspaceConnectionProbe implements ConnectionProbe {
     } on TlsException {
       return const ConnectionProbeResult(
         outcome: ConnectionProbeOutcome.certificateChanged,
+      );
+    } on ArgumentError {
+      return const ConnectionProbeResult(
+        outcome: ConnectionProbeOutcome.incompatible,
+      );
+    } on ResponseSizeLimitExceeded {
+      return const ConnectionProbeResult(
+        outcome: ConnectionProbeOutcome.incompatible,
       );
     } on FormatException {
       return const ConnectionProbeResult(
@@ -314,29 +324,76 @@ class WorkspaceConnectionProbe implements ConnectionProbe {
       return const ConnectionProbeResult(
         outcome: ConnectionProbeOutcome.offline,
       );
-    } finally {
-      client?.close(force: true);
     }
   }
 }
 
-Future<Map<String, Object?>> _readJsonObject(
-  HttpClientResponse response,
-) async {
-  const maximumBytes = 512 * 1024;
-  final bytes = <int>[];
-  await for (final chunk in response.timeout(const Duration(seconds: 15))) {
-    if (bytes.length + chunk.length > maximumBytes) {
-      throw const HttpException('Workspace response is too large.');
+/// Both endpoints own short-lived clients. An error status is authoritative,
+/// so close immediately without waiting for an optional error page.
+Future<(int, Map<String, Object?>)> _exchange({
+  required HttpDeadline deadline,
+  required Uri url,
+  required HttpClient Function() createClient,
+  String? bearer,
+  String? workspaceId,
+  Map<String, String>? body,
+}) async {
+  final bootstrap = body == null;
+  for (var attempt = 0; ; attempt++) {
+    final HttpClient client;
+    try {
+      client = createClient();
+    } on FormatException {
+      throw const TlsException('Workspace certificate verification failed.');
     }
-    bytes.addAll(chunk);
+    try {
+      final request = await deadline.open(
+        client,
+        bootstrap ? 'GET' : 'POST',
+        url,
+      );
+      final HttpClientResponse response;
+      try {
+        if (bearer != null) {
+          request.headers.set(
+            HttpHeaders.authorizationHeader,
+            'Bearer $bearer',
+          );
+        }
+        if (workspaceId != null) {
+          request.headers.set('X-Gunther-Workspace-Id', workspaceId);
+        }
+        if (body != null) {
+          request.headers.contentType = ContentType.json;
+          request.write(jsonEncode(body));
+        }
+        response = await request.close().timeout(deadline.remaining);
+      } on Object catch (error) {
+        abortHttpRequest(request);
+        if (bootstrap &&
+            attempt == 0 &&
+            isHttpInterruption(error) &&
+            !deadline.expired)
+          continue;
+        rethrow;
+      }
+      final status = response.statusCode;
+      if (status != (bootstrap ? HttpStatus.ok : HttpStatus.created)) {
+        return (status, const <String, Object?>{});
+      }
+      final bytes = await deadline.read(
+        response,
+        limit: workspaceControlBodyLimit,
+      );
+      final decoded = jsonDecode(utf8.decode(bytes));
+      if (decoded is! Map<String, Object?>) {
+        throw const FormatException('Workspace response must be an object.');
+      }
+      return (status, decoded);
+    } finally {
+      client.close(force: true);
+    }
   }
-  if (bytes.isEmpty) return <String, Object?>{};
-  final decoded = jsonDecode(utf8.decode(bytes));
-  if (decoded is! Map<String, Object?>) {
-    throw const FormatException('Workspace response must be an object.');
-  }
-  return decoded;
 }
 
 String _requiredString(Map<String, Object?> payload, String key) {
@@ -353,12 +410,4 @@ int _requiredInt(Map<String, Object?> payload, String key) {
     throw FormatException('Workspace field "$key" is invalid.');
   }
   return value;
-}
-
-String? _serverMessage(Map<String, Object?> payload) {
-  final detail = payload['detail'];
-  if (detail is String && detail.trim().isNotEmpty && detail.length <= 240) {
-    return detail.trim();
-  }
-  return null;
 }

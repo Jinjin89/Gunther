@@ -174,6 +174,8 @@ class ChiselTunnel:
                         "client",
                         "--max-retry-count",
                         "-1",
+                        "--max-retry-interval",
+                        "60s",
                         "--keepalive",
                         "20s",
                         origin,

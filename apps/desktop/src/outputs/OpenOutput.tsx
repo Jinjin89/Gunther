@@ -24,6 +24,7 @@ import { PrintRoot } from "./PrintRoot";
 import { parseSlides, splitDocument, withAccent, withTheme, type DeckStyle, type DeckTheme } from "./sections";
 import { StudioWebSwitch } from "./StudioWebSwitch";
 import { type OutputListener, type OutputTarget, type OutputTrashTarget, type SourceState, type useStudio } from "./useStudio";
+import { isImeEvent } from "../shortcuts/ime";
 import "./outputs.css";
 
 const message = (reason: unknown) => reason instanceof Error ? reason.message : "The request could not be completed.";
@@ -677,7 +678,7 @@ export function OpenOutput({ baseId, workspaceId, target, studio, scope, sourceS
     </div>}
     {canRefine && <form className="output-refine reader-track" data-track="prose" id={refineId} aria-label="Refine output" hidden={!refineOpen}
       onKeyDown={(event) => {
-        if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+        if (event.key === "Escape" && !isImeEvent(event)) {
           event.preventDefault();
           event.stopPropagation();
           closeRefine();

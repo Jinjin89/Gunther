@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:gunther_mobile/data/models/capture.dart';
 import 'package:gunther_mobile/data/models/source.dart';
 import 'package:gunther_mobile/features/capture/presentation/capture_view_model.dart';
@@ -20,49 +23,62 @@ class CaptureFlowPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return switch (kind) {
-      CaptureKind.quickNote => QuickNoteCapturePage(
-        viewModel: viewModel,
-        onCaptured: onCaptured,
-      ),
-      CaptureKind.link => LinkCapturePage(
-        viewModel: viewModel,
-        onCaptured: onCaptured,
-      ),
-      CaptureKind.web => WebCapturePage(
-        viewModel: viewModel,
-        onCaptured: onCaptured,
-      ),
+      CaptureKind.quickNote => QuickNoteCapturePage(viewModel: viewModel),
+      CaptureKind.link => LinkCapturePage(viewModel: viewModel),
+      CaptureKind.web => WebCapturePage(viewModel: viewModel),
       CaptureKind.recording => RecordingWorkspacePage(
         viewModel: viewModel,
         onCaptured: onCaptured,
         onMinimize: onMinimizeRecording,
       ),
-      CaptureKind.document || CaptureKind.photo => NativeCapturePage(
-        kind: kind,
-        viewModel: viewModel,
-        onCaptured: onCaptured,
-      ),
+      CaptureKind.document ||
+      CaptureKind.photo => NativeCapturePage(kind: kind, viewModel: viewModel),
     };
   }
 }
 
+// The view model releases its saving flag before the route finishes closing.
+// Keep each page latched through dismissal, including taps before the next frame.
+mixin _CaptureSubmission<T extends StatefulWidget> on State<T> {
+  bool _submitting = false;
+
+  bool _isSaving(CaptureViewModel viewModel) => _submitting || viewModel.saving;
+
+  Future<void> _submit(
+    Future<bool> Function() save, {
+    Future<void> Function()? onCaptured,
+    bool? popResult,
+  }) async {
+    if (_submitting) return;
+    setState(() => _submitting = true);
+    var saved = false;
+    try {
+      saved = await save();
+      if (!saved || !mounted) return;
+      if (onCaptured != null) unawaited(onCaptured());
+      if (ModalRoute.isCurrentOf(context) == true) {
+        Navigator.of(context).pop(popResult);
+      }
+    } finally {
+      if (!saved && mounted) setState(() => _submitting = false);
+    }
+  }
+}
+
 class QuickNoteCapturePage extends StatefulWidget {
-  const QuickNoteCapturePage({
-    required this.viewModel,
-    required this.onCaptured,
-    super.key,
-  });
+  const QuickNoteCapturePage({required this.viewModel, super.key});
 
   final CaptureViewModel viewModel;
-  final Future<void> Function() onCaptured;
 
   @override
   State<QuickNoteCapturePage> createState() => _QuickNoteCapturePageState();
 }
 
-class _QuickNoteCapturePageState extends State<QuickNoteCapturePage> {
+class _QuickNoteCapturePageState extends State<QuickNoteCapturePage>
+    with _CaptureSubmission<QuickNoteCapturePage> {
   final _title = TextEditingController();
   final _content = TextEditingController();
+  String? _contentError;
 
   @override
   void dispose() {
@@ -73,18 +89,20 @@ class _QuickNoteCapturePageState extends State<QuickNoteCapturePage> {
 
   Future<void> _save() async {
     final content = _content.text.trim();
-    if (content.isEmpty) return;
-    final success = await widget.viewModel.saveQuickNote(
-      QuickNoteDraft(
-        title: _title.text.trim().isEmpty
-            ? 'Untitled note'
-            : _title.text.trim(),
-        content: content,
+    if (content.isEmpty) {
+      setState(() => _contentError = 'Enter a note before saving.');
+      return;
+    }
+    await _submit(
+      () => widget.viewModel.saveQuickNote(
+        QuickNoteDraft(
+          title: _title.text.trim().isEmpty
+              ? 'Untitled note'
+              : _title.text.trim(),
+          content: content,
+        ),
       ),
     );
-    if (!success || !mounted) return;
-    await widget.onCaptured();
-    if (mounted) Navigator.of(context).pop();
   }
 
   @override
@@ -106,11 +124,16 @@ class _QuickNoteCapturePageState extends State<QuickNoteCapturePage> {
             TextField(
               key: const Key('quick-note-content'),
               controller: _content,
-              minLines: 8,
-              maxLines: 16,
+              minLines: 5,
+              maxLines: 14,
+              textCapitalization: TextCapitalization.sentences,
               autofocus: true,
-              decoration: const InputDecoration(
+              onChanged: (_) {
+                if (_contentError != null) setState(() => _contentError = null);
+              },
+              decoration: InputDecoration(
                 labelText: 'What do you want to remember?',
+                errorText: _contentError,
                 alignLabelWithHint: true,
               ),
             ),
@@ -118,9 +141,9 @@ class _QuickNoteCapturePageState extends State<QuickNoteCapturePage> {
             const SizedBox(height: 18),
             FilledButton(
               key: const Key('save-quick-note'),
-              onPressed: widget.viewModel.saving ? null : _save,
+              onPressed: _isSaving(widget.viewModel) ? null : _save,
               child: Text(
-                widget.viewModel.saving ? 'Saving…' : 'Save to Inbox',
+                _isSaving(widget.viewModel) ? 'Saving…' : 'Save to Inbox',
               ),
             ),
           ],
@@ -131,23 +154,20 @@ class _QuickNoteCapturePageState extends State<QuickNoteCapturePage> {
 }
 
 class LinkCapturePage extends StatefulWidget {
-  const LinkCapturePage({
-    required this.viewModel,
-    required this.onCaptured,
-    super.key,
-  });
+  const LinkCapturePage({required this.viewModel, super.key});
 
   final CaptureViewModel viewModel;
-  final Future<void> Function() onCaptured;
 
   @override
   State<LinkCapturePage> createState() => _LinkCapturePageState();
 }
 
-class _LinkCapturePageState extends State<LinkCapturePage> {
+class _LinkCapturePageState extends State<LinkCapturePage>
+    with _CaptureSubmission<LinkCapturePage> {
   final _title = TextEditingController();
   final _url = TextEditingController();
   final _notes = TextEditingController();
+  String? _urlError;
 
   @override
   void dispose() {
@@ -155,6 +175,26 @@ class _LinkCapturePageState extends State<LinkCapturePage> {
     _url.dispose();
     _notes.dispose();
     super.dispose();
+  }
+
+  Future<void> _pasteUrl() async {
+    final ClipboardData? data;
+    try {
+      data = await Clipboard.getData(Clipboard.kTextPlain);
+    } on PlatformException {
+      if (mounted && !_submitting) {
+        setState(() => _urlError = 'Could not read the clipboard.');
+      }
+      return;
+    }
+    if (!mounted || _submitting) return;
+    final text = data?.text?.trim();
+    if (text == null || text.isEmpty) return;
+    setState(() => _urlError = null);
+    _url.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
   }
 
   Future<void> _save() async {
@@ -166,15 +206,10 @@ class _LinkCapturePageState extends State<LinkCapturePage> {
         notes: _notes.text,
       );
     } on FormatException catch (exception) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(exception.message.toString())));
+      setState(() => _urlError = exception.message);
       return;
     }
-    final success = await widget.viewModel.saveWebSnapshot(draft);
-    if (!success || !mounted) return;
-    await widget.onCaptured();
-    if (mounted) Navigator.of(context).pop();
+    await _submit(() => widget.viewModel.saveWebSnapshot(draft));
   }
 
   @override
@@ -191,11 +226,23 @@ class _LinkCapturePageState extends State<LinkCapturePage> {
             TextField(
               key: const Key('web-snapshot-url'),
               controller: _url,
+              autofocus: true,
               keyboardType: TextInputType.url,
+              textInputAction: TextInputAction.next,
               autocorrect: false,
-              decoration: const InputDecoration(
+              onChanged: (_) {
+                if (_urlError != null) setState(() => _urlError = null);
+              },
+              decoration: InputDecoration(
                 labelText: 'URL',
+                errorText: _urlError,
                 hintText: 'https://example.com/article',
+                suffixIcon: IconButton(
+                  key: const Key('paste-web-snapshot-url'),
+                  tooltip: 'Paste URL',
+                  icon: const Icon(Icons.content_paste_outlined),
+                  onPressed: _submitting ? null : _pasteUrl,
+                ),
               ),
             ),
             const SizedBox(height: 12),
@@ -219,9 +266,11 @@ class _LinkCapturePageState extends State<LinkCapturePage> {
             const SizedBox(height: 18),
             FilledButton(
               key: const Key('save-web-snapshot'),
-              onPressed: widget.viewModel.saving ? null : _save,
+              onPressed: _isSaving(widget.viewModel) ? null : _save,
               child: Text(
-                widget.viewModel.saving ? 'Saving…' : 'Save snapshot to Inbox',
+                _isSaving(widget.viewModel)
+                    ? 'Saving…'
+                    : 'Save snapshot to Inbox',
               ),
             ),
           ],
@@ -235,24 +284,30 @@ class NativeCapturePage extends StatefulWidget {
   const NativeCapturePage({
     required this.kind,
     required this.viewModel,
-    required this.onCaptured,
     super.key,
   });
 
   final CaptureKind kind;
   final CaptureViewModel viewModel;
-  final Future<void> Function() onCaptured;
 
   @override
   State<NativeCapturePage> createState() => _NativeCapturePageState();
 }
 
-class _NativeCapturePageState extends State<NativeCapturePage> {
-  Future<void> _finish(Future<bool> operation) async {
-    final captured = await operation;
-    if (!captured || !mounted) return;
-    await widget.onCaptured();
-    if (mounted) Navigator.of(context).pop();
+class _NativeCapturePageState extends State<NativeCapturePage>
+    with _CaptureSubmission<NativeCapturePage> {
+  Future<bool> _importText() async {
+    final isPhoto = widget.kind == CaptureKind.photo;
+    final imported = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (context) => ManualTextImportPage(
+          title: isPhoto ? 'Paste recognized text' : 'Paste document text',
+          kind: isPhoto ? 'image' : 'file',
+          viewModel: widget.viewModel,
+        ),
+      ),
+    );
+    return imported == true;
   }
 
   @override
@@ -282,10 +337,10 @@ class _NativeCapturePageState extends State<NativeCapturePage> {
             if (isPhoto) ...[
               FilledButton.icon(
                 key: const Key('take-photo'),
-                onPressed: widget.viewModel.saving
+                onPressed: _submitting || widget.viewModel.saving
                     ? null
-                    : () => _finish(
-                        widget.viewModel.capturePhoto(
+                    : () => _submit(
+                        () => widget.viewModel.capturePhoto(
                           PhotoCaptureSource.camera,
                         ),
                       ),
@@ -297,10 +352,10 @@ class _NativeCapturePageState extends State<NativeCapturePage> {
               const SizedBox(height: 10),
               OutlinedButton.icon(
                 key: const Key('choose-photo'),
-                onPressed: widget.viewModel.saving
+                onPressed: _submitting || widget.viewModel.saving
                     ? null
-                    : () => _finish(
-                        widget.viewModel.capturePhoto(
+                    : () => _submit(
+                        () => widget.viewModel.capturePhoto(
                           PhotoCaptureSource.gallery,
                         ),
                       ),
@@ -310,9 +365,9 @@ class _NativeCapturePageState extends State<NativeCapturePage> {
             ] else
               FilledButton.icon(
                 key: const Key('choose-document'),
-                onPressed: widget.viewModel.saving
+                onPressed: _submitting || widget.viewModel.saving
                     ? null
-                    : () => _finish(widget.viewModel.captureDocument()),
+                    : () => _submit(widget.viewModel.captureDocument),
                 icon: const Icon(Icons.attach_file),
                 label: Text(
                   widget.viewModel.saving ? 'Uploading…' : 'Choose document',
@@ -325,20 +380,9 @@ class _NativeCapturePageState extends State<NativeCapturePage> {
             ],
             const SizedBox(height: 12),
             TextButton(
-              onPressed: widget.viewModel.saving
+              onPressed: _submitting || widget.viewModel.saving
                   ? null
-                  : () => Navigator.of(context).push<void>(
-                      MaterialPageRoute(
-                        builder: (context) => ManualTextImportPage(
-                          title: isPhoto
-                              ? 'Paste recognized text'
-                              : 'Paste document text',
-                          kind: isPhoto ? 'image' : 'file',
-                          viewModel: widget.viewModel,
-                          onCaptured: widget.onCaptured,
-                        ),
-                      ),
-                    ),
+                  : () => _submit(_importText),
               child: const Text('Paste text instead'),
             ),
           ],
@@ -364,7 +408,8 @@ class RecordingWorkspacePage extends StatefulWidget {
   State<RecordingWorkspacePage> createState() => _RecordingWorkspacePageState();
 }
 
-class _RecordingWorkspacePageState extends State<RecordingWorkspacePage> {
+class _RecordingWorkspacePageState extends State<RecordingWorkspacePage>
+    with _CaptureSubmission<RecordingWorkspacePage> {
   late final TextEditingController _title;
   late final TextEditingController _transcript;
 
@@ -414,12 +459,10 @@ class _RecordingWorkspacePageState extends State<RecordingWorkspacePage> {
     widget.onMinimize();
   }
 
-  Future<void> _saveToInbox() async {
-    final saved = await widget.viewModel.saveRecordingToInbox();
-    if (!saved || !mounted) return;
-    await widget.onCaptured();
-    if (mounted) Navigator.of(context).pop();
-  }
+  Future<void> _saveToInbox() => _submit(
+    widget.viewModel.saveRecordingToInbox,
+    onCaptured: widget.onCaptured,
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -636,10 +679,12 @@ class _RecordingWorkspacePageState extends State<RecordingWorkspacePage> {
                   const SizedBox(height: 18),
                   FilledButton.icon(
                     key: const Key('save-recording-inbox'),
-                    onPressed: viewModel.saving ? null : _saveToInbox,
+                    onPressed: _isSaving(viewModel) ? null : _saveToInbox,
                     icon: const Icon(Icons.inbox_outlined),
                     label: Text(
-                      viewModel.saving ? 'Saving…' : 'Keep recording in Inbox',
+                      _isSaving(viewModel)
+                          ? 'Saving…'
+                          : 'Keep recording in Inbox',
                     ),
                   ),
                 ],
@@ -788,22 +833,23 @@ class ManualTextImportPage extends StatefulWidget {
     required this.title,
     required this.kind,
     required this.viewModel,
-    required this.onCaptured,
     super.key,
   });
 
   final String title;
   final String kind;
   final CaptureViewModel viewModel;
-  final Future<void> Function() onCaptured;
 
   @override
   State<ManualTextImportPage> createState() => _ManualTextImportPageState();
 }
 
-class _ManualTextImportPageState extends State<ManualTextImportPage> {
+class _ManualTextImportPageState extends State<ManualTextImportPage>
+    with _CaptureSubmission<ManualTextImportPage> {
   final _sourceTitle = TextEditingController();
   final _content = TextEditingController();
+  String? _titleError;
+  String? _contentError;
 
   @override
   void dispose() {
@@ -813,19 +859,25 @@ class _ManualTextImportPageState extends State<ManualTextImportPage> {
   }
 
   Future<void> _save() async {
-    if (_sourceTitle.text.trim().isEmpty || _content.text.trim().length < 3) {
+    final title = _sourceTitle.text.trim();
+    final content = _content.text.trim();
+    final titleError = title.isEmpty ? 'Enter a source title.' : null;
+    final contentError = content.length < 3
+        ? 'Enter at least 3 characters.'
+        : null;
+    if (titleError != null || contentError != null) {
+      setState(() {
+        _titleError = titleError;
+        _contentError = contentError;
+      });
       return;
     }
-    final success = await widget.viewModel.saveSource(
-      SourceDraft(
-        title: _sourceTitle.text.trim(),
-        kind: widget.kind,
-        content: _content.text.trim(),
+    await _submit(
+      () => widget.viewModel.saveSource(
+        SourceDraft(title: title, kind: widget.kind, content: content),
       ),
+      popResult: true,
     );
-    if (!success || !mounted) return;
-    await widget.onCaptured();
-    if (mounted) Navigator.of(context).popUntil((route) => route.isFirst);
   }
 
   @override
@@ -841,24 +893,34 @@ class _ManualTextImportPageState extends State<ManualTextImportPage> {
             const SizedBox(height: 18),
             TextField(
               controller: _sourceTitle,
-              decoration: const InputDecoration(labelText: 'Source title'),
+              onChanged: (_) {
+                if (_titleError != null) setState(() => _titleError = null);
+              },
+              decoration: InputDecoration(
+                labelText: 'Source title',
+                errorText: _titleError,
+              ),
             ),
             const SizedBox(height: 12),
             TextField(
               controller: _content,
               minLines: 10,
               maxLines: 20,
-              decoration: const InputDecoration(
+              onChanged: (_) {
+                if (_contentError != null) setState(() => _contentError = null);
+              },
+              decoration: InputDecoration(
                 labelText: 'Text content',
+                errorText: _contentError,
                 alignLabelWithHint: true,
               ),
             ),
             _CaptureError(viewModel: widget.viewModel),
             const SizedBox(height: 18),
             FilledButton(
-              onPressed: widget.viewModel.saving ? null : _save,
+              onPressed: _isSaving(widget.viewModel) ? null : _save,
               child: Text(
-                widget.viewModel.saving ? 'Saving…' : 'Save to Inbox',
+                _isSaving(widget.viewModel) ? 'Saving…' : 'Save to Inbox',
               ),
             ),
           ],
@@ -869,20 +931,16 @@ class _ManualTextImportPageState extends State<ManualTextImportPage> {
 }
 
 class WebCapturePage extends StatefulWidget {
-  const WebCapturePage({
-    required this.viewModel,
-    required this.onCaptured,
-    super.key,
-  });
+  const WebCapturePage({required this.viewModel, super.key});
 
   final CaptureViewModel viewModel;
-  final Future<void> Function() onCaptured;
 
   @override
   State<WebCapturePage> createState() => _WebCapturePageState();
 }
 
-class _WebCapturePageState extends State<WebCapturePage> {
+class _WebCapturePageState extends State<WebCapturePage>
+    with _CaptureSubmission<WebCapturePage> {
   final _query = TextEditingController();
 
   @override
@@ -896,12 +954,7 @@ class _WebCapturePageState extends State<WebCapturePage> {
     await widget.viewModel.searchWeb(_query.text.trim());
   }
 
-  Future<void> _save() async {
-    final success = await widget.viewModel.saveWebResult();
-    if (!success || !mounted) return;
-    await widget.onCaptured();
-    if (mounted) Navigator.of(context).pop();
-  }
+  Future<void> _save() => _submit(widget.viewModel.saveWebResult);
 
   @override
   Widget build(BuildContext context) {
@@ -917,7 +970,13 @@ class _WebCapturePageState extends State<WebCapturePage> {
               TextField(
                 controller: _query,
                 textInputAction: TextInputAction.search,
-                onSubmitted: (_) => _search(),
+                // Flutter otherwise clears the composing range before onSubmitted.
+                onEditingComplete: () {},
+                onSubmitted: (_) {
+                  if (!_query.value.composing.isCollapsed) return;
+                  FocusScope.of(context).unfocus();
+                  unawaited(_search());
+                },
                 decoration: const InputDecoration(
                   labelText: 'What do you want to find?',
                   prefixIcon: Icon(Icons.search),
@@ -967,10 +1026,10 @@ class _WebCapturePageState extends State<WebCapturePage> {
                   const _OrganizeLaterBanner(),
                   const SizedBox(height: 12),
                   FilledButton.icon(
-                    onPressed: widget.viewModel.saving ? null : _save,
+                    onPressed: _isSaving(widget.viewModel) ? null : _save,
                     icon: const Icon(Icons.inbox_outlined),
                     label: Text(
-                      widget.viewModel.saving
+                      _isSaving(widget.viewModel)
                           ? 'Saving…'
                           : 'Save result to Inbox',
                     ),
@@ -1037,7 +1096,7 @@ class _OrganizeLaterBanner extends StatelessWidget {
         borderRadius: BorderRadius.circular(12),
       ),
       child: const Padding(
-        padding: EdgeInsets.all(12),
+        padding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         child: Row(
           children: [
             Icon(Icons.inbox_outlined, size: 20),

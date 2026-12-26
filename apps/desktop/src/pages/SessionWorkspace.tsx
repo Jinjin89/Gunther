@@ -49,6 +49,7 @@ import { CitationDetails } from "../components/evidence/CitationButton";
 import { isWebCitation } from "../components/evidence/citationKind";
 import { LibraryWelcome } from "./LibraryWelcome";
 import type { UseLibraryChats } from "./useLibraryChats";
+import { isImeEvent } from "../shortcuts/ime";
 import "../session.css";
 
 const CITATION_PULSE_MS = 1_200;
@@ -242,7 +243,7 @@ export function Composer({
     setCaret(position);
   }, [value]);
   const onKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.nativeEvent.isComposing) return;
+    if (isImeEvent(event)) return;
     if (slash.keyDown(event)) return;
     if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); submit(); return; }
     // Backspace at the very start takes the skill off.

@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { PopMenu } from "../contents/SectionMenu";
 import { persistentStorage } from "../persistentStorage";
 import type { UseLibraryChats } from "./useLibraryChats";
+import { isImeEvent } from "../shortcuts/ime";
 import "./libraryChats.css";
 
 const RECENT_LIMIT = 4;
@@ -48,6 +49,7 @@ function ChatRow({
   };
   if (renaming) {
     return <form className="library-chat-row is-editing" onKeyDown={(event) => {
+      if (isImeEvent(event)) return;
       if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); cancelRename(); }
     }} onSubmit={(event) => {
       event.preventDefault();
@@ -161,6 +163,7 @@ export function LibraryChatsSection({ baseId, chats, onOpen, onCreate }: {
         <Search size={12} />
         <input autoFocus value={query} placeholder="Search chats" aria-label="Search chats" onChange={(event) => setQuery(event.target.value)}
           onKeyDown={(event) => {
+            if (isImeEvent(event)) return;
             if (event.key !== "Escape") return;
             event.stopPropagation();
             if (query) setQuery("");

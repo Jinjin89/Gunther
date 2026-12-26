@@ -15,46 +15,87 @@ class ConnectionAwareKnowledgeRepository
     implements KnowledgeRepository, CaptureTargetRepository {
   ConnectionAwareKnowledgeRepository({
     required ConnectionController connections,
-  }) : _connections = connections;
+  }) : _connections = connections {
+    connections.addListener(_sessionChanged);
+  }
 
   final ConnectionController _connections;
-  String? _activeKey;
+  int? _activeEpoch;
   KnowledgeApiService? _activeApi;
   RemoteKnowledgeRepository? _activeRepository;
+  bool _disposed = false;
 
   KnowledgeRepository get _delegate {
-    final profile = _connections.activeProfile;
-    final secrets = _connections.activeSecrets;
-    if (profile == null) {
-      throw StateError('Connect a knowledge workspace before syncing.');
+    final session = _connections.verifiedSession;
+    if (_disposed || session == null) {
+      throw StateError('Verify a knowledge workspace before syncing.');
     }
-    if (secrets == null || !_connections.canUseWorkspace) {
-      throw StateError(
-        'The selected knowledge workspace is not trusted for sync right now.',
-      );
-    }
-
-    final key =
-        '${profile.id}\u0000${profile.deviceId}\u0000${profile.baseUri}\u0000${profile.caFingerprint ?? ''}';
-    if (_activeKey != key || _activeRepository == null) {
-      _activeApi?.close();
-      final api = KnowledgeApiService(
-        baseUrl: profile.baseUri.toString(),
-        bearerToken: secrets.accessToken,
-        client: createConnectionHttpClient(profile, secrets),
-      );
-      _activeKey = key;
+    if (_activeEpoch != session.epoch) {
+      final api = _createApi(session);
+      final repository = RemoteKnowledgeRepository(apiService: api);
+      final outgoing = _activeApi;
+      _activeEpoch = session.epoch;
       _activeApi = api;
-      _activeRepository = RemoteKnowledgeRepository(apiService: api);
+      _activeRepository = repository;
+      outgoing?.close();
     }
     return _activeRepository!;
   }
 
-  void dispose() {
+  KnowledgeApiService _createApi(
+    WorkspaceSession session, {
+    bool pinned = false,
+  }) {
+    late final KnowledgeApiService api;
+    api = KnowledgeApiService(
+      baseUrl: session.profile.baseUri.toString(),
+      bearerToken: session.secrets.accessToken,
+      workspaceId: session.profile.workspaceId,
+      clientFactory: () =>
+          createConnectionHttpClient(session.profile, session.secrets),
+      beginRequest: () {
+        final sequence = _connections.nextRequestSequence();
+        return (outcome) {
+          if (pinned) {
+            if (outcome == ApiRequestOutcome.success &&
+                _activeEpoch == session.epoch) {
+              _activeApi?.invalidateReadCache();
+            }
+            if (outcome == ApiRequestOutcome.unauthorized ||
+                outcome == ApiRequestOutcome.certificateError ||
+                outcome == ApiRequestOutcome.workspaceMismatch ||
+                outcome == ApiRequestOutcome.incompatible) {
+              api.close();
+            }
+          }
+          _connections.reportTransportOutcome(
+            epoch: session.epoch,
+            sequence: sequence,
+            outcome: outcome,
+          );
+        };
+      },
+    );
+    return api;
+  }
+
+  void _sessionChanged() {
+    if (_connections.verifiedSession?.epoch != _activeEpoch) _closeActive();
+  }
+
+  void _closeActive() {
     _activeApi?.close();
     _activeApi = null;
     _activeRepository = null;
-    _activeKey = null;
+    _activeEpoch = null;
+  }
+
+  void rotateIdleConnections() => _activeApi?.rotateIdleConnections();
+
+  void dispose() {
+    _disposed = true;
+    _connections.removeListener(_sessionChanged);
+    _closeActive();
   }
 
   @override
@@ -62,32 +103,22 @@ class ConnectionAwareKnowledgeRepository
     required String workspaceId,
     required String profileId,
   }) {
-    final profile = _connections.activeProfile;
-    final secrets = _connections.activeSecrets;
-    if (profile == null ||
-        profile.id != profileId ||
-        profile.workspaceId != workspaceId) {
+    final session = _connections.verifiedSession;
+    if (_disposed ||
+        session == null ||
+        session.profile.id != profileId ||
+        session.profile.workspaceId != workspaceId) {
       throw StateError(
-        'The saved capture target is no longer the active knowledge workspace.',
+        'The saved capture target is not the verified workspace.',
       );
     }
-    if (secrets == null || !_connections.canUseWorkspace) {
-      throw StateError(
-        'The selected knowledge workspace is not trusted for sync right now.',
-      );
-    }
-
-    // This client owns immutable profile/secrets values and is deliberately
-    // separate from the mutable active-repository cache. Switching profiles can
-    // neither redirect nor close an upload already using this lease.
-    final api = KnowledgeApiService(
-      baseUrl: profile.baseUri.toString(),
-      bearerToken: secrets.accessToken,
-      client: createConnectionHttpClient(profile, secrets),
-    );
+    // A selection change cannot redirect or cancel an existing upload.
+    final api = _createApi(session, pinned: true);
     return _PinnedCaptureTargetLease(
       api,
       RemoteKnowledgeRepository(apiService: api),
+      _connections,
+      session,
     );
   }
 
@@ -172,9 +203,22 @@ class ConnectionAwareKnowledgeRepository
 }
 
 class _PinnedCaptureTargetLease implements CaptureTargetLease {
-  _PinnedCaptureTargetLease(this._api, this.repository);
+  _PinnedCaptureTargetLease(
+    this._api,
+    this.repository,
+    this._connections,
+    this._session,
+  ) {
+    _connections.addListener(_checkTrust);
+  }
 
   final KnowledgeApiService _api;
+  final ConnectionController _connections;
+  final WorkspaceSession _session;
+
+  void _checkTrust() {
+    if (!_connections.isSessionAuthorized(_session)) close();
+  }
 
   @override
   final KnowledgeRepository repository;
@@ -185,6 +229,7 @@ class _PinnedCaptureTargetLease implements CaptureTargetLease {
   void close() {
     if (_closed) return;
     _closed = true;
+    _connections.removeListener(_checkTrust);
     _api.close();
   }
 }

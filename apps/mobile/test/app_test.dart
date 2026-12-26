@@ -7,23 +7,716 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:gunther_mobile/app.dart';
 import 'package:gunther_mobile/data/models/capture.dart';
 import 'package:gunther_mobile/data/models/capture_outbox.dart';
+import 'package:gunther_mobile/data/models/connection_profile.dart';
 import 'package:gunther_mobile/data/models/inbox_item.dart';
 import 'package:gunther_mobile/data/models/knowledge_base.dart';
 import 'package:gunther_mobile/data/models/overview.dart';
 import 'package:gunther_mobile/data/models/source.dart';
 import 'package:gunther_mobile/data/models/web_search.dart';
+import 'package:gunther_mobile/data/repositories/connection_aware_knowledge_repository.dart';
 import 'package:gunther_mobile/data/repositories/knowledge_repository.dart';
 import 'package:gunther_mobile/data/services/capture_device_service.dart';
 import 'package:gunther_mobile/data/services/capture_outbox_service.dart';
 import 'package:gunther_mobile/data/services/connection_profile_store.dart';
+import 'package:gunther_mobile/data/services/knowledge_api_service.dart';
 import 'package:gunther_mobile/data/services/workspace_connection_service.dart';
+import 'package:gunther_mobile/data/services/workspace_snapshot_cache.dart';
 import 'package:gunther_mobile/data/services/live_transcription_service.dart';
 import 'package:gunther_mobile/data/services/recording_draft_store.dart';
 import 'package:gunther_mobile/data/services/system_share_ingress_service.dart';
 import 'package:gunther_mobile/features/capture/presentation/capture_view_model.dart';
 import 'package:gunther_mobile/features/connection/presentation/connection_controller.dart';
+import 'package:gunther_mobile/shared/widgets/app_error_view.dart';
 
 void main() {
+  testWidgets(
+    'partial native acknowledgement uploads accepted siblings and preserves the remaining share ID',
+    (tester) async {
+      final ingress = _PartialShare();
+      final repository = FakeKnowledgeRepository();
+      final outbox = MemoryCaptureOutboxStore();
+      await _pumpApp(
+        tester,
+        repository,
+        captureOutboxStore: outbox,
+        systemShareIngress: ingress,
+      );
+      expect(repository.savedNotes.single.content, 'First');
+      final waiting = outbox.entries.single;
+      expect(waiting.payload['systemShareId'], 'second-share');
+      expect(waiting.attemptCount, 0);
+      ingress.fail = false;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(repository.savedNotes, hasLength(2));
+      expect(repository.savedNotes.last.clientCaptureId, waiting.id);
+      expect(outbox.entries, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'disconnect revokes a minimized recording lease and stops live transcription',
+    (tester) async {
+      final controller = await _savedController(
+        _BootstrapProbe()..ready.complete(),
+      );
+      await controller.ensureVerified();
+      final session = controller.verifiedSession!;
+      final transport = ConnectionAwareKnowledgeRepository(
+        connections: controller,
+      );
+      addTearDown(transport.dispose);
+      final repository = _RecordingTransport(transport);
+      final device = FakeLivePcmCaptureDevice();
+      final socket = _RecordingSocket();
+      final live = LiveTranscriptionService(
+        baseUri: session.profile.baseUri,
+        workspaceId: session.profile.workspaceId,
+        authorizationListenable: controller,
+        isAuthorized: () => controller.isSessionAuthorized(session),
+        connector: (_, _) async => socket,
+      );
+      await _pumpApp(
+        tester,
+        repository,
+        connectionController: controller,
+        workspaceSnapshotCache: MemoryWorkspaceSnapshotCache(),
+        captureDevice: device,
+        liveTranscriptionFactory: (_) => live,
+      );
+      await _openCaptureLauncher(tester);
+      await tester.tap(find.byKey(const Key('capture-recording')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('start-recording')));
+      await tester.pump();
+      await tester.ensureVisible(find.byKey(const Key('minimize-recording')));
+      await tester.tap(find.byKey(const Key('minimize-recording')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('mini-recording-bar')), findsOneWidget);
+      expect(live.state, LiveTranscriptionConnectionState.connected);
+      expect(controller.isSessionAuthorized(session), isTrue);
+      await tester.tap(find.byKey(const Key('workspace-connection-button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('disconnect-workspace')));
+      await tester.pumpAndSettle();
+      expect(controller.isSessionAuthorized(session), isFalse);
+      expect(live.state, LiveTranscriptionConnectionState.stopped);
+      expect(socket.closed, isTrue);
+      await expectLater(
+        repository.lease.repository.getInbox(),
+        throwsStateError,
+      );
+      expect(device.stops, 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'verification reconciles the saved recording once before retrying the upload',
+    (tester) async {
+      final controller = await _savedController(
+        _BootstrapProbe()..ready.complete(),
+      );
+      final repository = _RecoveredRecordingRepository();
+      final drafts = _recoveredDrafts();
+      await _pumpApp(
+        tester,
+        repository,
+        connectionController: controller,
+        workspaceSnapshotCache: MemoryWorkspaceSnapshotCache(),
+        recordingDraftStore: drafts,
+        settle: false,
+      );
+      await tester.pump();
+      expect(repository.metadataReads, 0);
+      expect(drafts.draft!.transcript, 'Local version');
+      await controller.ensureVerified();
+      await tester.pumpAndSettle();
+      expect(repository.metadataReads, 1);
+      expect(drafts.draft!.transcript, 'Server version');
+      expect(drafts.draft!.checkpointRevision, 5);
+      expect(drafts.draft!.context, 'lecture');
+      expect(drafts.draft!.moments.single.label, 'Server marker');
+      expect(drafts.draft!.knowledgeBaseId, 'kb-1');
+      final mini = find.byKey(const Key('mini-recording-bar'));
+      await tester.tapAt(tester.getTopLeft(mini) + const Offset(24, 20));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('retry-recording-upload')));
+      await tester.pumpAndSettle();
+      expect(repository.recordingUploads, 1);
+      expect(repository.metadataReads, 1);
+      expect(
+        repository.recordingCheckpoints.first.transcript,
+        'Server version',
+      );
+      expect(repository.recordingCheckpoints.first.knowledgeBaseId, 'kb-1');
+    },
+  );
+
+  test(
+    'a checkpoint joins pending metadata reconciliation and keeps edits made after restore',
+    () async {
+      var verified = false;
+      final repository = _RecoveredRecordingRepository()
+        ..metadataGate = Completer<void>();
+      final model = CaptureViewModel(
+        repository,
+        FakeCaptureDevice(),
+        recordingDraftStore: _recoveredDrafts(),
+        captureOutboxStore: MemoryCaptureOutboxStore(),
+        canSync: () => verified,
+      );
+      addTearDown(model.dispose);
+      await model.restoreRecordingDraft();
+      expect(repository.metadataReads, 0);
+      verified = true;
+      final reconciling = model.reconcileRecoveredRecording();
+      model.updateTranscript('Edited after restore');
+      model.updateRecordingContext('meeting');
+      await Future<void>.delayed(Duration.zero);
+      expect(repository.metadataReads, 1);
+      expect(repository.recordingCheckpoints, isEmpty);
+      repository.metadataGate!.complete();
+      await reconciling;
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        repository.recordingCheckpoints.single.transcript,
+        'Edited after restore',
+      );
+      expect(
+        repository.recordingCheckpoints.single.recordingContext,
+        'meeting',
+      );
+      expect(repository.metadataReads, 1);
+      expect(model.recordingSession!.checkpointRevision, 6);
+    },
+  );
+
+  test(
+    'unpaired audio becomes durably bound before its first upload attempt',
+    () async {
+      CaptureTarget? target;
+      late final MemoryCaptureOutboxStore outbox;
+      CaptureOutboxEntry? atStart;
+      outbox = MemoryCaptureOutboxStore(
+        copyAssets: true,
+        beforeMarkAttemptStarted: (id) async {
+          atStart = await outbox.loadEntry(id);
+        },
+      );
+      final model = CaptureViewModel(
+        FakeKnowledgeRepository(),
+        FakeCaptureDevice(),
+        recordingDraftStore: MemoryRecordingDraftStore(),
+        captureOutboxStore: outbox,
+        captureTargetProvider: () => target,
+        canSync: () => target != null,
+      );
+      addTearDown(model.dispose);
+      await model.importAudio();
+      final entry = outbox.entries.single;
+      expect(entry.isTargetAssigned, isFalse);
+      expect(entry.attemptCount, 0);
+      target = (workspaceId: _scope.workspaceId, profileId: _scope.profileId);
+      expect(await model.retryCapture(entry.id), isTrue);
+      expect(atStart!.attemptCount, 0);
+      expect(atStart!.targetWorkspaceId, _scope.workspaceId);
+      expect(atStart!.connectionProfileId, _scope.profileId);
+      expect(
+        outbox.entries.single.state,
+        CaptureOutboxState.awaitingConfirmation,
+      );
+      expect(outbox.entries.single.isTargetAssigned, isTrue);
+    },
+  );
+
+  testWidgets(
+    'cached tabs wait silently, show offline calmly and report expired authorization',
+    (tester) async {
+      final probe = _BootstrapProbe()..outcome = ConnectionProbeOutcome.offline;
+      final controller = await _savedController(probe);
+      final verifying = controller.ensureVerified(silent: true);
+      final cache = MemoryWorkspaceSnapshotCache();
+      final repository = _ControlledRepository();
+      await cache.save(
+        _scope,
+        WorkspaceSnapshotData(
+          overview: await FakeKnowledgeRepository().getOverview(),
+          knowledgeBases: const [],
+          inboxItems: [_fieldNote()],
+        ),
+      );
+      await _pumpApp(
+        tester,
+        repository,
+        connectionController: controller,
+        workspaceSnapshotCache: cache,
+      );
+      expect(find.byType(AppErrorBanner), findsNothing);
+      expect(find.text('Recent in Inbox'), findsOneWidget);
+      probe.ready.complete();
+      await verifying;
+      await tester.pumpAndSettle();
+      for (final tab in ['nav-home', 'nav-libraries', 'nav-inbox']) {
+        await tester.tap(find.byKey(Key(tab)));
+        await tester.pumpAndSettle();
+        expect(
+          find.textContaining('Offline · Showing saved data'),
+          findsOneWidget,
+        );
+        expect(
+          tester.widget<AppErrorBanner>(find.byType(AppErrorBanner)).calm,
+          isTrue,
+        );
+      }
+      probe.outcome = ConnectionProbeOutcome.authExpired;
+      await controller.refresh();
+      await tester.pumpAndSettle();
+      expect(controller.status, WorkspaceConnectionStatus.authExpired);
+      expect(find.text(controller.statusMessage!), findsOneWidget);
+      expect(
+        tester.widget<AppErrorBanner>(find.byType(AppErrorBanner)).calm,
+        isFalse,
+      );
+      expect(find.text('Field observation'), findsOneWidget);
+      expect(repository.reads, 0);
+    },
+  );
+
+  testWidgets(
+    'dismissing a partial Home failure leaves unloaded Libraries retryable',
+    (tester) async {
+      final repository = _FlakyInboxKnowledgeRepository()
+        ..failNextKnowledgeBases = true;
+      await _pumpApp(tester, repository);
+      await tester.tap(find.byTooltip('Dismiss'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('nav-libraries')));
+      await tester.pumpAndSettle();
+      expect(find.byType(AppErrorView), findsOneWidget);
+      expect(find.byKey(const PageStorageKey('libraries-list')), findsNothing);
+      await tester.tap(find.text('Try again'));
+      await tester.pumpAndSettle();
+      expect(find.text('Bioinformatics'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'a successful pull while verified offline flushes the pending capture',
+    (tester) async {
+      final controller = await _savedController(
+        _BootstrapProbe()..ready.complete(),
+      );
+      await controller.ensureVerified();
+      final epoch = controller.verifiedSession!.epoch;
+      final repository = _ControlledRepository();
+      final outbox = MemoryCaptureOutboxStore();
+      await _pumpApp(
+        tester,
+        repository,
+        connectionController: controller,
+        workspaceSnapshotCache: MemoryWorkspaceSnapshotCache(),
+        captureOutboxStore: outbox,
+      );
+      controller.reportTransportOutcome(
+        epoch: epoch,
+        outcome: ApiRequestOutcome.transportFailure,
+      );
+      await tester.pumpAndSettle();
+      expect(controller.canUseWorkspace, isTrue);
+      expect(
+        find.textContaining('Offline · Showing saved data'),
+        findsOneWidget,
+      );
+      final note = await outbox.enqueuePayload(
+        kind: CaptureOutboxKind.quickNote,
+        payload: const {'title': 'Saved', 'content': 'Offline'},
+      );
+      repository.onOverview = () => controller.reportTransportOutcome(
+        epoch: epoch,
+        outcome: ApiRequestOutcome.success,
+      );
+      await tester.fling(
+        find.byKey(const PageStorageKey('home-list')),
+        const Offset(0, 300),
+        1000,
+      );
+      await tester.pumpAndSettle();
+      expect(controller.status, WorkspaceConnectionStatus.online);
+      expect(find.byType(AppErrorBanner), findsNothing);
+      expect(repository.savedNotes.single.clientCaptureId, note.id);
+      expect(outbox.confirmedIds, [note.id]);
+    },
+  );
+
+  testWidgets(
+    'Settings Check refreshes a healthy workspace inside the cooldown',
+    (tester) async {
+      final controller = await _savedController(
+        _BootstrapProbe()..ready.complete(),
+      );
+      await controller.ensureVerified();
+      final repository = _ControlledRepository();
+      await _pumpApp(
+        tester,
+        repository,
+        connectionController: controller,
+        workspaceSnapshotCache: MemoryWorkspaceSnapshotCache(),
+        monotonicMs: () => 0,
+      );
+      expect(repository.reads, 3);
+      await tester.tap(find.byKey(const Key('workspace-connection-button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('refresh-workspace-connection')));
+      await tester.pumpAndSettle();
+      expect(repository.reads, 6);
+    },
+  );
+
+  testWidgets(
+    'Knowledge health selects Review and recent items reset Inbox to All',
+    (tester) async {
+      final repository = _ControlledRepository(inboxItems: [_fieldNote()])
+        ..overview = const Overview(
+          counts: OverviewCounts(
+            sources: 1,
+            entities: 0,
+            assertions: 1,
+            provisional: 1,
+          ),
+          recentSources: [],
+          recentAssertions: [],
+        );
+      await _pumpApp(tester, repository);
+      await tester.tap(find.byKey(const Key('nav-inbox')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Unfiled'));
+      await tester.pumpAndSettle();
+      Future<void> openFromHome(String text) async {
+        await tester.tap(find.byKey(const Key('nav-home')));
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(find.text(text));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(text));
+        await tester.pumpAndSettle();
+      }
+
+      bool selected(String label) => tester
+          .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, label))
+          .selected;
+      expect(selected('Unfiled'), isTrue);
+      await openFromHome('Knowledge health');
+      expect(selected('Review'), isTrue);
+      expect(find.text('Nothing needs review'), findsOneWidget);
+      await openFromHome('Field observation');
+      expect(selected('All'), isTrue);
+      expect(find.text('Field observation'), findsOneWidget);
+      expect(repository.reads, 3);
+    },
+  );
+
+  testWidgets(
+    'startup and resume reconcile native acknowledgement before deleting a staged share',
+    (tester) async {
+      final ingress = _PendingShare();
+      final outbox = MemoryCaptureOutboxStore();
+      final note = await outbox.enqueuePayload(
+        kind: CaptureOutboxKind.quickNote,
+        payload: const {
+          'title': 'Saved',
+          'content': 'Saved locally',
+          'systemShareId': 'shared-note',
+        },
+      );
+      final repository = _ControlledRepository();
+      final controller = await _savedController(
+        _BootstrapProbe()..ready.complete(),
+      );
+      await _pumpApp(
+        tester,
+        repository,
+        systemShareIngress: ingress,
+        captureOutboxStore: outbox,
+        connectionController: controller,
+        workspaceSnapshotCache: MemoryWorkspaceSnapshotCache(),
+        settle: false,
+      );
+      await controller.ensureVerified();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(repository.reads, 3);
+      expect(outbox.entries.single.attemptCount, 0);
+      expect(repository.attemptedNotes, isEmpty);
+      ingress.acknowledgement.complete();
+      await tester.pumpAndSettle();
+      expect(ingress.acknowledged, isTrue);
+      expect(outbox.confirmedIds, [note.id]);
+      expect(repository.savedNotes.single.clientCaptureId, note.id);
+    },
+  );
+
+  test(
+    'an early flush and startup restore share recovery before marking an upload',
+    () async {
+      final outbox = MemoryCaptureOutboxStore()
+        ..recoveryGate = Completer<void>();
+      final note = await outbox.enqueuePayload(
+        kind: CaptureOutboxKind.quickNote,
+        payload: const {'title': 'Saved', 'content': 'Saved locally'},
+      );
+      final repository = _ControlledRepository()
+        ..uploadGate = Completer<void>();
+      final model = CaptureViewModel(
+        repository,
+        FakeCaptureDevice(),
+        captureOutboxStore: outbox,
+        recordingDraftStore: MemoryRecordingDraftStore(),
+      );
+      addTearDown(model.dispose);
+      final early = model.flushCaptureOutbox();
+      await Future<void>.delayed(Duration.zero);
+      expect(outbox.recoveries, 1);
+      expect(outbox.entries.single.attemptCount, 0);
+      final restore = model.restoreCaptureOutbox();
+      outbox.recoveryGate!.complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(outbox.recoveries, 1);
+      expect(outbox.entries.single.state, CaptureOutboxState.uploading);
+      expect(outbox.entries.single.attemptCount, 1);
+      repository.uploadGate!.complete();
+      expect(await early, 1);
+      await restore;
+      expect(outbox.confirmedIds, [note.id]);
+      expect(repository.attemptedNotes, hasLength(1));
+    },
+  );
+
+  testWidgets(
+    'cached tabs and pending captures wait for verification before sync',
+    (tester) async {
+      final probe = _BootstrapProbe();
+      final controller = await _savedController(probe);
+      final verifying = controller.ensureVerified(silent: true);
+      final cache = MemoryWorkspaceSnapshotCache();
+      final data = FakeKnowledgeRepository();
+      await cache.save(
+        _scope,
+        WorkspaceSnapshotData(
+          overview: await data.getOverview(),
+          knowledgeBases: await data.getKnowledgeBases(),
+          inboxItems: [_fieldNote()],
+        ),
+      );
+      final repository = _ControlledRepository()
+        ..readsGate = Completer<void>()
+        ..uploadGate = Completer<void>();
+      final outbox = MemoryCaptureOutboxStore();
+      final entry = await outbox.enqueuePayload(
+        kind: CaptureOutboxKind.quickNote,
+        payload: const {'title': 'Pending note', 'content': 'Saved locally'},
+        targetWorkspaceId: _scope.workspaceId,
+        connectionProfileId: _scope.profileId,
+      );
+      await _pumpApp(
+        tester,
+        repository,
+        connectionController: controller,
+        workspaceSnapshotCache: cache,
+        captureOutboxStore: outbox,
+      );
+
+      expect(find.text('Recent in Inbox'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('nav-libraries')));
+      await tester.pumpAndSettle();
+      expect(find.text('Bioinformatics'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('nav-inbox')));
+      await tester.pumpAndSettle();
+      expect(find.text('Field observation'), findsOneWidget);
+      expect(controller.isChecking, isTrue);
+      expect(repository.reads, 0);
+      expect(outbox.entries.single.attemptCount, 0);
+      expect(outbox.entries.single.lastError, isNull);
+      expect(outbox.entries.single.state, CaptureOutboxState.pending);
+
+      probe.ready.complete();
+      await verifying;
+      await tester.pump();
+      expect(repository.reads, 3);
+      expect(outbox.entries.single.state, CaptureOutboxState.uploading);
+      expect(find.text('Field observation'), findsOneWidget);
+      repository.readsGate!.complete();
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('Field observation'), findsNothing);
+      repository.uploadGate!.complete();
+      await tester.pumpAndSettle();
+      expect(outbox.confirmedIds, [entry.id]);
+      expect(repository.savedNotes.single.clientCaptureId, entry.id);
+      expect(repository.reads, 6);
+    },
+  );
+
+  testWidgets(
+    'profile removal clears only that profile and restores the prior hook on disposal',
+    (tester) async {
+      final controller = await _savedController(_BootstrapProbe());
+      final removed = <String>[];
+      Future<void> previousHook(String id) async => removed.add(id);
+      controller.onProfileRemoved = previousHook;
+      final cache = MemoryWorkspaceSnapshotCache();
+      const other = WorkspaceCacheScope(
+        profileId: 'other-profile',
+        workspaceId: 'workspace-test',
+      );
+      final snapshot = WorkspaceSnapshotData(inboxItems: [_fieldNote()]);
+      await cache.save(_scope, snapshot);
+      await cache.save(other, snapshot);
+      await _pumpApp(
+        tester,
+        _ControlledRepository(),
+        connectionController: controller,
+        workspaceSnapshotCache: cache,
+        settle: false,
+      );
+      await tester.pump();
+      expect(find.text('Recent in Inbox'), findsOneWidget);
+      await controller.remove(_scope.profileId);
+      await tester.pumpAndSettle();
+      expect(find.text('Connect your computer'), findsOneWidget);
+      expect(await cache.load(_scope), isNull);
+      expect(await cache.load(other), same(snapshot));
+      expect(removed, [_scope.profileId]);
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(controller.onProfileRemoved, previousHook);
+    },
+  );
+
+  testWidgets(
+    'Quick Note pops once after local save while upload and workspace reads are blocked',
+    (tester) async {
+      final outbox = MemoryCaptureOutboxStore()
+        ..enqueueGate = Completer<void>();
+      final repository = _ControlledRepository();
+      await _pumpApp(tester, repository, captureOutboxStore: outbox);
+      repository.uploadGate = Completer<void>();
+      repository.readsGate = Completer<void>();
+      await _openCaptureLauncher(tester);
+      await tester.tap(find.byKey(const Key('capture-quickNote')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('quick-note-content')),
+        'A single note',
+      );
+      final save = find.byKey(const Key('save-quick-note'));
+      await tester.tap(save);
+      await tester.tap(save);
+      await tester.pump();
+      expect(save, findsOneWidget);
+      expect(outbox.entries, isEmpty);
+      outbox.enqueueGate!.complete();
+      await tester.pump();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pump();
+      expect(save, findsNothing);
+      expect(find.byKey(const Key('global-capture-button')), findsOneWidget);
+      expect(outbox.entries, hasLength(1));
+      final id = outbox.entries.single.id;
+      expect(outbox.entries.single.state, CaptureOutboxState.uploading);
+      expect(repository.reads, 3);
+
+      repository.uploadGate!.complete();
+      await tester.pumpAndSettle();
+      expect(outbox.confirmedIds, [id]);
+      expect(repository.savedNotes.single.clientCaptureId, id);
+      expect(repository.reads, 6);
+      expect(find.byKey(const Key('pending-captures-button')), findsNothing);
+      repository.readsGate!.complete();
+      await tester.pumpAndSettle();
+      expect(repository.reads, 6);
+    },
+  );
+
+  testWidgets(
+    'resume respects healthy cooldown and rotates after a real pause during a read',
+    (tester) async {
+      var now = 0;
+      final repository = _ControlledRepository();
+      await _pumpApp(tester, repository, monotonicMs: () => now);
+      final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+      expect(repository.reads, 3);
+      lifecycle(AppLifecycleState.inactive);
+      now = 5000;
+      lifecycle(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(repository.rotations, 0);
+      lifecycle(AppLifecycleState.paused);
+      now += 3999;
+      lifecycle(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(repository.rotations, 0);
+      expect(repository.reads, 3);
+
+      repository.readsGate = Completer<void>();
+      repository.inboxItems.add(_fieldNote());
+      lifecycle(AppLifecycleState.inactive);
+      now = 30000;
+      lifecycle(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(repository.reads, 6);
+      lifecycle(AppLifecycleState.hidden);
+      now += 1000;
+      lifecycle(AppLifecycleState.paused);
+      now += 3000;
+      lifecycle(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(repository.rotations, 1);
+      expect(repository.disposed, isFalse);
+      expect(repository.reads, 6);
+      repository.readsGate!.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('Recent in Inbox'), findsOneWidget);
+      expect(repository.reads, 6);
+    },
+  );
+
+  testWidgets(
+    'resume probes offline sessions and leaves blocked credentials for explicit retry',
+    (tester) async {
+      final probe = _BootstrapProbe()..ready.complete();
+      final controller = await _savedController(probe);
+      await controller.ensureVerified();
+      final repository = _ControlledRepository();
+      await _pumpApp(
+        tester,
+        repository,
+        connectionController: controller,
+        workspaceSnapshotCache: MemoryWorkspaceSnapshotCache(),
+      );
+      final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+      void resumeAfter(ApiRequestOutcome outcome) {
+        controller.reportTransportOutcome(
+          epoch: controller.currentSession!.epoch,
+          outcome: outcome,
+        );
+        lifecycle(AppLifecycleState.paused);
+        lifecycle(AppLifecycleState.resumed);
+      }
+
+      resumeAfter(ApiRequestOutcome.transportFailure);
+      await tester.pumpAndSettle();
+      expect(probe.checks, 2);
+      expect(controller.status, WorkspaceConnectionStatus.online);
+      resumeAfter(ApiRequestOutcome.unauthorized);
+      await tester.pumpAndSettle();
+      expect(controller.status, WorkspaceConnectionStatus.authExpired);
+      expect(probe.checks, 2);
+      expect(repository.reads, 3);
+    },
+  );
+
   testWidgets(
     'an unpaired phone offers pairing and saves captures without network reads',
     (tester) async {
@@ -44,7 +737,7 @@ void main() {
         return controller;
       }))!;
       addTearDown(controller.dispose);
-      final repository = _UnpairedRepository();
+      final repository = _ControlledRepository();
       final outbox = MemoryCaptureOutboxStore();
       await _pumpApp(
         tester,
@@ -874,6 +1567,123 @@ void main() {
     expect(find.text('Lecture transcript'), findsNothing);
   });
 
+  testWidgets(
+    'Inbox shows a friendly dismissible retry banner on network errors, lets cards open details, and places Capture at endFloat',
+    (tester) async {
+      final repository = _FlakyInboxKnowledgeRepository(
+        inboxItems: [_fieldNote()],
+      );
+      await _pumpApp(tester, repository);
+
+      final scaffold = tester.widget<Scaffold>(find.byType(Scaffold).first);
+      expect(
+        scaffold.floatingActionButtonLocation,
+        FloatingActionButtonLocation.endFloat,
+      );
+
+      await tester.tap(find.byKey(const Key('nav-inbox')));
+      await tester.pumpAndSettle();
+      expect(find.text('Field observation'), findsOneWidget);
+
+      // Tapping an Inbox card opens a detail sheet with its full text.
+      await tester.tap(find.text('Field observation'));
+      await tester.pumpAndSettle();
+      expect(find.text('Copy'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(BottomSheet),
+          matching: find.text('Add to library'),
+        ),
+        findsOneWidget,
+      );
+      Navigator.of(tester.element(find.text('Copy'))).pop();
+      await tester.pumpAndSettle();
+
+      // A refresh transport error shows friendly guidance instead of raw URI text.
+      repository.failNextKnowledgeBases = true;
+      await tester.fling(
+        find.byKey(const PageStorageKey('inbox-list')),
+        const Offset(0, 300),
+        1000,
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('HttpException'), findsNothing);
+      expect(find.textContaining('https://'), findsNothing);
+      expect(find.text('Retry'), findsOneWidget);
+      expect(
+        tester.widget<AppErrorBanner>(find.byType(AppErrorBanner)).calm,
+        isTrue,
+      );
+      expect(
+        find.textContaining('Offline · Showing saved data'),
+        findsOneWidget,
+      );
+      const filters = ['Unfiled', 'Review', 'All'];
+      final reads = repository.reads;
+      for (final filter in filters) {
+        await tester.tap(find.text(filter));
+        await tester.pumpAndSettle();
+        for (final label in filters) {
+          expect(find.text(label), findsOneWidget);
+        }
+        expect(
+          find.text('Field observation'),
+          filter == 'Review' ? findsNothing : findsOneWidget,
+        );
+        if (filter == 'Review') {
+          expect(find.text('Nothing needs review'), findsOneWidget);
+        }
+        expect(repository.reads, reads);
+      }
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+      expect(find.text('Retry'), findsNothing);
+      expect(repository.reads, reads + 3);
+      expect(find.text('Field observation'), findsOneWidget);
+    },
+  );
+
+  test(
+    'a revoked recording lease skips identity conflict replay and renews on idle retry',
+    () async {
+      final repository = _RevokedRecordingRepository();
+      final outbox = MemoryCaptureOutboxStore(copyAssets: true);
+      final model = CaptureViewModel(
+        repository,
+        FakeCaptureDevice(),
+        recordingDraftStore: MemoryRecordingDraftStore(),
+        captureOutboxStore: outbox,
+        captureTargetProvider: () =>
+            (workspaceId: _scope.workspaceId, profileId: _scope.profileId),
+      );
+      addTearDown(model.dispose);
+      await model.importAudio();
+      expect(model.recordingPhase, RecordingCapturePhase.localOnly);
+      expect(repository.checkpoints, 1);
+      expect(repository.metadataReads, 0);
+      expect(outbox.entries.single.lastError, 'authorization_required');
+      expect(model.error, contains('Reconnect'));
+      expect(
+        model.outboxUserStatus(outbox.entries.single),
+        contains('authorization'),
+      );
+      final diagnostics = await model.sanitizedOutboxDiagnostics();
+      expect(diagnostics, contains('authorization_required'));
+      expect(diagnostics, isNot(contains('private.example')));
+
+      repository.renewed = FakeKnowledgeRepository();
+      await model.retryRecordingUpload();
+      expect(repository.renewed!.recordingUploads, 1);
+      expect(model.recordingPhase, RecordingCapturePhase.completed);
+      expect(
+        outbox.entries.single.state,
+        CaptureOutboxState.awaitingConfirmation,
+      );
+      expect(await model.saveRecordingToInbox(), isTrue);
+      expect(outbox.entries, isEmpty);
+    },
+  );
+
   test('outbox captures stay bound to their original workspace', () async {
     final repository = FakeKnowledgeRepository(failQuickNotes: true);
     final outbox = MemoryCaptureOutboxStore();
@@ -1230,6 +2040,85 @@ void main() {
   });
 }
 
+const _scope = WorkspaceCacheScope(
+  profileId: 'profile-test',
+  workspaceId: 'workspace-test',
+);
+
+Future<ConnectionController> _savedController(ConnectionProbe probe) async {
+  final profile = ConnectionProfile(
+    id: _scope.profileId,
+    workspaceId: _scope.workspaceId,
+    label: 'Test workspace',
+    baseUri: Uri.parse('https://workspace.example/api/'),
+    trustMode: ConnectionTrustMode.system,
+    deviceId: 'device-test',
+    protocolVersion: 1,
+  );
+  final secrets = MemoryConnectionSecretStore();
+  await secrets.write(
+    profile.id,
+    ConnectionSecrets(accessToken: 'test-credential'),
+  );
+  final controller = ConnectionController(
+    profileStore: _ProfileStore(
+      ConnectionProfileCatalog(
+        profiles: [profile],
+        activeProfileId: profile.id,
+      ),
+    ),
+    secretStore: secrets,
+    probe: probe,
+  );
+  addTearDown(controller.dispose);
+  await controller.loadSavedProfile();
+  return controller;
+}
+
+class _ProfileStore implements ConnectionProfileStore {
+  _ProfileStore(this.catalog);
+  ConnectionProfileCatalog catalog;
+
+  @override
+  Future<ConnectionProfileCatalog> load() async => catalog;
+  @override
+  Future<void> save(ConnectionProfileCatalog value) async => catalog = value;
+}
+
+class _BootstrapProbe implements ConnectionProbe {
+  final ready = Completer<void>();
+  ConnectionProbeOutcome outcome = ConnectionProbeOutcome.online;
+  int checks = 0;
+
+  @override
+  Future<ConnectionProbeResult> check(
+    ConnectionProfile profile,
+    ConnectionSecrets secrets,
+  ) async {
+    checks++;
+    await ready.future;
+    return ConnectionProbeResult(
+      outcome: outcome,
+      workspaceId: profile.workspaceId,
+      protocolVersion: profile.protocolVersion,
+    );
+  }
+}
+
+InboxItem _fieldNote() => InboxItem(
+  id: 'note-1',
+  itemType: 'quick_note',
+  state: 'unfiled',
+  title: 'Field observation',
+  preview: 'Full capture text that should be readable in detail.',
+  sourceKind: 'note',
+  knowledgeBases: const [],
+  noteId: 'note-1',
+  assertionCount: 0,
+  createdAt: FakeKnowledgeRepository.now,
+  updatedAt: FakeKnowledgeRepository.now,
+);
+
 Future<void> _openCaptureLauncher(WidgetTester tester) async {
   await tester.tap(find.byKey(const Key('global-capture-button')));
   await tester.pumpAndSettle();
@@ -1244,6 +2133,8 @@ Future<void> _pumpApp(
   LiveTranscriptionSessionFactory? liveTranscriptionFactory,
   SystemShareIngress? systemShareIngress,
   ConnectionController? connectionController,
+  WorkspaceSnapshotCache? workspaceSnapshotCache,
+  int Function()? monotonicMs,
   bool settle = true,
 }) async {
   tester.view.physicalSize = const Size(390, 844);
@@ -1257,8 +2148,11 @@ Future<void> _pumpApp(
       recordingDraftStore: recordingDraftStore ?? MemoryRecordingDraftStore(),
       captureOutboxStore: captureOutboxStore ?? MemoryCaptureOutboxStore(),
       liveTranscriptionFactory: liveTranscriptionFactory,
-      systemShareIngress: systemShareIngress,
+      systemShareIngress: systemShareIngress ?? _StatusShareIngress('idle'),
+      lostPhotoIngress: _StatusShareIngress('idle'),
       connectionController: connectionController,
+      workspaceSnapshotCache: workspaceSnapshotCache,
+      monotonicMs: monotonicMs,
     ),
   );
   if (settle) {
@@ -1268,25 +2162,100 @@ Future<void> _pumpApp(
   }
 }
 
-class _UnpairedRepository extends FakeKnowledgeRepository {
+class _ControlledRepository extends FakeKnowledgeRepository
+    implements ConnectionAwareKnowledgeRepository {
+  _ControlledRepository({super.inboxItems});
+
   int reads = 0;
+  int rotations = 0;
+  bool disposed = false;
+  VoidCallback? onOverview;
+  Overview? overview;
+  Completer<void>? readsGate;
+  Completer<void>? uploadGate;
+
+  @override
+  void rotateIdleConnections() => rotations++;
+
+  @override
+  void dispose() => disposed = true;
+
+  @override
+  Future<void> createQuickNote(QuickNoteDraft draft) async {
+    await uploadGate?.future;
+    return super.createQuickNote(draft);
+  }
 
   @override
   Future<Overview> getOverview() async {
     reads++;
-    return super.getOverview();
+    await readsGate?.future;
+    onOverview?.call();
+    return overview ?? await super.getOverview();
   }
 
   @override
   Future<List<KnowledgeBaseSummary>> getKnowledgeBases() async {
     reads++;
+    await readsGate?.future;
     return super.getKnowledgeBases();
   }
 
   @override
   Future<List<InboxItem>> getInbox({String? state}) async {
     reads++;
+    await readsGate?.future;
     return super.getInbox(state: state);
+  }
+}
+
+class _PartialShare extends _StatusShareIngress {
+  _PartialShare() : super('idle');
+  bool fail = true;
+  final items = [
+    const SystemShareItem(
+      id: 'first-share',
+      kind: SystemShareKind.text,
+      text: 'First',
+    ),
+    const SystemShareItem(
+      id: 'second-share',
+      kind: SystemShareKind.text,
+      text: 'Second',
+    ),
+  ];
+
+  @override
+  Future<List<SystemShareItem>> pendingItems() async => List.of(items);
+
+  @override
+  Future<void> acknowledge(List<String> ids) async {
+    if (fail && ids.contains('second-share')) throw StateError('Interrupted');
+    items.removeWhere((item) => ids.contains(item.id));
+  }
+}
+
+class _PendingShare extends _StatusShareIngress {
+  _PendingShare() : super('idle');
+
+  final acknowledgement = Completer<void>();
+  bool acknowledged = false;
+
+  @override
+  Future<List<SystemShareItem>> pendingItems() async => acknowledged
+      ? []
+      : const [
+          SystemShareItem(
+            id: 'shared-note',
+            kind: SystemShareKind.text,
+            text: 'Saved locally',
+          ),
+        ];
+
+  @override
+  Future<void> acknowledge(List<String> ids) async {
+    await acknowledgement.future;
+    acknowledged = true;
   }
 }
 
@@ -1329,6 +2298,9 @@ class MemoryCaptureOutboxStore implements CaptureOutboxStore {
   final Future<void> Function(String id)? beforeMarkAttemptStarted;
   final List<CapturedAsset> stagedInputs = [];
   final List<String> confirmedIds = [];
+  Completer<void>? recoveryGate;
+  int recoveries = 0;
+  Completer<void>? enqueueGate;
   int _nextId = 0;
 
   @override
@@ -1390,6 +2362,7 @@ class MemoryCaptureOutboxStore implements CaptureOutboxStore {
     String? targetWorkspaceId,
     String? connectionProfileId,
   }) async {
+    if (enqueueGate != null) await enqueueGate!.future;
     final now = DateTime.utc(2026, 8, 30);
     final entry = CaptureOutboxEntry(
       id: _id(),
@@ -1475,6 +2448,8 @@ class MemoryCaptureOutboxStore implements CaptureOutboxStore {
 
   @override
   Future<List<CaptureOutboxEntry>> recoverInterruptedAttempts() async {
+    recoveries++;
+    if (recoveryGate != null) await recoveryGate!.future;
     for (var index = 0; index < entries.length; index += 1) {
       final entry = entries[index];
       if (entry.state == CaptureOutboxState.uploading) {
@@ -2044,6 +3019,119 @@ class FakeKnowledgeRepository
   );
 }
 
+class _RecordingTransport extends FakeKnowledgeRepository {
+  _RecordingTransport(this.transport);
+  final ConnectionAwareKnowledgeRepository transport;
+  late CaptureTargetLease lease;
+
+  @override
+  CaptureTargetLease pinCaptureTarget({
+    required String workspaceId,
+    required String profileId,
+  }) => lease = transport.pinCaptureTarget(
+    workspaceId: workspaceId,
+    profileId: profileId,
+  );
+}
+
+class _RecordingSocket implements LiveTranscriptionSocket {
+  final _messages = StreamController<Object?>();
+  bool closed = false;
+  @override
+  int? get closeCode => null;
+  @override
+  Stream<Object?> get messages => _messages.stream;
+  @override
+  void send(String message) {}
+  @override
+  Future<void> close([int? code, String? reason]) async {
+    closed = true;
+    await _messages.close();
+  }
+}
+
+MemoryRecordingDraftStore _recoveredDrafts() => MemoryRecordingDraftStore(
+  RecordingDraft(
+    title: 'Recovered audio',
+    context: 'memo',
+    transcript: 'Local version',
+    durationSeconds: 12,
+    moments: const [],
+    localPath: '/recovery/voice.m4a',
+    fileName: 'voice.m4a',
+    mediaType: 'audio/mp4',
+    sizeBytes: 128,
+    phase: 'localOnly',
+    checkpointRevision: 2,
+    serverRecordingId: 'recording-1',
+    targetWorkspaceId: _scope.workspaceId,
+    connectionProfileId: _scope.profileId,
+    updatedAt: FakeKnowledgeRepository.now.toUtc(),
+  ),
+);
+
+class _RecoveredRecordingRepository extends FakeKnowledgeRepository {
+  int metadataReads = 0;
+  Completer<void>? metadataGate;
+  @override
+  Future<RecordingSession> getRecordingMetadata(String recordingId) async {
+    metadataReads++;
+    await metadataGate?.future;
+    return _recordingSession(
+      checkpointRevision: 5,
+      transcript: 'Server version',
+      durationSeconds: 16,
+      recordingContext: 'lecture',
+      knowledgeBaseId: 'kb-1',
+      moments: const [RecordingMoment(seconds: 10, label: 'Server marker')],
+    );
+  }
+}
+
+class _RevokedRecordingRepository extends FakeKnowledgeRepository {
+  int checkpoints = 0;
+  int metadataReads = 0;
+  FakeKnowledgeRepository? renewed;
+
+  @override
+  CaptureTargetLease pinCaptureTarget({
+    required String workspaceId,
+    required String profileId,
+  }) {
+    expect(workspaceId, _scope.workspaceId);
+    expect(profileId, _scope.profileId);
+    return _BorrowedCaptureTargetLease(renewed ?? this);
+  }
+
+  @override
+  Future<RecordingSession> getRecordingMetadata(String recordingId) async {
+    metadataReads++;
+    return super.getRecordingMetadata(recordingId);
+  }
+
+  @override
+  Future<RecordingSession> checkpointRecording(
+    RecordingSession session,
+    RecordingCheckpointDraft checkpoint,
+  ) async {
+    checkpoints++;
+    throw const ApiException(
+      'Conflict',
+      409,
+      errorCode: 'workspace_identity_mismatch',
+    );
+  }
+
+  @override
+  Future<RecordingSession> uploadRecordingFile(
+    RecordingSession session,
+    CapturedAsset asset, {
+    void Function(int sentBytes, int totalBytes)? onProgress,
+  }) async {
+    throw const ApiException('Denied at https://private.example', 401);
+  }
+}
+
 class _SwitchingCaptureRepository extends FakeKnowledgeRepository {
   _SwitchingCaptureRepository({required this.activeTarget});
 
@@ -2182,6 +3270,7 @@ RecordingSession _recordingSession({
   int durationSeconds = 0,
   List<RecordingMoment> moments = const [],
   String recordingContext = 'memo',
+  String? knowledgeBaseId,
 }) {
   return RecordingSession(
     id: 'recording-1',
@@ -2195,6 +3284,7 @@ RecordingSession _recordingSession({
     durationSeconds: durationSeconds,
     moments: moments,
     recordingContext: recordingContext,
+    knowledgeBaseId: knowledgeBaseId,
     checkpointRevision: checkpointRevision,
     recovery: RecordingRecovery(
       canResume: status != 'completed',
@@ -2207,4 +3297,23 @@ RecordingSession _recordingSession({
     storedAt: FakeKnowledgeRepository.now,
     completedAt: status == 'completed' ? FakeKnowledgeRepository.now : null,
   );
+}
+
+class _FlakyInboxKnowledgeRepository extends _ControlledRepository {
+  _FlakyInboxKnowledgeRepository({super.inboxItems});
+
+  bool failNextKnowledgeBases = false;
+
+  @override
+  Future<List<KnowledgeBaseSummary>> getKnowledgeBases() async {
+    if (failNextKnowledgeBases) {
+      reads++;
+      failNextKnowledgeBases = false;
+      throw HttpException(
+        'Connection closed before full header was received',
+        uri: Uri.parse('https://relay.example.net:6100/api/knowledge-bases'),
+      );
+    }
+    return super.getKnowledgeBases();
+  }
 }

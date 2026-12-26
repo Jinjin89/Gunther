@@ -2,6 +2,7 @@ import type { ArtifactMark, PlanLine } from "@gunther/contracts";
 import { ArrowDown, ArrowUp, Check, Plus, X } from "lucide-react";
 import { useId, useLayoutEffect, useRef, type KeyboardEvent } from "react";
 import { artifactRequestId } from "./artifactConversations";
+import { isImeEvent } from "../shortcuts/ime";
 
 export const LINE_LISTS = {
   emphasize: { label: "What to emphasize", minRows: 0 },
@@ -53,7 +54,7 @@ export interface PreferenceFieldsProps {
 export const newPlanRowId = () => `p_${artifactRequestId()}`;
 
 export function finishLineEdit(event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) {
-  if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+  if (event.key === "Enter" && !isImeEvent(event)) {
     event.preventDefault();
     event.stopPropagation();
     event.currentTarget.blur();

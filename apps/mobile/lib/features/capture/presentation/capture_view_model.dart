@@ -13,9 +13,11 @@ import 'package:gunther_mobile/data/services/capture_device_service.dart';
 import 'package:gunther_mobile/data/services/capture_outbox_service.dart';
 import 'package:gunther_mobile/data/services/knowledge_api_service.dart';
 import 'package:gunther_mobile/data/services/live_transcription_service.dart';
+import 'package:gunther_mobile/data/services/lost_photo_recovery_service.dart';
 import 'package:gunther_mobile/data/services/pcm_wav_file.dart';
 import 'package:gunther_mobile/data/services/recording_draft_store.dart';
 import 'package:gunther_mobile/data/services/system_share_ingress_service.dart';
+import 'package:gunther_mobile/shared/widgets/app_error_view.dart';
 
 typedef CaptureTarget = ({String workspaceId, String profileId});
 typedef CaptureTargetProvider = CaptureTarget? Function();
@@ -29,12 +31,16 @@ class CaptureViewModel extends ChangeNotifier {
     LiveTranscriptionSessionFactory? liveTranscriptionFactory,
     Future<void> Function()? onOutboxUploaded,
     CaptureTargetProvider? captureTargetProvider,
+    bool Function()? canSync,
+    bool Function()? canSyncSharedEntries,
     SystemShareIngressMaintenanceSource? shareIngressMaintenanceSource,
   }) : _recordingDraftStore = recordingDraftStore ?? FileRecordingDraftStore(),
        _captureOutboxStore = captureOutboxStore ?? CaptureOutboxService(),
        _liveTranscriptionFactory = liveTranscriptionFactory,
        _onOutboxUploaded = onOutboxUploaded,
        _captureTargetProvider = captureTargetProvider,
+       _canSync = canSync,
+       _canSyncSharedEntries = canSyncSharedEntries,
        _shareIngressMaintenanceSource = shareIngressMaintenanceSource;
 
   static const maxAssetBytes = 512 * 1024 * 1024;
@@ -47,6 +53,9 @@ class CaptureViewModel extends ChangeNotifier {
   final LiveTranscriptionSessionFactory? _liveTranscriptionFactory;
   final Future<void> Function()? _onOutboxUploaded;
   final CaptureTargetProvider? _captureTargetProvider;
+  final bool Function()? _canSync;
+  final bool Function()? _canSyncSharedEntries;
+  final Set<String> _acknowledgedShares = {};
   final SystemShareIngressMaintenanceSource? _shareIngressMaintenanceSource;
 
   bool saving = false;
@@ -92,8 +101,12 @@ class CaptureViewModel extends ChangeNotifier {
   Future<void> _outboxFlushBarrier = Future<void>.value();
   Future<void>? _restoreFuture;
   Future<void>? _outboxRestoreFuture;
+  Future<void>? _outboxRecovery;
   String? _recoveredServerRecordingId;
   int _recoveredCheckpointRevision = 0;
+  bool _needsRecordingReconcile = false;
+  bool _localRecordingEdited = false;
+  Future<void>? _reconciling;
   String? _importedAudioOutboxEntryId;
   LiveTranscriptionSession? _liveTranscription;
   StreamSubscription<LiveTranscriptionEvent>? _liveEventSubscription;
@@ -176,6 +189,8 @@ class CaptureViewModel extends ChangeNotifier {
     moments = draft.moments;
     _recoveredServerRecordingId = draft.serverRecordingId;
     _recoveredCheckpointRevision = draft.checkpointRevision;
+    _needsRecordingReconcile = draft.serverRecordingId != null;
+    _localRecordingEdited = false;
     _replaceRecordingTarget(
       draft.targetWorkspaceId != null && draft.connectionProfileId != null
           ? (
@@ -195,35 +210,10 @@ class CaptureViewModel extends ChangeNotifier {
       localRecording = recoveredAsset;
     }
 
-    RecordingSession? remote;
-    final serverId = draft.serverRecordingId;
-    if (serverId != null) {
-      try {
-        final repository = _recordingRepository();
-        remote = await repository.getRecordingMetadata(serverId);
-      } on Object {
-        // Offline recovery remains useful; retry uses this same server id.
-      }
-    }
+    await reconcileRecoveredRecording();
     if (_disposed || generation != _recordingGeneration) return;
-    if (remote != null) {
-      recordingSession = remote;
-      _recoveredServerRecordingId = remote.id;
-      _recoveredCheckpointRevision = remote.checkpointRevision;
-      if (remote.checkpointRevision > draft.checkpointRevision) {
-        transcript = remote.transcript;
-        recordingSeconds = remote.durationSeconds;
-        moments = remote.moments;
-        recordingContext = remote.recordingContext;
-        recordingKnowledgeBaseId = remote.knowledgeBaseId;
-      }
-    }
-
-    if (remote?.status == 'completed') {
-      recordingPhase = RecordingCapturePhase.completed;
-      recordingNotice =
-          'Recovered a recording already saved in Gunther. Review it or keep it in Inbox.';
-    } else if (localExists) {
+    if (recordingPhase == RecordingCapturePhase.completed) return;
+    if (localExists) {
       recordingPhase = RecordingCapturePhase.localOnly;
       recordingNotice =
           'Recovered audio from this device. Tap to retry the verified upload; active recording did not continue in the background.';
@@ -242,24 +232,100 @@ class CaptureViewModel extends ChangeNotifier {
     }
   }
 
-  Future<void> restoreCaptureOutbox() {
-    return _outboxRestoreFuture ??= _restoreCaptureOutbox();
+  /// Called on local restore and when a previously unavailable session returns.
+  /// An explicit retry or checkpoint joins the same read before writing.
+  Future<void> reconcileRecoveredRecording() async {
+    if (_disposed ||
+        !_needsRecordingReconcile ||
+        _canSync?.call() == false ||
+        recordingIsBusy) {
+      return;
+    }
+    try {
+      await _reconcileRecording(_recordingRepository(refreshIdleLease: true));
+    } on Object {
+      // Keep the draft and its revision for the next verified retry.
+    }
   }
 
-  Future<void> _restoreCaptureOutbox() async {
+  Future<void> _reconcileRecording(KnowledgeRepository repository) {
+    final id = _recoveredServerRecordingId;
+    if (!_needsRecordingReconcile || id == null) return Future.value();
+    final generation = _recordingGeneration;
+    return _reconciling ??= _readRecording(repository, id, generation)
+        .whenComplete(() {
+          if (generation == _recordingGeneration) _reconciling = null;
+        });
+  }
+
+  Future<void> _readRecording(
+    KnowledgeRepository repository,
+    String id,
+    int generation,
+  ) async {
+    final remote = await repository.getRecordingMetadata(id);
+    if (_disposed || generation != _recordingGeneration) return;
+    if (remote.id != id) {
+      throw const FormatException('Recording identity changed.');
+    }
+    _applyRecordingMetadata(remote);
+    if (remote.status == 'completed' && !recordingIsBusy) {
+      recordingMinimized =
+          recordingMinimized || recordingPhase == RecordingCapturePhase.idle;
+      recordingPhase = RecordingCapturePhase.completed;
+      recordingNotice =
+          'Recovered a recording already saved in Gunther. Review it or keep it in Inbox.';
+      error = null;
+    }
+    _safeNotify();
+    await _queueDraftPersist();
+  }
+
+  void _applyRecordingMetadata(RecordingSession remote) {
+    if (!_localRecordingEdited &&
+        remote.checkpointRevision > _recoveredCheckpointRevision) {
+      transcript = remote.transcript;
+      recordingSeconds = remote.durationSeconds;
+      moments = remote.moments;
+      recordingContext = remote.recordingContext;
+      recordingKnowledgeBaseId = remote.knowledgeBaseId;
+    }
+    recordingSession = remote;
+    _recoveredCheckpointRevision = remote.checkpointRevision;
+    _needsRecordingReconcile = false;
+  }
+
+  // Every upload path shares the same startup recovery. Running recovery
+  // again after markAttemptStarted would reset an active upload to retryable.
+  Future<void> _ensureOutboxRecovered() => _outboxRecovery ??= _recoverOutbox();
+
+  Future<void> _recoverOutbox() async {
     try {
-      final recovered = await _captureOutboxStore.recoverInterruptedAttempts();
+      final entries = await _captureOutboxStore.recoverInterruptedAttempts();
+      if (!_disposed) outboxEntries = List.unmodifiable(entries);
+    } on Object {
+      _outboxRecovery = null;
+      rethrow;
+    }
+  }
+
+  Future<void> restoreCaptureOutbox({bool flush = true}) {
+    return _outboxRestoreFuture ??= _restoreCaptureOutbox(flush);
+  }
+
+  Future<void> _restoreCaptureOutbox(bool flush) async {
+    try {
+      await _ensureOutboxRecovered();
       if (_disposed) return;
-      outboxEntries = List<CaptureOutboxEntry>.unmodifiable(recovered);
       await _restoreOrBindStagedAudio();
       if (_disposed) return;
       outboxError = null;
       _safeNotify();
       await refreshOutboxMaintenance();
-      await flushCaptureOutbox();
+      if (flush) await flushCaptureOutbox();
     } on Object catch (exception) {
       if (_disposed) return;
-      outboxError = _friendlyIssue(exception.toString());
+      outboxError = _friendlyIssue(exception);
       _safeNotify();
       await refreshOutboxMaintenance();
     }
@@ -277,12 +343,14 @@ class CaptureViewModel extends ChangeNotifier {
   }
 
   Future<int> _flushCaptureOutbox({String? onlyEntryId}) async {
-    if (_disposed) return 0;
+    if (_disposed || _canSync?.call() == false) return 0;
     outboxSyncing = true;
     outboxError = null;
     _safeNotify();
     var uploaded = 0;
     try {
+      await _ensureOutboxRecovered();
+      if (_disposed || _canSync?.call() == false) return 0;
       final current = await _captureOutboxStore.listEntries();
       if (_disposed) return 0;
       outboxEntries = List<CaptureOutboxEntry>.unmodifiable(current);
@@ -290,7 +358,15 @@ class CaptureViewModel extends ChangeNotifier {
           ? current
           : current.where((entry) => entry.id == onlyEntryId).toList();
       for (final candidate in candidates) {
+        // A preceding upload can revoke this session. Leave later entries pending.
+        if (_disposed || _canSync?.call() == false) break;
         if (_isRecordingImport(candidate)) continue;
+        // A partial native drain may have acknowledged some siblings.
+        if (candidate.payload['systemShareId'] != null &&
+            _canSyncSharedEntries?.call() == false &&
+            !_acknowledgedShares.contains(candidate.id)) {
+          continue;
+        }
         try {
           var uploadCandidate = candidate;
           CaptureTarget? target = _targetFromEntry(uploadCandidate);
@@ -362,7 +438,7 @@ class CaptureViewModel extends ChangeNotifier {
           try {
             final failed = await _captureOutboxStore.markAttemptFailed(
               candidate.id,
-              error: exception.toString(),
+              error: _diagnosticIssueCode(exception),
             );
             _replaceOutboxEntry(failed);
           } on CaptureOutboxEntryNotFoundException {
@@ -370,14 +446,14 @@ class CaptureViewModel extends ChangeNotifier {
             // cleanup error must not cause the network request to be repeated.
             _removeOutboxEntry(candidate.id);
           }
-          outboxError = _friendlyIssue(exception.toString());
+          outboxError = _friendlyIssue(exception);
         }
         _safeNotify();
       }
       if (uploaded > 0) await _onOutboxUploaded?.call();
       return uploaded;
     } on Object catch (exception) {
-      outboxError = _friendlyIssue(exception.toString());
+      outboxError = _friendlyIssue(exception);
       return uploaded;
     } finally {
       outboxSyncing = false;
@@ -397,11 +473,10 @@ class CaptureViewModel extends ChangeNotifier {
 
   /// Publishes platform Share Sheet items only after their app-owned originals
   /// have been committed to this outbox and acknowledged by native code.
-  Future<void> acceptSystemShareEntries(
-    List<CaptureOutboxEntry> entries,
-  ) async {
+  void acceptSystemShareEntries(List<CaptureOutboxEntry> entries) {
     if (_disposed || entries.isEmpty) return;
     for (final entry in entries) {
+      _acknowledgedShares.add(entry.id);
       _replaceOutboxEntry(entry);
     }
     captureStatus = entries.length == 1
@@ -409,12 +484,11 @@ class CaptureViewModel extends ChangeNotifier {
         : '${entries.length} shared items saved on this device · syncing to Inbox.';
     error = null;
     _safeNotify();
-    await flushCaptureOutbox();
   }
 
   void reportSystemShareError(Object exception) {
     if (_disposed) return;
-    systemIngressIssueCode = _diagnosticIssueCode(exception.toString());
+    systemIngressIssueCode = _diagnosticIssueCode(exception);
     error =
         'A shared item is still safe on this device. Open Saved on this device for recovery details.';
     _safeNotify();
@@ -473,7 +547,7 @@ class CaptureViewModel extends ChangeNotifier {
   }
 
   bool canRetryOutboxEntry(CaptureOutboxEntry entry) {
-    if (!entry.canRetry) return false;
+    if (!entry.canRetry || _canSync?.call() == false) return false;
     final provider = _captureTargetProvider;
     if (provider == null) return true;
     final active = provider();
@@ -492,7 +566,7 @@ class CaptureViewModel extends ChangeNotifier {
       } on MissingPluginException {
         // Desktop/widget hosts do not install the mobile share channel.
       } on Object catch (exception) {
-        systemIngressIssueCode = _diagnosticIssueCode(exception.toString());
+        systemIngressIssueCode = _diagnosticIssueCode(exception);
       }
     }
     _safeNotify();
@@ -505,7 +579,7 @@ class CaptureViewModel extends ChangeNotifier {
       try {
         outboxMaintenance = await maintenanceStore.inspectMaintenance();
       } on Object catch (exception) {
-        outboxError = _friendlyIssue(exception.toString());
+        outboxError = _friendlyIssue(exception);
       }
     }
   }
@@ -526,7 +600,7 @@ class CaptureViewModel extends ChangeNotifier {
       await refreshOutboxMaintenance();
       return true;
     } on Object catch (exception) {
-      systemIngressIssueCode = _diagnosticIssueCode(exception.toString());
+      systemIngressIssueCode = _diagnosticIssueCode(exception);
       return false;
     } finally {
       maintenanceBusy = false;
@@ -549,7 +623,7 @@ class CaptureViewModel extends ChangeNotifier {
       await refreshOutboxMaintenance();
       return count;
     } on Object catch (exception) {
-      outboxError = _friendlyIssue(exception.toString());
+      outboxError = _friendlyIssue(exception);
       return 0;
     } finally {
       maintenanceBusy = false;
@@ -570,14 +644,15 @@ class CaptureViewModel extends ChangeNotifier {
       await maintenanceStore.quarantineDamagedManifest(
         userConfirmed: userConfirmed,
       );
-      outboxEntries = await _captureOutboxStore.recoverInterruptedAttempts();
+      _outboxRecovery = null;
+      await _ensureOutboxRecovered();
       outboxError = null;
       maintenanceNotice =
           'The damaged index was quarantined. Captured originals were not deleted.';
       await refreshOutboxMaintenance();
       return true;
     } on Object catch (exception) {
-      outboxError = _friendlyIssue(exception.toString());
+      outboxError = _friendlyIssue(exception);
       return false;
     } finally {
       maintenanceBusy = false;
@@ -605,7 +680,7 @@ class CaptureViewModel extends ChangeNotifier {
       await refreshOutboxMaintenance();
       return true;
     } on Object catch (exception) {
-      outboxError = _friendlyIssue(exception.toString());
+      outboxError = _friendlyIssue(exception);
       return false;
     } finally {
       maintenanceBusy = false;
@@ -750,7 +825,7 @@ class CaptureViewModel extends ChangeNotifier {
       await _syncRecordingFile();
       return recordingPhase == RecordingCapturePhase.completed;
     } on Object catch (exception) {
-      outboxError = _friendlyIssue(exception.toString());
+      outboxError = _friendlyIssue(exception);
       _safeNotify();
       return false;
     }
@@ -764,6 +839,10 @@ class CaptureViewModel extends ChangeNotifier {
     final current = localRecording;
     if (current != null) {
       if (current.path == staged.path) {
+        if (_recordingTarget == null && entry.isTargetAssigned) {
+          _replaceRecordingTarget(_targetFromEntry(entry));
+          await _queueDraftPersist();
+        }
         _importedAudioOutboxEntryId = entry.id;
       }
       return;
@@ -793,6 +872,7 @@ class CaptureViewModel extends ChangeNotifier {
   }
 
   void _removeOutboxEntry(String id) {
+    _acknowledgedShares.remove(id);
     outboxEntries = List<CaptureOutboxEntry>.unmodifiable(
       outboxEntries.where((entry) => entry.id != id),
     );
@@ -886,7 +966,7 @@ class CaptureViewModel extends ChangeNotifier {
       unawaited(flushCaptureOutbox(onlyEntryId: queued.id));
       return true;
     } on Object catch (exception) {
-      error = exception.toString();
+      error = friendlyErrorMessage(exception);
       return false;
     } finally {
       saving = false;
@@ -915,7 +995,7 @@ class CaptureViewModel extends ChangeNotifier {
       unawaited(flushCaptureOutbox(onlyEntryId: queued.id));
       return true;
     } on Object catch (exception) {
-      error = exception.toString();
+      error = friendlyErrorMessage(exception);
       return false;
     } finally {
       saving = false;
@@ -931,7 +1011,7 @@ class CaptureViewModel extends ChangeNotifier {
       await action();
       return true;
     } on Object catch (exception) {
-      error = exception.toString();
+      error = friendlyErrorMessage(exception);
       return false;
     } finally {
       saving = false;
@@ -947,7 +1027,7 @@ class CaptureViewModel extends ChangeNotifier {
     try {
       webResult = await _repository.searchWeb(query);
     } on Object catch (exception) {
-      error = exception.toString();
+      error = friendlyErrorMessage(exception);
     } finally {
       searching = false;
       _safeNotify();
@@ -1046,7 +1126,7 @@ class CaptureViewModel extends ChangeNotifier {
       unawaited(preparedTranscription?.dispose());
       _closeRecordingTargetLease();
       recordingPhase = RecordingCapturePhase.failed;
-      error = exception.toString();
+      error = friendlyErrorMessage(exception);
       recordingNotice = 'Recording did not start. No audio was captured.';
       _safeNotify();
       return;
@@ -1198,6 +1278,7 @@ class CaptureViewModel extends ChangeNotifier {
         final completed = event.text.trim();
         if (completed.isEmpty) break;
         final existing = transcript.trimRight();
+        _localRecordingEdited = true;
         transcript = existing.isEmpty ? completed : '$existing\n$completed';
         unawaited(_queueDraftPersist());
         _checkpointDebounce?.cancel();
@@ -1290,7 +1371,7 @@ class CaptureViewModel extends ChangeNotifier {
           generation != _recordingGeneration ||
           !recordingIsCapturing)
         return;
-      error = exception.toString();
+      error = friendlyErrorMessage(exception);
       _safeNotify();
     } finally {
       if (generation == _recordingGeneration) _pausingRecording = false;
@@ -1307,12 +1388,13 @@ class CaptureViewModel extends ChangeNotifier {
       _safeNotify();
       await _queueDraftPersist();
     } on Object catch (exception) {
-      error = exception.toString();
+      error = friendlyErrorMessage(exception);
       _safeNotify();
     }
   }
 
   void updateTranscript(String value) {
+    _localRecordingEdited = true;
     transcript = value;
     _safeNotify();
     unawaited(_queueDraftPersist());
@@ -1325,6 +1407,7 @@ class CaptureViewModel extends ChangeNotifier {
 
   void updateRecordingContext(String value) {
     if (!const {'lecture', 'meeting', 'memo'}.contains(value)) return;
+    _localRecordingEdited = true;
     recordingContext = value;
     _safeNotify();
     unawaited(_queueDraftPersist());
@@ -1333,6 +1416,7 @@ class CaptureViewModel extends ChangeNotifier {
 
   void markMoment() {
     if (!recordingIsCapturing) return;
+    _localRecordingEdited = true;
     moments = [
       ...moments,
       RecordingMoment(
@@ -1347,6 +1431,7 @@ class CaptureViewModel extends ChangeNotifier {
 
   void removeMoment(int index) {
     if (index < 0 || index >= moments.length) return;
+    _localRecordingEdited = true;
     moments = [...moments]..removeAt(index);
     _safeNotify();
     unawaited(_queueDraftPersist());
@@ -1397,7 +1482,7 @@ class CaptureViewModel extends ChangeNotifier {
       recordingPhase = localRecording == null
           ? RecordingCapturePhase.failed
           : RecordingCapturePhase.localOnly;
-      error = exception.toString();
+      error = friendlyErrorMessage(exception);
       recordingNotice = localRecording == null
           ? 'The recorder could not finalize a local audio file.'
           : 'The audio file remains on this device, but server upload did not finish. You can retry.';
@@ -1453,7 +1538,7 @@ class CaptureViewModel extends ChangeNotifier {
       recordingPhase = localRecording == null
           ? RecordingCapturePhase.failed
           : RecordingCapturePhase.localOnly;
-      error = exception.toString();
+      error = friendlyErrorMessage(exception);
       recordingNotice = localRecording == null
           ? 'No audio was imported.'
           : 'The selected audio remains on this device, but server upload did not finish.';
@@ -1473,11 +1558,9 @@ class CaptureViewModel extends ChangeNotifier {
     if (session == null || session.status != 'completed') return false;
     late final KnowledgeRepository repository;
     try {
-      // Reuse the lease that owns the completed recording. If this is a
-      // restored session, pin its saved target synchronously before any await.
-      repository = _recordingRepository();
+      repository = _recordingRepository(refreshIdleLease: true);
     } on Object catch (exception) {
-      error = exception.toString();
+      error = friendlyErrorMessage(exception);
       recordingNotice =
           'Reconnect this recording\'s original workspace before saving its Source.';
       _safeNotify();
@@ -1508,9 +1591,9 @@ class CaptureViewModel extends ChangeNotifier {
           await _captureOutboxStore.confirmServerSuccess(importedEntryId);
           _removeOutboxEntry(importedEntryId);
           _importedAudioOutboxEntryId = null;
-        } on Object catch (exception) {
+        } on Object {
           outboxError =
-              'The imported audio is safe, but its device-copy cleanup needs attention: $exception';
+              'The imported audio is safe, but its device-copy cleanup needs attention.';
         }
       }
       _closeRecordingTargetLease();
@@ -1554,13 +1637,15 @@ class CaptureViewModel extends ChangeNotifier {
     if (asset == null) return;
     late final KnowledgeRepository repository;
     try {
-      // Acquire and retain one immutable transport before draft/outbox writes
-      // yield. Every request for this recording, including its final Source,
-      // will keep using this repository even if the active profile changes.
-      repository = _recordingRepository(allowInitialBinding: true);
+      // Pin the whole upload before draft or outbox writes yield. An idle
+      // retry can renew credentials without changing the saved destination.
+      repository = _recordingRepository(
+        allowInitialBinding: true,
+        refreshIdleLease: true,
+      );
     } on Object catch (exception) {
       recordingPhase = RecordingCapturePhase.localOnly;
-      error = exception.toString();
+      error = friendlyErrorMessage(exception);
       recordingNotice =
           'The complete audio remains on this device. Reconnect its original workspace to continue.';
       await _queueDraftPersist();
@@ -1576,24 +1661,41 @@ class CaptureViewModel extends ChangeNotifier {
     try {
       final importedEntryId = _importedAudioOutboxEntryId;
       if (importedEntryId != null) {
+        final target = _recordingTarget;
+        await _ensureOutboxRecovered();
+        final entry = await _captureOutboxStore.loadEntry(importedEntryId);
+        if (entry == null) {
+          throw CaptureOutboxEntryNotFoundException(importedEntryId);
+        }
+        if (entry.isTargetAssigned && _targetFromEntry(entry) != target) {
+          throw StateError(
+            'The recording and its original have different destinations.',
+          );
+        }
+        if (!entry.isTargetAssigned && target != null) {
+          final bound = await _captureOutboxStore.bindUnassignedEntry(
+            importedEntryId,
+            workspaceId: target.workspaceId,
+            profileId: target.profileId,
+          );
+          _replaceOutboxEntry(bound);
+        }
         final uploading = await _captureOutboxStore.markAttemptStarted(
           importedEntryId,
         );
         _replaceOutboxEntry(uploading);
       }
-      var current = recordingSession;
-      final recoveredId = _recoveredServerRecordingId;
-      if (current == null && recoveredId != null) {
+      if (_needsRecordingReconcile) {
         try {
-          current = await repository.getRecordingMetadata(recoveredId);
+          await _reconcileRecording(repository);
         } on ApiException catch (exception) {
           if (exception.statusCode != 404) rethrow;
+          _needsRecordingReconcile = false;
           _recoveredServerRecordingId = null;
+          recordingSession = null;
         }
       }
-      if (current != null) {
-        current = await repository.getRecordingMetadata(current.id);
-      }
+      var current = recordingSession;
       if (current == null || current.status == 'failed') {
         current = await repository.startRecordingSession(
           recordingTitle,
@@ -1637,7 +1739,8 @@ class CaptureViewModel extends ChangeNotifier {
       }
     } on Object catch (exception) {
       recordingPhase = RecordingCapturePhase.localOnly;
-      error = exception.toString();
+      error = friendlyErrorMessage(exception);
+      _needsRecordingReconcile = _recoveredServerRecordingId != null;
       recordingNotice =
           'Upload was interrupted. The complete audio file remains on this device; retry when the backend is reachable.';
       await _queueDraftPersist();
@@ -1646,7 +1749,7 @@ class CaptureViewModel extends ChangeNotifier {
         try {
           final failed = await _captureOutboxStore.markAttemptFailed(
             importedEntryId,
-            error: exception.toString(),
+            error: _diagnosticIssueCode(exception),
           );
           _replaceOutboxEntry(failed);
         } on Object {
@@ -1666,8 +1769,7 @@ class CaptureViewModel extends ChangeNotifier {
   }
 
   Future<void> _persistCheckpoint({KnowledgeRepository? repository}) async {
-    var session = recordingSession;
-    if (session == null || session.status == 'failed') {
+    if (_recoveredServerRecordingId == null) {
       await _queueDraftPersist();
       return;
     }
@@ -1676,11 +1778,14 @@ class CaptureViewModel extends ChangeNotifier {
       // A timer-triggered checkpoint pins synchronously before the first await.
       // Upload flows pass their already-pinned repository through explicitly.
       targetRepository = repository ?? _recordingRepository();
+      if (_needsRecordingReconcile) await _reconcileRecording(targetRepository);
     } on Object {
       await _queueDraftPersist();
       return;
     }
     await _queueDraftPersist();
+    var session = recordingSession;
+    if (_disposed || session == null || session.status == 'failed') return;
     final sessionId = session.id;
     final checkpoint = RecordingCheckpointDraft(
       transcript: transcript,
@@ -1697,9 +1802,24 @@ class CaptureViewModel extends ChangeNotifier {
         _recoveredCheckpointRevision = session.checkpointRevision;
       }
     } on ApiException catch (exception) {
-      if (exception.statusCode != 409) return;
+      if (exception.statusCode != 409 ||
+          exception.errorCode == 'workspace_identity_mismatch') {
+        return;
+      }
       try {
         final fresh = await targetRepository.getRecordingMetadata(sessionId);
+        if (_disposed ||
+            fresh.id != sessionId ||
+            recordingSession?.id != sessionId) {
+          return;
+        }
+        if (!_localRecordingEdited &&
+            fresh.checkpointRevision > _recoveredCheckpointRevision) {
+          _applyRecordingMetadata(fresh);
+          await _queueDraftPersist();
+          _safeNotify();
+          return;
+        }
         final updated = await targetRepository.checkpointRecording(
           fresh,
           checkpoint,
@@ -1761,9 +1881,9 @@ class CaptureViewModel extends ChangeNotifier {
     _draftWriteChain = _draftWriteChain
         .catchError((Object _, StackTrace __) {})
         .then((_) => write())
-        .catchError((Object exception, StackTrace _) {
+        .catchError((Object _, StackTrace __) {
           if (!_disposed) {
-            error = 'Could not update recording recovery: $exception';
+            error = 'Could not update recording recovery on this device.';
             _safeNotify();
           }
         });
@@ -1781,6 +1901,9 @@ class CaptureViewModel extends ChangeNotifier {
     recordingSession = null;
     _recoveredServerRecordingId = null;
     _recoveredCheckpointRevision = 0;
+    _localRecordingEdited = false;
+    _needsRecordingReconcile = false;
+    _reconciling = null;
     _importedAudioOutboxEntryId = null;
     _recordingPcmFormat = null;
     _recordingTarget = _captureTargetProvider?.call();
@@ -1803,13 +1926,27 @@ class CaptureViewModel extends ChangeNotifier {
     error = null;
   }
 
-  KnowledgeRepository _recordingRepository({bool allowInitialBinding = false}) {
-    final existing = _recordingTargetLease;
-    if (existing != null) return existing.repository;
-
+  KnowledgeRepository _recordingRepository({
+    bool allowInitialBinding = false,
+    bool refreshIdleLease = false,
+  }) {
     final provider = _captureTargetProvider;
+    final existing = _recordingTargetLease;
+    final active = provider?.call();
+    // A retry can pick up renewed credentials only for this exact target.
+    // A profile switch leaves the original recording transport pinned.
+    if (existing != null &&
+        (!refreshIdleLease ||
+            _reconciling != null ||
+            recordingIsBusy ||
+            saving ||
+            active != _recordingTarget)) {
+      return existing.repository;
+    }
+    if (_canSync?.call() == false) {
+      throw StateError('Verify the workspace before syncing this recording.');
+    }
     if (provider == null) return _repository;
-    final active = provider();
     if (active == null) {
       throw StateError(
         'Connect the recording\'s knowledge workspace before syncing it.',
@@ -1841,6 +1978,10 @@ class CaptureViewModel extends ChangeNotifier {
       profileId: assigned.profileId,
     );
     _recordingTargetLease = lease;
+    if (existing != null) {
+      // An edit may still be checkpointing on the previous lease.
+      unawaited(_checkpointChain.whenComplete(existing.close));
+    }
     return lease.repository;
   }
 
@@ -1909,43 +2050,55 @@ String _payloadString(CaptureOutboxEntry entry, String key) {
   return value;
 }
 
-String _friendlyIssue(String value) {
-  final normalized = value.toLowerCase();
-  if (normalized.contains('another workspace') ||
-      normalized.contains('original workspace')) {
-    return 'Reconnect the workspace that owns this capture.';
-  }
-  if (normalized.contains('connect') || normalized.contains('offline')) {
-    return 'Workspace is offline or not connected.';
-  }
-  if (normalized.contains('certificate') || normalized.contains('trust')) {
-    return 'Workspace trust must be verified again.';
-  }
-  if (normalized.contains('auth') || normalized.contains('token')) {
-    return 'Workspace authorization needs attention.';
-  }
-  if (normalized.contains('checksum') || normalized.contains('changed')) {
-    return 'The saved original failed its integrity check.';
-  }
-  if (normalized.contains('missing')) {
-    return 'The saved original could not be found.';
-  }
-  if (normalized.contains('manifest') || normalized.contains('damaged')) {
-    return 'The local capture index is damaged; originals were left untouched.';
-  }
-  if (normalized.contains('too large') || normalized.contains('limit')) {
-    return 'The capture exceeds the safe size limit.';
-  }
-  return 'Sync did not complete. The local capture is retained.';
-}
+const _issueMessages = {
+  'workspace_mismatch': 'Reconnect the workspace that owns this capture.',
+  'workspace_unavailable': 'Workspace is offline or not connected.',
+  'certificate_changed': 'Workspace trust must be verified again.',
+  'authorization_required': 'Workspace authorization needs attention.',
+  'original_integrity_failed': 'The saved original failed its integrity check.',
+  'original_missing': 'The saved original could not be found.',
+  'local_index_corrupt':
+      'The local capture index is damaged. Originals were left untouched.',
+  'size_limit': 'The capture exceeds the safe size limit.',
+  'image_picker_recovery': 'Photo recovery needs attention on this device.',
+  'local_storage': 'Check the saved capture and available device storage.',
+  'sync_incomplete': 'Sync did not complete. The local capture is retained.',
+};
 
-String _diagnosticIssueCode(String value) {
+String _friendlyIssue(Object error) =>
+    _issueMessages[_diagnosticIssueCode(error)]!;
+
+String _diagnosticIssueCode(Object error) => switch (error) {
+  ApiException(errorCode: 'workspace_identity_mismatch') =>
+    'workspace_mismatch',
+  ApiException(statusCode: 401 || 403) => 'authorization_required',
+  ApiException(statusCode: 413) => 'size_limit',
+  ApiException() => 'sync_incomplete',
+  TlsException() => 'certificate_changed',
+  TimeoutException() ||
+  SocketException() ||
+  HttpException() => 'workspace_unavailable',
+  CaptureOutboxCorruptManifestException() ||
+  CaptureOutboxCorruptCleanupException() => 'local_index_corrupt',
+  CaptureOutboxEntryNotFoundException() => 'original_missing',
+  CaptureOutboxException() || FileSystemException() => 'local_storage',
+  LostPhotoRecoveryException() => 'image_picker_recovery',
+  String value =>
+    _issueMessages.containsKey(value) ? value : _legacyIssueCode(value),
+  _ => 'sync_incomplete',
+};
+
+// Older manifests stored exception text. Only return a known diagnostic code,
+// never copy that text into the UI, an export, or a new failure record.
+String _legacyIssueCode(String value) {
   final normalized = value.toLowerCase();
   if (normalized.contains('another workspace') ||
       normalized.contains('original workspace')) {
     return 'workspace_mismatch';
   }
-  if (normalized.contains('certificate')) return 'certificate_changed';
+  if (normalized.contains('certificate') || normalized.contains('trust')) {
+    return 'certificate_changed';
+  }
   if (normalized.contains('auth') || normalized.contains('token')) {
     return 'authorization_required';
   }

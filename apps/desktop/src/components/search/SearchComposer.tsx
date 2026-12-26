@@ -10,6 +10,7 @@ import { useDictatedField } from "../../services/useDictatedField";
 import { formatCombo, useEscape, withShortcut } from "../../shortcuts/shortcuts";
 import { SkillChip, useAskSkills, useSkillMenu, type SkillBudget } from "./skills";
 import { MatchedTitle, TriggerMenu, useTriggerMenu, withoutTrigger } from "./TriggerMenu";
+import { isImeEvent } from "../../shortcuts/ime";
 
 export type HomeComposerMode = "search" | "ask";
 
@@ -264,7 +265,7 @@ export const SearchComposer = forwardRef<SearchComposerHandle, SearchComposerPro
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (isImeEvent(event)) return;
     if (event.key === "Enter" && event.shiftKey) return;
     if (event.key === "Enter" && dictating) { event.preventDefault(); return; }
     if (event.key === "Escape") return;

@@ -15,6 +15,7 @@ import { collectLineEntries, EditableLineList, finishLineEdit, hasLineEntries, L
 import { StudioWebSwitch } from "./StudioWebSwitch";
 import type { LocalSetup, PlanAddress, SourceState, StudioPlanning } from "./useStudio";
 import { VoiceFields } from "./VoiceFields";
+import { isImeEvent } from "../shortcuts/ime";
 import "./planning.css";
 
 export interface PlanningWorkspaceProps {
@@ -1205,7 +1206,7 @@ function PersistedPlan({ props, detail, work, sending, turn, problem }: {
           <textarea rows={3} maxLength={20_000} disabled={disabled} value={feedback}
             onChange={(event) => setFeedback(event.currentTarget.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+              if (event.key === "Enter" && !event.shiftKey && !isImeEvent(event)) {
                 event.preventDefault();
                 submitPlan();
               }

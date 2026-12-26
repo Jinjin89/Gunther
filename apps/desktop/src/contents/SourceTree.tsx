@@ -11,6 +11,7 @@ import { EmptyRow, ScopeTick, SectionRow, SourceRow, UnplacedRow, type DropMark 
 import { allSources, type SourceSelection } from "./sourceScope";
 import { MovePicker } from "./MovePicker";
 import { SectionSuggestions } from "./SectionPanels";
+import { isImeEvent } from "../shortcuts/ime";
 import "./contents.css";
 
 const message = (reason: unknown, fallback: string) => reason instanceof Error ? reason.message : fallback;
@@ -296,7 +297,7 @@ export function SourceTree({ baseId, contents, onContents, loadFailed, onLoadFai
     <div className="contents-body" id={bodyId} hidden={!open}>
       <div className="contents-top">
         <label className="contents-filter"><Search size={14} />
-          <input value={filter} placeholder="Filter contents" aria-label="Filter contents" onChange={(event) => setFilter(event.target.value)} onKeyDown={(event) => { if (event.key === "Escape" && filter) { event.stopPropagation(); setFilter(""); } }} />
+          <input value={filter} placeholder="Filter contents" aria-label="Filter contents" onChange={(event) => setFilter(event.target.value)} onKeyDown={(event) => { if (event.key === "Escape" && !isImeEvent(event) && filter) { event.stopPropagation(); setFilter(""); } }} />
           {filter && <button type="button" aria-label="Clear filter" onClick={() => setFilter("")}><X size={13} /></button>}
         </label>
       {error && <p role="alert" className="contents-error">{error}<button type="button" aria-label="Dismiss" onClick={() => setError("")}><X size={13} /></button></p>}

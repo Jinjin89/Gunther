@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gunther_mobile/data/models/connection_profile.dart';
@@ -93,7 +94,7 @@ void main() {
         await request.drain<void>();
         request.response.statusCode = HttpStatus.conflict;
         request.response.headers.contentType = ContentType.json;
-        request.response.write(jsonEncode({'detail': 'already used'}));
+        request.response.write('<html>Conflict</html>');
         await request.response.close();
       });
       addTearDown(() async {
@@ -149,7 +150,7 @@ void main() {
       request.response.headers.contentType = ContentType.json;
       if (revoked) {
         request.response.statusCode = HttpStatus.unauthorized;
-        request.response.write('{}');
+        request.response.add([255]);
       } else {
         request.response.write(
           jsonEncode(<String, Object?>{
@@ -191,6 +192,107 @@ void main() {
     expect(changed.outcome, ConnectionProbeOutcome.online);
     expect(changed.workspaceId, isNot(profile.workspaceId));
   });
+  test(
+    'bootstrap retries only a dropped header and enforces scopes, protocol and size',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      var hits = 0;
+      server.listen((request) async {
+        hits++;
+        if (hits == 1) {
+          final socket = await request.response.detachSocket(
+            writeHeaders: false,
+          );
+          socket.destroy();
+          return;
+        }
+        if (hits == 4) {
+          request.response.add(Uint8List(512 * 1024 + 1));
+        } else {
+          request.response.write(
+            jsonEncode({
+              'workspaceId': _workspaceId,
+              'protocolVersion': hits == 3 ? 2 : 1,
+              'minimumProtocolVersion': 1,
+              'authKind': 'device',
+              'deviceId': _deviceId,
+              'scopes': [hits == 2 ? 'transcription:stream' : 'api:access'],
+            }),
+          );
+        }
+        await request.response.close();
+      });
+      final profile = ConnectionProfile(
+        id: 'workspace:$_workspaceId',
+        workspaceId: _workspaceId,
+        label: 'Home',
+        baseUri: Uri.parse('http://127.0.0.1:${server.port}/api/'),
+        trustMode: ConnectionTrustMode.system,
+        deviceId: _deviceId,
+        protocolVersion: 1,
+      );
+      final secrets = ConnectionSecrets(accessToken: _deviceToken);
+      const probe = WorkspaceConnectionProbe();
+      for (final outcome in [
+        ConnectionProbeOutcome.authExpired,
+        ConnectionProbeOutcome.incompatible,
+        ConnectionProbeOutcome.incompatible,
+        ConnectionProbeOutcome.online,
+      ]) {
+        expect((await probe.check(profile, secrets)).outcome, outcome);
+      }
+      expect(hits, 5);
+    },
+  );
+  test(
+    'bootstrap always binds the workspace and requires explicit API access',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final payload = <String, Object?>{
+        'workspaceId': _workspaceId,
+        'protocolVersion': 1,
+        'minimumProtocolVersion': 1,
+        'authKind': 'device',
+        'deviceId': _deviceId,
+      };
+      server.listen((request) async {
+        expect(request.headers.value('X-Gunther-Workspace-Id'), _workspaceId);
+        request.response.write(jsonEncode(payload));
+        await request.response.close();
+      });
+      ConnectionProfile profile(String host) => ConnectionProfile(
+        id: 'workspace:$_workspaceId',
+        workspaceId: _workspaceId,
+        label: 'Home',
+        baseUri: Uri.parse('http://$host:${server.port}/api/'),
+        trustMode: ConnectionTrustMode.system,
+        deviceId: _deviceId,
+        protocolVersion: 1,
+      );
+      const probe = WorkspaceConnectionProbe();
+      final secrets = ConnectionSecrets(accessToken: _deviceToken);
+      Future<ConnectionProbeOutcome> check() async =>
+          (await probe.check(profile('127.0.0.1'), secrets)).outcome;
+      expect(await check(), ConnectionProbeOutcome.authExpired);
+      for (final scopes in <Object?>[
+        null,
+        'api:access',
+        [],
+        ['transcription:stream'],
+      ]) {
+        payload['scopes'] = scopes;
+        expect(await check(), ConnectionProbeOutcome.authExpired);
+      }
+      payload['scopes'] = ['api:access'];
+      expect(await check(), ConnectionProbeOutcome.online);
+      expect(
+        (await probe.check(profile('127.0.0.2'), secrets)).outcome,
+        ConnectionProbeOutcome.incompatible,
+      );
+    },
+  );
 }
 
 const _pairingId = 'pair_0123456789abcdef01234567';

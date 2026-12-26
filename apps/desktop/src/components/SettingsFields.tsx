@@ -1,6 +1,7 @@
 import type { ModelProvider, ServiceCheck, ServiceState } from "@gunther/contracts";
 import { Eye, EyeOff, KeyRound } from "lucide-react";
 import { useEffect, useState } from "react";
+import { isImeEvent } from "../shortcuts/ime";
 
 const STATE_LABELS: Record<ServiceState, string> = {
   configured: "Set up",
@@ -65,7 +66,7 @@ export function SecretField({
       onChange={(event) => onChange(event.target.value || undefined)}
       onBlur={() => { if (value) onCommit?.(value); }}
       onKeyDown={(event) => {
-        if (event.key === "Enter" && value && onCommit) {
+        if (event.key === "Enter" && !isImeEvent(event) && value && onCommit) {
           event.preventDefault();
           onCommit(value);
         }

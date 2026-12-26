@@ -5,6 +5,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { knowledgeApi } from "../api";
 import { ProviderKeyField, ServiceStatusBadge } from "../components/SettingsFields";
 import { announceModelsChanged, EFFORT_NAMES, resolveEffort } from "./askModel";
+import { isImeEvent } from "../shortcuts/ime";
 
 const message = (reason: unknown, fallback: string) => reason instanceof Error ? reason.message : fallback;
 
@@ -188,7 +189,7 @@ function ProviderEditor({ provider, overview, onOverview, onRemoved, onNotify }:
             {draft.models.length === 0 && <p className="provider-models-empty">No models yet. Fetch the ones it offers, or type a model's id.</p>}
           </div>
           <div className="provider-model-add">
-            <input type="text" className="is-mono" value={newModel} placeholder="Model id, e.g. glm-5.3-flash" spellCheck={false} aria-label="Model id to add" onChange={(event) => setNewModel(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); addModel(newModel); } }} />
+            <input type="text" className="is-mono" value={newModel} placeholder="Model id, e.g. glm-5.3-flash" spellCheck={false} aria-label="Model id to add" onChange={(event) => setNewModel(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !isImeEvent(event)) { event.preventDefault(); addModel(newModel); } }} />
             <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" disabled={!newModel.trim()} onClick={() => addModel(newModel)}><Plus size={13} />Add</button>
             <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" disabled={busy !== null || Boolean(urlProblem)} onClick={() => void test()}><RefreshCw size={13} />Fetch models</button>
           </div>

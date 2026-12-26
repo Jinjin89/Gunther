@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -6,6 +7,7 @@ import 'package:gunther_mobile/data/models/capture.dart';
 import 'package:gunther_mobile/data/models/connection_profile.dart';
 import 'package:gunther_mobile/data/repositories/connection_aware_knowledge_repository.dart';
 import 'package:gunther_mobile/data/services/connection_profile_store.dart';
+import 'package:gunther_mobile/data/services/knowledge_api_service.dart';
 import 'package:gunther_mobile/features/connection/presentation/connection_controller.dart';
 
 void main() {
@@ -40,6 +42,7 @@ void main() {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final authorizations = <String?>[];
     final subscription = server.listen((request) async {
+      expect(request.headers.value('X-Gunther-Workspace-Id'), 'workspace-test');
       authorizations.add(
         request.headers.value(HttpHeaders.authorizationHeader),
       );
@@ -118,7 +121,11 @@ void main() {
         );
         await utf8.decoder.bind(request).join();
         request.response.headers.contentType = ContentType.json;
-        request.response.write('{}');
+        expect(
+          request.headers.value('X-Gunther-Workspace-Id'),
+          'workspace-alpha',
+        );
+        request.response.write('{"id":"note_pinned_0001"}');
         await request.response.close();
       });
       final subscriptionB = serverB.listen((request) async {
@@ -164,6 +171,7 @@ void main() {
       );
       addTearDown(repository.dispose);
 
+      final pinned = controller.verifiedSession!;
       final lease = repository.pinCaptureTarget(
         workspaceId: profileA.workspaceId,
         profileId: profileA.id,
@@ -183,6 +191,261 @@ void main() {
 
       expect(requestsA, ['POST /api/notes Bearer token-alpha']);
       expect(requestsB, isEmpty);
+      expect(controller.isSessionAuthorized(pinned), isTrue);
+      await controller.remove(profileA.id);
+      expect(controller.isSessionAuthorized(pinned), isFalse);
+      expect(controller.canUseWorkspace, isTrue);
+      await expectLater(lease.repository.getInbox(), throwsStateError);
+      await controller.upsertAndSelect(
+        profileA,
+        ConnectionSecrets(accessToken: 'new'),
+      );
+      expect(controller.isSessionAuthorized(pinned), isFalse);
+      expect(
+        controller.isSessionAuthorized(controller.verifiedSession!),
+        isTrue,
+      );
+    },
+  );
+
+  test(
+    'loadSavedProfile makes credentials ready immediately and refresh preserves them while probing',
+    () async {
+      final profile = _profile(8788);
+      final profiles = _MemoryProfileStore()
+        ..value = ConnectionProfileCatalog(
+          profiles: [profile],
+          activeProfileId: profile.id,
+        );
+      final secrets = MemoryConnectionSecretStore();
+      await secrets.write(profile.id, ConnectionSecrets(accessToken: 'tok-1'));
+      final probeGate = Completer<ConnectionProbeResult>();
+      final controller = ConnectionController(
+        profileStore: profiles,
+        secretStore: secrets,
+        probe: _DeferredProbe(probeGate.future),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.loadSavedProfile();
+      expect(controller.status, WorkspaceConnectionStatus.checking);
+      expect(controller.currentSession!.verified, isFalse);
+      expect(controller.canUseWorkspace, isFalse);
+      expect(controller.activeSecrets?.accessToken, 'tok-1');
+      expect(controller.isChecking, isFalse);
+      final repository = ConnectionAwareKnowledgeRepository(
+        connections: controller,
+      );
+      addTearDown(repository.dispose);
+      expect(repository.getOverview, throwsStateError);
+      expect(
+        () => repository.pinCaptureTarget(
+          workspaceId: profile.workspaceId,
+          profileId: profile.id,
+        ),
+        throwsStateError,
+      );
+      final refreshing = controller.ensureVerified();
+      expect(controller.refresh(), same(refreshing));
+      expect(controller.isChecking, isTrue);
+      expect(controller.canUseWorkspace, isFalse);
+      expect(controller.activeSecrets?.accessToken, 'tok-1');
+
+      probeGate.complete(
+        ConnectionProbeResult(
+          outcome: ConnectionProbeOutcome.online,
+          workspaceId: profile.workspaceId,
+          protocolVersion: profile.protocolVersion,
+        ),
+      );
+      await refreshing;
+      expect(controller.canUseWorkspace, isTrue);
+      final silent = controller.refresh(silent: true);
+      expect(controller.isChecking, isTrue);
+      expect(controller.status, WorkspaceConnectionStatus.online);
+      expect(controller.canUseWorkspace, isTrue);
+      await silent;
+      expect(controller.isChecking, isFalse);
+      expect(controller.status, WorkspaceConnectionStatus.online);
+    },
+  );
+  test(
+    'a security denial defeats stale successes and an older probe',
+    () async {
+      final controller = ConnectionController(
+        profileStore: _MemoryProfileStore(),
+        secretStore: MemoryConnectionSecretStore(),
+        probe: const _OnlineProbe(),
+      );
+      addTearDown(controller.dispose);
+      await controller.upsertAndSelect(
+        _profile(8788),
+        ConnectionSecrets(accessToken: 'first'),
+      );
+      final epoch = controller.verifiedSession!.epoch;
+      void report(ApiRequestOutcome outcome) =>
+          controller.reportTransportOutcome(epoch: epoch, outcome: outcome);
+      report(ApiRequestOutcome.transportFailure);
+      expect(controller.status, WorkspaceConnectionStatus.offline);
+      expect(controller.canUseWorkspace, isTrue);
+      report(ApiRequestOutcome.success);
+      expect(controller.status, WorkspaceConnectionStatus.online);
+      report(ApiRequestOutcome.forbidden);
+      expect(controller.isChecking, isTrue);
+      final pending = controller.refresh();
+      report(ApiRequestOutcome.unauthorized);
+      await pending;
+      report(ApiRequestOutcome.success);
+      expect(controller.status, WorkspaceConnectionStatus.authExpired);
+      expect(controller.canUseWorkspace, isFalse);
+      await controller.ensureVerified();
+      expect(controller.verifiedSession!.epoch, isNot(epoch));
+      report(ApiRequestOutcome.certificateError);
+      expect(controller.status, WorkspaceConnectionStatus.online);
+      await controller.upsertAndSelect(
+        _profile(8788),
+        ConnectionSecrets(accessToken: 'second'),
+      );
+      expect(controller.verifiedSession!.secrets.accessToken, 'second');
+    },
+  );
+
+  test(
+    'revoking the active credential also blocks an already pinned lease',
+    () async {
+      final controller = ConnectionController(
+        profileStore: _MemoryProfileStore(),
+        secretStore: MemoryConnectionSecretStore(),
+        probe: const _OnlineProbe(),
+      );
+      addTearDown(controller.dispose);
+      final profile = _profile(8788);
+      await controller.upsertAndSelect(
+        profile,
+        ConnectionSecrets(accessToken: 'first'),
+      );
+      final repository = ConnectionAwareKnowledgeRepository(
+        connections: controller,
+      );
+      addTearDown(repository.dispose);
+      final lease = repository.pinCaptureTarget(
+        profileId: profile.id,
+        workspaceId: profile.workspaceId,
+      );
+      addTearDown(lease.close);
+      controller.reportTransportOutcome(
+        epoch: controller.verifiedSession!.epoch,
+        outcome: ApiRequestOutcome.workspaceMismatch,
+      );
+      expect(controller.status, WorkspaceConnectionStatus.incompatible);
+      await expectLater(lease.repository.getInbox(), throwsStateError);
+    },
+  );
+  test(
+    'newer requests order reachability while a denial always revokes the grant',
+    () async {
+      final controller = ConnectionController(
+        profileStore: _MemoryProfileStore(),
+        secretStore: MemoryConnectionSecretStore(),
+        probe: const _OnlineProbe(),
+      );
+      addTearDown(controller.dispose);
+      await controller.upsertAndSelect(
+        _profile(8788),
+        ConnectionSecrets(accessToken: 'first'),
+      );
+      final session = controller.verifiedSession!;
+      void report(int sequence, ApiRequestOutcome outcome) =>
+          controller.reportTransportOutcome(
+            epoch: session.epoch,
+            sequence: sequence,
+            outcome: outcome,
+          );
+
+      final old = controller.nextRequestSequence();
+      report(
+        controller.nextRequestSequence(),
+        ApiRequestOutcome.transportFailure,
+      );
+      report(old, ApiRequestOutcome.success);
+      expect(controller.status, WorkspaceConnectionStatus.offline);
+      final silent = controller.refresh(silent: true);
+      expect(controller.isChecking, isTrue);
+      expect(controller.status, WorkspaceConnectionStatus.offline);
+      report(
+        controller.nextRequestSequence(),
+        ApiRequestOutcome.transportFailure,
+      );
+      expect(controller.refresh(), same(silent));
+      expect(controller.status, WorkspaceConnectionStatus.checking);
+      await silent;
+      expect(controller.isChecking, isFalse);
+      expect(controller.status, WorkspaceConnectionStatus.offline);
+
+      final delayedFailure = controller.nextRequestSequence();
+      report(controller.nextRequestSequence(), ApiRequestOutcome.success);
+      report(delayedFailure, ApiRequestOutcome.transportFailure);
+      expect(controller.status, WorkspaceConnectionStatus.online);
+      report(old, ApiRequestOutcome.unauthorized);
+      expect(controller.isSessionAuthorized(session), isFalse);
+      await controller.ensureVerified();
+      expect(controller.isSessionAuthorized(session), isFalse);
+      expect(
+        controller.isSessionAuthorized(controller.verifiedSession!),
+        isTrue,
+      );
+    },
+  );
+
+  test(
+    'late active and pinned successes cannot clear a newer outage',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final received = Completer<void>();
+      final release = Completer<void>();
+      var count = 0;
+      server.listen((request) async {
+        if (++count == 2) received.complete();
+        await release.future;
+        request.response.write('[]');
+        await request.response.close();
+      });
+      final controller = ConnectionController(
+        profileStore: _MemoryProfileStore(),
+        secretStore: MemoryConnectionSecretStore(),
+        probe: const _OnlineProbe(),
+      );
+      addTearDown(controller.dispose);
+      final profile = _profile(server.port);
+      await controller.upsertAndSelect(
+        profile,
+        ConnectionSecrets(accessToken: 'first'),
+      );
+      final repository = ConnectionAwareKnowledgeRepository(
+        connections: controller,
+      );
+      addTearDown(repository.dispose);
+      final lease = repository.pinCaptureTarget(
+        workspaceId: profile.workspaceId,
+        profileId: profile.id,
+      );
+      addTearDown(lease.close);
+      final reads = Future.wait([
+        repository.getInbox(),
+        lease.repository.getInbox(),
+      ]);
+      await received.future;
+      controller.reportTransportOutcome(
+        epoch: controller.verifiedSession!.epoch,
+        sequence: controller.nextRequestSequence(),
+        outcome: ApiRequestOutcome.transportFailure,
+      );
+      release.complete();
+      await reads;
+      expect(controller.status, WorkspaceConnectionStatus.offline);
+      await repository.getInbox();
+      expect(controller.status, WorkspaceConnectionStatus.online);
     },
   );
 }
@@ -236,4 +499,16 @@ class _IncompatibleProbe implements ConnectionProbe {
     ConnectionSecrets secrets,
   ) async =>
       const ConnectionProbeResult(outcome: ConnectionProbeOutcome.incompatible);
+}
+
+class _DeferredProbe implements ConnectionProbe {
+  const _DeferredProbe(this._result);
+
+  final Future<ConnectionProbeResult> _result;
+
+  @override
+  Future<ConnectionProbeResult> check(
+    ConnectionProfile profile,
+    ConnectionSecrets secrets,
+  ) => _result;
 }

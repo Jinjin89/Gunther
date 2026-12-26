@@ -2,10 +2,36 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:gunther_mobile/core/theme/app_theme.dart';
 import 'package:gunther_mobile/data/models/connection_profile.dart';
 import 'package:gunther_mobile/data/models/pairing_bundle.dart';
 import 'package:gunther_mobile/data/services/workspace_connection_service.dart';
 import 'package:gunther_mobile/features/connection/presentation/connection_controller.dart';
+import 'package:gunther_mobile/shared/formatters/relative_time.dart';
+
+extension WorkspaceStatusPresentation on WorkspaceConnectionStatus {
+  Color color(BuildContext context) => switch (this) {
+    WorkspaceConnectionStatus.online => AppTheme.brand,
+    WorkspaceConnectionStatus.checking ||
+    WorkspaceConnectionStatus.unconfigured => AppTheme.muted,
+    WorkspaceConnectionStatus.offline ||
+    WorkspaceConnectionStatus.authExpired => const Color(0xFFB45309),
+    WorkspaceConnectionStatus.certificateChanged ||
+    WorkspaceConnectionStatus.incompatible => Theme.of(
+      context,
+    ).colorScheme.error,
+  };
+
+  Icon icon(BuildContext context) => Icon(switch (this) {
+    WorkspaceConnectionStatus.online => Icons.cloud_done_outlined,
+    WorkspaceConnectionStatus.checking => Icons.sync,
+    WorkspaceConnectionStatus.unconfigured ||
+    WorkspaceConnectionStatus.offline => Icons.cloud_off_outlined,
+    WorkspaceConnectionStatus.authExpired => Icons.lock_clock_outlined,
+    WorkspaceConnectionStatus.certificateChanged => Icons.gpp_bad_outlined,
+    WorkspaceConnectionStatus.incompatible => Icons.update_outlined,
+  }, color: color(context));
+}
 
 class ConnectionSettingsSheet extends StatefulWidget {
   const ConnectionSettingsSheet({
@@ -142,6 +168,15 @@ class _ConnectionSettingsSheetState extends State<ConnectionSettingsSheet> {
     }
   }
 
+  Future<void> _checkConnection() async {
+    final controller = widget.controller;
+    final onChanged = widget.onConnectionChanged;
+    await controller.refresh();
+    if (controller.status == WorkspaceConnectionStatus.online) {
+      unawaited(onChanged?.call());
+    }
+  }
+
   Future<void> _disconnect() async {
     final profile = widget.controller.activeProfile;
     if (profile == null || _working) return;
@@ -205,9 +240,9 @@ class _ConnectionSettingsSheetState extends State<ConnectionSettingsSheet> {
                     Expanded(
                       child: OutlinedButton.icon(
                         key: const Key('refresh-workspace-connection'),
-                        onPressed: _working
+                        onPressed: _working || widget.controller.isChecking
                             ? null
-                            : () => unawaited(widget.controller.refresh()),
+                            : _checkConnection,
                         icon: const Icon(Icons.refresh),
                         label: const Text('Check connection'),
                       ),
@@ -261,7 +296,6 @@ class _ConnectionSettingsSheetState extends State<ConnectionSettingsSheet> {
                   decoration: const InputDecoration(
                     labelText: 'Paste pairing details from desktop',
                     hintText: 'Gunther device pairing…',
-                    border: OutlineInputBorder(),
                   ),
                 ),
                 const SizedBox(height: 8),
@@ -281,9 +315,8 @@ class _ConnectionSettingsSheetState extends State<ConnectionSettingsSheet> {
                   enableSuggestions: false,
                   decoration: const InputDecoration(
                     labelText: 'Workspace address',
-                    hintText: 'https://knowledge.example/api/',
+                    hintText: 'Enter the address shown on your computer',
                     helperText: 'HTTPS is required outside local development.',
-                    border: OutlineInputBorder(),
                   ),
                 ),
                 const SizedBox(height: 12),
@@ -293,10 +326,7 @@ class _ConnectionSettingsSheetState extends State<ConnectionSettingsSheet> {
                   enabled: !_working,
                   autocorrect: false,
                   enableSuggestions: false,
-                  decoration: const InputDecoration(
-                    labelText: 'Pairing ID',
-                    border: OutlineInputBorder(),
-                  ),
+                  decoration: const InputDecoration(labelText: 'Pairing ID'),
                 ),
                 const SizedBox(height: 12),
                 TextField(
@@ -306,10 +336,7 @@ class _ConnectionSettingsSheetState extends State<ConnectionSettingsSheet> {
                   autocorrect: false,
                   enableSuggestions: false,
                   obscureText: true,
-                  decoration: const InputDecoration(
-                    labelText: 'One-time code',
-                    border: OutlineInputBorder(),
-                  ),
+                  decoration: const InputDecoration(labelText: 'One-time code'),
                 ),
                 const SizedBox(height: 12),
                 TextField(
@@ -319,7 +346,6 @@ class _ConnectionSettingsSheetState extends State<ConnectionSettingsSheet> {
                   maxLength: 120,
                   decoration: const InputDecoration(
                     labelText: 'Name shown on your computer',
-                    border: OutlineInputBorder(),
                   ),
                 ),
                 SwitchListTile.adaptive(
@@ -343,7 +369,6 @@ class _ConnectionSettingsSheetState extends State<ConnectionSettingsSheet> {
                     enableSuggestions: false,
                     decoration: const InputDecoration(
                       labelText: 'SHA-256 certificate fingerprint',
-                      border: OutlineInputBorder(),
                     ),
                   ),
                   const SizedBox(height: 12),
@@ -358,7 +383,6 @@ class _ConnectionSettingsSheetState extends State<ConnectionSettingsSheet> {
                     decoration: const InputDecoration(
                       labelText: 'CA certificate',
                       hintText: '-----BEGIN CERTIFICATE-----',
-                      border: OutlineInputBorder(),
                     ),
                   ),
                 ],
@@ -411,42 +435,14 @@ class _ConnectionStatusCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final profile = controller.activeProfile;
     final status = controller.status;
-    final (icon, color, label) = switch (status) {
-      WorkspaceConnectionStatus.online => (
-        Icons.cloud_done_outlined,
-        Colors.green.shade700,
-        'Connected',
-      ),
-      WorkspaceConnectionStatus.checking => (
-        Icons.sync,
-        Theme.of(context).colorScheme.primary,
-        'Checking',
-      ),
-      WorkspaceConnectionStatus.unconfigured => (
-        Icons.cloud_off_outlined,
-        Theme.of(context).colorScheme.outline,
-        'Not connected',
-      ),
-      WorkspaceConnectionStatus.offline => (
-        Icons.cloud_off_outlined,
-        Colors.orange.shade800,
-        'Offline',
-      ),
-      WorkspaceConnectionStatus.authExpired => (
-        Icons.lock_clock_outlined,
-        Colors.orange.shade800,
-        'Pair again',
-      ),
-      WorkspaceConnectionStatus.certificateChanged => (
-        Icons.gpp_bad_outlined,
-        Theme.of(context).colorScheme.error,
-        'Security check stopped',
-      ),
-      WorkspaceConnectionStatus.incompatible => (
-        Icons.update_outlined,
-        Theme.of(context).colorScheme.error,
-        'Update needed',
-      ),
+    final label = switch (status) {
+      WorkspaceConnectionStatus.online => 'Connected',
+      WorkspaceConnectionStatus.checking => 'Checking',
+      WorkspaceConnectionStatus.unconfigured => 'Not connected',
+      WorkspaceConnectionStatus.offline => 'Offline',
+      WorkspaceConnectionStatus.authExpired => 'Pair again',
+      WorkspaceConnectionStatus.certificateChanged => 'Security check stopped',
+      WorkspaceConnectionStatus.incompatible => 'Update needed',
     };
     return Card(
       key: const Key('workspace-connection-status'),
@@ -455,7 +451,7 @@ class _ConnectionStatusCard extends StatelessWidget {
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Icon(icon, color: color),
+            status.icon(context),
             const SizedBox(width: 12),
             Expanded(
               child: Column(
@@ -470,16 +466,25 @@ class _ConnectionStatusCard extends StatelessWidget {
                   if (profile != null) ...[
                     const SizedBox(height: 5),
                     Text(
-                      profile.baseUri.host,
+                      profile.baseUri.authority,
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
+                    if (profile.lastConnectedAt case final lastConnected?)
+                      Text(
+                        'Last verified ${formatRelativeTime(lastConnected)}',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
                   ],
                 ],
               ),
             ),
+            const SizedBox(width: 10),
             Text(
               label,
-              style: TextStyle(color: color, fontWeight: FontWeight.w700),
+              style: TextStyle(
+                color: status.color(context),
+                fontWeight: FontWeight.w700,
+              ),
             ),
           ],
         ),

@@ -4,6 +4,7 @@ import type { KnowledgeBase } from "../atlas";
 import { OptionList } from "../components/OptionList";
 import { LibraryGlyph } from "../design/LibraryGlyph";
 import { useEscape } from "../shortcuts/shortcuts";
+import { isImeEvent } from "../shortcuts/ime";
 
 interface LibraryPickerProps {
   bases: KnowledgeBase[];
@@ -75,7 +76,7 @@ export function LibraryPicker({ bases, value, onChange, onCreate, disabled = fal
   };
 
   const onKeyDown = (event: KeyboardEvent) => {
-    if (event.nativeEvent.isComposing) return;
+    if (isImeEvent(event)) return;
     if (!open) {
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
