@@ -20,8 +20,8 @@ import { outputTargetKey } from "./outputs/artifactConversations";
 import { discardOutputEdit } from "./outputs/EditPane";
 import { NotebookPage } from "./pages/NotebookPage";
 import { TrashPage } from "./pages/TrashPage";
-import { knowledgeApi } from "./api";
-import { FEED_CHECK_MS, feedsApi, isFeedWorkspaceConflict, refreshDueFeeds } from "./feedsApi";
+import { isWorkspaceIdentityMismatch, knowledgeApi } from "./api";
+import { FEED_CHECK_MS, feedsApi, refreshDueFeeds } from "./feedsApi";
 import { loadStoredCaptures } from "./localCaptureQueue";
 import { isTauriRuntime, listenForCaptureSaved, listenForMenuCommand, listenForOpenSearch, openCaptureWindow, type MenuCommand } from "./capture/captureBridge";
 import { persistAssetCapture, persistTextCapture } from "./capture/capturePersistence";
@@ -43,6 +43,10 @@ type PageView = Exclude<AtlasView, "item">;
 const WORKSPACE_ID_STORAGE_KEY = "gunther:workspace-id";
 const PROFILE_STORAGE_KEY = "gunther:profile";
 const DEFAULT_PROFILE_NAME = "Knowledge explorer";
+const feedSettingsActions = {
+  onOpenSearchSettings: () => openSettings("search"),
+  onOpenFeedsSettings: () => openSettings("feeds"),
+};
 const VIEW_LABEL: Record<PageView, string> = { home: "Home", library: "Libraries", base: "Library", notebook: "Notebook", inbox: "Inbox", feeds: "Feeds", settings: "Settings", account: "Account", trash: "Trash" };
 
 /** A toast's one follow-up, such as Undo after moving something to Trash. */
@@ -123,8 +127,7 @@ export default function App() {
   const [captureKind, setCaptureKind] = useState<CaptureKind | null>(null);
   const [captureTargetBaseId, setCaptureTargetBaseId] = useState<string | null>(null);
   const [recordingContext, setRecordingContext] = useState<RecordingContext>("lecture");
-  const [createBaseOpen, setCreateBaseOpen] = useState(false);
-  const [editingBaseId, setEditingBaseId] = useState<string | null>(null);
+  const [libraryDraft, setLibraryDraft] = useState<{ workspaceId: string; base: KnowledgeBase | null } | null>(null);
   const [themePreference, setThemePreference] = useState<ThemePreference>(readThemePreference);
   const [, setSystemThemeVersion] = useState(0);
   const theme = resolveTheme(themePreference);
@@ -147,6 +150,9 @@ export default function App() {
   // A persisted id is useful diagnostics, but it is never trusted as the
   // active destination until this launch has verified it with the backend.
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
+  const verifiedWorkspaceId = useRef<string | null>(null);
+  const bootstrapRevision = useRef(0);
+  const basesRevision = useRef(0);
   const [captureWorkspaceId, setCaptureWorkspaceId] = useState<string | null>(null);
   const [openItemState, setOpenItemState] = useState<OpenItemState | null>(null);
   const [itemTitle, setItemTitle] = useState("");
@@ -156,18 +162,37 @@ export default function App() {
   const toastTimer = useRef<number | null>(null);
 
   const activeBase = bases.find((base) => base.id === activeBaseId);
-  const editingBase = editingBaseId ? bases.find((base) => base.id === editingBaseId) : undefined;
   const pendingCount = inboxCount;
 
   const refreshWorkspaceId = useCallback(async () => {
-    const bootstrap = await knowledgeApi.workspaceBootstrap();
-    persistentStorage.setItem(WORKSPACE_ID_STORAGE_KEY, bootstrap.workspaceId);
-    setWorkspaceId(bootstrap.workspaceId);
-    return bootstrap.workspaceId;
+    const revision = ++bootstrapRevision.current;
+    const { workspaceId: id } = await knowledgeApi.workspaceBootstrap();
+    if (revision === bootstrapRevision.current && id !== verifiedWorkspaceId.current) {
+      persistentStorage.setItem(WORKSPACE_ID_STORAGE_KEY, id);
+      verifiedWorkspaceId.current = id;
+      // Invalidate pending loads and clear destinations in the same render as the switch.
+      basesRevision.current++;
+      setLibraryDraft(null);
+      setBases([]);
+      setBasesReady(false);
+      setWorkspaceId(id);
+    }
+    return id;
   }, []);
 
   const refreshKnowledgeBases = useCallback(async () => {
-    setBases(await knowledgeApi.knowledgeBases());
+    const expectedWorkspaceId = verifiedWorkspaceId.current;
+    if (!expectedWorkspaceId) return;
+    const revision = ++basesRevision.current;
+    try {
+      const next = await knowledgeApi.knowledgeBases(expectedWorkspaceId);
+      if (revision === basesRevision.current) setBases(next);
+    } catch (reason) {
+      if (isWorkspaceIdentityMismatch(reason)) checkServiceRef.current();
+      throw reason;
+    } finally {
+      if (revision === basesRevision.current) setBasesReady(true);
+    }
   }, []);
 
   const notify = useCallback<Notify>((message, action) => {
@@ -304,12 +329,14 @@ export default function App() {
 
   // Something went to Trash: offer Undo, and stop showing a library that went.
   const trashed = useCallback((entry: TrashItem, reopen?: OutputActivityOpen) => {
+    if (workspaceId !== verifiedWorkspaceId.current) return;
     if (reopen) trashedOutputs.current.set(entry.id, reopen);
     notify(trashedMessage(entry), { label: "Undo", run: () => void undoTrash(entry) });
     if (entry.kind !== "library") return;
     setBases((current) => current.filter((base) => base.id !== entry.id));
+    void refreshKnowledgeBases().catch(() => undefined);
     if (view === "base" && activeBaseId === entry.id) navigate("library");
-  }, [activeBaseId, navigate, notify, undoTrash, view]);
+  }, [activeBaseId, navigate, notify, refreshKnowledgeBases, undoTrash, view, workspaceId]);
 
   const runToastAction = useCallback(() => {
     const action = toast?.action;
@@ -336,6 +363,42 @@ export default function App() {
     setView("base");
     return true;
   }, [activeBaseId, view]);
+
+  function openLibraryDraft(base: KnowledgeBase | null) {
+    if (!workspaceId || workspaceId !== verifiedWorkspaceId.current) {
+      checkServiceRef.current();
+      notify("Connect to a workspace before opening library details.");
+      return;
+    }
+    setLibraryDraft({ workspaceId, base });
+  }
+
+  async function saveLibrary(payload: CreateKnowledgeBaseInput) {
+    if (!libraryDraft || libraryDraft.workspaceId !== verifiedWorkspaceId.current) {
+      checkServiceRef.current();
+      throw new Error("The workspace changed. Reopen the library form.");
+    }
+    const { workspaceId: expectedWorkspaceId, base } = libraryDraft;
+    let saved: KnowledgeBase;
+    try {
+      saved = base
+        ? await knowledgeApi.updateKnowledgeBase(base.id, payload, expectedWorkspaceId)
+        : await knowledgeApi.createKnowledgeBase(payload, expectedWorkspaceId);
+    } catch (reason) {
+      if (isWorkspaceIdentityMismatch(reason)) checkServiceRef.current();
+      throw reason;
+    }
+    if (expectedWorkspaceId !== verifiedWorkspaceId.current) return;
+    setBases((current) => base
+      ? current.map((item) => item.id === base.id ? saved : item)
+      : [saved, ...current.filter((item) => item.id !== saved.id)]);
+    // Starting a fresh load advances basesRevision synchronously, superseding pre-save lists.
+    void refreshKnowledgeBases().catch(() => undefined);
+    setLibraryDraft((current) => current === libraryDraft ? null : current);
+    if (!base) openBase(saved.id);
+    notify(base ? `Updated “${saved.title}” without changing its sessions or revisions.`
+      : `Created “${saved.title}”. Capture a source or file one from Inbox.`);
+  }
 
   useLayoutEffect(() => {
     // A delayed create must never take over a later visit or a different workspace.
@@ -408,15 +471,18 @@ export default function App() {
   }, [activeBaseId, openItemState, view]);
 
   const exportBase = useCallback(async () => {
-    if (!activeBase) return;
+    if (!activeBase || !workspaceId) return;
     notify("Preparing a complete local workbook…");
     try {
       const boundWorkspaceId = await refreshWorkspaceId();
+      if (workspaceId !== boundWorkspaceId || workspaceId !== verifiedWorkspaceId.current) {
+        throw new Error("The workspace changed. Reopen the library before exporting.");
+      }
       const [
         metadataItems, sourceSummaries, knowledgeUnits, sessionSummaries, proposals,
         artifactSummaries, keyResults,
       ] = await Promise.all([
-        knowledgeApi.knowledgeBases(),
+        knowledgeApi.knowledgeBases(boundWorkspaceId),
         knowledgeApi.sources(activeBase.id),
         knowledgeApi.knowledgeUnits(activeBase.id),
         knowledgeApi.sessions(activeBase.id, true),
@@ -454,14 +520,15 @@ export default function App() {
       const plural = (count: number, singular: string) => `${count} ${singular}${count === 1 ? "" : "s"}`;
       notify(`Exported ${plural(indexedSources.length, "source")}, ${plural(sessions.length, "session")}, ${plural(knowledgeUnits.length, "knowledge unit")}, and ${plural(artifacts.length, "Artifact version")}.`);
     } catch (reason) {
+      if (isWorkspaceIdentityMismatch(reason)) checkServiceRef.current();
       notify(reason instanceof Error ? `Export failed: ${reason.message}` : "The complete workbook could not be exported.");
     }
-  }, [activeBase, notify, refreshWorkspaceId]);
+  }, [activeBase, notify, refreshWorkspaceId, workspaceId]);
 
   useEffect(() => {
-    if (!serviceOnline) return;
-    void refreshKnowledgeBases().catch(() => undefined).finally(() => setBasesReady(true));
-  }, [refreshKnowledgeBases, serviceOnline]);
+    if (!serviceOnline || !workspaceId) return;
+    void refreshKnowledgeBases().catch(() => undefined);
+  }, [refreshKnowledgeBases, serviceOnline, workspaceId]);
   useEffect(() => {
     const refreshSourceCounts = () => void refreshKnowledgeBases().catch(() => undefined);
     window.addEventListener("gunther:sources-updated", refreshSourceCounts);
@@ -486,7 +553,7 @@ export default function App() {
         await refreshDueFeeds(workspaceId, controller.signal, attempts);
       } catch (reason) {
         // Keep cached entries available offline. The next check will retry.
-        if (!controller.signal.aborted && isFeedWorkspaceConflict(reason)) checkServiceRef.current();
+        if (!controller.signal.aborted && isWorkspaceIdentityMismatch(reason)) checkServiceRef.current();
       } finally {
         checking = false;
       }
@@ -503,9 +570,12 @@ export default function App() {
   }, [workspaceId]);
   useEffect(() => {
     const refresh = (event: Event) => {
-      const detail = (event as CustomEvent<number | { unread?: number; feedsUnread?: number }>).detail;
+      const detail = (event as CustomEvent<number | {
+        workspaceId?: string; unread?: number; feedsUnread?: number;
+      }>).detail;
+      if (typeof detail !== "number" && detail?.workspaceId !== undefined && detail.workspaceId !== workspaceId) return;
       const count = typeof detail === "number" ? detail : detail?.feedsUnread ?? detail?.unread;
-      if (typeof count === "number") return setFeedsUnread(count);
+      if (typeof count === "number" && Number.isSafeInteger(count) && count >= 0) return setFeedsUnread(count);
       // Home already refreshes its summary on this event.
       if (view === "home" || !workspaceId) return;
       const current = ++unreadRevision.current;
@@ -647,13 +717,13 @@ export default function App() {
   return (
     <ActivityProvider>
     <div className={`app-shell atlas-app-shell has-adaptive-sidebar${sidebar.collapsed ? " is-sidebar-collapsed" : " is-sidebar-expanded"}`}>
-      <AtlasTitlebar path={path} theme={theme} sidebarCollapsed={sidebar.collapsed} onSidebar={sidebar.toggle} status={<ActivityStatus serviceOnline={serviceOnline} onOpen={openActivity} isHere={isActivityHere} />} navigation={view === "base" && activeBase ? <LibraryActions onEdit={() => setEditingBaseId(activeBase.id)} onExport={exportBase} /> : null} showSearch={view !== "home"} onHome={() => navigate("home")} onSearch={openSearch} onCapture={() => openCapture()} onTheme={() => setThemePreference(theme === "light" ? "dark" : "light")} />
+      <AtlasTitlebar path={path} theme={theme} sidebarCollapsed={sidebar.collapsed} onSidebar={sidebar.toggle} status={<ActivityStatus serviceOnline={serviceOnline} onOpen={openActivity} isHere={isActivityHere} />} navigation={view === "base" && activeBase ? <LibraryActions onEdit={() => openLibraryDraft(activeBase)} onExport={exportBase} /> : null} showSearch={view !== "home"} onHome={() => navigate("home")} onSearch={openSearch} onCapture={() => openCapture()} onTheme={() => setThemePreference(theme === "light" ? "dark" : "light")} />
       <div className="atlas-app-body">
-        <AtlasRail active={view} inboxCount={pendingCount} feedsUnread={feedsUnread} bases={bases} basesReady={basesReady} activeBaseId={activeBaseId} profileName={profileName} onNavigate={navigate} onOpenBase={(id) => openBase(id)} onCreateBase={() => setCreateBaseOpen(true)} onSidebarAuto={sidebar.reset} sidebarAutomatic={sidebar.automatic} />
+        <AtlasRail active={view} inboxCount={pendingCount} feedsUnread={feedsUnread} bases={bases} basesReady={basesReady} activeBaseId={activeBaseId} profileName={profileName} onNavigate={navigate} onOpenBase={(id) => openBase(id)} onCreateBase={() => openLibraryDraft(null)} onSidebarAuto={sidebar.reset} sidebarAutomatic={sidebar.automatic} />
         <main className="atlas-workspace" id="main-content">
-          {view === "home" && <AtlasPage className="gx-page-home"><HomePage bases={bases} onOpenActivity={openActivity} basesReady={basesReady} inboxCount={pendingCount} focusRequest={searchFocusRequest} onCapture={(kind?: HomeCaptureKind) => openCapture(kind ?? null)} onOpenBase={openBase} onOpenNote={(id) => openItem({ type: "note", id }, "home")} onOpenItem={(ref, queue) => openItem(ref, "home", queue)} resumeSearch={homeResume} onCreateBase={() => setCreateBaseOpen(true)} onOpenInbox={() => navigate("inbox")} onNotify={notify} resolveWorkspaceId={refreshWorkspaceId}
+          {view === "home" && <AtlasPage className="gx-page-home"><HomePage bases={bases} onOpenActivity={openActivity} basesReady={basesReady} inboxCount={pendingCount} focusRequest={searchFocusRequest} onCapture={(kind?: HomeCaptureKind) => openCapture(kind ?? null)} onOpenBase={openBase} onOpenNote={(id) => openItem({ type: "note", id }, "home")} onOpenItem={(ref, queue) => openItem(ref, "home", queue)} resumeSearch={homeResume} onCreateBase={() => openLibraryDraft(null)} onOpenInbox={() => navigate("inbox")} onNotify={notify} resolveWorkspaceId={refreshWorkspaceId}
             onOpenFeeds={() => navigate("feeds")} onFeedsUnreadChange={setFeedsUnread} initialFeedAsk={feedAsk} /></AtlasPage>}
-          {view === "library" && <AtlasPage><AtlasLibraryPage bases={bases} loading={!basesReady} onOpen={openBase} onAdd={() => openCapture()} onCreateBase={() => setCreateBaseOpen(true)} /></AtlasPage>}
+          {view === "library" && <AtlasPage><AtlasLibraryPage bases={bases} loading={!basesReady} onOpen={openBase} onAdd={() => openCapture()} onCreateBase={() => openLibraryDraft(null)} /></AtlasPage>}
           {view === "base" && (activeBase ? <KnowledgeBaseWorkspace key={activeBase.id} base={activeBase} workspaceId={workspaceId} editDirty={editDirty} onChatVisible={onChatVisible} onOpenSource={(id, queue) => openItem({ type: "source", id }, "base", queue.map((sourceId): ItemRef => ({ type: "source", id: sourceId })))} onAdd={(kind) => openCapture(kind, "lecture", activeBase.id)} onNotify={notify} onTrashed={trashed}
             outputActivity={outputActivity?.libraryId === activeBase.id ? outputActivity : null} onOutputActivity={clearOutputActivity} /> : <AtlasPage>
             <header className="gx-page-header">
@@ -671,7 +741,7 @@ export default function App() {
             window.dispatchEvent(new CustomEvent("gunther:sources-updated"));
             notify(base ? `Filed “${note.title}” into ${base.title}.` : `Filed “${note.title}”.`);
           }} />}
-          {view === "inbox" && <AtlasPage><InboxPageV3 bases={bases} onOpenBase={openBase} onOpenNote={(id) => openItem({ type: "note", id }, "inbox")} onOpenItem={(ref, queue) => openItem(ref, "inbox", queue)} focusItemKey={lastItemKey} onCapture={() => openCapture()} onCreateBase={() => setCreateBaseOpen(true)} onCountChange={setInboxCount} onNotify={notify} onTrashed={trashed} /></AtlasPage>}
+          {view === "inbox" && <AtlasPage><InboxPageV3 bases={bases} onOpenBase={openBase} onOpenNote={(id) => openItem({ type: "note", id }, "inbox")} onOpenItem={(ref, queue) => openItem(ref, "inbox", queue)} focusItemKey={lastItemKey} onCapture={() => openCapture()} onCreateBase={() => openLibraryDraft(null)} onCountChange={setInboxCount} onNotify={notify} onTrashed={trashed} /></AtlasPage>}
           {view === "feeds" && <AtlasPage className="gx-page-feeds">{workspaceId ? <FeedsPage
             workspaceId={workspaceId}
             onWorkspaceConflict={() => checkServiceRef.current()}
@@ -681,7 +751,7 @@ export default function App() {
             onAskFromFeeds={handleAskFromFeeds}
             onUnreadChange={setFeedsUnread}
             onNotify={notify}
-            onOpenSearchSettings={() => openSettings("search")}
+            {...feedSettingsActions}
           /> : <div className="feed-message" role="status">Connecting to your workspace…</div>}</AtlasPage>}
           {view === "item" && openItemState && <AtlasPage className="gx-page-item"><ItemPage
             item={openItemState.ref}
@@ -694,16 +764,16 @@ export default function App() {
             onResolved={resolveItem}
             onOpenBase={(id) => openBase(id)}
             onOpenNotebook={(id) => { setFocusNoteId(id); navigate("notebook"); }}
-            onCreateBase={() => setCreateBaseOpen(true)}
+            onCreateBase={() => openLibraryDraft(null)}
             onNotify={notify}
             onTitle={setItemTitle}
             onTrashed={(entry) => { trashed(entry); advanceItem(); }}
           /></AtlasPage>}
           {view === "trash" && <AtlasPage><TrashPage onNotify={notify} onRestored={(entry) => {
-            if (entry.kind === "library") void refreshKnowledgeBases();
+            if (entry.kind === "library") void refreshKnowledgeBases().catch(() => undefined);
             reopenRestoredOutput(entry);
           }} /></AtlasPage>}
-          {view === "settings" && <AtlasPage><SettingsPageV2 theme={themePreference} onTheme={setThemePreference} onNotify={notify} /></AtlasPage>}
+          {view === "settings" && <AtlasPage><SettingsPageV2 theme={themePreference} onTheme={setThemePreference} onNotify={notify} workspaceId={workspaceId} /></AtlasPage>}
           {view === "account" && <AtlasPage><AccountPageV2 bases={bases} /></AtlasPage>}
         </main>
       </div>
@@ -728,27 +798,15 @@ export default function App() {
         if (!captureRecordingActive) setCaptureOpen(false);
         notify(result.message);
       }} />
-      <CreateKnowledgeBaseSheet open={createBaseOpen} onClose={() => setCreateBaseOpen(false)} onSave={async (payload: CreateKnowledgeBaseInput) => {
-        const created = await knowledgeApi.createKnowledgeBase(payload);
-        setBases((current) => [created, ...current.filter((base) => base.id !== created.id)]);
-        setCreateBaseOpen(false);
-        openBase(created.id);
-        notify(`Created “${created.title}”. Capture a source or file one from Inbox.`);
-      }} />
-      <CreateKnowledgeBaseSheet open={Boolean(editingBase)} base={editingBase} onClose={() => setEditingBaseId(null)} onTrash={() => {
-        if (!editingBase) return;
-        const id = editingBase.id;
-        setEditingBaseId(null);
-        void moveToTrash({ kind: "library", id }).then(trashed).catch((reason: unknown) => {
-          notify(reason instanceof Error ? reason.message : "This library could not be moved to Trash.");
-        });
-      }} onSave={async (payload: CreateKnowledgeBaseInput) => {
-        if (!editingBase) return;
-        const metadata = await knowledgeApi.updateKnowledgeBase(editingBase.id, payload);
-        setBases((current) => current.map((base) => base.id === editingBase.id ? metadata : base));
-        setEditingBaseId(null);
-        notify(`Updated “${metadata.title}” without changing its sessions or revisions.`);
-      }} />
+      <CreateKnowledgeBaseSheet key={workspaceId} open={!!libraryDraft} base={libraryDraft?.base ?? undefined}
+        onClose={() => setLibraryDraft(null)} onSave={saveLibrary} onTrash={() => {
+          if (!libraryDraft?.base || libraryDraft.workspaceId !== verifiedWorkspaceId.current) return;
+          const { id } = libraryDraft.base;
+          setLibraryDraft(null);
+          void moveToTrash({ kind: "library", id }).then(trashed).catch((reason: unknown) => {
+            notify(reason instanceof Error ? reason.message : "This library could not be moved to Trash.");
+          });
+        }} />
       <ShortcutSheet open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
       {toast && <div className="atlas-toast" role="status" key={toast.id}>
         <Check size={14} />{toast.message}

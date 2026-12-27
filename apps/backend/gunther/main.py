@@ -139,7 +139,7 @@ def _connect_models(
 ) -> None:
     """Point every model-backed part of the app at the models set up now.
 
-    Runs at startup and again whenever service settings are saved; requests
+    Runs at startup and again when model-related settings change. Requests
     already running finish with the clients they started with.
     """
 
@@ -181,8 +181,6 @@ def _connect_models(
     application.state.topic_writer = create_topic_writer(models)
     application.state.online_search = online_search
     application.state.lecture_summarizer = create_lecture_summarizer(models)
-    # Transcription reads its settings per recording, from here.
-    application.state.settings = settings
 
 
 def _shared_speech_keys(
@@ -227,14 +225,16 @@ def create_app(
     engine = create_database_engine(active_settings.database_url)
     unsubscribe_settings: Callable[[], None] | None = None
     resource_lock = Lock()
+    settings_lock = Lock()
     disposed = False
 
     def dispose_resources() -> None:
         nonlocal disposed
         with resource_lock:
-            if disposed:
-                return
-            disposed = True
+            with settings_lock:
+                if disposed:
+                    return
+                disposed = True
             try:
                 if unsubscribe_settings is not None:
                     unsubscribe_settings()
@@ -537,16 +537,25 @@ def create_app(
         application.include_router(developer_router, prefix=active_settings.api_prefix)
         application.include_router(usage_router, prefix=active_settings.api_prefix)
 
-        def refresh_models() -> None:
-            # A settings write can already hold a copy of this listener when we unsubscribe.
-            with resource_lock:
+        # A settings write can already hold copies of these listeners when we unsubscribe.
+        def publish_settings() -> None:
+            with settings_lock:
                 if not disposed:
-                    _connect_models(
-                        application, service_store.apply(base_settings), service_store,
-                        knowledge_service, worker,
-                    )
+                    application.state.settings = service_store.apply(base_settings)
 
-        unsubscribe_settings = service_store.subscribe(refresh_models)
+        def refresh_models() -> None:
+            with resource_lock:
+                with settings_lock:
+                    if disposed:
+                        return
+                    snapshot = application.state.settings
+                # Model jobs may wait for SQLite. Bridge changes must still publish meanwhile.
+                _connect_models(application, snapshot, service_store, knowledge_service, worker)
+
+        unsubscribe_settings = service_store.subscribe(
+            publish_settings, reconnect_models=refresh_models,
+        )
+        publish_settings()
         refresh_models()
         return application
     except BaseException:

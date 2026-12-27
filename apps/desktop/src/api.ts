@@ -610,6 +610,11 @@ export class ApiRequestError extends Error {
   }
 }
 
+export function isWorkspaceIdentityMismatch(reason: unknown): reason is ApiRequestError {
+  return reason instanceof ApiRequestError && reason.status === 409
+    && (reason.code === "workspace_identity_mismatch" || reason.message === "Workspace identity changed");
+}
+
 function apiError(payload: unknown, status: number, fallback: string) {
   type ErrorPayload = { code?: unknown; detail?: unknown; message?: unknown; issues?: unknown };
   const body = payload as ErrorPayload | null;
@@ -696,6 +701,15 @@ async function startRun<Result, Progress>(
   const body = requireStreamBody(response);
   kickActivity();
   return readRunEvents<Result, Progress>(body, onEvent, terminal);
+}
+
+async function writeKnowledgeBase(payload: UpdateKnowledgeBaseInput, expectedWorkspaceId: string, id?: string) {
+  if (!expectedWorkspaceId?.trim()) throw new Error("Connect to a workspace before saving a library.");
+  const path = id === undefined ? "/knowledge-bases" : `/knowledge-bases/${encodeURIComponent(id)}`;
+  return request<KnowledgeBaseMetadata>(path, {
+    method: id === undefined ? "POST" : "PATCH",
+    body: JSON.stringify(payload),
+  }, expectedWorkspaceId);
 }
 
 export const knowledgeApi = {
@@ -808,21 +822,16 @@ export const knowledgeApi = {
       method: "POST",
       body: JSON.stringify({ knowledgeBaseId }),
     }, expectedWorkspaceId),
-  knowledgeBases: () => request<KnowledgeBaseMetadata[]>("/knowledge-bases"),
+  knowledgeBases: (expectedWorkspaceId?: string) =>
+    request<KnowledgeBaseMetadata[]>("/knowledge-bases", undefined, expectedWorkspaceId),
   libraryOverview: (baseId: string, retry: boolean, signal?: AbortSignal) =>
     request<LibraryOverview>(`${outputsPath(baseId)}/overview${retry ? "?retry=true" : ""}`, {
       method: "POST", ...(signal ? { signal } : {}),
     }),
-  createKnowledgeBase: (payload: CreateKnowledgeBaseInput) =>
-    request<KnowledgeBaseMetadata>("/knowledge-bases", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
-  updateKnowledgeBase: (id: string, payload: UpdateKnowledgeBaseInput) =>
-    request<KnowledgeBaseMetadata>(`/knowledge-bases/${encodeURIComponent(id)}`, {
-      method: "PATCH",
-      body: JSON.stringify(payload),
-    }),
+  createKnowledgeBase: (payload: CreateKnowledgeBaseInput, expectedWorkspaceId: string) =>
+    writeKnowledgeBase(payload, expectedWorkspaceId),
+  updateKnowledgeBase: (id: string, payload: UpdateKnowledgeBaseInput, expectedWorkspaceId: string) =>
+    writeKnowledgeBase(payload, expectedWorkspaceId, id),
   overview: () => request<Overview>("/overview"),
   graph: () => request<KnowledgeGraph>("/graph"),
   sources: (knowledgeBaseId?: string) => request<SourceSummary[]>(knowledgeBaseId ? `/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/sources` : "/sources"),

@@ -13,12 +13,13 @@ import time
 import zlib
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
+from contextlib import AbstractContextManager, asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from email.utils import format_datetime, parsedate_to_datetime
 from html.parser import HTMLParser
 from inspect import Parameter, signature
+from math import ceil
 from pathlib import Path
 from threading import Event, Lock
 from typing import Protocol
@@ -37,7 +38,9 @@ from gunther.asset_service import (
     _decode_text,
     _ReadableHtml,
 )
+from gunther.content import ParsedBlock
 from gunther.database import session_scope
+from gunther.documents import CHUNK_CHARS, MAX_ELEMENTS, ParsedDocument
 from gunther.extraction import analysis_job_key
 from gunther.knowledge_index import enqueue, enqueue_asset_parse
 from gunther.llm import AnalysisNeedsModel
@@ -226,14 +229,19 @@ class SystemWebResolver:
         return addresses
 
 
+def is_blocked_ipv6(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Reject deprecated site-local addresses and IPv4 transition mechanisms."""
+    return isinstance(address, ipaddress.IPv6Address) and (
+        address.is_site_local
+        or any(address in network for network in _BLOCKED_IPV6_TRANSITION_NETWORKS)
+    )
+
+
 def _public_address(value: str) -> str:
     try:
         address = ipaddress.ip_address(value)
     except ValueError as error:
         raise WebCaptureValidationError("The URL resolved to an invalid address") from error
-    blocked_transition_address = isinstance(address, ipaddress.IPv6Address) and any(
-        address in network for network in _BLOCKED_IPV6_TRANSITION_NETWORKS
-    )
     if (
         not address.is_global
         or address.is_private
@@ -242,7 +250,7 @@ def _public_address(value: str) -> str:
         or address.is_multicast
         or address.is_reserved
         or address.is_unspecified
-        or blocked_transition_address
+        or is_blocked_ipv6(address)
     ):
         raise WebCaptureValidationError(
             "Web capture only connects to publicly routable addresses"
@@ -738,9 +746,13 @@ def _read_page(
     if media_type == "text/plain" or media_type in DATA_TYPES:
         return _PageReading(decoded, decoded.strip(), None)
     metadata = _HtmlMetadata()
-    metadata.feed(decoded)
+    with suppress(AssertionError, ValueError):
+        metadata.feed(decoded)
+        metadata.close()
     readable_parser = _ReadableHtml()
-    readable_parser.feed(decoded)
+    with suppress(AssertionError, ValueError):
+        readable_parser.feed(decoded)
+        readable_parser.close()
     return _PageReading(
         decoded, readable_parser.text().strip(), metadata.title() or None, metadata.pdf_url,
     )
@@ -989,6 +1001,25 @@ def _timestamp(value: datetime) -> str:
     return f"{value.isoformat(timespec='milliseconds')}Z"
 
 
+def _grouped_text_document(content: str) -> ParsedDocument:
+    """Keep entire adjacent lines and their separators at exact source offsets."""
+    # Every group except the last covers at least one passage and its share of
+    # the element budget. Very long lines are split later by ParsedDocument.chunks.
+    target = max(CHUNK_CHARS, ceil(len(content) / MAX_ELEMENTS))
+    elements = []
+    start = 0
+    while start < len(content):
+        newline = content.find("\n", start + target - 1)
+        stop = len(content) if newline < 0 else newline + 1
+        elements.append(ParsedBlock(
+            content[start:stop], anchor={"charStart": start, "charEnd": stop},
+        ))
+        start = stop
+    return ParsedDocument(
+        elements, manifest={"schema": 1, "method": "local-text", "images": "unavailable"},
+    )
+
+
 async def _acquire_capture_lock(capture_id: str) -> Lock:
     with _capture_locks_guard:
         lock, users = _capture_locks.get(capture_id, (Lock(), 0))
@@ -1071,10 +1102,6 @@ class WebCaptureService:
             asset_id=snapshot.asset_id,
         )
 
-    def _find_receipt(self, client_capture_id: str) -> tuple[WebSnapshot, str | None] | None:
-        with session_scope(self.knowledge.sessions) as session:
-            return self._receipt(session, client_capture_id)
-
     @staticmethod
     def _receipt(session, client_capture_id):
         snapshot = session.scalar(select(WebSnapshot).where(
@@ -1141,23 +1168,20 @@ class WebCaptureService:
         return self._duplicate_result(session, snapshot)
 
     def _replay(
-        self,
-        receipt: tuple[WebSnapshot, str | None],
-        intent: _WebCaptureIntent,
-    ) -> WebCaptureOut:
-        snapshot, fingerprint = receipt
-        if fingerprint is None:
-            # v8 rows predate persisted request intent. Retain their URL-only
-            # replay behavior instead of fabricating title/notes/filing intent
-            # from Source data that may have changed after the capture.
+        self, client_capture_id: str, intent: _WebCaptureIntent,
+    ) -> WebCaptureOut | None:
+        with session_scope(self.knowledge.sessions) as session:
+            receipt = self._receipt(session, client_capture_id)
+            if receipt is None:
+                return None
+            snapshot, fingerprint = receipt
+            # v8 predates request fingerprints. Only the original URL is available.
             same_request = (
                 normalize_web_url(snapshot.original_url).url == intent.normalized_url
+                if fingerprint is None else fingerprint == intent.fingerprint
             )
-        else:
-            same_request = fingerprint == intent.fingerprint
-        if not same_request:
-            raise WebCaptureConflictError(_CAPTURE_REQUEST_CONFLICT)
-        with session_scope(self.knowledge.sessions) as session:
+            if not same_request:
+                raise WebCaptureConflictError(_CAPTURE_REQUEST_CONFLICT)
             return self._duplicate_result(session, snapshot, idempotent_replay=True)
 
     def _duplicate_result(
@@ -1277,11 +1301,11 @@ class WebCaptureService:
         *,
         note: str | None,
     ) -> AssetCaptureOut:
-        document = (
-            html_document(page.decoded, snapshot.final_url)
-            if media_type != "text/plain"
-            else None
-        )
+        # Malformed HTML or a document over the parser limits can still yield readable text.
+        document = None
+        if media_type != "text/plain":
+            with suppress(AssertionError, ValueError):
+                document = await asyncio.to_thread(html_document, page.decoded, snapshot.final_url)
         if document is not None:
             deadline = time.monotonic() + 10
             downloaded: dict[str, str] = {}
@@ -1333,17 +1357,23 @@ class WebCaptureService:
         def initialize_source(session: Session, source: Source) -> None:
             source.asset_id = asset.id
             self._link_snapshot(session, source, snapshot, note=note)
-            if document is not None:
-                self.knowledge.index.publish(
-                    session,
-                    source,
-                    document.chunks(),
-                    parser="gunther-html-v1",
-                    warning="Some article images were unavailable; their positions were retained."
-                    if document.manifest["missingImages"]
-                    else None,
-                    document=document,
+            if media_type == "text/plain":
+                return
+            if document is None:
+                # Default text indexing may exceed the same element limit as the HTML parser.
+                reading = _grouped_text_document(source.content)
+                parser = "gunther-web-text-v1"
+                warning = "The HTML layout could not be preserved. Saved the available text."
+            else:
+                reading = document
+                parser = "gunther-html-v1"
+                warning = (
+                    "Some article images were unavailable; their positions were retained."
+                    if document.manifest["missingImages"] else None
                 )
+            self.knowledge.index.publish(
+                session, source, reading.chunks(), parser=parser, warning=warning, document=reading,
+            )
 
         imported = await asyncio.to_thread(
             self.knowledge.import_source,
@@ -1362,7 +1392,9 @@ class WebCaptureService:
     ) -> WebCaptureOut:
         library_id = intent.knowledge_base_id
         requested_url = intent.normalized_url
-        if existing := self._reuse_library_snapshot(intent, client_capture_id, requested_url):
+        if existing := await asyncio.to_thread(
+            self._reuse_library_snapshot, intent, client_capture_id, requested_url,
+        ):
             return existing
 
         deadline = time.monotonic() + TOTAL_TIMEOUT_SECONDS
@@ -1390,8 +1422,9 @@ class WebCaptureService:
         # Network reads can overlap. Serialize the final library check and save so
         # captures arriving through different URLs can converge on the same source.
         async with _capture_lock(f"library:{library_id}" if library_id else None):
-            if existing := self._reuse_library_snapshot(
-                intent, client_capture_id, requested_url, landing_url, target.url,
+            if existing := await asyncio.to_thread(
+                self._reuse_library_snapshot, intent, client_capture_id,
+                requested_url, landing_url, target.url,
             ):
                 return existing
 
@@ -1436,15 +1469,17 @@ class WebCaptureService:
             ):
                 raise WebCaptureValidationError("Expected a single namespaced internal capture ID")
             client_capture_id = internal_capture_id
+        if not client_capture_id:
+            return await self._capture_unlocked(intent, None)
         # Namespaced request IDs must never collide with the nested library lock.
-        async with _capture_lock(f"request:{client_capture_id}" if client_capture_id else None):
-            if client_capture_id and (existing := self._find_receipt(client_capture_id)):
-                return self._replay(existing, intent)
+        async with _capture_lock(f"request:{client_capture_id}"):
+            if replay := await asyncio.to_thread(self._replay, client_capture_id, intent):
+                return replay
             try:
                 return await self._capture_unlocked(intent, client_capture_id)
             except (IntegrityError, WebCaptureConflictError):
-                if client_capture_id and (existing := self._find_receipt(client_capture_id)):
-                    return self._replay(existing, intent)
+                if replay := await asyncio.to_thread(self._replay, client_capture_id, intent):
+                    return replay
                 raise
 
 

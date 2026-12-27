@@ -12,12 +12,12 @@ from fastapi.testclient import TestClient
 from sqlalchemy import event
 from sqlalchemy.exc import OperationalError
 
-from gunther import service_settings
+from gunther import service_settings, web_capture
 from gunther.config import Settings
 from gunther.main import create_app
 from gunther.mobile_gateway_runtime import MobileGatewayRuntime
 from gunther.pairing_exchange_guard import PairingExchangeGuard
-from gunther.service_settings import ServiceSettingsError, ServiceSettingsStore
+from gunther.service_settings import ServiceField, ServiceSettingsError, ServiceSettingsStore
 
 SIDECAR_TOKEN = "sidecar-token-with-at-least-256-bits-000000000000000000000000"
 SIDECAR = {"X-Gunther-Token": SIDECAR_TOKEN}
@@ -531,6 +531,275 @@ def test_services_are_described_without_their_secrets(tmp_path: Path) -> None:
     assert "openai" not in listed
 
 
+@pytest.mark.parametrize("host", [
+    "localhost", "127.0.0.1", "127.255.255.254", "[::1]", "10.0.0.1", "172.16.0.1",
+    "172.31.255.254", "192.168.1.1", "100.64.0.1", "100.127.255.254", "[fc00::1]", "[fdff::1]",
+])
+def test_bridge_http_accepts_explicit_local_destinations(host: str) -> None:
+    url = f"http://{host}:1200/feeds"
+    assert service_settings.normalize_feed_bridge_url(url + "/") == url
+
+
+@pytest.mark.parametrize("host", [
+    "public.example", "100.63.255.255", "100.128.0.1", "172.15.255.255", "172.32.0.1",
+    "169.254.1.1", "192.0.2.1", "198.18.0.1", "240.0.0.1", "[fe80::1]", "[2001:3::1]",
+])
+def test_bridge_http_rejects_hosts_outside_local_ranges(host: str) -> None:
+    with pytest.raises(ValueError, match="HTTPS"):
+        service_settings.normalize_feed_bridge_url(f"http://{host}")
+
+
+@pytest.mark.parametrize("host", [
+    "0.0.0.1", "0.0.0.1.", "[::7f00:1]", "[::ffff:0:a9fe:a9fe]", "255.255.255.255",
+    "[100::1]", "169.254.169.254", "224.0.0.1", "[fe80::1]", "...",
+])
+def test_https_bridge_rejects_nonlocal_nonpublic_literals_and_empty_hosts(host: str) -> None:
+    with pytest.raises(ValueError):
+        service_settings.normalize_feed_bridge_url(f"https://{host}:1200")
+
+
+@pytest.mark.parametrize(("url", "expected"), [
+    ("http://localhost.:1200/", "http://localhost:1200"),
+    ("http://127.0.0.1.:9000/path/", "http://127.0.0.1:9000/path"),
+    ("https://Bücher.example.org./feeds/", "https://xn--bcher-kva.example.org/feeds"),
+    ("https://8.8.8.8/", "https://8.8.8.8"),
+])
+def test_bridge_normalizes_hosts_before_selecting_local_or_public_policy(
+    url: str, expected: str,
+) -> None:
+    assert service_settings.normalize_feed_bridge_url(url) == expected
+
+
+@pytest.mark.parametrize("path", [
+    "/a/./b", "/a/..", "/a//b", "//", "/a/%2e%2E/b", "/a/..;x/b", "/a%2fb", "/a%5Cb",
+    "/a/%252e%252e/b",
+])
+def test_invalid_bridge_mount_cannot_discard_a_bound_key(path: str) -> None:
+    store = ServiceSettingsStore(None)
+    url = "https://bridge.example.org"
+    saved = {"feed_bridge_url": url, "feed_bridge_access_key": KEY}
+    store.update(saved)
+    with pytest.raises(ServiceSettingsError, match="path"):
+        store.update({"feed_bridge_url": url + path})
+    assert store.values() == saved
+
+
+@pytest.mark.parametrize("address", [
+    "fec0::1", "feff::1", "::ffff:127.0.0.1", "64:ff9b::1", "64:ff9b:1::1", "2001::1", "2002::1",
+])
+def test_site_local_and_transition_ipv6_are_never_bridge_or_public_targets(address: str) -> None:
+    for scheme in ("http", "https"):
+        with pytest.raises(ValueError):
+            service_settings.normalize_feed_bridge_url(f"{scheme}://[{address}]")
+    with pytest.raises(web_capture.WebCaptureValidationError):
+        web_capture._public_address(address)
+
+
+def test_feed_bridge_is_unavailable_through_generic_services(tmp_path: Path, fake_api) -> None:
+    seen, _ = fake_api
+    route = "/api/settings/services/feeds_bridge"
+    settings = settings_for(
+        tmp_path, feed_bridge_url="https://bridge.example", feed_bridge_access_key=KEY,
+    )
+    with TestClient(create_app(settings)) as client:
+        assert "feeds_bridge" not in services(client)
+        payload = {"values": {"feed_bridge_url": "https://other.example"}}
+        assert client.put(route, headers=SIDECAR, json=payload).status_code == 404
+        assert client.post(route + "/test", headers=SIDECAR, json=payload).status_code == 404
+        assert client.app.state.settings.feed_bridge_url == settings.feed_bridge_url
+    assert not seen
+
+
+def test_feed_bridge_key_requires_a_persisted_destination(tmp_path: Path) -> None:
+    path = tmp_path / "service-settings.json"
+    store = ServiceSettingsStore(path)
+    message = "Set a bridge URL before saving an access key."
+    with pytest.raises(ValueError, match=message):
+        store.update({"feed_bridge_access_key": KEY})
+    assert store.values() == {} and not path.exists()
+
+    url = "https://bridge.example/rsshub"
+    store.update({
+        "feed_bridge_access_key": KEY, "feed_bridge_url": url + "/",
+        "feed_bridge_radar_enabled": True,
+    })
+    saved = path.read_bytes()
+    with pytest.raises(ValueError, match=message):
+        store.update({"feed_bridge_url": "  ", "feed_bridge_access_key": KEY})
+    assert path.read_bytes() == saved
+    assert service_settings.FIELD_BY_KEY["feed_bridge_access_key"].kind == "secret"
+    base = settings_for(tmp_path, feed_bridge_url="https://other.example")
+    settings = ServiceSettingsStore(path).apply(base)
+    assert settings.feed_bridge_url == url and settings.feed_bridge_radar_enabled
+    assert settings.feed_bridge_access_key == KEY
+    assert service_settings.secret_hint(settings.feed_bridge_access_key) == "1234"
+
+
+def test_url_bound_secrets_follow_field_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class ExtraSettings(Settings):
+        server_url: str = ""
+        server_key: str | None = None
+
+    for spec in (
+        ServiceField(
+            "server_url", "Server URL", "url",
+            normalize_url=service_settings.normalize_feed_bridge_url,
+        ),
+        ServiceField("server_key", "Server key", "secret", bound_to="server_url"),
+    ):
+        monkeypatch.setitem(service_settings.FIELD_BY_KEY, spec.key, spec)
+
+    path = tmp_path / "service-settings.json"
+    store = ServiceSettingsStore(path)
+    base = ExtraSettings(server_url="https://base.example", server_key=KEY)
+    with pytest.raises(ValueError, match="Set a URL"):
+        store.update({"server_key": "unbound"})
+    with pytest.raises(ServiceSettingsError, match="HTTPS"):
+        store.update({"server_url": "http://public.example"})
+
+    url = "https://saved.example"
+    store.update({"server_key": "saved-key", "server_url": url + "/", "tavily_api_key": KEY})
+    store = ServiceSettingsStore(path)
+    assert store.apply(base, draft={"server_url": url}).server_key == "saved-key"
+    change = {"server_url": "https://new.example"}
+    assert store.apply(base, draft=change).server_key is None
+    assert store.apply(base).server_key == "saved-key"
+    store.update(change)
+    assert "server_key" not in store.values()
+    settings = ServiceSettingsStore(path).apply(base)
+    assert settings.server_key is None
+    assert settings.tavily_api_key == KEY
+
+
+def test_cleared_bridge_key_stays_cleared_until_reset(tmp_path: Path) -> None:
+    url = "https://bridge.example"
+    base = settings_for(tmp_path, feed_bridge_url=url, feed_bridge_access_key=KEY)
+    path = tmp_path / "service-settings.json"
+    store = ServiceSettingsStore(path)
+    store.update({"feed_bridge_url": url, "feed_bridge_access_key": ""})
+    store = ServiceSettingsStore(path)
+    assert store.apply(base).feed_bridge_access_key is None
+    store.update({"feed_bridge_access_key": None})
+    assert store.apply(base).feed_bridge_access_key == KEY
+
+
+def test_bridge_saves_publish_to_all_apps_before_any_model_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = settings_for(tmp_path)
+    store = ServiceSettingsStore(settings.service_settings_file)
+    desktop = create_app(settings, service_settings=store, background_tasks=False)
+    gateway = create_app(
+        settings, service_settings=store, allow_sidecar_auth=False, background_tasks=False,
+    )
+    with TestClient(desktop) as client, TestClient(gateway):
+        states = (desktop.state, gateway.state)
+
+        def fail_reconnect(*_args):
+            assert all(state.settings.feed_bridge_access_key is None for state in states)
+            assert all(state.settings.tavily_api_key == KEY for state in states)
+            raise RuntimeError("model refresh failed")
+
+        monkeypatch.setattr("gunther.main._connect_models", fail_reconnect)
+        client.headers.update(SIDECAR)
+        workspace = desktop.state.device_auth.workspace()
+        client.headers["X-Gunther-Workspace-Id"] = workspace.workspace_id
+        url = "https://bridge.example.org"
+        response = client.put(
+            "/api/feeds/bridge", json={"url": url, "accessKey": KEY, "radarEnabled": True},
+        )
+        assert response.raise_for_status().json()["hasAccessKey"]
+        for state in states:
+            assert state.settings.feed_bridge_url == url
+            assert state.settings.feed_bridge_access_key == KEY
+            assert state.settings.feed_bridge_radar_enabled
+
+        # A mixed save still reconnects, but a failure cannot leave either app on the old key.
+        with pytest.raises(RuntimeError, match="model refresh failed"):
+            store.update({"feed_bridge_access_key": "", "tavily_api_key": KEY})
+        reopened = ServiceSettingsStore(settings.service_settings_file)
+        assert reopened.apply(settings) == desktop.state.settings
+
+
+def test_bridge_clear_reaches_both_apps_during_gateway_reconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = settings_for(tmp_path)
+    store = ServiceSettingsStore(settings.service_settings_file)
+    store.update({"feed_bridge_url": "https://bridge.example.org", "feed_bridge_access_key": KEY})
+    desktop = create_app(settings, service_settings=store, background_tasks=False)
+    gateway = create_app(
+        settings, service_settings=store, allow_sidecar_auth=False, background_tasks=False,
+    )
+    started, resume = Event(), Event()
+
+    def pause_gateway(app, *_args):
+        if app is gateway:
+            started.set()
+            assert resume.wait(timeout=10)
+
+    with TestClient(desktop), TestClient(gateway), ThreadPoolExecutor(max_workers=2) as workers:
+        monkeypatch.setattr("gunther.main._connect_models", pause_gateway)
+        reconnect = workers.submit(store.update, {"tavily_api_key": KEY})
+        try:
+            assert started.wait(timeout=5)
+            clear = workers.submit(store.update, {"feed_bridge_access_key": ""})
+            clear.result(timeout=5)
+            for app in (desktop, gateway):
+                assert app.state.settings.feed_bridge_access_key is None
+                assert app.state.settings.tavily_api_key == KEY
+        finally:
+            resume.set()
+        reconnect.result(timeout=5)
+        assert gateway.state.settings.feed_bridge_access_key is None
+
+
+def test_disconnected_bridge_does_not_reactivate_an_environment_key(tmp_path: Path) -> None:
+    url = "https://bridge.example"
+    base = settings_for(tmp_path, feed_bridge_url=url, feed_bridge_access_key=KEY)
+    path = "/api/feeds/bridge"
+    with TestClient(create_app(base, background_tasks=False)) as client:
+        client.headers.update(SIDECAR)
+        workspace = client.app.state.device_auth.workspace()
+        client.headers["X-Gunther-Workspace-Id"] = workspace.workspace_id
+        assert client.get(path).raise_for_status().json()["hasAccessKey"]
+        client.put(path, json={"url": ""}).raise_for_status()
+        store = ServiceSettingsStore(base.service_settings_file)
+        assert store.values()["feed_bridge_access_key"] is None
+        assert store.apply(base, draft={"feed_bridge_url": url}).feed_bridge_access_key is None
+
+        response = client.put(path, json={"url": url, "accessKey": "", "clearAccessKey": True})
+        assert not response.raise_for_status().json()["hasAccessKey"]
+        assert client.app.state.settings.feed_bridge_access_key is None
+
+    store = ServiceSettingsStore(base.service_settings_file)
+    store.update({"feed_bridge_url": "https://other.example"})
+    store.update({"feed_bridge_url": url})
+    assert store.apply(base).feed_bridge_access_key is None
+    store.update({"feed_bridge_access_key": "replacement-key"})
+    assert store.apply(base).feed_bridge_access_key == "replacement-key"
+
+
+@pytest.mark.parametrize("saved_url", [None, "", "http://public.example"])
+def test_unbound_saved_bridge_key_never_follows_an_environment_url(
+    tmp_path: Path, saved_url: str | None
+) -> None:
+    path = tmp_path / "service-settings.json"
+    values = {"feed_bridge_access_key": KEY}
+    if saved_url is not None:
+        values["feed_bridge_url"] = saved_url
+    path.write_text(json.dumps({"values": values}), encoding="utf-8")
+    store = ServiceSettingsStore(path)
+    assert "feed_bridge_access_key" not in store.values()
+    for url in ("https://first.example", "https://second.example"):
+        base = settings_for(tmp_path, feed_bridge_url=url, feed_bridge_access_key=None)
+        assert store.apply(base).feed_bridge_access_key is None
+    store.update({"feed_bridge_radar_enabled": False})
+    assert KEY not in path.read_text(encoding="utf-8")
+
+
 def test_saving_applies_at_once_and_survives_a_restart(tmp_path: Path) -> None:
     settings = settings_for(tmp_path)
     with TestClient(create_app(settings)) as client:
@@ -828,5 +1097,6 @@ def test_closing_gateway_app_unsubscribes_its_settings_listener(tmp_path: Path) 
         assert len(store._listeners) == 1
 
     assert store._listeners == []
+    assert store._model_listeners == []
     store.save_relay(url="https://relay.example.net", token=RELAY_TOKEN)
     assert hits == []

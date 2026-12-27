@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import ipaddress
 import json
 import logging
 import os
 import re
+import socket
 import tempfile
 import threading
 from collections.abc import Awaitable, Callable
@@ -29,6 +31,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import httpx
+import idna
 from pydantic import TypeAdapter, ValidationError
 
 from gunther import speech_registry
@@ -36,6 +39,7 @@ from gunther.config import Settings
 from gunther.mobile_gateway_pki import normalize_public_https_origin
 from gunther.model_registry import LEGACY_KEYS, RegistryError, clean_provider, clean_roles
 from gunther.online_search import check_key as check_tavily_key
+from gunther.web_capture import WebCaptureValidationError, _public_address, is_blocked_ipv6
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +47,11 @@ FieldKind = Literal["text", "secret", "url", "select", "toggle", "number"]
 StatusState = Literal["configured", "not_configured", "error", "off"]
 
 CHECK_TIMEOUT_SECONDS = 8.0
+# Explicit LAN, shared and unique-local ranges keep HTTP eligibility stable across Python versions.
+_LOCAL_BRIDGE_NETWORKS = tuple(
+    ipaddress.ip_network(prefix)
+    for prefix in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")
+)
 DEFAULT_RELAY_REMOTE_PORT = 6100
 _INVALID_RELAY_MESSAGE = (
     "Saved relay settings are invalid. Re-enter or clear them in Settings → Devices."
@@ -77,6 +86,10 @@ class ServiceField:
     required: bool = False
     pattern: str | None = None
     pattern_message: str = ""
+    normalize_url: Callable[[str], str] | None = None
+    # A secret may only be reused with the same normalized destination.
+    bound_to: str | None = None
+    binding_message: str = "Set a URL before saving this key."
 
 
 @dataclass(frozen=True)
@@ -114,6 +127,72 @@ class Service:
 
 def _host(url: str) -> str:
     return urlsplit(url).netloc or url
+
+
+def normalize_feed_bridge_url(raw: str) -> str:
+    """Allow HTTP only on explicit local addresses, without resolving DNS names."""
+    if not isinstance(raw, str):
+        raise ValueError("Enter a feed bridge URL.")
+    value = raw.strip()
+    if not value:
+        return ""
+    if "\\" in value or any(char.isspace() or not char.isprintable() for char in value):
+        raise ValueError("Remove spaces, control characters and backslashes from the bridge URL.")
+    try:
+        parts = urlsplit(value)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        raise ValueError("Use a valid bridge host and port.") from None
+    if parts.scheme not in ("http", "https") or not host:
+        raise ValueError("Use an http:// or https:// bridge URL with a host.")
+    if parts.username is not None or parts.password is not None or "?" in value or "#" in value:
+        raise ValueError("Remove credentials, query parameters and fragments from the bridge URL.")
+    authority = parts.netloc.rsplit(":", 1)[0] if port is not None else parts.netloc
+    if (
+        port == 0
+        or parts.netloc.endswith(":")
+        or "%" in host
+        or authority.lower() != (f"[{host}]" if ":" in host else host)
+    ):
+        raise ValueError("Use a valid bridge host and port.")
+
+    host = host.rstrip(".")
+    if not host:
+        raise ValueError("Use a valid bridge hostname.")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            host = idna.encode(host, uts46=True).decode("ascii").rstrip(".")
+        except idna.IDNAError:
+            raise ValueError("Use a valid bridge hostname.") from None
+        # Reject numeric aliases such as shortened or octal IPv4 addresses.
+        if all(label.isdecimal() for label in host.split(".")):
+            raise ValueError("Use a valid bridge IP address.") from None
+        with suppress(OSError):
+            socket.inet_aton(host)
+            raise ValueError("Use a standard IPv4 address for the bridge.") from None
+        local = host == "localhost"
+    else:
+        if is_blocked_ipv6(address):
+            raise ValueError("Use a native IPv6 bridge address outside the site-local range.")
+        if isinstance(address, ipaddress.IPv6Address):
+            host = f"[{address}]"
+        local = address.is_loopback or any(address in net for net in _LOCAL_BRIDGE_NETWORKS)
+        if not local:
+            try:
+                _public_address(str(address))
+            except WebCaptureValidationError:
+                raise ValueError("Use a local bridge or a public IP address over HTTPS.") from None
+    if parts.scheme == "http" and not local:
+        raise ValueError("Use HTTPS unless the bridge is on localhost or a private LAN IP.")
+    if parts.path:
+        # Check the mount with the same policy as redirects before binding a secret to it.
+        from gunther.feed_adapters import _bridge_path
+
+        _bridge_path(parts.path)
+    suffix = f":{port}" if port is not None else ""
+    return f"{parts.scheme}://{host}{suffix}{parts.path.rstrip('/')}"
 
 
 async def list_models(
@@ -243,6 +322,19 @@ SERVICES: tuple[Service, ...] = (
 SERVICE_BY_ID = {service.id: service for service in SERVICES}
 FIELD_BY_KEY = {item.key: item for service in SERVICES for item in service.fields}
 
+# Only the workspace-bound Feeds endpoints may configure and probe the bridge.
+_FEED_BRIDGE_FIELDS = (
+    ServiceField("feed_bridge_url", "Bridge URL", "url", normalize_url=normalize_feed_bridge_url),
+    ServiceField(
+        "feed_bridge_access_key", "Access key", "secret",
+        bound_to="feed_bridge_url",
+        binding_message="Set a bridge URL before saving an access key.",
+    ),
+    ServiceField("feed_bridge_radar_enabled", "Allow RSSHub Radar discovery", "toggle"),
+)
+FIELD_BY_KEY.update({item.key: item for item in _FEED_BRIDGE_FIELDS})
+_FEED_BRIDGE_KEYS = frozenset(item.key for item in _FEED_BRIDGE_FIELDS)
+
 
 # Values ------------------------------------------------------------------------
 
@@ -319,6 +411,11 @@ def validate_value(key: str, value: Any) -> Any:
     if spec.kind == "url":
         if value in (None, ""):
             return ""
+        if spec.normalize_url is not None:
+            try:
+                return spec.normalize_url(value)
+            except ValueError as error:
+                raise ServiceSettingsError(key, str(error)) from None
         parts = urlsplit(str(value))
         if parts.scheme not in ("http", "https") or not parts.netloc:
             raise ServiceSettingsError(key, "Use a full address starting with http:// or https://.")
@@ -351,6 +448,46 @@ def validate_value(key: str, value: Any) -> Any:
 
 def secret_hint(value: str | None) -> str | None:
     return value[-4:] if value and len(value) >= 12 else None
+
+
+def _updated_values(
+    saved: dict[str, Any],
+    changes: dict[str, Any],
+    *,
+    loading: bool = False,
+    base: Settings | None = None,
+) -> dict[str, Any]:
+    """Validate the whole overlay before resolving secrets against their destinations."""
+    values = saved.copy()
+    for key, value in changes.items():
+        # A saved null suppresses an environment key. A submitted null resets the field.
+        if value is None and not loading:
+            values.pop(key, None)
+            continue
+        try:
+            values[key] = validate_value(key, value)
+        except ServiceSettingsError:
+            if not loading:
+                raise
+            logger.warning("Ignoring a saved setting that is no longer valid: %s", key)
+
+    for spec in FIELD_BY_KEY.values():
+        target = spec.bound_to
+        if target is None:
+            continue
+        destination = values.get(target)
+        # Only credentials are bound to a destination. An explicit clear survives a move.
+        if values.get(spec.key):
+            if spec.key not in changes and destination != saved.get(target):
+                values.pop(spec.key)
+            elif not destination:
+                if not loading:
+                    raise ValueError(spec.binding_message)
+                values.pop(spec.key)
+        # An environment key belongs only to the environment's destination.
+        if base is not None and target in values and destination != getattr(base, target):
+            values.setdefault(spec.key, None)
+    return values
 
 
 def fingerprint(service: Service, settings: Settings) -> str:
@@ -396,6 +533,7 @@ class ServiceSettingsStore:
         self._invalid_relay: object = None
         self._settings_unreadable = False
         self._listeners: list[Callable[[], None]] = []
+        self._model_listeners: list[Callable[[], None]] = []
         self._load()
 
     @property
@@ -423,8 +561,11 @@ class ServiceSettingsStore:
             self._settings_unreadable = True
             logger.warning("Saved service settings could not be read")
             return
+        stored = {}
         for key, value in (raw_values or {}).items():
-            if key in LEGACY_KEYS or key in speech_registry.LEGACY_KEYS:
+            if key in FIELD_BY_KEY:
+                stored[key] = value
+            elif key in LEGACY_KEYS or key in speech_registry.LEGACY_KEYS:
                 # A language model saved by version 1, or the one transcription service
                 # before providers: each stands in until providers are saved (see
                 # model_registry and speech_registry, providers_from_environment).
@@ -433,13 +574,7 @@ class ServiceSettingsStore:
                     self._values[key] = TypeAdapter(annotation).validate_python(value)
                 except ValidationError:
                     logger.warning("Ignoring a saved setting that is no longer valid: %s", key)
-                continue
-            if key not in FIELD_BY_KEY:
-                continue
-            try:
-                self._values[key] = validate_value(key, value)
-            except ServiceSettingsError:
-                logger.warning("Ignoring a saved setting that is no longer valid: %s", key)
+        self._values = _updated_values(self._values, stored, loading=True)
         if isinstance(payload.get("tts"), dict):
             self._tts = payload["tts"]
         developer = payload.get("developer")
@@ -523,32 +658,37 @@ class ServiceSettingsStore:
             Path(temporary).unlink(missing_ok=True)
             raise
 
-    def _commit_settings(self, changes: dict[str, Any]) -> list[Callable[[], None]]:
+    def _commit_settings(
+        self, changes: dict[str, Any], *, reconnect_models: bool = True,
+    ) -> list[Callable[[], None]]:
         """Persist before installing the candidate. The caller holds the store lock."""
         self._write(changes)
         for name, value in changes.items():
             setattr(self, name, value)
-        return list(self._listeners)
+        # Publish to every app before any model listener can block on SQLite or fail.
+        listeners = list(self._listeners)
+        if reconnect_models:
+            listeners.extend(self._model_listeners)
+        return listeners
 
     def values(self) -> dict[str, Any]:
         with self._lock:
             return dict(self._values)
 
-    def apply(self, base: Settings) -> Settings:
-        """The base settings with every saved value on top."""
-
-        return base.model_copy(update=self.values())
+    def apply(self, base: Settings, *, draft: dict[str, Any] | None = None) -> Settings:
+        """The base settings with saved values and any unsaved draft on top."""
+        with self._lock:
+            values = _updated_values(self._values, draft or {}, base=base)
+        return base.model_copy(update=values)
 
     def update(self, changes: dict[str, Any]) -> None:
         """Save changes: a value to keep, or ``None`` to go back to the default."""
 
-        validated = {
-            key: validate_value(key, value) for key, value in changes.items() if value is not None
-        }
         with self._lock:
-            values = {key: value for key, value in self._values.items() if key not in changes}
-            values.update(validated)
-            listeners = self._commit_settings({"_values": values})
+            values = _updated_values(self._values, changes)
+            listeners = self._commit_settings(
+                {"_values": values}, reconnect_models=bool(changes.keys() - _FEED_BRIDGE_KEYS),
+            )
         for listener in listeners:
             listener()
 
@@ -696,13 +836,23 @@ class ServiceSettingsStore:
                 return {key: entry[key] for key in ("ok", "message", "warning", "checkedAt")}
         return None
 
-    def subscribe(self, listener: Callable[[], None]) -> Callable[[], None]:
+    def subscribe(
+        self, listener: Callable[[], None], *, reconnect_models: Callable[[], None] | None = None,
+    ) -> Callable[[], None]:
+        """Publish snapshots first, then refresh models outside the store lock.
+
+        A new save can publish while an earlier model refresh is still running.
+        """
         with self._lock:
             self._listeners.append(listener)
+            if reconnect_models is not None:
+                self._model_listeners.append(reconnect_models)
 
         def unsubscribe() -> None:
             with self._lock, suppress(ValueError):
                 self._listeners.remove(listener)
+                if reconnect_models is not None:
+                    self._model_listeners.remove(reconnect_models)
 
         return unsubscribe
 
@@ -823,13 +973,7 @@ def draft_settings(
 ) -> Settings:
     """Settings in use now, with a service's unsaved values on top (for a test)."""
 
-    settings = store.apply(base)
-    update: dict[str, Any] = {}
-    for key, value in draft.items():
+    for key in draft:
         if key not in service.keys():  # noqa: SIM118 (a tuple)
             raise KeyError(key)
-        if value is None:
-            update[key] = getattr(base, key)
-        else:
-            update[key] = validate_value(key, value)
-    return settings.model_copy(update=update)
+    return store.apply(base, draft=draft)

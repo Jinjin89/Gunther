@@ -2190,8 +2190,8 @@ export interface HomeSummary {
   keyResults: HomeRow[];
   inbox: HomeInboxSummary;
   issues: HomeSectionIssue[];
-  feedsUnread?: number;
-  feedsSubscribed?: number;
+  feedsUnread: number;
+  feedsSubscribed: number;
 }
 
 export interface HomeMatchSegment {
@@ -2219,8 +2219,40 @@ export interface HomeSearchResponse {
   countsByKind: Partial<Record<Exclude<HomeSearchKind, "all">, number>>;
 }
 
-export type FeedAdapterKind = "rss_atom" | "arxiv" | "pubmed" | "web_watch";
+export type FeedAdapterKind =
+  | "rss_atom"
+  | "page_links"
+  | "sitemap"
+  | "rsshub"
+  | "arxiv"
+  | "pubmed"
+  | "web_watch";
+export type FeedPreviewAdapterKind = "auto" | FeedAdapterKind;
+export type FeedCategory = "articles" | "news" | "papers" | "media" | "discussions" | "releases";
 export type FeedItemState = "unread" | "read" | "dismissed";
+
+export interface FeedInlineLinkOut {
+  text: string;
+  url: string;
+}
+
+export interface FeedContentBlockOut {
+  kind: "heading" | "paragraph" | "quote" | "list" | "code" | "image";
+  text: string;
+  level: number | null;
+  items: string[];
+  url: string | null;
+  alt: string | null;
+  links: FeedInlineLinkOut[];
+}
+
+export interface FeedMediaOut {
+  kind: "audio" | "video";
+  url: string;
+  mimeType: string | null;
+  durationSeconds: number | null;
+  title: string | null;
+}
 
 export interface FeedLibraryMatchOut {
   sourceId: string;
@@ -2230,27 +2262,34 @@ export interface FeedLibraryMatchOut {
 }
 
 export interface FeedPreviewInput {
-  adapter: FeedAdapterKind;
+  adapter?: FeedPreviewAdapterKind;
   config: Record<string, unknown>;
+  includeCommonPaths?: boolean;
+  allowBridgeRadar?: boolean;
 }
 
-export interface FeedSubscriptionInput extends FeedPreviewInput {
+export interface FeedSubscriptionInput {
+  adapter: FeedAdapterKind;
+  config: Record<string, unknown>;
   title?: string | null;
+  category?: FeedCategory | null;
   knowledgeBaseId?: string | null;
   refreshIntervalMinutes?: number;
 }
 
 export interface FeedSubscriptionUpdateInput {
   title?: string | null;
+  category?: FeedCategory | null;
   knowledgeBaseId?: string | null;
   clearKnowledgeBase?: boolean;
-  refreshIntervalMinutes?: number;
-  enabled?: boolean;
+  refreshIntervalMinutes?: number | null;
+  enabled?: boolean | null;
 }
 
 export interface FeedSubscriptionOut {
   id: string;
   adapter: FeedAdapterKind;
+  category: FeedCategory;
   title: string;
   config: Record<string, unknown>;
   siteUrl: string | null;
@@ -2259,6 +2298,7 @@ export interface FeedSubscriptionOut {
   libraryTitle: string | null;
   refreshIntervalMinutes: number;
   lastFetchedAt: string | null;
+  retryAfter: string | null;
   lastStatus: "idle" | "ok" | "error";
   lastError: string | null;
   skippedEntriesCount: number;
@@ -2272,6 +2312,11 @@ export interface FeedDiscoveredLinkOut {
   title: string;
   url: string;
   mediaType: string;
+  adapter: FeedAdapterKind;
+  category: FeedCategory | null;
+  method: string | null;
+  note: string | null;
+  bridgeOrigin: string | null;
 }
 
 export interface FeedPreviewEntryOut {
@@ -2283,11 +2328,16 @@ export interface FeedPreviewEntryOut {
   publishedAt: string | null;
   publishedText: string | null;
   identifiers: string[];
+  media: FeedMediaOut[];
+  readingMinutes: number | null;
 }
 
 export interface FeedPreviewOut {
   adapter: FeedAdapterKind;
   suggestedTitle: string;
+  suggestedCategory: FeedCategory;
+  discoveryMethod: string | null;
+  warning: string | null;
   siteUrl: string | null;
   finalUrl: string | null;
   resolvedConfig: Record<string, unknown>;
@@ -2300,6 +2350,7 @@ export interface FeedItemSourceOut {
   subscriptionId: string;
   title: string;
   adapter: FeedAdapterKind;
+  category: FeedCategory;
   knowledgeBaseId: string | null;
 }
 
@@ -2314,6 +2365,10 @@ export interface FeedItemOut extends FeedPreviewEntryOut {
   versionDigest: string;
   subscriptionIds: string[];
   sources: FeedItemSourceOut[];
+  categories: FeedCategory[];
+  blocks: FeedContentBlockOut[];
+  images: FeedContentBlockOut[];
+  hasReaderCache: boolean;
   libraryMatches: FeedLibraryMatchOut[];
   extra: Record<string, unknown>;
 }
@@ -2322,6 +2377,7 @@ export interface FeedCountsOut {
   unread: number;
   saved: number;
   all: number;
+  byCategory: Partial<Record<FeedCategory, number>>;
 }
 
 export interface FeedItemsPageOut {
@@ -2333,18 +2389,40 @@ export interface FeedItemsPageOut {
 export interface FeedRefreshResultOut {
   subscriptionId: string;
   title: string;
-  status: "ok" | "unchanged" | "error";
+  status: "ok" | "unchanged" | "waiting" | "error";
   added: number;
+  newUnread: number;
   error: string | null;
+  retryAfter: string | null;
 }
 
 export interface FeedRefreshOut {
   refreshed: number;
   added: number;
+  newUnread: number;
   updated: number;
   unchanged: number;
   failed: number;
   results: FeedRefreshResultOut[];
+}
+
+export interface FeedReaderInput {
+  expectedVersion?: string | null;
+}
+
+export interface FeedReaderOut {
+  itemId: string;
+  url: string;
+  finalUrl: string;
+  host: string;
+  title: string;
+  byline: string | null;
+  blocks: FeedContentBlockOut[];
+  images: FeedContentBlockOut[];
+  truncated: boolean;
+  cached: boolean;
+  wordCount: number;
+  readingMinutes: number;
 }
 
 export interface FeedItemStateInput {
@@ -2382,6 +2460,7 @@ export interface FeedItemsAskOut {
 export interface FeedOpmlImportInput {
   xml: string;
   knowledgeBaseId?: string | null;
+  refreshIntervalMinutes?: number;
 }
 
 export interface FeedOpmlImportOut {
@@ -2389,6 +2468,26 @@ export interface FeedOpmlImportOut {
   existing: number;
   skipped: number;
   errors: string[];
+}
+
+export interface FeedBridgeSettingsOut {
+  url: string;
+  hasAccessKey: boolean;
+  accessKeyHint: string | null;
+  radarEnabled: boolean;
+}
+
+export interface FeedBridgeSettingsInput {
+  url?: string;
+  accessKey?: string | null;
+  clearAccessKey?: boolean;
+  radarEnabled?: boolean;
+}
+
+export interface FeedBridgeTestOut {
+  ok: boolean;
+  message: string;
+  radarAvailable: boolean;
 }
 
 export interface LectureSummary {

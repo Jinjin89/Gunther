@@ -17,11 +17,12 @@ from __future__ import annotations
 import hashlib
 import logging
 import secrets
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import Engine, MetaData, Table, inspect, select, text
+from sqlalchemy import CheckConstraint, Engine, MetaData, Table, inspect, select, text
 from sqlalchemy.engine import Connection
 
 from gunther.content import search_tokens
@@ -55,6 +56,7 @@ class Migration:
     version: int
     name: str
     upgrade: MigrationUpgrade
+    rebuilds_parent: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,14 +281,17 @@ def _stored_column_drift(connection: Connection, table: Table) -> tuple[set[str]
     return expected - stored.keys(), blocking
 
 
-def _set_aside_as_legacy(connection: Connection, table_name: str) -> str:
+def _set_aside_as_legacy(
+    connection: Connection, table_name: str, *, name: str | None = None
+) -> str:
     """Rename a table out of the way with every row, freeing its index names."""
 
     inspector = inspect(connection)
-    legacy_name = f"{table_name}_legacy"
+    base_name = name or f"{table_name}_legacy"
+    legacy_name = base_name
     suffix = 2
     while inspector.has_table(legacy_name):
-        legacy_name = f"{table_name}_legacy_{suffix}"
+        legacy_name = f"{base_name}_{suffix}"
         suffix += 1
     preparer = connection.dialect.identifier_preparer
     connection.exec_driver_sql(
@@ -883,8 +888,11 @@ def _tool_run_save_origin(connection: Connection, metadata: MetaData) -> None:
     connection.exec_driver_sql(f"DROP TABLE {quote(legacy)}")
 
 
+_FEED_TABLES = ("feed_subscriptions", "feed_items", "feed_entries", "feed_item_keys")
+
+
 def _create_knowledge_feeds(connection: Connection, metadata: MetaData) -> None:
-    for name in ("feed_subscriptions", "feed_items", "feed_entries", "feed_item_keys"):
+    for name in _FEED_TABLES:
         table = metadata.tables.get(name)
         if table is None:
             continue
@@ -908,6 +916,84 @@ def _create_knowledge_feeds(connection: Connection, metadata: MetaData) -> None:
             "CREATE INDEX IF NOT EXISTS ix_source_papers_arxiv_lower "
             "ON source_papers (lower(arxiv_id))"
         )
+
+
+def _upgrade_feeds_v2(connection: Connection, metadata: MetaData) -> None:
+    """Widen the adapter CHECK and keep each entry linked to its original subscription."""
+    table = metadata.tables.get("feed_subscriptions")
+    if connection.dialect.name != "sqlite" or table is None:
+        return
+    inspector = inspect(connection)
+    if not set(_FEED_TABLES).issubset(inspector.get_table_names()):
+        _create_knowledge_feeds(connection, metadata)
+    columns = {column["name"]: column for column in inspector.get_columns(table.name)}
+    checks = {check["sqltext"] for check in inspector.get_check_constraints(table.name)}
+    expected_checks = {
+        str(check.sqltext) for check in table.constraints if isinstance(check, CheckConstraint)
+    }
+    current = (
+        checks == expected_checks
+        and "category" in columns
+        and not columns["category"]["nullable"]
+        and "retry_after" in columns
+        and columns["retry_after"]["nullable"]
+        and connection.exec_driver_sql(
+            "SELECT 1 FROM feed_subscriptions WHERE category IS NULL LIMIT 1"
+        ).first() is None
+    )
+    if not current:
+        _rebuild_feed_subscriptions(connection, table, set(columns))
+
+    # FK enforcement is suspended for the transaction, even for an existing v2 schema.
+    inspector = inspect(connection)
+    invalid = [
+        name for name in ("feed_subscriptions", "feed_entries", "feed_item_keys")
+        if inspector.has_table(name)
+        and connection.exec_driver_sql(f"PRAGMA foreign_key_check({name})").first() is not None
+    ]
+    if invalid:
+        raise MigrationError(f"Invalid foreign key references in {', '.join(invalid)}")
+
+
+def _rebuild_feed_subscriptions(connection: Connection, table: Table, stored: set[str]) -> None:
+    # A direct upgrade outside the runner must never cascade-delete the entries.
+    if connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() or not (
+        connection.exec_driver_sql("PRAGMA legacy_alter_table").scalar_one()
+    ):
+        raise MigrationError("Rebuilding feed subscriptions requires a parent table transaction")
+
+    legacy = _set_aside_as_legacy(connection, table.name, name="_feed_subscriptions_legacy_v38")
+    table.create(bind=connection)
+    quote = connection.dialect.identifier_preparer.quote
+    expressions = {col.name: quote(col.name) for col in table.columns if col.name in stored}
+    # A partial upgrade may have allowed NULL or unknown categories.
+    category = '"category"' if "category" in stored else "NULL"
+    expressions["category"] = (
+        f"CASE WHEN {category} IN ('articles', 'news', 'papers', 'media', 'discussions', "
+        f"'releases') THEN {category} "
+        "WHEN adapter IN ('arxiv', 'pubmed') THEN 'papers' "
+        "WHEN adapter = 'web_watch' THEN 'news' ELSE 'articles' END"
+    )
+    expressions.setdefault("retry_after", "NULL")
+    columns = ", ".join(quote(name) for name in expressions)
+    values = ", ".join(expressions.values())
+    connection.exec_driver_sql(
+        f"INSERT INTO feed_subscriptions ({columns}) SELECT {values} FROM {quote(legacy)}"
+    )
+    connection.exec_driver_sql(f"DROP TABLE {quote(legacy)}")
+
+
+def _add_feed_entry_absence_tracking(connection: Connection, metadata: MetaData) -> None:
+    """Upgrade both variants of v39 without resetting any recorded absences."""
+    if connection.dialect.name != "sqlite" or "feed_entries" not in metadata.tables:
+        return
+    add_column_if_missing(connection, "feed_entries", "absent_since", "DATETIME")
+    # A final unstar after unsubscribe used to strand items. This transaction has
+    # FK enforcement enabled, so deleting them also removes their aliases.
+    connection.exec_driver_sql(
+        "DELETE FROM feed_items WHERE bookmarked = 0 AND NOT EXISTS "
+        "(SELECT 1 FROM feed_entries WHERE item_id = feed_items.id)"
+    )
 
 
 MIGRATIONS: tuple[Migration, ...] = (
@@ -949,6 +1035,8 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(36, "actions_v2_tables", _actions_v2_tables),
     Migration(37, "tool_run_save_origin", _tool_run_save_origin),
     Migration(38, "knowledge_feeds", _create_knowledge_feeds),
+    Migration(39, "feeds_v2_structured_and_bridge", _upgrade_feeds_v2, rebuilds_parent=True),
+    Migration(40, "feed_entry_absence_tracking", _add_feed_entry_absence_tracking),
 )
 
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1].version
@@ -1064,9 +1152,55 @@ def _validate_history(history: Sequence[MigrationRecord], plan: Sequence[Migrati
             )
 
 
+def _restore_rebuild_connection(connection: Connection, pragmas: dict[str, int]) -> None:
+    """Return only a clean SQLite connection to the pool."""
+    if connection.invalidated:
+        return
+    try:
+        # After a failed commit SQLAlchemy can detach its transaction while SQLite
+        # still has pending writes. SQLite ignores foreign_keys until those end.
+        dbapi_conn = connection.connection.driver_connection
+        connection.rollback()
+        if dbapi_conn.in_transaction:
+            dbapi_conn.rollback()
+        if dbapi_conn.in_transaction:
+            raise MigrationError("SQLite did not roll back the table rebuild")
+        for name, value in pragmas.items():
+            connection.exec_driver_sql(f"PRAGMA {name} = {value}")
+            if connection.exec_driver_sql(f"PRAGMA {name}").scalar_one() != value:
+                raise MigrationError(f"SQLite did not restore PRAGMA {name}")
+    except BaseException:
+        connection.invalidate()
+        raise
+
+
+@contextmanager
+def _migration_transaction(engine: Engine, migration: Migration) -> Iterator[Connection]:
+    if not migration.rebuilds_parent or engine.dialect.name != "sqlite":
+        with connection_transaction(engine, sqlite_immediate=True) as connection:
+            yield connection
+        return
+
+    # SQLite ignores foreign_keys changes inside a transaction. Both settings must
+    # surround BEGIN IMMEDIATE so RENAME leaves child references on the original name.
+    with engine.connect() as connection:
+        pragmas = {
+            name: connection.exec_driver_sql(f"PRAGMA {name}").scalar_one()
+            for name in ("foreign_keys", "legacy_alter_table")
+        }
+        try:
+            connection.exec_driver_sql("PRAGMA foreign_keys = OFF")
+            connection.exec_driver_sql("PRAGMA legacy_alter_table = ON")
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            yield connection
+            connection.commit()
+        finally:
+            _restore_rebuild_connection(connection, pragmas)
+
+
 def _apply_migration(engine: Engine, metadata: MetaData, migration: Migration) -> None:
     try:
-        with connection_transaction(engine, sqlite_immediate=True) as connection:
+        with _migration_transaction(engine, migration) as connection:
             existing = connection.execute(
                 text(f"SELECT name FROM {MIGRATION_TABLE} WHERE version = :version"),
                 {"version": migration.version},

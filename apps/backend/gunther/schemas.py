@@ -2250,8 +2250,35 @@ class HomeSearchResponseOut(ApiModel):
     counts_by_kind: dict[HomeFacet, int]
 
 
-FeedAdapterKind = Literal["rss_atom", "arxiv", "pubmed", "web_watch"]
+FeedAdapterKind = Literal[
+    "rss_atom", "page_links", "sitemap", "rsshub", "arxiv", "pubmed", "web_watch"
+]
+FeedPreviewAdapterKind = Literal["auto", FeedAdapterKind]
+FeedCategory = Literal["articles", "news", "papers", "media", "discussions", "releases"]
 FeedItemState = Literal["unread", "read", "dismissed"]
+
+
+class FeedInlineLinkOut(ApiModel):
+    text: str
+    url: str
+
+
+class FeedContentBlockOut(ApiModel):
+    kind: Literal["heading", "paragraph", "quote", "list", "code", "image"]
+    text: str = ""
+    level: int | None = None
+    items: list[str] = Field(default_factory=list)
+    url: str | None = None
+    alt: str | None = None
+    links: list[FeedInlineLinkOut] = Field(default_factory=list)
+
+
+class FeedMediaOut(ApiModel):
+    kind: Literal["audio", "video"]
+    url: str
+    mime_type: str | None = None
+    duration_seconds: int | None = None
+    title: str | None = None
 
 
 class FeedLibraryMatchOut(ApiModel):
@@ -2262,18 +2289,24 @@ class FeedLibraryMatchOut(ApiModel):
 
 
 class FeedPreviewInput(ApiModel):
+    adapter: FeedPreviewAdapterKind = "auto"
+    config: dict[str, Any]
+    include_common_paths: bool = True
+    allow_bridge_radar: bool = False
+
+
+class FeedSubscriptionInput(ApiModel):
     adapter: FeedAdapterKind
     config: dict[str, Any]
-
-
-class FeedSubscriptionInput(FeedPreviewInput):
     title: str | None = None
+    category: FeedCategory | None = None
     knowledge_base_id: str | None = Field(default=None, max_length=160)
     refresh_interval_minutes: int = Field(default=240, ge=0)
 
 
 class FeedSubscriptionUpdateInput(ApiModel):
     title: str | None = None
+    category: FeedCategory | None = None
     knowledge_base_id: str | None = Field(default=None, max_length=160)
     clear_knowledge_base: bool = False
     refresh_interval_minutes: int | None = Field(default=None, ge=0)
@@ -2283,6 +2316,7 @@ class FeedSubscriptionUpdateInput(ApiModel):
 class FeedSubscriptionOut(ApiModel):
     id: str
     adapter: FeedAdapterKind
+    category: FeedCategory = "articles"
     title: str
     config: dict[str, Any]
     site_url: str | None = None
@@ -2291,6 +2325,7 @@ class FeedSubscriptionOut(ApiModel):
     library_title: str | None = None
     refresh_interval_minutes: int
     last_fetched_at: datetime | None = None
+    retry_after: datetime | None = None
     last_status: Literal["idle", "ok", "error"]
     last_error: str | None = None
     skipped_entries_count: int = 0
@@ -2304,6 +2339,11 @@ class FeedDiscoveredLinkOut(ApiModel):
     title: str
     url: str
     media_type: str
+    adapter: FeedAdapterKind = "rss_atom"
+    category: FeedCategory | None = None
+    method: str | None = None
+    note: str | None = None
+    bridge_origin: str | None = None
 
 
 class FeedPreviewEntryOut(ApiModel):
@@ -2315,11 +2355,16 @@ class FeedPreviewEntryOut(ApiModel):
     published_at: datetime | None = None
     published_text: str | None = None
     identifiers: list[str] = Field(default_factory=list)
+    media: list[FeedMediaOut] = Field(default_factory=list)
+    reading_minutes: int | None = None
 
 
 class FeedPreviewOut(ApiModel):
     adapter: FeedAdapterKind
     suggested_title: str
+    suggested_category: FeedCategory = "articles"
+    discovery_method: str | None = None
+    warning: str | None = None
     site_url: str | None = None
     final_url: str | None = None
     resolved_config: dict[str, Any]
@@ -2332,6 +2377,7 @@ class FeedItemSourceOut(ApiModel):
     subscription_id: str
     title: str
     adapter: FeedAdapterKind
+    category: FeedCategory = "articles"
     knowledge_base_id: str | None = None
 
 
@@ -2346,6 +2392,10 @@ class FeedItemOut(FeedPreviewEntryOut):
     version_digest: str
     subscription_ids: list[str]
     sources: list[FeedItemSourceOut]
+    categories: list[FeedCategory] = Field(default_factory=list)
+    blocks: list[FeedContentBlockOut] = Field(default_factory=list)
+    images: list[FeedContentBlockOut] = Field(default_factory=list)
+    has_reader_cache: bool = False
     library_matches: list[FeedLibraryMatchOut] = Field(default_factory=list)
     extra: dict[str, Any] = Field(default_factory=dict)
 
@@ -2354,6 +2404,7 @@ class FeedCountsOut(ApiModel):
     unread: int
     saved: int
     all: int
+    by_category: dict[FeedCategory, int] = Field(default_factory=dict)
 
 
 class FeedItemsPageOut(ApiModel):
@@ -2365,18 +2416,40 @@ class FeedItemsPageOut(ApiModel):
 class FeedRefreshResultOut(ApiModel):
     subscription_id: str
     title: str
-    status: Literal["ok", "unchanged", "error"]
+    status: Literal["ok", "unchanged", "waiting", "error"]
     added: int
+    new_unread: int = 0
     error: str | None = None
+    retry_after: datetime | None = None
 
 
 class FeedRefreshOut(ApiModel):
     refreshed: int
     added: int
+    new_unread: int = 0
     updated: int
     unchanged: int
     failed: int
     results: list[FeedRefreshResultOut]
+
+
+class FeedReaderInput(ApiModel):
+    expected_version: str | None = None
+
+
+class FeedReaderOut(ApiModel):
+    item_id: str
+    url: str
+    final_url: str
+    host: str
+    title: str
+    byline: str | None = None
+    blocks: list[FeedContentBlockOut] = Field(default_factory=list)
+    images: list[FeedContentBlockOut] = Field(default_factory=list)
+    truncated: bool = False
+    cached: bool = False
+    word_count: int = 0
+    reading_minutes: int = 1
 
 
 class FeedItemStateInput(ApiModel):
@@ -2414,6 +2487,7 @@ class FeedItemsAskOut(ApiModel):
 class FeedOpmlImportInput(ApiModel):
     xml: str
     knowledge_base_id: str | None = Field(default=None, max_length=160)
+    refresh_interval_minutes: int = Field(default=0, ge=0)
 
 
 class FeedOpmlImportOut(ApiModel):
@@ -2421,6 +2495,26 @@ class FeedOpmlImportOut(ApiModel):
     existing: int
     skipped: int
     errors: list[str]
+
+
+class FeedBridgeSettingsOut(ApiModel):
+    url: str = ""
+    has_access_key: bool = False
+    access_key_hint: str | None = None
+    radar_enabled: bool = False
+
+
+class FeedBridgeSettingsInput(ApiModel):
+    url: str = ""
+    access_key: str | None = None
+    clear_access_key: bool = False
+    radar_enabled: bool = False
+
+
+class FeedBridgeTestOut(ApiModel):
+    ok: bool
+    message: str
+    radar_available: bool = False
 
 
 class ToolRuntimeStatusOut(ApiModel):

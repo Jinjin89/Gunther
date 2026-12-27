@@ -204,12 +204,19 @@ class WebSnapshot(Base):
 class FeedSubscription(Base):
     __tablename__ = "feed_subscriptions"
     __table_args__ = (
-        CheckConstraint("adapter IN ('rss_atom', 'arxiv', 'pubmed', 'web_watch')"),
+        CheckConstraint(
+            "adapter IN ('rss_atom', 'page_links', 'sitemap', 'rsshub', "
+            "'arxiv', 'pubmed', 'web_watch')"
+        ),
+        CheckConstraint(
+            "category IN ('articles', 'news', 'papers', 'media', 'discussions', 'releases')"
+        ),
         CheckConstraint("last_status IN ('idle', 'ok', 'error')"),
     )
 
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
     adapter: Mapped[str] = mapped_column(String(24))
+    category: Mapped[str] = mapped_column(String(24), default="articles")
     title: Mapped[str] = mapped_column(Text)
     config_json: Mapped[str] = mapped_column(Text)
     config_fingerprint: Mapped[str] = mapped_column(String(64), unique=True)
@@ -222,6 +229,7 @@ class FeedSubscription(Base):
     etag: Mapped[str | None] = mapped_column(Text)
     last_modified: Mapped[str | None] = mapped_column(Text)
     last_fetched_at: Mapped[datetime | None]
+    retry_after: Mapped[datetime | None] = mapped_column(nullable=True)
     last_status: Mapped[str] = mapped_column(String(16), default="idle")
     last_error: Mapped[str | None] = mapped_column(Text)
     skipped_entries_count: Mapped[int] = mapped_column(default=0)
@@ -272,6 +280,7 @@ class FeedEntry(Base):
         ForeignKey("feed_items.id", ondelete="CASCADE"), index=True
     )
     first_seen_at: Mapped[datetime] = mapped_column(default=utc_now)
+    absent_since: Mapped[datetime | None] = mapped_column(nullable=True)
 
 
 class FeedItemKey(Base):

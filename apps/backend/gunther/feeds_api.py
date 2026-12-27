@@ -1,15 +1,28 @@
 """Workspace-local feed reads and desktop-authorized feed actions."""
 
+import time
 from collections.abc import Iterator
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 
+from gunther import feed_adapters
 from gunther.api_common import _service
-from gunther.feed_adapters import FeedHttp, export_opml
+from gunther.feed_adapters import (
+    BridgeHttp,
+    FeedBridgeConfig,
+    FeedHttp,
+    FeedRateLimitError,
+    _json,
+    export_opml,
+)
 from gunther.feeds import FeedConflict, FeedService
 from gunther.schemas import (
+    FeedBridgeSettingsInput,
+    FeedBridgeSettingsOut,
+    FeedBridgeTestOut,
+    FeedCategory,
     FeedItemImportInput,
     FeedItemImportOut,
     FeedItemsAskInput,
@@ -20,16 +33,23 @@ from gunther.schemas import (
     FeedOpmlImportOut,
     FeedPreviewInput,
     FeedPreviewOut,
+    FeedReaderInput,
+    FeedReaderOut,
     FeedRefreshOut,
     FeedSubscriptionInput,
     FeedSubscriptionOut,
     FeedSubscriptionUpdateInput,
 )
+from gunther.service_settings import normalize_feed_bridge_url, secret_hint
+from gunther.settings_api_common import service_settings
 from gunther.source_api import _web_captures
 from gunther.storage_budget import StorageBudgetError
 from gunther.system_api import _principal, require_sidecar_principal
 from gunther.web_capture import (
+    MAX_WEB_URL_LENGTH,
+    TOTAL_TIMEOUT_SECONDS,
     WebCaptureConflictError,
+    WebCaptureError,
     WebCaptureFetchError,
     WebCaptureTimeoutError,
     WebCaptureTooLargeError,
@@ -39,19 +59,37 @@ from gunther.web_capture import (
 router = APIRouter(prefix="/feeds")
 
 
+def _active_bridge(settings) -> FeedBridgeConfig | None:
+    if not settings.feed_bridge_url:
+        return None
+    return FeedBridgeConfig(
+        url=settings.feed_bridge_url, access_key=settings.feed_bridge_access_key,
+        radar_enabled=settings.feed_bridge_radar_enabled,
+    )
+
+
 def _feeds(request: Request) -> Iterator[FeedService]:
     captures = _web_captures(request)
     state = request.app.state
+    settings = state.settings
+    workspace_root = str(settings.library_root or settings.assets_dir.parent)
     http = FeedHttp(
         captures.policy, captures.fetcher, state.online_search,
-        getattr(state.settings, "ncbi_api_key", None),
+        getattr(settings, "ncbi_api_key", None),
+        bridge=_active_bridge(settings), workspace_key=workspace_root,
     )
     try:
-        yield FeedService(_service(request), captures, http)
+        yield FeedService(
+            _service(request), captures, http, workspace_root=workspace_root,
+            bridge_provider=lambda: _active_bridge(state.settings),
+        )
     except (FeedConflict, WebCaptureConflictError) as exc:
         raise HTTPException(409, str(exc)) from exc
     except WebCaptureTooLargeError as exc:
         raise HTTPException(413, str(exc)) from exc
+    except FeedRateLimitError as exc:
+        delay = str(max(1, int(exc.retry_after_seconds)))
+        raise HTTPException(429, str(exc), headers={"Retry-After": delay}) from exc
     except (ValueError, WebCaptureValidationError) as exc:
         raise HTTPException(422, str(exc)) from exc
     except LookupError as exc:
@@ -100,6 +138,90 @@ def subscribe(payload: FeedSubscriptionInput, feeds: Desktop) -> FeedSubscriptio
     return feeds.create_subscription(payload)
 
 
+def _bridge_changes(payload: FeedBridgeSettingsInput) -> dict:
+    url = normalize_feed_bridge_url(payload.url)
+    changes = {
+        "feed_bridge_url": url,
+        "feed_bridge_radar_enabled": bool(url and payload.radar_enabled),
+    }
+    # Omit unchanged keys. The settings store binds them to their original URL
+    # for both drafts and saves, and an empty value explicitly clears the key.
+    if not url or payload.clear_access_key:
+        changes["feed_bridge_access_key"] = ""
+    elif payload.access_key:
+        changes["feed_bridge_access_key"] = payload.access_key
+    return changes
+
+
+def _bridge_output(config: FeedBridgeConfig | None) -> FeedBridgeSettingsOut:
+    if not config:
+        return FeedBridgeSettingsOut()
+    key = config.access_key
+    return FeedBridgeSettingsOut(
+        url=normalize_feed_bridge_url(config.url), has_access_key=bool(key),
+        access_key_hint=secret_hint(key),
+        radar_enabled=config.radar_enabled,
+    )
+
+
+@router.get("/bridge")
+def bridge_settings(feeds: Desktop) -> FeedBridgeSettingsOut:
+    return _bridge_output(feeds.http.bridge)
+
+
+@router.put("/bridge", dependencies=[Depends(_desktop)])
+def save_bridge(
+    request: Request, payload: FeedBridgeSettingsInput,
+) -> FeedBridgeSettingsOut:
+    if (payload.access_key or "").strip() and not payload.url.strip():
+        raise HTTPException(422, "Set a bridge URL before saving an access key.")
+    previous = _active_bridge(request.app.state.settings)
+    try:
+        # The settings store refreshes the live Settings via its app listener.
+        service_settings(request).update(_bridge_changes(payload))
+    except OSError as exc:
+        raise HTTPException(503, "The feed bridge settings could not be saved.") from exc
+    current = _active_bridge(request.app.state.settings)
+    if current is None or previous != current:
+        feed_adapters.bump_bridge_revision()
+        feed_adapters.clear_radar_cache()
+    return _bridge_output(current)
+
+
+@router.post("/bridge/test")
+def check_bridge(
+    request: Request, feeds: Desktop, payload: FeedBridgeSettingsInput | None = None,
+) -> FeedBridgeTestOut:
+    config = feeds.http.bridge
+    if payload and payload.model_fields_set:
+        settings = service_settings(request).apply(
+            request.app.state.base_settings, draft=_bridge_changes(payload),
+        )
+        config = _active_bridge(settings)
+    if not config or not config.url:
+        return FeedBridgeTestOut(ok=False, message="Enter a feed bridge URL first.")
+    bridge = BridgeHttp(config, policy=feeds.http.policy, fetcher=feeds.http.fetcher)
+    deadline = time.monotonic() + TOTAL_TIMEOUT_SECONDS
+    for path in ("healthz", "api/namespace"):
+        try:
+            bridge.get(path, deadline=deadline)
+        except (FeedRateLimitError, WebCaptureError, OSError):
+            break
+        except ValueError:
+            continue
+        try:
+            rules = bridge.get("api/radar/rules", deadline=deadline)
+            _json(rules.body, allow_array=True)
+        except (ValueError, WebCaptureError, OSError):
+            return FeedBridgeTestOut(ok=True, message="Connected. Radar rules are unavailable.")
+        return FeedBridgeTestOut(
+            ok=True, message="Connected. Radar is available.", radar_available=True,
+        )
+    return FeedBridgeTestOut(
+        ok=False, message="Could not reach RSSHub. Check the URL and access key.",
+    )
+
+
 @router.patch("/{subscription_id}")
 def edit(
     subscription_id: str, payload: FeedSubscriptionUpdateInput, feeds: Desktop,
@@ -114,8 +236,12 @@ def unsubscribe(subscription_id: str, feeds: Desktop) -> Response:
 
 
 @router.post("/refresh")
-def refresh(feeds: Desktop, subscription_id: SubscriptionId = None) -> FeedRefreshOut:
-    return feeds.refresh_subscriptions(subscription_id)
+def refresh(
+    feeds: Desktop, subscription_id: SubscriptionId = None,
+    due_only: Annotated[bool, Query(alias="dueOnly")] = False,
+    category: FeedCategory | None = None,
+) -> FeedRefreshOut:
+    return feeds.refresh_subscriptions(subscription_id, due_only=due_only, category=category)
 
 
 @router.get("/items")
@@ -124,16 +250,18 @@ def items(
     feeds: Reader,
     tab: Literal["unread", "saved", "all"] = "unread",
     subscription_id: SubscriptionId = None,
+    category: FeedCategory | None = None,
     knowledge_base_id: Annotated[str | None, Query(alias="knowledgeBaseId", max_length=160)] = None,
     q: Annotated[str | None, Query(max_length=500)] = None,
     cursor: Annotated[str | None, Query(max_length=128)] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 40,
 ) -> FeedItemsPageOut:
+    paired_device = _principal(request).kind == "device"
     page = feeds.list_items(
         tab=tab, subscription_id=subscription_id, knowledge_base_id=knowledge_base_id,
-        q=q, cursor=cursor, limit=limit,
+        category=category, q=q, cursor=cursor, limit=limit, paired_device=paired_device,
     )
-    if _principal(request).kind == "device":
+    if paired_device:
         for item in page.items:
             for source in item.sources:
                 source.title = source.adapter.replace("_", " ").title()
@@ -143,6 +271,26 @@ def items(
 @router.post("/items/state")
 def update_state(payload: FeedItemStateInput, feeds: Desktop) -> dict[str, int]:
     return feeds.update_state(payload)
+
+
+@router.post("/items/{item_id}/reader")
+async def read_item(
+    item_id: str, feeds: Desktop, response: Response, payload: FeedReaderInput | None = None,
+) -> FeedReaderOut:
+    response.headers["Cache-Control"] = "no-store"
+    return await feeds.load_reader(item_id, payload.expected_version if payload else None)
+
+
+@router.post("/items/{item_id}/image")
+def load_image(
+    item_id: str, feeds: Desktop,
+    url: Annotated[str, Body(embed=True, min_length=1, max_length=MAX_WEB_URL_LENGTH)],
+) -> Response:
+    data, content_type = feeds.load_image(item_id, url)
+    return Response(
+        data, media_type=content_type,
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 @router.post("/items/{item_id}/import")

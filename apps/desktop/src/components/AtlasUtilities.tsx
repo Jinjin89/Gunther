@@ -71,6 +71,7 @@ import { useModalFocusTrap } from "../shortcuts/useModalFocusTrap";
 import { LibraryFolderSettings } from "./LibraryFolderSettings";
 import { SemanticSearchSetting } from "./SemanticSearchSetting";
 import { ServiceSettings } from "./ServiceSettings";
+import { FeedsSettings } from "./FeedsSettings";
 import { ToolsSettings } from "./ToolsSettings";
 import { SETTINGS_PANES, SettingsNav, useSettingsAttention, useSettingsPane } from "./SettingsLayout";
 import { DeveloperSettings } from "../developer/DeveloperSettings";
@@ -813,29 +814,31 @@ function librarySubtitle(question: string) {
   return question.slice(0, end).trimEnd() || "…";
 }
 
-export function CreateKnowledgeBaseSheet({ open, base, onClose, onSave, onTrash }: { open: boolean; base?: KnowledgeBase | undefined; onClose: () => void; onSave: (payload: CreateKnowledgeBaseInput) => Promise<void>; /** Editing only: move the library, and the sources only it holds, to Trash. */ onTrash?: () => void }) {
-  const [title, setTitle] = useState("");
-  const [eyebrow, setEyebrow] = useState("Personal knowledge");
-  const [question, setQuestion] = useState("");
-  const [description, setDescription] = useState("");
-  const [color, setColor] = useState<CreateKnowledgeBaseInput["color"]>("green");
+interface LibraryFormProps {
+  base?: KnowledgeBase | undefined;
+  onClose: () => void;
+  onSave: (payload: CreateKnowledgeBaseInput) => Promise<void>;
+  /** Editing only. Move the library and its exclusive sources to Trash. */
+  onTrash?: () => void;
+}
+
+export function CreateKnowledgeBaseSheet({ open, ...props }: LibraryFormProps & { open: boolean }) {
+  return open ? <LibraryForm key={props.base?.id} {...props} /> : null;
+}
+
+function LibraryForm({ base, onClose, onSave, onTrash }: LibraryFormProps) {
+  const [title, setTitle] = useState(base?.title ?? "");
+  const [eyebrow, setEyebrow] = useState(base?.eyebrow ?? "Personal knowledge");
+  const [question, setQuestion] = useState(base?.question ?? "");
+  const [description, setDescription] = useState(base?.description ?? "");
+  const [color, setColor] = useState<CreateKnowledgeBaseInput["color"]>(base?.color ?? "green");
   const [working, setWorking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const dialog = useRef<HTMLElement>(null);
   const titleField = useRef<HTMLInputElement>(null);
   const hintId = useId();
-  useModalFocusTrap(dialog, open, titleField);
-  useEscape(onClose, open);
-  useEffect(() => {
-    if (!open) return;
-    setTitle(base?.title ?? "");
-    setEyebrow(base?.eyebrow ?? "Personal knowledge");
-    setQuestion(base?.question ?? "");
-    setDescription(base?.description ?? "");
-    setColor(base?.color ?? "green");
-    setError(null);
-  }, [base, open]);
-  if (!open) return null;
+  useModalFocusTrap(dialog, true, titleField);
+  useEscape(onClose);
 
   const hint = !title.trim() ? "Enter a library name."
     : question.trim().length < 3 ? "Write a guiding question of at least 3 characters."
@@ -857,9 +860,6 @@ export function CreateKnowledgeBaseSheet({ open, base, onClose, onSave, onTrash 
         description: description.trim(),
         color,
       });
-      setTitle("");
-      setQuestion("");
-      setDescription("");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not save the library");
     } finally {
@@ -947,7 +947,12 @@ function relayForm(settings: MobileRelaySettings | null) {
   return { settings, url: settings?.url ?? "", token: "", tokenOrigin: null as string | null, publicUrl: settings?.publicUrl ?? "" };
 }
 
-export function SettingsPageV2({ theme, onTheme, onNotify }: { theme: ThemePreference; onTheme: (theme: ThemePreference) => void; onNotify: (message: string) => void }) {
+export function SettingsPageV2({ theme, onTheme, onNotify, workspaceId }: {
+  theme: ThemePreference;
+  onTheme: (theme: ThemePreference) => void;
+  onNotify: (message: string) => void;
+  workspaceId?: string | null;
+}) {
   const [online, setOnline] = useState<boolean | null>(null);
   const [devices, setDevices] = useState<PairedDevice[]>([]);
   const [devicesLoading, setDevicesLoading] = useState(true);
@@ -1271,6 +1276,8 @@ export function SettingsPageV2({ theme, onTheme, onNotify }: { theme: ThemePrefe
       </section>
       <ServiceSettings onNotify={onNotify} only={["web_search"]} heading={{ title: "On the web", description: "Used by Ask only when you turn Web on in the composer. The key stays on this computer." }} />
     </>}
+
+    {pane === "feeds" && <FeedsSettings onNotify={onNotify} workspaceId={workspaceId} copyText={writeClipboard} />}
 
     {pane === "tools" && <ToolsSettings onNotify={onNotify} />}
 

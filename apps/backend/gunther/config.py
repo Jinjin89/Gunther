@@ -64,6 +64,10 @@ class Settings(BaseSettings):
     tavily_api_key: str | None = None
     web_search_depth: Literal["basic", "advanced"] = "basic"
     web_search_max_results: int = Field(default=6, ge=1, le=10)
+    # Optional RSSHub bridge for feeds. Radar discovery requires a separate opt-in.
+    feed_bridge_url: str = ""
+    feed_bridge_access_key: str | None = Field(default=None, repr=False)
+    feed_bridge_radar_enabled: bool = False
     # Summaries of every capture, written after it is read (see digest) by the
     # Analysis model. Without a model there are none.
     ai_summaries: Literal["auto", "off"] = "auto"
@@ -112,6 +116,16 @@ class Settings(BaseSettings):
     # Service settings changed in the app (see service_settings). They win over
     # this file and the environment. Unset keeps changes in memory only.
     service_settings_file: Path | None = None
+
+    @field_validator("feed_bridge_url")
+    @classmethod
+    def validate_feed_bridge_url(cls, value: str) -> str:
+        if not value:
+            return ""
+        # Environment values bypass the store. Use its URL policy here as well.
+        from gunther.service_settings import normalize_feed_bridge_url
+
+        return normalize_feed_bridge_url(value)
 
     @field_validator("stt_provider", mode="before")
     @classmethod

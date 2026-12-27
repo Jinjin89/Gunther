@@ -223,6 +223,7 @@ describe("Library Chat actions", () => {
     });
     vi.spyOn(knowledgeApi, "homeSummary").mockResolvedValue({
       workspaceId: "local", asOf: answer.createdAt, chats: [], outputs: [], captures: [], keyResults: [], issues: [],
+      feedsSubscribed: 0, feedsUnread: 0,
       inbox: { unfiled: 0, needsReview: 0, total: 0, latestTitle: null },
     });
     vi.spyOn(knowledgeApi, "health").mockResolvedValue({

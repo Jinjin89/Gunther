@@ -1,6 +1,8 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { feedsApi } from "../feedsApi";
+import { FeedsSettings } from "./FeedsSettings";
 import { SettingsNav, openSettings, useSettingsAttention, useSettingsPane } from "./SettingsLayout";
 
 const api = vi.hoisted(() => ({
@@ -9,6 +11,9 @@ const api = vi.hoisted(() => ({
   ttsOverview: vi.fn(),
 }));
 vi.mock("../api", () => ({ knowledgeApi: api }));
+vi.mock("../feedsApi", () => ({
+  feedsApi: { getBridgeSettings: vi.fn(), testBridgeSettings: vi.fn(), saveBridgeSettings: vi.fn() },
+}));
 
 function Harness() {
   const [pane, setPane] = useSettingsPane();
@@ -46,15 +51,180 @@ describe("Settings topics", () => {
     expect(screen.getByTestId("pane").textContent).toBe("search");
   });
 
-  it("opens Tools from the settings rail after Search or directly from Ask", async () => {
+  it("places Feeds between Search and Tools and opens each from its shortcut", async () => {
     const user = userEvent.setup();
     render(<Harness />);
+    const feeds = screen.getByRole("button", { name: "Feeds" });
     const tools = screen.getByRole("button", { name: "Tools" });
-    expect(screen.getByRole("button", { name: "Search" }).nextElementSibling).toBe(tools);
+    expect(screen.getByRole("button", { name: "Search" }).nextElementSibling).toBe(feeds);
+    expect(feeds.nextElementSibling).toBe(tools);
+    await user.click(feeds);
+    expect(screen.getByTestId("pane").textContent).toBe("feeds");
     await user.click(tools);
     expect(screen.getByTestId("pane").textContent).toBe("tools");
-    act(() => openSettings("general"));
+    act(() => openSettings("feeds"));
+    expect(feeds.getAttribute("aria-current")).toBe("page");
     act(() => openSettings("tools"));
     expect(tools.getAttribute("aria-current")).toBe("page");
+  });
+});
+
+describe("Feeds settings", () => {
+  const bridge = vi.mocked(feedsApi);
+  const saved = { url: "http://127.0.0.1:1200", hasAccessKey: true, accessKeyHint: "6789", radarEnabled: true };
+
+  beforeEach(() => {
+    bridge.getBridgeSettings.mockResolvedValue(saved);
+    bridge.saveBridgeSettings.mockReset();
+    bridge.testBridgeSettings.mockReset();
+  });
+
+  it("tests an edited address without saving or reusing the previous access key", async () => {
+    const user = userEvent.setup();
+    bridge.testBridgeSettings.mockResolvedValue({ ok: true, message: "Connected.", radarAvailable: true });
+    render(<FeedsSettings workspaceId="desk" onNotify={vi.fn()} />);
+    const url = await screen.findByLabelText("Bridge URL");
+    expect(bridge.getBridgeSettings).toHaveBeenCalledWith("desk");
+    expect(screen.getByText(/ending in 6789/)).toBeVisible();
+    expect(screen.getByLabelText("Access key (optional)")).toHaveValue("");
+    await user.clear(url);
+    await user.type(url, "https://bridge.example");
+    await user.click(screen.getByRole("button", { name: "Test connection" }));
+    expect(bridge.testBridgeSettings).toHaveBeenCalledWith({
+      url: "https://bridge.example", radarEnabled: true, clearAccessKey: true,
+    }, "desk");
+    expect(bridge.saveBridgeSettings).not.toHaveBeenCalled();
+    expect(await screen.findByText("Connected · Radar ready")).toBeVisible();
+    await user.click(screen.getByRole("switch"));
+    expect(screen.queryByText("Connected · Radar ready")).toBeNull();
+  });
+
+  it.each([
+    { change: "host capitalization", url: "https://BRIDGE.Example/rss", clearAccessKey: false },
+    { change: "scheme capitalization and trailing slash", url: "HTTPS://bridge.example/rss/", clearAccessKey: false },
+    { change: "mount path capitalization", url: "https://bridge.example/RSS", clearAccessKey: true },
+    { change: "an explicit port", url: "https://bridge.example:443/rss", clearAccessKey: true },
+  ])("sends clearAccessKey=$clearAccessKey for $change", async ({ url, clearAccessKey }) => {
+    const user = userEvent.setup();
+    const original = { ...saved, url: "https://bridge.example/rss" };
+    bridge.getBridgeSettings.mockResolvedValue(original);
+    bridge.testBridgeSettings.mockResolvedValue({ ok: true, message: "Connected.", radarAvailable: true });
+    bridge.saveBridgeSettings.mockResolvedValue(clearAccessKey
+      ? { ...original, url, hasAccessKey: false, accessKeyHint: null } : original);
+    render(<FeedsSettings workspaceId="desk" onNotify={vi.fn()} />);
+    const address = await screen.findByLabelText("Bridge URL");
+    await user.clear(address);
+    await user.type(address, url);
+    const input = { url, radarEnabled: true, clearAccessKey };
+    await user.click(screen.getByRole("button", { name: "Test connection" }));
+    expect(bridge.testBridgeSettings).toHaveBeenCalledWith(input, "desk");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(bridge.saveBridgeSettings).toHaveBeenCalledWith(input, "desk");
+  });
+
+  it("preserves the saved key for equivalent IPv6 loopback spellings", async () => {
+    const user = userEvent.setup();
+    const original = { ...saved, url: "http://[::1]:1200" };
+    const url = "http://[0:0:0:0:0:0:0:1]:1200";
+    bridge.getBridgeSettings.mockResolvedValue(original);
+    bridge.testBridgeSettings.mockResolvedValue({ ok: true, message: "Connected.", radarAvailable: true });
+    bridge.saveBridgeSettings.mockResolvedValue(original);
+    render(<FeedsSettings workspaceId="desk" onNotify={vi.fn()} />);
+    fireEvent.change(await screen.findByLabelText("Bridge URL"), { target: { value: url } });
+    expect(screen.getByText(/ending in 6789/)).toBeVisible();
+    expect(screen.queryByText(/stay bound to the previous host/)).toBeNull();
+    const input = { url, radarEnabled: true, clearAccessKey: false };
+    await user.click(screen.getByRole("button", { name: "Test connection" }));
+    expect(bridge.testBridgeSettings).toHaveBeenCalledWith(input, "desk");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(bridge.saveBridgeSettings).toHaveBeenCalledWith(input, "desk");
+  });
+
+  it.each([
+    ["https://bridge.example/rss?query=1", "Remove credentials, query parameters and fragments from the bridge URL."],
+    ["https://bridge.example/rss#tag", "Remove credentials, query parameters and fragments from the bridge URL."],
+    ["https://user@bridge.example", "Remove credentials, query parameters and fragments from the bridge URL."],
+    ["http://bridge.example", "Use HTTPS unless the bridge is on localhost or a private LAN IP."],
+    ["ftp://bridge.example", "Use an http:// or https:// bridge URL with a host."],
+  ])("explains why %s is invalid before testing or saving", async (url, message) => {
+    const user = userEvent.setup();
+    render(<FeedsSettings workspaceId="desk" onNotify={vi.fn()} />);
+    const address = await screen.findByLabelText("Bridge URL");
+    for (const action of ["Test connection", "Save"]) {
+      fireEvent.change(address, { target: { value: url } });
+      await user.click(screen.getByRole("button", { name: action }));
+      expect(screen.getByRole("alert").textContent).toBe(message);
+      expect(address).toHaveAccessibleDescription(message);
+      await user.clear(address);
+    }
+    expect(bridge.testBridgeSettings).not.toHaveBeenCalled();
+    expect(bridge.saveBridgeSettings).not.toHaveBeenCalled();
+  });
+
+  it("keeps a newly entered key when correcting a typo in the bridge URL", async () => {
+    const user = userEvent.setup();
+    const corrected = "https://bridge.example";
+    const key = "new-bridge-key";
+    bridge.testBridgeSettings.mockResolvedValue({ ok: true, message: "Connected.", radarAvailable: false });
+    bridge.saveBridgeSettings.mockResolvedValue({ ...saved, url: corrected, accessKeyHint: "-key" });
+    render(<FeedsSettings workspaceId="desk" onNotify={vi.fn()} />);
+    const url = await screen.findByLabelText("Bridge URL");
+    const password = screen.getByLabelText("Access key (optional)");
+    await user.clear(url);
+    await user.type(url, "https://brigde.example");
+    await user.type(password, key);
+    await user.clear(url);
+    await user.type(url, corrected);
+    expect(password).toHaveValue(key);
+
+    const input = { url: corrected, radarEnabled: true, accessKey: key };
+    await user.click(screen.getByRole("button", { name: "Test connection" }));
+    expect(bridge.testBridgeSettings).toHaveBeenCalledWith(input, "desk");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(bridge.saveBridgeSettings).toHaveBeenCalledWith(input, "desk");
+    expect(password).toHaveValue("");
+  });
+
+  it("explicitly clears any environment key when testing and saving after disconnect", async () => {
+    const user = userEvent.setup();
+    const disconnected = { url: "", hasAccessKey: false, accessKeyHint: null, radarEnabled: false };
+    bridge.saveBridgeSettings.mockResolvedValueOnce(disconnected)
+      .mockResolvedValueOnce({ ...disconnected, url: saved.url });
+    bridge.testBridgeSettings.mockResolvedValue({ ok: true, message: "Connected.", radarAvailable: false });
+    render(<FeedsSettings workspaceId="desk" onNotify={vi.fn()} />);
+    await user.click(await screen.findByRole("button", { name: "Disconnect / Clear" }));
+    expect(await screen.findByText("Not configured")).toBeVisible();
+    await user.type(screen.getByLabelText("Bridge URL"), saved.url);
+    expect(screen.getByLabelText("Access key (optional)")).toHaveValue("");
+
+    const input = { url: saved.url, radarEnabled: false, clearAccessKey: true };
+    await user.click(screen.getByRole("button", { name: "Test connection" }));
+    expect(bridge.testBridgeSettings).toHaveBeenCalledWith(input, "desk");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(bridge.saveBridgeSettings).toHaveBeenNthCalledWith(2, input, "desk");
+
+    // Keep the clear explicit even once the address matches the saved URL again.
+    await user.click(screen.getByRole("button", { name: "Test connection" }));
+    expect(bridge.testBridgeSettings).toHaveBeenNthCalledWith(2, input, "desk");
+  });
+
+  it("can remove the key separately and disconnect the bridge with Radar disabled", async () => {
+    const user = userEvent.setup();
+    const withoutKey = { ...saved, hasAccessKey: false, accessKeyHint: null };
+    bridge.saveBridgeSettings.mockResolvedValueOnce(withoutKey)
+      .mockResolvedValueOnce({ ...withoutKey, url: "", radarEnabled: false });
+    render(<FeedsSettings workspaceId="desk" onNotify={vi.fn()} />);
+    await user.click(await screen.findByLabelText("Clear key"));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(bridge.saveBridgeSettings).toHaveBeenCalledWith({
+      url: saved.url, radarEnabled: true, clearAccessKey: true,
+    }, "desk");
+    expect(screen.queryByLabelText("Clear key")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Disconnect / Clear" }));
+    expect(bridge.saveBridgeSettings).toHaveBeenLastCalledWith({
+      url: "", radarEnabled: false, clearAccessKey: true,
+    }, "desk");
+    expect(await screen.findByText("Not configured")).toBeVisible();
+    expect(screen.getByRole("switch")).not.toBeChecked();
   });
 });

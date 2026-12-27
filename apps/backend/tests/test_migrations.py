@@ -3,7 +3,9 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
-from sqlalchemy import Column, Integer, MetaData, String, Table, inspect, select, text
+from sqlalchemy import Column, Integer, MetaData, String, Table, event, inspect, select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.schema import CreateTable
 
 from gunther.database import create_database_engine, create_session_factory, session_scope
 from gunther.knowledge_index import KnowledgeIndex
@@ -14,6 +16,7 @@ from gunther.migrations import (
     MIGRATIONS,
     PAPER_TABLES,
     Migration,
+    MigrationError,
     MigrationExecutionError,
     add_column_if_missing,
     get_migration_history,
@@ -104,6 +107,8 @@ def test_empty_database_is_created_and_versioned(tmp_path: Path) -> None:
             (36, "actions_v2_tables"),
             (37, "tool_run_save_origin"),
             (38, "knowledge_feeds"),
+            (39, "feeds_v2_structured_and_bridge"),
+            (40, "feed_entry_absence_tracking"),
         ]
         assert get_schema_version(engine) == LATEST_SCHEMA_VERSION
     finally:
@@ -168,6 +173,311 @@ def test_v37_upgrade_adds_feed_indexes_and_preserves_independent_items(tmp_path:
             session.delete(session.get(FeedItem, "item"))
             session.flush()
             assert not session.scalar(select(FeedItemKey))
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("extra_adapters", "category_check", "nullable"),
+    [
+        pytest.param("", None, False, id="v38"),
+        pytest.param(", 'page_links', 'rsshub'", True, False, id="missing-sitemap"),
+        pytest.param(
+            ", 'page_links', 'sitemap', 'rsshub'", False, False, id="missing-category-check",
+        ),
+        pytest.param(", 'page_links', 'sitemap', 'rsshub'", True, True, id="nullable-category"),
+    ],
+)
+def test_v38_upgrade_preserves_feed_entries_and_widens_constraints(
+    tmp_path: Path, extra_adapters: str, category_check: bool | None, nullable: bool
+) -> None:
+    engine = make_engine(tmp_path)
+    categories = {
+        "arxiv": "papers", "pubmed": "papers", "web_watch": "news", "rss_atom": "articles",
+    }
+    adapters = "'rss_atom', 'arxiv', 'pubmed', 'web_watch'" + extra_adapters
+    try:
+        # The baseline uses current metadata, so install the old parent table first.
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                f"""
+                CREATE TABLE feed_subscriptions (
+                    id TEXT PRIMARY KEY, adapter TEXT NOT NULL CHECK (adapter IN ({adapters})),
+                    title TEXT NOT NULL, config_json TEXT NOT NULL,
+                    config_fingerprint TEXT NOT NULL UNIQUE, site_url TEXT, final_url TEXT,
+                    knowledge_base_id TEXT REFERENCES knowledge_bases(id) ON DELETE SET NULL,
+                    refresh_interval_minutes INTEGER NOT NULL, etag TEXT, last_modified TEXT,
+                    last_fetched_at DATETIME, last_status TEXT NOT NULL
+                        CHECK (last_status IN ('idle', 'ok', 'error')),
+                    last_error TEXT, skipped_entries_count INTEGER NOT NULL,
+                    enabled BOOLEAN NOT NULL, position INTEGER NOT NULL,
+                    created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL
+                )
+                """
+            )
+        run_migrations(engine, Base.metadata, MIGRATIONS[:38])
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO feed_subscriptions
+                        (id, adapter, title, config_json, config_fingerprint,
+                         refresh_interval_minutes, last_status, skipped_entries_count,
+                         enabled, position, created_at, updated_at)
+                    VALUES (:adapter, :adapter, :adapter, '{}', :adapter, 60, 'ok', 2,
+                            1, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                    """
+                ),
+                [{"adapter": adapter} for adapter in categories],
+            )
+            connection.execute(
+                FeedItem.__table__.insert().values(
+                    id="item", url="https://example.org/", canonical_url="https://example.org/",
+                    title="Shared entry", version_digest="version",
+                )
+            )
+            connection.execute(
+                FeedEntry.__table__.insert(),
+                [
+                    {"subscription_id": key, "guid": "shared", "item_id": "item"}
+                    for key in categories
+                ],
+            )
+            if category_check is not None:
+                definition = "" if nullable else "NOT NULL DEFAULT 'media'"
+                if category_check:
+                    definition += (
+                        " CHECK (category IN ('articles', 'news', 'papers', 'media', "
+                        "'discussions', 'releases'))"
+                    )
+                connection.exec_driver_sql(
+                    f"ALTER TABLE feed_subscriptions ADD COLUMN category TEXT {definition}"
+                )
+                connection.exec_driver_sql(
+                    "ALTER TABLE feed_subscriptions ADD COLUMN retry_after DATETIME"
+                )
+                connection.exec_driver_sql(
+                    "UPDATE feed_subscriptions SET retry_after = '2030-01-01 00:00:00'"
+                )
+                if nullable:
+                    # The complete CHECK still permits NULL, which needs backfilling.
+                    connection.exec_driver_sql(
+                        "UPDATE feed_subscriptions SET category = 'media' "
+                        "WHERE adapter = 'rss_atom'"
+                    )
+                    categories["rss_atom"] = "media"
+                else:
+                    categories = dict.fromkeys(categories, "media")
+                if not category_check:
+                    connection.exec_driver_sql(
+                        "UPDATE feed_subscriptions SET category = 'obsolete' "
+                        "WHERE adapter = 'web_watch'"
+                    )
+                    categories["web_watch"] = "news"
+
+        run_migrations(engine, Base.metadata, MIGRATIONS[:39])
+        assert get_schema_version(engine) == 39
+        with engine.begin() as connection:
+            MIGRATIONS[38].upgrade(connection, Base.metadata)
+            assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+            assert connection.exec_driver_sql("PRAGMA legacy_alter_table").scalar_one() == 0
+            for table in ("feed_subscriptions", "feed_entries"):
+                assert connection.exec_driver_sql(f"PRAGMA foreign_key_check({table})").all() == []
+            assert not inspect(connection).has_table("_feed_subscriptions_legacy_v38")
+            subs = FeedSubscription.__table__
+            columns = {col["name"]: col for col in inspect(connection).get_columns(subs.name)}
+            assert not columns["category"]["nullable"]
+            rows = connection.execute(select(subs)).mappings().all()
+            assert {row["id"] for row in rows} == set(categories)
+            retry_after = datetime(2030, 1, 1) if category_check is not None else None
+            for row in rows:
+                assert row["category"] == categories[row["id"]]
+                assert row["retry_after"] == retry_after
+                assert row["refresh_interval_minutes"] == 60 and row["skipped_entries_count"] == 2
+            entries = select(FeedEntry.subscription_id).where(FeedEntry.item_id == "item")
+            assert set(connection.scalars(entries)) == set(categories)
+
+            for adapter in ("page_links", "sitemap", "rsshub"):
+                connection.execute(
+                    subs.insert().values(
+                        id=adapter, adapter=adapter, title=adapter,
+                        config_json="{}", config_fingerprint=adapter,
+                    )
+                )
+            for field in ("adapter", "category"):
+                with pytest.raises(IntegrityError, match="CHECK constraint failed"):
+                    connection.execute(subs.update().values({field: "invalid"}))
+            connection.execute(subs.delete().where(subs.c.id == "arxiv"))
+            assert set(connection.scalars(entries)) == set(categories) - {"arxiv"}
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("current", "partial"),
+    [
+        pytest.param("'pubmed', ", "", id="missing-adapter"),
+        pytest.param("'discussions', ", "", id="missing-category"),
+        pytest.param("retry_after DATETIME", "retry_after DATETIME NOT NULL", id="required-retry"),
+    ],
+)
+def test_v39_repairs_incomplete_subscription_constraints(
+    tmp_path: Path, current: str, partial: str,
+) -> None:
+    engine = make_engine(tmp_path)
+    subs = FeedSubscription.__table__
+    try:
+        # Change just one constraint in an otherwise current schema.
+        ddl = str(CreateTable(subs).compile(dialect=engine.dialect))
+        assert current in ddl
+        with engine.begin() as connection:
+            connection.exec_driver_sql(ddl.replace(current, partial))
+        run_migrations(engine, Base.metadata, MIGRATIONS[:38])
+        run_migrations(engine, Base.metadata, MIGRATIONS[:39])
+        with engine.begin() as connection:
+            connection.execute(
+                subs.insert().values(
+                    id="sub", adapter="pubmed", category="discussions", retry_after=None,
+                    title="Updates", config_json="{}", config_fingerprint="fingerprint",
+                )
+            )
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("version", "existing_column"),
+    [(38, False), (39, False), (39, True)],
+    ids=["v38", "v39-without-absence", "v39-with-absence"],
+)
+def test_v40_tracks_absence_and_removes_only_unstarred_orphans(
+    tmp_path: Path, version: int, existing_column: bool,
+) -> None:
+    engine = make_engine(tmp_path)
+    try:
+        run_migrations(engine, Base.metadata, MIGRATIONS[:version])
+        with engine.begin() as connection:
+            connection.execute(
+                FeedSubscription.__table__.insert().values(
+                    id="sub", adapter="rss_atom", title="Updates", config_json="{}",
+                    config_fingerprint="fingerprint",
+                )
+            )
+            for item_id in ("linked", "starred", "orphan"):
+                url = f"https://example.org/{item_id}"
+                connection.execute(
+                    FeedItem.__table__.insert().values(
+                        id=item_id, url=url, canonical_url=url, title=item_id,
+                        version_digest="version", bookmarked=item_id == "starred",
+                    )
+                )
+                connection.execute(
+                    FeedItemKey.__table__.insert().values(key=url, item_id=item_id)
+                )
+            absent = datetime(2030, 1, 1)
+            connection.execute(
+                FeedEntry.__table__.insert().values(
+                    subscription_id="sub", guid="guid", item_id="linked", absent_since=absent,
+                )
+            )
+            if not existing_column:
+                connection.exec_driver_sql("ALTER TABLE feed_entries DROP COLUMN absent_since")
+            if version == 38:
+                connection.exec_driver_sql("ALTER TABLE feed_subscriptions DROP COLUMN retry_after")
+
+        assert get_schema_version(engine) == version
+        run_migrations(engine, Base.metadata, MIGRATIONS[:40])
+        assert get_schema_version(engine) == 40
+        with engine.connect() as connection:
+            columns = {c["name"]: c for c in inspect(connection).get_columns("feed_entries")}
+            assert columns["absent_since"]["nullable"]
+            assert connection.execute(select(FeedEntry.absent_since)).scalar_one() == (
+                absent if existing_column else None
+            )
+            assert set(connection.scalars(select(FeedItem.id))) == {"linked", "starred"}
+            assert set(connection.scalars(select(FeedItemKey.item_id))) == {"linked", "starred"}
+            assert not connection.exec_driver_sql("PRAGMA foreign_key_check(feed_item_keys)").all()
+    finally:
+        engine.dispose()
+
+
+def test_v39_failed_commit_restores_sqlite_pragmas_and_allows_retry(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path)
+    try:
+        run_migrations(engine, Base.metadata, MIGRATIONS[:38])
+        with engine.begin() as connection:
+            connection.exec_driver_sql("ALTER TABLE feed_subscriptions DROP COLUMN retry_after")
+
+        def fail_v39_commit(connection):
+            if connection.exec_driver_sql(
+                f"SELECT 1 FROM {MIGRATION_TABLE} WHERE version = 39"
+            ).first():
+                assert connection.connection.driver_connection.in_transaction
+                raise RuntimeError("simulated commit failure")
+
+        event.listen(engine, "commit", fail_v39_commit)
+        try:
+            with pytest.raises(MigrationExecutionError) as error:
+                run_migrations(engine, Base.metadata, MIGRATIONS[:39])
+        finally:
+            event.remove(engine, "commit", fail_v39_commit)
+
+        assert error.value.migration.version == 39
+        assert isinstance(error.value.__cause__, RuntimeError)
+        with engine.connect() as connection:
+            assert not connection.connection.driver_connection.in_transaction
+            assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+            assert connection.exec_driver_sql("PRAGMA legacy_alter_table").scalar_one() == 0
+            columns = inspect(connection).get_columns("feed_subscriptions")
+            assert "retry_after" not in {column["name"] for column in columns}
+        assert get_schema_version(engine) == 38
+        run_migrations(engine, Base.metadata, MIGRATIONS[:39])
+        assert get_schema_version(engine) == 39
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("rebuild", [False, True], ids=["current-schema", "rebuild"])
+@pytest.mark.parametrize("broken_table", ["feed_subscriptions", "feed_entries"])
+def test_v39_rolls_back_dangling_feed_references(
+    tmp_path: Path, rebuild: bool, broken_table: str
+) -> None:
+    engine = make_engine(tmp_path)
+    try:
+        # The baseline installs current tables even when we stop the history at v38.
+        run_migrations(engine, Base.metadata, MIGRATIONS[:38])
+        with engine.connect() as connection:
+            connection.exec_driver_sql("PRAGMA foreign_keys = OFF")
+            connection.execute(
+                FeedSubscription.__table__.insert().values(
+                    id="sub", adapter="rss_atom", title="Updates", config_json="{}",
+                    config_fingerprint="fingerprint",
+                    knowledge_base_id="missing" if broken_table == "feed_subscriptions" else None,
+                )
+            )
+            if broken_table == "feed_entries":
+                connection.execute(
+                    FeedEntry.__table__.insert().values(
+                        subscription_id="sub", guid="guid", item_id="missing",
+                    )
+                )
+            if rebuild:
+                connection.exec_driver_sql("ALTER TABLE feed_subscriptions DROP COLUMN retry_after")
+            connection.commit()
+            connection.exec_driver_sql("PRAGMA foreign_keys = ON")
+
+        with pytest.raises(MigrationError, match=broken_table):
+            run_migrations(engine, Base.metadata, MIGRATIONS[:39])
+        assert get_schema_version(engine) == 38
+        inspector = inspect(engine)
+        assert not inspector.has_table("_feed_subscriptions_legacy_v38")
+        columns = {column["name"] for column in inspector.get_columns("feed_subscriptions")}
+        assert ("retry_after" in columns) == (not rebuild)
+        with engine.connect() as connection:
+            assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+            assert connection.exec_driver_sql("PRAGMA legacy_alter_table").scalar_one() == 0
+            assert connection.scalars(select(FeedSubscription.id)).all() == ["sub"]
+            assert connection.exec_driver_sql(f"PRAGMA foreign_key_check({broken_table})").first()
     finally:
         engine.dispose()
 
@@ -376,8 +686,9 @@ def test_v10_upgrade_backfills_evidence_without_rewriting_original(tmp_path: Pat
         engine.dispose()
 
 
+@pytest.mark.parametrize("rebuilds_parent", [False, True])
 def test_failed_migration_rolls_back_schema_and_does_not_advance_version(
-    tmp_path: Path,
+    tmp_path: Path, rebuilds_parent: bool,
 ) -> None:
     engine = make_engine(tmp_path)
     try:
@@ -388,13 +699,19 @@ def test_failed_migration_rolls_back_schema_and_does_not_advance_version(
             connection.exec_driver_sql("CREATE TABLE should_be_rolled_back (id INTEGER)")
             raise RuntimeError("simulated migration failure")
 
-        plan = (*MIGRATIONS, Migration(LATEST_SCHEMA_VERSION + 1, "failing_change", fail_after_ddl))
+        failing = Migration(
+            LATEST_SCHEMA_VERSION + 1, "failing_change", fail_after_ddl,
+            rebuilds_parent=rebuilds_parent,
+        )
         with pytest.raises(MigrationExecutionError) as error:
-            run_migrations(engine, metadata, plan)
+            run_migrations(engine, metadata, (*MIGRATIONS, failing))
 
         assert isinstance(error.value.__cause__, RuntimeError)
         assert get_schema_version(engine) == LATEST_SCHEMA_VERSION
         assert not inspect(engine).has_table("should_be_rolled_back")
+        with engine.connect() as connection:
+            assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+            assert connection.exec_driver_sql("PRAGMA legacy_alter_table").scalar_one() == 0
     finally:
         engine.dispose()
 

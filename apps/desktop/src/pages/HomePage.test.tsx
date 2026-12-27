@@ -27,6 +27,7 @@ const base = makeBase({ id: "field", title: "Field notes", color: "blue" });
 const libraries = [{ id: base.id, title: base.title }];
 const summary = (patch: Partial<HomeSummary> = {}): HomeSummary => ({
   workspaceId, asOf: at, chats: [], outputs: [], captures: [], keyResults: [], issues: [],
+  feedsSubscribed: 0, feedsUnread: 0,
   inbox: { unfiled: 0, needsReview: 0, total: 0, latestTitle: null }, ...patch,
 });
 const chat: HomeRow = {

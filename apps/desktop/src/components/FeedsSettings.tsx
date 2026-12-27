@@ -1,0 +1,254 @@
+import type { FeedBridgeSettingsInput, FeedBridgeSettingsOut } from "@gunther/contracts";
+import { BookOpen, Copy, ExternalLink, Rss } from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
+import { feedsApi } from "../feedsApi";
+
+interface Props {
+  onNotify: (message: string) => void;
+  workspaceId?: string | null | undefined;
+  copyText?: (value: string) => Promise<void>;
+}
+
+const dockerCommand = "docker run -d --name rsshub -p 127.0.0.1:1200:1200 diygod/rsshub";
+const quiet = "gx-btn gx-btn-quiet gx-btn-sm";
+const primary = "gx-btn gx-btn-primary gx-btn-sm";
+const ghost = "gx-btn gx-btn-ghost gx-btn-sm";
+const wrap = { flexWrap: "wrap", maxWidth: "100%" } as const;
+const connectionError = "Couldn’t connect to RSSHub. Check the bridge URL and access key.";
+
+// Match the service's loopback, private LAN, shared IPv4 and unique-local IPv6 ranges.
+function localBridgeHost(host: string) {
+  if (host === "localhost" || host === "[::1]" || /^\[f[cd][\da-f]{2}:/.test(host)) return true;
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(host)) return false;
+  const [first, second = 0] = host.split(".").map(Number);
+  return first === 127 || first === 10 || (first === 192 && second === 168)
+    || (first === 172 && second >= 16 && second <= 31)
+    || (first === 100 && second >= 64 && second <= 127);
+}
+
+function bridgeAddress(raw: string): { destination: string; error?: never } | { destination?: never; error: string } {
+  const value = raw.trim();
+  const authority = /^https?:\/\/([^/?#]+)/i.exec(value)?.[1];
+  if (!authority) return { error: "Use an http:// or https:// bridge URL with a host." };
+  if (/[\s\\]/.test(value)) return { error: "Remove spaces and backslashes from the bridge URL." };
+  if (authority.includes("@") || /[?#]/.test(value)) {
+    return { error: "Remove credentials, query parameters and fragments from the bridge URL." };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return { error: "Use a valid bridge host and port." };
+  }
+  const host = parsed.hostname.replace(/\.+$/, "");
+  if (!host || authority.endsWith(":") || authority.includes("%") || parsed.port === "0") {
+    return { error: "Use a valid bridge host and port." };
+  }
+  if (parsed.protocol === "http:" && !localBridgeHost(host)) {
+    return { error: "Use HTTPS unless the bridge is on localhost or a private LAN IP." };
+  }
+  // URL canonicalizes IPv6 and host case but drops explicit default ports. The service retains them.
+  const port = /:(\d+)$/.exec(authority)?.[1];
+  const suffix = port ? ":" + Number(port) : "";
+  return { destination: parsed.protocol + "//" + host + suffix + parsed.pathname.replace(/\/+$/, "") };
+}
+
+function BridgeEditor({ workspaceId, onNotify }: Props) {
+  const id = useId();
+  const revision = useRef(0);
+  const [reload, setReload] = useState(0);
+  const [saved, setSaved] = useState<FeedBridgeSettingsOut | null>(null);
+  const [draft, setDraft] = useState<FeedBridgeSettingsInput>({});
+  const [pending, setPending] = useState<"test" | "save" | "disconnect" | null>(null);
+  const [connected, setConnected] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (workspaceId === null) return;
+    const current = ++revision.current;
+    void feedsApi.getBridgeSettings(workspaceId).then((settings) => {
+      if (current === revision.current) setSaved(settings);
+    }).catch(() => {
+      if (current === revision.current) setError("Couldn’t load the RSSHub bridge settings.");
+    });
+    return () => { revision.current++; };
+  }, [workspaceId, reload]);
+
+  if (!saved) return <div className="setting-row" style={wrap}>
+    {workspaceId === null ? <small>Connect to a workspace to manage the bridge.</small>
+      : error ? <>
+        <small role="alert">{error}</small>
+        <button className={quiet} type="button" onClick={() => { setError(""); setReload(reload + 1); }}>Retry</button>
+      </> : <small role="status">Loading bridge settings…</small>}
+  </div>;
+
+  const url = draft.url ?? saved.url;
+  const radarEnabled = draft.radarEnabled ?? saved.radarEnabled;
+  const address = bridgeAddress(url);
+  const addressChanged = address.destination !== bridgeAddress(saved.url).destination;
+  const urlError = !!address.error && error === address.error;
+  // A blank field can reuse a key only when one is saved for this address.
+  const clearAccessKey = addressChanged || !saved.hasAccessKey || !!draft.clearAccessKey;
+  const keyHint = saved.accessKeyHint ? `Saved key ending in ${saved.accessKeyHint}.` : "Access key saved.";
+  const busy = pending !== null;
+  const status = error ? "Bridge error" : connected || (saved.url ? "Configured" : "Not configured");
+
+  function edit(changes: FeedBridgeSettingsInput) {
+    setDraft((previous) => ({ ...previous, ...changes }));
+    setConnected("");
+    setError("");
+  }
+
+  async function apply(action: "test" | "save" | "disconnect") {
+    const disconnect = action === "disconnect";
+    if (busy || workspaceId === null || (!disconnect && !url.trim())) return;
+    if (!disconnect && address.error) {
+      setError(address.error);
+      return;
+    }
+    const current = ++revision.current;
+    const key = draft.accessKey?.trim();
+    const input: FeedBridgeSettingsInput = disconnect
+      ? { url: "", clearAccessKey: true, radarEnabled: false }
+      : {
+        url: url.trim(), radarEnabled,
+        ...(key ? { accessKey: key } : { clearAccessKey }),
+      };
+    setPending(action);
+    setError("");
+    try {
+      if (action === "test") {
+        setConnected("");
+        const result = await feedsApi.testBridgeSettings(input, workspaceId);
+        if (current !== revision.current) return;
+        if (result.ok) setConnected(result.radarAvailable ? "Connected · Radar ready" : "Connected");
+        else setError(result.message || connectionError);
+      } else {
+        const result = await feedsApi.saveBridgeSettings(input, workspaceId);
+        if (current !== revision.current) return;
+        setSaved(result);
+        setDraft({});
+        if (disconnect) setConnected("");
+        onNotify(disconnect ? "RSSHub bridge disconnected." : "RSSHub bridge settings saved.");
+      }
+    } catch {
+      if (current !== revision.current) return;
+      setError(action === "test" ? connectionError
+        : disconnect ? "Couldn’t disconnect the RSSHub bridge." : "Couldn’t save the bridge. Check the URL and access key.");
+    } finally {
+      if (current === revision.current) setPending(null);
+    }
+  }
+
+  return <form className="service-editor" style={{ paddingInlineStart: 17 }} aria-label="RSSHub bridge settings"
+    autoComplete="off" noValidate onSubmit={(event) => { event.preventDefault(); void apply("save"); }}>
+    <fieldset className="service-fields" disabled={busy} style={{ minWidth: 0, padding: 0, margin: 0, border: 0 }}>
+      <div className={urlError ? "service-field has-problem" : "service-field"}>
+        <label htmlFor={`${id}-url`}>Bridge URL</label>
+        <div className="service-control">
+          <input id={`${id}-url`} type="url" required value={url} className="is-mono"
+            spellCheck={false} autoCapitalize="none" placeholder="http://127.0.0.1:1200"
+            aria-invalid={urlError} aria-describedby={urlError ? `${id}-error` : `${id}-url-help`}
+            onChange={(event) => edit({ url: event.target.value, clearAccessKey: false })} />
+          <small id={`${id}-url-help`} aria-live="polite">
+            Use a local address or HTTPS, such as https://rsshub.yourdomain.com.
+            {saved.url && address.destination && addressChanged && <span style={{ display: "block" }}>
+              Existing RSSHub streams stay bound to the previous host and must be re-previewed before polling the new address.
+            </span>}
+          </small>
+        </div>
+      </div>
+      <div className="service-field">
+        <label htmlFor={`${id}-key`}>Access key (optional)</label>
+        <div className="service-control">
+          <input id={`${id}-key`} type="password" autoComplete="new-password" value={draft.accessKey ?? ""}
+            aria-describedby={`${id}-key-help`}
+            onChange={(event) => edit({ accessKey: event.target.value, clearAccessKey: false })} />
+          <small id={`${id}-key-help`}>
+            {!saved.hasAccessKey ? "Enter a key only if your instance requires one."
+              : addressChanged ? "The saved key won’t be used at a different address."
+              : draft.clearAccessKey ? "Saving will remove the stored key." : keyHint}
+          </small>
+          {saved.hasAccessKey && !addressChanged && <label>
+            <input type="checkbox" checked={!!draft.clearAccessKey}
+              onChange={(event) => edit({ clearAccessKey: event.target.checked, accessKey: "" })} /> Clear key
+          </label>}
+        </div>
+      </div>
+      <div className="service-field">
+        <label htmlFor={`${id}-radar`}>Use instance Radar rules when a site has no feed</label>
+        <div className="service-control">
+          <label className="service-switch">
+            <input id={`${id}-radar`} type="checkbox" role="switch" checked={radarEnabled}
+              onChange={(event) => edit({ radarEnabled: event.target.checked })} />
+            <i aria-hidden="true" />
+          </label>
+        </div>
+      </div>
+    </fieldset>
+    <footer className="service-editor-footer">
+      <span role="status" className={`service-badge${error ? " is-error" : connected ? " is-configured" : ""}`}
+        style={{ display: "inline-flex", whiteSpace: "normal" }}><i aria-hidden="true" />{status}</span>
+      <div className="service-actions" style={wrap}>
+        <button className={ghost} type="button" disabled={busy || !saved.url} onClick={() => void apply("disconnect")}>
+          {pending === "disconnect" ? "Disconnecting…" : "Disconnect / Clear"}
+        </button>
+        <button className={quiet} type="button" disabled={busy || !url.trim()} onClick={() => void apply("test")}>
+          {pending === "test" ? "Testing…" : "Test connection"}
+        </button>
+        <button className={primary} type="submit" disabled={busy || !url.trim()}>
+          {pending === "save" ? "Saving…" : "Save"}
+        </button>
+      </div>
+      {error && <p id={`${id}-error`} className="service-outcome is-error" role="alert">{error}</p>}
+    </footer>
+  </form>;
+}
+
+export function FeedsSettings({ workspaceId, onNotify, copyText = (value) => navigator.clipboard.writeText(value) }: Props) {
+  async function copyCommand() {
+    try {
+      await copyText(dockerCommand);
+      onNotify("Docker command copied.");
+    } catch {
+      onNotify("Select the Docker command and copy it manually.");
+    }
+  }
+
+  return <>
+    <section aria-label="RSSHub feed bridge">
+      <div className="setting-heading"><Rss size={16} aria-hidden="true" /><span>
+        <strong>RSSHub feed bridge (optional)</strong>
+        <small>Gunther discovers standard feeds, official routes and web pages without setup. Connect your own self-hosted RSSHub instance for routes on sites that block standard feeds.</small>
+      </span></div>
+      <BridgeEditor key={workspaceId} workspaceId={workspaceId} onNotify={onNotify} />
+      <div className="setting-row">
+        <details style={{ minWidth: 0 }}>
+          <summary>Run your own RSSHub locally with Docker</summary>
+          <div className="service-actions" style={{ ...wrap, marginBlock: 10 }}>
+            <code style={{ flex: "1 1 20em", userSelect: "text", overflowWrap: "anywhere" }}>{dockerCommand}</code>
+            <button className={quiet} type="button" onClick={() => void copyCommand()}>
+              <Copy size={13} aria-hidden="true" />Copy command
+            </button>
+            <a className={ghost} href="https://docs.rsshub.app/deploy/" rel="noopener noreferrer" target="_blank">
+              RSSHub deployment guide <ExternalLink size={13} aria-hidden="true" />
+            </a>
+          </div>
+          <small>Use http://127.0.0.1:1200 as the bridge URL. Gunther never ships or sends routes to public third-party mirrors.</small>
+        </details>
+      </div>
+    </section>
+    <section aria-label="Temporary reading desk">
+      <div className="setting-heading"><BookOpen size={16} aria-hidden="true" /><span><strong>Temporary reading desk</strong></span></div>
+      <div className="setting-row"><span><strong>Ephemeral staging</strong>
+        <small>Fetched entries stay in Feeds until you choose Keep. Nothing is added to Inbox or a library automatically.</small>
+      </span></div>
+      <div className="setting-row"><span><strong>Automatic cleanup</strong>
+        <small>Read and dismissed entries absent from their stream clear after 14 days. Dismissed summaries trim once an entry is 7 days old. Starred items and permanent library copies are never removed.</small>
+      </span></div>
+      <div className="setting-row"><span><strong>Privacy</strong>
+        <small>Reader previews load text on demand without tracking pixels or automatic external images.</small>
+      </span></div>
+    </section>
+  </>;
+}

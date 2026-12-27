@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from email.message import Message
 from hashlib import sha256
-from typing import TYPE_CHECKING
+from itertools import chain
+from threading import Lock
+from typing import TYPE_CHECKING, get_args
 from urllib.parse import urlsplit
 
 from sqlalchemy import (
+    Float,
+    cast,
     delete,
     func,
     insert,
@@ -26,8 +33,24 @@ from sqlalchemy import (
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, aliased
 
+from gunther import feed_adapters
+from gunther.asset_service import _decode_text
 from gunther.database import session_scope
-from gunther.feed_adapters import ADAPTERS, FeedEntry, FeedHttp, FetchResult, parse_opml
+from gunther.feed_adapters import (
+    ADAPTERS,
+    MAX_CONTENT,
+    MAX_SUMMARY,
+    MAX_TITLE,
+    FeedBridgeConfig,
+    FeedEntry,
+    FeedHttp,
+    FeedRateLimitError,
+    FetchResult,
+    discover_and_preview,
+    extract_structured_blocks_ex,
+    infer_category,
+    parse_opml,
+)
 from gunther.library_lookup import batch_library_matches, normalize_feed_identifiers
 from gunther.models import FeedEntry as Entry
 from gunther.models import (
@@ -38,6 +61,8 @@ from gunther.models import (
     utc_now,
 )
 from gunther.schemas import (
+    FeedCategory,
+    FeedDiscoveredLinkOut,
     FeedItemImportInput,
     FeedItemImportOut,
     FeedItemOut,
@@ -50,6 +75,7 @@ from gunther.schemas import (
     FeedPreviewEntryOut,
     FeedPreviewInput,
     FeedPreviewOut,
+    FeedReaderOut,
     FeedRefreshOut,
     FeedRefreshResultOut,
     FeedSubscriptionInput,
@@ -59,6 +85,7 @@ from gunther.schemas import (
     WebCaptureInput,
 )
 from gunther.service_records import HOME_SCOPE, _id
+from gunther.service_settings import normalize_feed_bridge_url
 from gunther.web_capture import (
     PDF_FALLBACK_NOTE,
     WebCaptureError,
@@ -66,15 +93,23 @@ from gunther.web_capture import (
     WebCaptureService,
     WebCaptureTimeoutError,
     WebCaptureValidationError,
+    _checked_response_type,
+    _HtmlMetadata,
 )
 
 if TYPE_CHECKING:
     from gunther.service import KnowledgeService
 
 INITIAL_ENTRIES = 50
+# Page and sitemap snapshots include historical links without publication dates.
+INITIAL_LINKS = 10
 MAX_ALIASES = 16
 ABSENT_RETENTION = timedelta(days=14)
 TOMBSTONE_AGE = timedelta(days=7)
+_RICH_CONTENT_PATHS = ("$._reader", "$._blocks", "$._images", "$._media")
+_POLL_ERROR = "Could not refresh this feed. Try again later."
+_poll_lock = Lock()
+_inflight_polls: dict[tuple[str, str], tuple[tuple, Future]] = {}
 
 
 class FeedConflict(ValueError):
@@ -127,7 +162,8 @@ def _subscriptions(session, subscription_id=None):
         query = query.where(FeedSubscription.id == subscription_id)
     return [
         FeedSubscriptionOut(
-            id=row.id, adapter=row.adapter, title=row.title, config=json.loads(row.config_json),
+            id=row.id, adapter=row.adapter, category=row.category, title=row.title,
+            config=json.loads(row.config_json), retry_after=_utc(row.retry_after),
             site_url=row.site_url, final_url=row.final_url, knowledge_base_id=row.knowledge_base_id,
             library_title=title, refresh_interval_minutes=row.refresh_interval_minutes,
             last_fetched_at=_utc(row.last_fetched_at), last_status=row.last_status,
@@ -139,23 +175,58 @@ def _subscriptions(session, subscription_id=None):
     ]
 
 
-def _config(payload):
+def _bridge_origin(bridge: FeedBridgeConfig | None, config: dict, *, preview=False) -> str:
+    # Include the mount path. Separate instances can share a host.
+    origin = normalize_feed_bridge_url(bridge.url) if bridge else ""
+    if config.get("bridgeOrigin", origin) != origin:
+        if preview:
+            raise FeedConflict("The RSSHub bridge address changed. Run Find updates again.")
+        raise FeedConflict(
+            "Bridge URL changed since subscribing. Re-preview or update this stream before polling."
+        )
+    if not origin:
+        raise ValueError("Configure your RSSHub bridge in Settings → Feeds first.")
+    return origin
+
+
+def _fingerprint(adapter, config):
+    return _digest(_dump([adapter, config]))
+
+
+def _poll_revision(row: FeedSubscription) -> tuple:
+    # Display edits do not change the request or supersede a returned backoff.
+    return (
+        row.adapter, row.config_fingerprint, row.final_url, row.etag, row.last_modified,
+        row.enabled, row.last_fetched_at, row.retry_after,
+    )
+
+
+def _config(payload, bridge: FeedBridgeConfig | None = None):
     config = ADAPTERS[payload.adapter].normalize(payload.config)
-    return config, _digest(_dump([payload.adapter, config]))
+    if payload.adapter == "rsshub":
+        config["bridgeOrigin"] = _bridge_origin(bridge, payload.config)
+    return config, _fingerprint(payload.adapter, config)
 
 
-def _new_subscription(payload, config, fingerprint, title):
+def _new_subscription(payload, config, fingerprint, title, category=None):
     return FeedSubscription(
         id=_id("feed"), adapter=payload.adapter, title=(payload.title or "").strip() or title,
+        category=payload.category or category or infer_category(
+            payload.adapter, url=config.get("url", ""), route=config.get("route", ""),
+        ),
         config_json=_dump(config), config_fingerprint=fingerprint,
         knowledge_base_id=payload.knowledge_base_id,
         refresh_interval_minutes=payload.refresh_interval_minutes,
     )
 
 
-def _check_duplicate(session, fingerprint):
+def _check_duplicate(session, fingerprint, config):
+    fingerprints = [fingerprint]
+    if "bridgeOrigin" in config:
+        # A legacy route is bound on its first successful poll.
+        fingerprints.append(_fingerprint("rsshub", {"route": config["route"]}))
     if session.scalar(select(FeedSubscription.id).where(
-        FeedSubscription.config_fingerprint == fingerprint
+        FeedSubscription.config_fingerprint.in_(fingerprints)
     )):
         raise FeedConflict("You already subscribe to this feed.")
 
@@ -186,9 +257,40 @@ def _compatible(known, incoming):
     return True
 
 
-def _fields(entry: FeedEntry, item: FeedItem, identifiers):
-    extra = json.loads(item.extra_json or "{}")
-    receipts = extra.pop("_captures", None)
+def _publisher_extra(extra: dict) -> dict:
+    # Give optional publisher tags at most one summary's worth of storage.
+    public = {k: v for k, v in extra.items() if not k.startswith("_")}
+    return public if len(_dump(public)) <= MAX_SUMMARY else {}
+
+
+def _polling_urls(*urls: str | None) -> set[str]:
+    return {url.partition("#")[0] for url in urls if url}
+
+
+def _strip_polling_urls(extra: dict, polling_urls: set[str]) -> None:
+    """Filter the stored resource format without changing the original text or adapter data."""
+    if not polling_urls:
+        return
+
+    def allowed(resource):
+        return (resource.get("url") or "").partition("#")[0] not in polling_urls
+
+    for key in ("_blocks", "_images", "_media"):
+        if key in extra:
+            extra[key] = [
+                {**resource, "links": list(filter(allowed, resource["links"]))}
+                if resource.get("links") else resource
+                for resource in extra[key] if allowed(resource)
+            ]
+
+
+def _apply_fields(entry: FeedEntry, item: FeedItem, identifiers, polling_urls):
+    previous = json.loads(item.extra_json or "{}")
+    extra = _publisher_extra(entry.extra or previous)
+    for name in ("blocks", "images", "media", "reading_minutes"):
+        if value := getattr(entry, name):
+            extra["_" + name] = value
+    _strip_polling_urls(extra, polling_urls)
     fields = {
         "url": entry.url, "canonical_url": entry.url, "title": entry.title,
         "pdf_url": entry.pdf_url, "summary": entry.summary or item.summary or "",
@@ -197,50 +299,106 @@ def _fields(entry: FeedEntry, item: FeedItem, identifiers):
         "identifiers_json": _dump(identifiers),
         "published_text": entry.published_text or item.published_text,
         "published_at": entry.published_at or item.published_at,
-        "extra_json": _dump(entry.extra or extra),
+        "extra_json": _dump(extra),
     }
     date = fields["published_at"]
     fields["version_digest"] = _digest(_dump({
         **fields, "published_at": date.isoformat() if date else None,
     }))
-    # Local receipts survive a metadata update and never change the publisher's version.
-    if receipts:
-        fields["extra_json"] = _dump({**(entry.extra or extra), "_captures": receipts})
-    return fields
+    # Compaction removes publisher content without changing its version. Restore
+    # it on the next eligible observation, retaining local capture receipts.
+    if fields["version_digest"] == item.version_digest and not previous.get("_compacted"):
+        return
+    if receipts := previous.get("_captures"):
+        fields["extra_json"] = _dump({**extra, "_captures": receipts})
+    for name, value in fields.items():
+        setattr(item, name, value)
 
 
-def _drop_orphans(session, candidates):
+def _json_values(values):
+    """Bind one array for bulk operations that can exceed SQLite's variable limit."""
+    rows = func.json_each(_dump(list(dict.fromkeys(values)))).table_valued("value")
+    return select(rows.c.value)
+
+
+def _drop_orphans(session, candidates, *, clear_reader=False):
+    ids = _json_values(candidates)
     session.execute(delete(FeedItem).where(
-        FeedItem.id.in_(candidates), ~FeedItem.bookmarked,
+        FeedItem.id.in_(ids), ~FeedItem.bookmarked,
         ~select(Entry.item_id).where(Entry.item_id == FeedItem.id).exists(),
     ).execution_options(synchronize_session=False))
+    if clear_reader:
+        # A retained article may still be linked from another subscription.
+        session.execute(update(FeedItem).where(
+            FeedItem.id.in_(ids), func.json_type(FeedItem.extra_json, "$._reader").is_not(None),
+        ).values(
+            extra_json=func.json_remove(FeedItem.extra_json, "$._reader"),
+        ).execution_options(synchronize_session=False))
 
 
-def _retain(session, subscription_id, now):
-    # Only a successful poll can establish absence. Recurring posts and every
-    # GUID pointing at them share a single last_seen_at, independent of position.
+def _compact_dismissed(session, subscription_id, now):
     members = select(Entry.item_id).where(Entry.subscription_id == subscription_id)
     session.execute(update(FeedItem).where(
         FeedItem.id.in_(members), FeedItem.state == "dismissed", ~FeedItem.bookmarked,
-        FeedItem.summary != "", FeedItem.first_seen_at <= now - TOMBSTONE_AGE,
-    ).values(summary="").execution_options(synchronize_session=False))
-    expired = select(FeedItem.id).where(
-        FeedItem.state.in_(("read", "dismissed")), ~FeedItem.bookmarked,
-        FeedItem.last_seen_at < now - ABSENT_RETENTION,
-    )
+        FeedItem.first_seen_at <= now - TOMBSTONE_AGE,
+        or_(FeedItem.summary != "", *(
+            func.json_type(FeedItem.extra_json, path).is_not(None) for path in _RICH_CONTENT_PATHS
+        )),
+    ).values(
+        summary="", extra_json=func.json_set(
+            func.json_remove(FeedItem.extra_json, *_RICH_CONTENT_PATHS),
+            "$._compacted", func.json("true"),
+        ),
+    ).execution_options(synchronize_session=False))
+
+
+def _needs_rehydration(session, subscription_id):
+    return session.scalar(
+        select(Entry.item_id).join(FeedItem).where(
+            Entry.subscription_id == subscription_id, Entry.absent_since.is_(None),
+            FeedItem.state != "dismissed",
+            func.json_type(FeedItem.extra_json, "$._compacted") == "true",
+        ).limit(1)
+    ) is not None
+
+
+def _retain(session, subscription_id, now, *, observed=None, incomplete=False):
+    stream = Entry.subscription_id == subscription_id
+    _compact_dismissed(session, subscription_id, now)
+    if incomplete:
+        # The unseen tail could contain any previously absent article. A later
+        # 304 confirms this same snapshot, so no absence clock can survive it.
+        session.execute(update(Entry).where(
+            stream, Entry.absent_since.is_not(None),
+        ).values(absent_since=None).execution_options(synchronize_session=False))
+        return
+    # A full response establishes presence for every GUID of each observed
+    # article in this stream. A 304 only advances already recorded absences.
+    if observed is not None:
+        present = Entry.item_id.in_(_json_values(observed))
+        session.execute(update(Entry).where(
+            stream, present, Entry.absent_since.is_not(None),
+        ).values(absent_since=None).execution_options(synchronize_session=False))
+        session.execute(update(Entry).where(
+            stream, ~present, Entry.absent_since.is_(None),
+        ).values(absent_since=now).execution_options(synchronize_session=False))
+    eligible = select(FeedItem.id).where(
+        FeedItem.id == Entry.item_id, FeedItem.state.in_(("read", "dismissed")),
+        ~FeedItem.bookmarked,
+    ).exists()
     removed = session.scalars(
         delete(Entry).where(
-            Entry.subscription_id == subscription_id, Entry.item_id.in_(expired),
+            stream, Entry.absent_since <= now - ABSENT_RETENTION, eligible,
         ).returning(Entry.item_id).execution_options(synchronize_session=False)
     ).all()
     if removed:
-        _drop_orphans(session, set(removed))
+        _drop_orphans(session, removed, clear_reader=True)
 
 
 def _load_candidates(session, subscription_id, observations):
     """Read narrow ownership pairs before loading each matching article exactly once."""
-    aliases = {key for _, identity in observations for key in identity}
-    guids = {entry.guid for entry, _ in observations}
+    aliases = _json_values(key for _, identity in observations for key in identity)
+    guids = _json_values(entry.guid for entry, _ in observations)
     lookups = select(
         FeedItemKey.key, FeedItemKey.item_id, literal(False),
     ).where(FeedItemKey.key.in_(aliases)).union_all(
@@ -252,7 +410,7 @@ def _load_candidates(session, subscription_id, observations):
     for key, item_id, is_guid in session.execute(lookups):
         (links if is_guid else keys)[key] = item_id
 
-    ids = set(keys.values()) | set(links.values())
+    ids = _json_values(chain(keys.values(), links.values()))
     # Earliest surviving subscription owns the display metadata. A later feed
     # identifying the same work can contribute a link but cannot rewrite it.
     publisher = (
@@ -282,9 +440,8 @@ def _load_candidates(session, subscription_id, observations):
             ))
             stale.update(ranked[MAX_ALIASES:])
     if stale:
-        obsolete = func.json_each(_dump(list(stale))).table_valued("value")
         session.execute(delete(FeedItemKey).where(
-            FeedItemKey.key.in_(select(obsolete.c.value)),
+            FeedItemKey.key.in_(_json_values(stale)),
         ).execution_options(synchronize_session=False))
         for key in stale:
             keys.pop(key, None)
@@ -293,7 +450,9 @@ def _load_candidates(session, subscription_id, observations):
     return items, publishers, indexed, keys, links
 
 
-def _ingest(session, subscription_id, entries, now, *, initial):
+def _ingest(
+    session, subscription_id, entries, now, *, polling_urls, initial, initial_limit, incomplete,
+):
     # A malformed feed can repeat a GUID. The first listing in feed order wins.
     unique = {}
     for entry in entries:
@@ -321,7 +480,7 @@ def _ingest(session, subscription_id, entries, now, *, initial):
             item_id = _id("fi")
             items[item_id] = FeedItem(
                 id=item_id, first_seen_at=now - timedelta(microseconds=index),
-                state="read" if initial and index >= INITIAL_ENTRIES else "unread",
+                state="read" if initial and index >= initial_limit else "unread",
                 bookmarked=False,
             )
             publishers[item_id] = subscription_id
@@ -340,10 +499,7 @@ def _ingest(session, subscription_id, entries, now, *, initial):
             identifiers[item_id] = list(dict.fromkeys(
                 [*identity[1:], *identifiers[item_id]]
             ))[:MAX_ALIASES - 1]
-            fields = _fields(entry, item, identifiers[item_id])
-            if fields["version_digest"] != item.version_digest:
-                for name, value in fields.items():
-                    setattr(item, name, value)
+            _apply_fields(entry, item, identifiers[item_id], polling_urls)
         item.last_seen_at = now
         links[entry.guid] = item_id
 
@@ -368,10 +524,10 @@ def _ingest(session, subscription_id, entries, now, *, initial):
             for guid in changed
         ])
         _drop_orphans(session, {known_links[guid] for guid in changed})
-    _retain(session, subscription_id, now)
-    added = sum(items[k].state == "unread" for k in new)
+    _retain(session, subscription_id, now, observed=links.values(), incomplete=incomplete)
+    new_unread = {key for key in new if items[key].state == "unread"}
     updated = sum(versions[k] != items[k].version_digest for k in versions)
-    return added, updated
+    return len(new), updated, new_unread
 
 
 def _publish(session, row, result: FetchResult):
@@ -381,8 +537,10 @@ def _publish(session, row, result: FetchResult):
     if result.not_modified:
         session.execute(update(FeedSubscription).where(FeedSubscription.id == row.id).values(
             last_fetched_at=now, last_status="ok", last_error=None, updated_at=row.updated_at,
+            retry_after=None,
         ))
-        return 0, 0
+        _retain(session, row.id, now)
+        return 0, 0, set()
     entries = result.entries
     initial = row.last_fetched_at is None
     if initial:
@@ -390,22 +548,32 @@ def _publish(session, row, result: FetchResult):
         # overflow into new arrivals. Existing shared articles keep their state.
         entries = sorted(entries, key=lambda e: e.published_at or datetime.min, reverse=True)
     row.last_fetched_at, row.last_status, row.last_error = now, "ok", None
+    row.retry_after = None
+    polling_urls = _polling_urls(
+        json.loads(row.config_json).get("url"), row.final_url, result.final_url,
+    )
     row.site_url, row.final_url = result.site_url, result.final_url
     row.etag, row.last_modified = result.etag, result.last_modified
     row.skipped_entries_count = result.skipped_count
     session.flush()
-    return _ingest(session, row.id, entries, now, initial=initial)
+    limit = INITIAL_LINKS if row.adapter in {"page_links", "sitemap"} else INITIAL_ENTRIES
+    return _ingest(
+        session, row.id, entries, now, polling_urls=polling_urls,
+        initial=initial, initial_limit=limit, incomplete=result.incomplete,
+    )
 
 
-def _page_filters(subscription_id, knowledge_base_id, q):
-    if subscription_id or knowledge_base_id:
+def _page_filters(subscription_id, knowledge_base_id, category, q):
+    if subscription_id or knowledge_base_id or category:
         members = select(Entry.item_id)
         if subscription_id:
             members = members.where(Entry.subscription_id == subscription_id)
+        if knowledge_base_id or category:
+            members = members.join(FeedSubscription)
         if knowledge_base_id:
-            members = members.join(FeedSubscription).where(
-                FeedSubscription.knowledge_base_id == knowledge_base_id
-            )
+            members = members.where(FeedSubscription.knowledge_base_id == knowledge_base_id)
+        if category:
+            members = members.where(FeedSubscription.category == category)
         yield FeedItem.id.in_(members)
     if q and (query := q.strip()):
         yield or_(*(
@@ -428,9 +596,22 @@ def _sort_columns(item):
 
 
 def _page(session, tab, filters, cursor, limit):
-    counts = select(*(
-        func.count().filter(test).label(name) for name, test in _TABS.items()
-    )).select_from(FeedItem).where(*filters).subquery()
+    # The category navigation always shows workspace totals. Tab counts follow
+    # the current filters. Both come back with the page, including an empty page.
+    grouped = (
+        select(FeedSubscription.category, func.count(FeedItem.id.distinct()).label("unread"))
+        .select_from(FeedSubscription)
+        .join(Entry, Entry.subscription_id == FeedSubscription.id)
+        .join(FeedItem, FeedItem.id == Entry.item_id)
+        .where(_TABS["unread"])
+        .group_by(FeedSubscription.category)
+        .subquery()
+    )
+    by_category = select(func.json_group_object(grouped.c.category, grouped.c.unread))
+    counts = select(
+        *(func.count().filter(test).label(name) for name, test in _TABS.items()),
+        by_category.scalar_subquery().label("by_category"),
+    ).select_from(FeedItem).where(*filters).subquery()
     query = select(FeedItem).where(*filters, _TABS[tab])
     if cursor:
         try:
@@ -449,7 +630,8 @@ def _page(session, tab, filters, cursor, limit):
         select(page, counts).select_from(counts).outerjoin(page, true())
         .order_by(*(col.desc() for col in _sort_columns(page)))
     ).all()
-    totals = dict(zip(_TABS, rows[0][1:], strict=True))
+    totals = dict(zip(_TABS, rows[0][1:-1], strict=True))
+    totals["by_category"] = dict.fromkeys(get_args(FeedCategory), 0) | json.loads(rows[0][-1])
     items = [row[0] for row in rows[:limit] if row[0] is not None]
     next_cursor = None
     if len(rows) > limit:
@@ -459,26 +641,35 @@ def _page(session, tab, filters, cursor, limit):
     return items, next_cursor, totals
 
 
-def _enrich(session, items):
+def _enrich(session, items, *, paired_device):
     ids = [item.id for item in items]
     if not ids:
         return []
+    # A shared item can outlive its original stream. Check every current endpoint
+    # in the same read snapshot, regardless of the page's subscription filter.
+    polling_urls = set()
+    if paired_device:
+        for requested, final in session.execute(select(
+            func.json_extract(FeedSubscription.config_json, "$.url"), FeedSubscription.final_url,
+        )):
+            polling_urls.update(_polling_urls(requested, final))
     sources = defaultdict(list)
     rows = select(
         Entry.item_id, FeedSubscription.id, FeedSubscription.title, FeedSubscription.adapter,
-        FeedSubscription.knowledge_base_id,
+        FeedSubscription.knowledge_base_id, FeedSubscription.category,
     ).join(FeedSubscription).where(Entry.item_id.in_(ids)).distinct()
-    for item_id, sub_id, title, adapter, target in session.execute(rows):
+    for item_id, sub_id, title, adapter, target, category in session.execute(rows):
         sources[item_id].append({
             "subscription_id": sub_id, "title": title, "adapter": adapter,
-            "knowledge_base_id": target,
+            "knowledge_base_id": target, "category": category,
         })
-    matches = _matches(session, items)
+    extras = {item.id: json.loads(item.extra_json) for item in items}
+    matches = _matches(session, items, extras)
     results = []
     for item in items:
         refs = sorted(sources[item.id], key=lambda s: (s["title"], s["subscription_id"]))
-        extra = json.loads(item.extra_json)
-        extra.pop("_captures", None)
+        extra = extras[item.id]
+        _strip_polling_urls(extra, polling_urls)
         results.append(FeedItemOut(
             id=item.id, url=item.url, canonical_url=item.canonical_url,
             host=urlsplit(item.url).hostname or "", pdf_url=item.pdf_url, title=item.title,
@@ -487,12 +678,16 @@ def _enrich(session, items):
             published_text=item.published_text, first_seen_at=_utc(item.first_seen_at),
             state=item.state, bookmarked=item.bookmarked, version_digest=item.version_digest,
             subscription_ids=[ref["subscription_id"] for ref in refs], sources=refs,
-            library_matches=matches.get(item.id, []), extra=extra,
+            categories=sorted({ref["category"] for ref in refs}),
+            blocks=extra.get("_blocks", []), images=extra.get("_images", []),
+            media=extra.get("_media", []), reading_minutes=extra.get("_reading_minutes"),
+            has_reader_cache="_reader" in extra,
+            library_matches=matches.get(item.id, []), extra=_publisher_extra(extra),
         ))
     return results
 
 
-def _matches(session, items):
+def _matches(session, items, extras=None):
     # PDF captures and redirected reuse may have no URL in common with the
     # landing page. Match their receipts separately, by the exact source ID,
     # so an attachment never becomes an alias for cross-feed deduplication.
@@ -504,7 +699,8 @@ def _matches(session, items):
         if key != keys[item_id][0]:
             keys[item_id].append(key)
     for item in items:
-        for source_id, url in json.loads(item.extra_json).get("_captures", {}).items():
+        extra = extras[item.id] if extras is not None else json.loads(item.extra_json)
+        for source_id, url in extra.get("_captures", {}).items():
             keys["source:" + source_id] = ["url:" + url]
             receipts[source_id].append(item.id)
     matches = batch_library_matches(session, keys)
@@ -517,12 +713,63 @@ def _matches(session, items):
     return matches
 
 
+class _ReaderMetadata(_HtmlMetadata):
+    byline: str | None = None
+
+    def handle_starttag(self, tag, attrs):
+        super().handle_starttag(tag, attrs)
+        if tag == "meta" and not self.byline:
+            attributes = dict(attrs)
+            if (attributes.get("name") or "").casefold() == "author":
+                self.byline = " ".join((attributes.get("content") or "").split())[:MAX_TITLE]
+
+
+def _fetch_reader(http: FeedHttp, item: FeedItem) -> FeedReaderOut:
+    unreadable = "This link is not a readable web page. Open the original or keep it in a library."
+    response, final_url = http.get(item.url, accept="text/html, application/xhtml+xml")
+    if response is None:
+        raise ValueError(unreadable)
+    content_type, media_type = _checked_response_type(response)
+    if media_type not in {"text/html", "application/xhtml+xml"}:
+        raise ValueError(unreadable)
+    headers = Message()
+    headers["Content-Type"] = content_type
+    html, _ = _decode_text(response.body, declared_encoding=headers.get_content_charset())
+    if "\x00" in html:
+        raise ValueError(unreadable)
+    blocks, images, text, minutes, truncated = extract_structured_blocks_ex(html, final_url)
+    if not text:
+        raise ValueError(unreadable)
+    metadata = _ReaderMetadata()
+    # Match the adapter's bounded markup allowance even on very large pages.
+    markup_limit = MAX_CONTENT * 8
+    with suppress(AssertionError, ValueError):
+        metadata.feed(html[:markup_limit])
+        metadata.close()
+    return FeedReaderOut(
+        item_id=item.id, url=item.url, final_url=final_url, host=urlsplit(final_url).hostname or "",
+        title=metadata.title()[:MAX_TITLE] or item.title,
+        byline=metadata.byline or ", ".join(json.loads(item.authors_json))[:MAX_TITLE] or None,
+        blocks=list(blocks), images=list(images), word_count=len(text.split()),
+        reading_minutes=minutes or 1, truncated=truncated,
+    )
+
+
 class FeedService:
-    def __init__(self, knowledge: KnowledgeService, captures: WebCaptureService, http: FeedHttp):
+    def __init__(
+        self, knowledge: KnowledgeService, captures: WebCaptureService, http: FeedHttp,
+        *, workspace_root: str | None = None,
+        bridge_provider: Callable[[], FeedBridgeConfig | None] | None = None,
+    ):
         self.knowledge = knowledge
         self.sessions = knowledge.sessions
+        self.workspace_root = str(workspace_root or id(self.sessions))
         self.captures = captures
         self.http = http
+        self._bridge_provider = bridge_provider or (lambda: self.http.bridge)
+
+    def _current_http(self, **validators) -> FeedHttp:
+        return replace(self.http, bridge=self._bridge_provider(), **validators)
 
     @contextmanager
     def _write(self):
@@ -538,12 +785,32 @@ class FeedService:
             return _subscriptions(session)
 
     def preview_subscription(self, payload: FeedPreviewInput) -> FeedPreviewOut:
-        config, _ = _config(payload)
-        result = ADAPTERS[payload.adapter].fetch(config, self.http, discover=True)
+        http = self._current_http()
+        if "bridgeOrigin" in payload.config:
+            _bridge_origin(http.bridge, payload.config, preview=True)
+        if payload.adapter in {"auto", "rss_atom"}:
+            config = ADAPTERS["auto"].normalize(payload.config)
+            result = discover_and_preview(
+                config["url"], http, include_common_paths=payload.include_common_paths,
+                allow_bridge_radar=payload.allow_bridge_radar,
+            )
+        else:
+            adapter = ADAPTERS[payload.adapter]
+            config = adapter.normalize(payload.config)
+            result = adapter.fetch(config, http, discover=True)
+        resolved = result.resolved_config or config
+        if result.adapter == "rsshub":
+            resolved = {**resolved, "bridgeOrigin": _bridge_origin(http.bridge, payload.config)}
         return FeedPreviewOut(
-            adapter=payload.adapter, suggested_title=result.title, site_url=result.site_url,
-            final_url=result.final_url, resolved_config=config,
-            discovered_feeds=list(result.discovered_feeds), skipped_count=result.skipped_count,
+            adapter=result.adapter or payload.adapter, suggested_title=result.title,
+            site_url=result.site_url, final_url=result.final_url,
+            suggested_category=result.suggested_category,
+            discovery_method=result.discovery_method, warning=result.warning,
+            resolved_config=resolved,
+            discovered_feeds=[
+                FeedDiscoveredLinkOut.model_validate(link) for link in result.discovered_feeds
+            ],
+            skipped_count=result.skipped_count,
             entries=[
                 FeedPreviewEntryOut.model_validate(
                     replace(entry, published_at=_utc(entry.published_at))
@@ -552,15 +819,20 @@ class FeedService:
         )
 
     def create_subscription(self, payload: FeedSubscriptionInput) -> FeedSubscriptionOut:
-        config, fingerprint = _config(payload)
+        config, fingerprint = _config(payload, self._bridge_provider())
         with self.sessions() as session:
             _validate_target(session, payload.knowledge_base_id)
-            _check_duplicate(session, fingerprint)
-        result = ADAPTERS[payload.adapter].fetch(config, self.http, discover=False)
-        row = _new_subscription(payload, config, fingerprint, result.title)
+            _check_duplicate(session, fingerprint, config)
+        http = self._current_http()
+        if payload.adapter == "rsshub":
+            _bridge_origin(http.bridge, config)
+        result = ADAPTERS[payload.adapter].fetch(config, http, discover=False)
+        row = _new_subscription(
+            payload, config, fingerprint, result.title, result.suggested_category,
+        )
         with self._write() as session:
             _validate_target(session, payload.knowledge_base_id)
-            _check_duplicate(session, fingerprint)
+            _check_duplicate(session, fingerprint, config)
             session.add(row)
             _publish(session, row, result)
             return _subscriptions(session, row.id)[0]
@@ -576,6 +848,8 @@ class FeedService:
                 if not payload.title.strip():
                     raise ValueError("Enter a subscription title.")
                 row.title = payload.title.strip()
+            if payload.category is not None:
+                row.category = payload.category
             if payload.clear_knowledge_base:
                 row.knowledge_base_id = None
             elif payload.knowledge_base_id is not None:
@@ -599,86 +873,175 @@ class FeedService:
             if removed:
                 _drop_orphans(session, removed)
 
-    def _refresh(self, before):
+    def _schedule_poll(
+        self, pool: ThreadPoolExecutor, before: FeedSubscription, eligible,
+        previous_initial: Future | None,
+    ) -> Future | None:
+        key = (self.workspace_root, before.id)
+
+        def poll():
+            try:
+                publish_after = previous_initial if before.last_fetched_at is None else None
+                return self._refresh(before, publish_after)
+            finally:
+                with _poll_lock:
+                    del _inflight_polls[key]
+
+        while before is not None:
+            revision = _poll_revision(before)
+            with _poll_lock:
+                running = _inflight_polls.get(key)
+                if running is None:
+                    future = pool.submit(poll)
+                    _inflight_polls[key] = revision, future
+                    return future
+                active, future = running
+                if active == revision:
+                    return future
+            # Wait without holding the registry lock or a database connection.
+            # A prior poll may have satisfied the due filter or set a backoff.
+            wait((future,))
+            with self.sessions() as session:
+                before = session.scalar(eligible.where(FeedSubscription.id == before.id))
+        return None
+
+    def _refresh(self, before, publish_after: Future | None = None):
+        revision = _poll_revision(before)
+        title = before.title
+
         def current(session):
+            nonlocal title
             row = session.get(FeedSubscription, before.id)
-            if row and row.enabled and (row.updated_at, row.last_fetched_at) == (
-                before.updated_at, before.last_fetched_at,
-            ):
+            if row and row.enabled and _poll_revision(row) == revision:
+                title = row.title
                 return row
             return None
 
-        def outcome(status, added=0, updated=0, error=None):
+        def outcome(status, added=0, updated=0, new_unread=None, *, error=None, retry_after=None):
+            ids = new_unread or set()
             return FeedRefreshResultOut(
-                subscription_id=before.id, title=before.title, status=status, added=added,
-                error=error,
-            ), updated
+                subscription_id=before.id, title=title, status=status, added=added,
+                new_unread=len(ids), error=error, retry_after=_utc(retry_after),
+            ), updated, ids
 
-        http = replace(
-            self.http, final_url=before.final_url, etag=before.etag,
-            last_modified=before.last_modified,
-        )
         try:
-            # A queued job may outlive its subscription. Check again at dispatch
-            # and release the connection before any network or provider work.
-            with self.sessions() as session:
-                if not current(session):
-                    return outcome("unchanged")
-            result = ADAPTERS[before.adapter].fetch(
-                json.loads(before.config_json), http, discover=False,
-            )
+            try:
+                # Recheck queued work at dispatch. Release the connection before HTTP.
+                with self.sessions() as session:
+                    row = current(session)
+                    if not row:
+                        return outcome("unchanged")
+                    if row.retry_after and row.retry_after > utc_now():
+                        return outcome("waiting", retry_after=row.retry_after)
+                    etag, last_modified = row.etag, row.last_modified
+                    if (etag or last_modified) and _needs_rehydration(session, row.id):
+                        # Keep the saved validators intact until a full response succeeds.
+                        etag = last_modified = None
+                config = json.loads(before.config_json)
+                http = self._current_http(
+                    final_url=before.final_url, etag=etag, last_modified=last_modified,
+                )
+                origin = _bridge_origin(http.bridge, config) if before.adapter == "rsshub" else None
+                result = ADAPTERS[before.adapter].fetch(config, http, discover=False)
+            finally:
+                # First publication determines shared items' unread state. Even a
+                # skipped or failed poll must keep later publications in order.
+                if publish_after is not None:
+                    wait((publish_after,))
             with self._write() as session:
                 row = current(session)
                 if not row:
                     return outcome("unchanged")
-                added, updated = _publish(session, row, result)
-                return outcome("unchanged" if result.not_modified else "ok", added, updated)
+                if origin and "bridgeOrigin" not in config:
+                    config["bridgeOrigin"] = origin
+                    row.config_json = _dump(config)
+                    row.config_fingerprint = _fingerprint(row.adapter, config)
+                status = "unchanged" if result.not_modified else "ok"
+                return outcome(status, *_publish(session, row, result))
         except (WebCaptureError, ValueError, OSError, SQLAlchemyError) as exc:
             message = (
-                str(exc) if isinstance(exc, (WebCaptureError, ValueError))
-                else "Could not refresh this feed. Try again later."
+                str(exc)[:400] if isinstance(exc, (WebCaptureError, ValueError)) else _POLL_ERROR
             )
-            with self._write() as session:
-                row = current(session)
-                if not row:
-                    return outcome("unchanged")
-                row.last_status = "error"
-                row.last_error = message[:400]
-            return outcome("error", error=message[:400])
+            try:
+                with self._write() as session:
+                    row = current(session)
+                    if not row:
+                        return outcome("unchanged")
+                    row.last_status = "error"
+                    row.last_error = message
+                    if isinstance(exc, FeedRateLimitError):
+                        delay = min(86_400, max(60, exc.retry_after_seconds))
+                    else:
+                        # Retry after at least five minutes and at most an hour.
+                        delay = min(max(300, row.refresh_interval_minutes * 60), 3600)
+                    retry_after = utc_now() + timedelta(seconds=delay)
+                    row.retry_after = retry_after
+            except SQLAlchemyError:
+                return outcome("error", error=_POLL_ERROR)
+            return outcome("error", error=message, retry_after=retry_after)
 
-    def refresh_subscriptions(self, subscription_id: str | None = None) -> FeedRefreshOut:
+    def refresh_subscriptions(
+        self, subscription_id: str | None = None, *, due_only: bool = False,
+        category: str | None = None,
+    ) -> FeedRefreshOut:
         with self.sessions() as session:
-            query = select(FeedSubscription).order_by(FeedSubscription.created_at)
-            if subscription_id:
+            query = select(FeedSubscription).where(FeedSubscription.enabled)
+            if subscription_id is not None:
                 query = query.where(FeedSubscription.id == subscription_id)
-            else:
-                query = query.where(FeedSubscription.enabled)
-            rows = session.scalars(query).all()
-            if subscription_id and not rows:
+            if category is not None:
+                query = query.where(FeedSubscription.category == category)
+            if due_only:
+                now = utc_now()
+                interval = FeedSubscription.refresh_interval_minutes
+                interval_days = cast(interval, Float) / 1440.0
+                last = FeedSubscription.last_fetched_at
+                retry = FeedSubscription.retry_after
+                query = query.where(
+                    interval > 0, or_(retry.is_(None), retry <= now),
+                    or_(
+                        last.is_(None), func.julianday(last) + interval_days <= func.julianday(now),
+                    ),
+                )
+            rows = session.scalars(query.order_by(
+                FeedSubscription.created_at, FeedSubscription.id,
+            )).all()
+            if subscription_id is not None and not rows and not session.get(
+                FeedSubscription, subscription_id,
+            ):
                 raise LookupError("Feed not found.")
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix="feeds") as pool:
-            outcomes = list(pool.map(self._refresh, rows))
-        results = [row for row, _ in outcomes]
-        failed = sum(row.status == "error" for row in results)
+            polls = []
+            previous_initial = None
+            for row in rows:
+                poll = self._schedule_poll(pool, row, query, previous_initial)
+                if poll is not None:
+                    polls.append(poll)
+                    if row.last_fetched_at is None:
+                        previous_initial = poll
+            outcomes = [poll.result() for poll in polls]
+        results = [row for row, _, _ in outcomes]
+        new_unread = {key for _, _, ids in outcomes for key in ids}
         return FeedRefreshOut(
-            refreshed=len(results) - failed, added=sum(row.added for row in results),
-            updated=sum(updated for _, updated in outcomes),
+            refreshed=sum(row.status in {"ok", "unchanged"} for row in results),
+            added=sum(row.added for row in results),
+            updated=sum(updated for _, updated, _ in outcomes), new_unread=len(new_unread),
             unchanged=sum(row.status == "unchanged" for row in results),
-            failed=failed, results=results,
+            failed=sum(row.status == "error" for row in results), results=results,
         )
 
     def list_items(
         self, *, tab="unread", subscription_id=None, knowledge_base_id=None, q=None,
-        cursor=None, limit=40,
+        category: str | None = None, cursor=None, limit=40, paired_device: bool = False,
     ) -> FeedItemsPageOut:
         if tab not in _TABS or not 1 <= limit <= 100:
             raise ValueError("Invalid feed tab or page size.")
         with self.sessions() as session:
             session.connection().exec_driver_sql("BEGIN")
-            filters = list(_page_filters(subscription_id, knowledge_base_id, q))
+            filters = list(_page_filters(subscription_id, knowledge_base_id, category, q))
             items, next_cursor, counts = _page(session, tab, filters, cursor, limit)
             return FeedItemsPageOut(
-                items=_enrich(session, items), next_cursor=next_cursor, counts=counts,
+                items=_enrich(session, items, paired_device=paired_device),
+                next_cursor=next_cursor, counts=counts,
             )
 
     def update_state(self, payload: FeedItemStateInput) -> dict[str, int]:
@@ -687,23 +1050,78 @@ class FeedService:
             raise ValueError("Choose a reading state or bookmark setting.")
         with self._write() as session:
             changed = session.execute(update(FeedItem).where(
-                FeedItem.id.in_(payload.item_ids)
-            ).values(**fields))
+                FeedItem.id.in_(_json_values(payload.item_ids)),
+            ).values(**fields).execution_options(synchronize_session=False))
+            if payload.bookmarked is False:
+                _drop_orphans(session, payload.item_ids)
             return {"updated": changed.rowcount}
+
+    async def load_reader(
+        self, item_id: str, expected_version: str | None = None,
+    ) -> FeedReaderOut:
+        conflict = "This item changed. Review it again before reading."
+
+        def read_item():
+            with self.sessions() as session:
+                item = session.get(FeedItem, item_id)
+                if not item:
+                    raise LookupError("Feed item not found.")
+                if expected_version is not None and expected_version != item.version_digest:
+                    raise FeedConflict(conflict)
+                return item, json.loads(item.extra_json).get("_reader")
+
+        item, cached = await asyncio.to_thread(read_item)
+        if cached:
+            return FeedReaderOut.model_validate({**cached, "cached": True})
+        reader = await asyncio.to_thread(_fetch_reader, self.http, item)
+
+        def cache_reader():
+            with self._write() as session:
+                current = session.get(FeedItem, item_id)
+                if not current:
+                    return
+                if current.version_digest != item.version_digest:
+                    raise FeedConflict(conflict)
+                if (
+                    current.state == "dismissed" and not current.bookmarked
+                    and current.first_seen_at <= utc_now() - TOMBSTONE_AGE
+                ):
+                    return
+                extra = json.loads(current.extra_json)
+                extra["_reader"] = reader.model_dump(mode="json", exclude_defaults=True)
+                current.extra_json = _dump(extra)
+
+        await asyncio.to_thread(cache_reader)
+        return reader
+
+    def load_image(self, item_id: str, url: str) -> tuple[bytes, str]:
+        with self.sessions() as session:
+            raw = session.scalar(select(FeedItem.extra_json).where(FeedItem.id == item_id))
+        if raw is None:
+            raise LookupError("Feed item not found.")
+        extra = json.loads(raw)
+        images = [*extra.get("_images", ()), *extra.get("_reader", {}).get("images", ())]
+        if not any(image.get("url") == url for image in images):
+            raise LookupError("Image not found in this feed item.")
+        return feed_adapters.fetch_public_image(url, self.http)
 
     async def import_item(
         self, item_id: str, payload: FeedItemImportInput,
     ) -> FeedItemImportOut:
         target = payload.knowledge_base_id
-        with self.sessions() as session:
-            _validate_target(session, target)
-            item = session.get(FeedItem, item_id)
-            if not item:
-                raise LookupError("Feed item not found.")
-            expected = payload.expected_version
-            if expected is not None and expected != item.version_digest:
-                raise FeedConflict("This item changed. Review it again before importing.")
-            matches = _matches(session, [item]).get(item_id, [])
+
+        def read_item():
+            with self.sessions() as session:
+                _validate_target(session, target)
+                item = session.get(FeedItem, item_id)
+                if not item:
+                    raise LookupError("Feed item not found.")
+                expected = payload.expected_version
+                if expected is not None and expected != item.version_digest:
+                    raise FeedConflict("This item changed. Review it again before importing.")
+                return item, _matches(session, [item]).get(item_id, [])
+
+        item, matches = await asyncio.to_thread(read_item)
         existing = next((m for m in matches if m["knowledge_base_id"] == target), None)
         inbox = next((m for m in matches if m["in_inbox"]), None)
         note = None
@@ -711,8 +1129,9 @@ class FeedService:
         if existing:
             source_id, status = existing["source_id"], "existing"
         elif target and inbox:
-            filed = self.knowledge.file_source(
-                inbox["source_id"], FileSourceInput(knowledge_base_id=target),
+            filed = await asyncio.to_thread(
+                self.knowledge.file_source, inbox["source_id"],
+                FileSourceInput(knowledge_base_id=target),
             )
             source_id = filed.source.id
             status = "filed" if filed.membership_created else "existing"
@@ -733,29 +1152,40 @@ class FeedService:
             if captured is None:
                 captured = await capture(item.url)
             source_id = captured.import_result.source.id
-            status = "existing" if captured.import_result.duplicate else "imported"
+            reused = captured.idempotent_replay or captured.import_result.duplicate
+            status = "existing" if reused else "imported"
             note = captured.note or note
-            if captured.idempotent_replay:
-                with self.sessions() as session:
+
+        def record_import():
+            with self._write() as session:
+                if captured and captured.idempotent_replay:
                     placements = batch_library_matches(session, {
                         item_id: ["url:" + captured.snapshot.original_url],
                     }).get(item_id, [])
-                if not any(
-                    m["source_id"] == source_id and m["knowledge_base_id"] == target
-                    for m in placements
+                    if not any(
+                        m["source_id"] == source_id and m["knowledge_base_id"] == target
+                        for m in placements
+                    ):
+                        raise FeedConflict("The original capture was moved or is in Trash.")
+                current = session.get(FeedItem, item_id)
+                if not current or (current.canonical_url, current.pdf_url) != (
+                    item.canonical_url, item.pdf_url,
                 ):
-                    raise FeedConflict("The original capture was moved or is in Trash.")
-                status = "existing"
-        with self._write() as session:
-            # A concurrent edit during capture still needs review.
-            current = session.get(FeedItem, item_id)
-            if current and current.version_digest == item.version_digest:
-                if current.state == item.state:
+                    return
+                # A revised title still describes the same capture. Only an
+                # unchanged unread version can be marked read automatically.
+                if (
+                    current.version_digest == item.version_digest
+                    and current.state == item.state == "unread"
+                ):
                     current.state = "read"
                 if captured and captured.snapshot.original_url != item.url:
                     extra = json.loads(current.extra_json)
-                    extra.setdefault("_captures", {})[source_id] = captured.snapshot.original_url
+                    receipts = extra.setdefault("_captures", {})
+                    receipts[source_id] = captured.snapshot.original_url
                     current.extra_json = _dump(extra)
+
+        await asyncio.to_thread(record_import)
         return FeedItemImportOut(
             item_id=item_id, source_id=source_id, knowledge_base_id=target,
             status=status, note=note,
@@ -801,7 +1231,6 @@ class FeedService:
             knowledge_base_id=target, prompt=prompt, source_ids=list(sources), urls=urls,
         )
 
-
     def import_opml(self, payload: FeedOpmlImportInput) -> FeedOpmlImportOut:
         # Import the list locally. A file must not trigger hundreds of outbound
         # requests. The first explicit refresh uses the normal initial item cap.
@@ -812,7 +1241,8 @@ class FeedService:
         for index, outline in enumerate(outlines, 1):
             request = FeedSubscriptionInput(
                 adapter="rss_atom", title=outline["title"], config={"url": outline["url"]},
-                knowledge_base_id=payload.knowledge_base_id, refresh_interval_minutes=0,
+                knowledge_base_id=payload.knowledge_base_id,
+                refresh_interval_minutes=payload.refresh_interval_minutes,
             )
             try:
                 config, fingerprint = _config(request)

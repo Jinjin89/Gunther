@@ -14,6 +14,7 @@ from sqlalchemy.orm import sessionmaker
 from gunther import asset_service, web_capture
 from gunther.config import Settings
 from gunther.database import session_scope
+from gunther.documents import MAX_ELEMENTS
 from gunther.extraction import ModelExtractor
 from gunther.main import create_app
 from gunther.models import Asset, Source, WebSnapshot
@@ -302,6 +303,33 @@ def test_private_linked_pdf_is_refused_by_the_public_url_policy(
     assert [target.url for target in fetcher.calls] == ([url, link] if redirect else [url])
 
 
+def test_capture_receipts_and_library_reuse_open_sessions_off_the_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    url = "https://example.com/report"
+    fetcher = ScriptedFetcher({url: html_response(b"<p>The reading.</p>")})
+
+    def worker_session(factory):
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        return session_scope(factory)
+
+    monkeypatch.setattr(web_capture, "session_scope", worker_session)
+    with make_client(tmp_path, fetcher, processing_worker_enabled=False) as client:
+        payload = {"url": url, "knowledgeBaseId": create_base(client)}
+
+        def capture(receipt: str):
+            response = client.post(
+                "/api/captures/web", json={**payload, "clientCaptureId": receipt},
+            )
+            return response.raise_for_status().json()
+
+        assert not capture("first-capture")["importResult"]["duplicate"]
+        assert capture("first-capture")["idempotentReplay"]
+        assert capture("second-capture")["importResult"]["duplicate"]
+        assert len(fetcher.calls) == 1
+
+
 def test_library_reuses_the_live_source_by_original_and_final_url(tmp_path: Path) -> None:
     url = "https://example.com/report"
     final = "https://example.com/article"
@@ -484,6 +512,36 @@ def test_article_figures_are_retained_once_and_private_image_urls_are_not_fetche
         "https://example.com/study",
         "https://example.com/plot.png",
     ]
+
+
+def test_oversized_html_reading_preserves_grouped_lines_and_source_offsets(tmp_path: Path) -> None:
+    url = "https://example.com/long"
+    count = MAX_ELEMENTS + 1
+    body = b"<p>x</p>" * count
+    fetcher = ScriptedFetcher({url: html_response(body)})
+    with make_client(tmp_path, fetcher, processing_worker_enabled=False) as client:
+        response = client.post("/api/captures/web", json={"url": url, "notes": "Résumé"})
+        assert response.status_code == 201, response.text
+        captured = response.json()
+        assert client.get(captured["asset"]["downloadUrl"]).content == body
+        source_id = captured["importResult"]["source"]["id"]
+        source = client.get(f"/api/sources/{source_id}").raise_for_status().json()
+        reading = client.get(f"/api/sources/{source_id}/document").raise_for_status().json()
+
+    content = source["content"]
+    assert content.endswith("\n".join(["x"] * count))
+    assert reading["processing"]["state"] == "partial"
+    assert "HTML" in reading["processing"]["warning"]
+    assert reading["nextOffset"] is None
+    assert 0 < len(reading["elements"]) <= MAX_ELEMENTS
+    offset = 0
+    for element in reading["elements"]:
+        anchor = element["anchor"]
+        assert anchor["charStart"] == offset
+        offset = anchor["charEnd"]
+        assert element["content"] == content[anchor["charStart"]:offset]
+        assert offset == len(content) or content[offset - 1] == "\n"
+    assert offset == len(content)
 
 
 def test_web_capture_preserves_bytes_body_hash_locator_provenance_and_inbox(

@@ -1,12 +1,14 @@
 import type {
+  FeedBridgeSettingsInput, FeedBridgeSettingsOut, FeedBridgeTestOut, FeedCategory,
   FeedItemImportInput, FeedItemImportOut, FeedItemsAskInput, FeedItemsAskOut, FeedItemsPageOut,
   FeedItemStateInput, FeedOpmlImportInput, FeedOpmlImportOut, FeedPreviewInput, FeedPreviewOut,
-  FeedRefreshOut, FeedSubscriptionInput, FeedSubscriptionOut, FeedSubscriptionUpdateInput,
+  FeedReaderOut, FeedRefreshOut, FeedSubscriptionInput, FeedSubscriptionOut, FeedSubscriptionUpdateInput,
 } from "@gunther/contracts";
-import { ApiRequestError, requestResponse } from "./api";
+import { isWorkspaceIdentityMismatch, knowledgeApi, requestResponse } from "./api";
 
 interface FeedItemsParams {
   tab?: "unread" | "saved" | "all";
+  category?: FeedCategory;
   subscriptionId?: string;
   knowledgeBaseId?: string;
   q?: string;
@@ -14,12 +16,17 @@ interface FeedItemsParams {
   limit?: number;
 }
 
-export function isFeedWorkspaceConflict(reason: unknown) {
-  return reason instanceof ApiRequestError && reason.status === 409 && reason.message === "Workspace identity changed";
-}
+export { isWorkspaceIdentityMismatch as isFeedWorkspaceConflict };
 
-export function announceFeeds(unread: number) {
-  window.dispatchEvent(new CustomEvent("gunther:feeds-updated", { detail: { unread } }));
+export function announceFeeds(unread: number, detail?: {
+  workspaceId?: string;
+  newUnread?: number;
+  refreshed?: boolean;
+  arrivals?: Record<string, number>;
+}) {
+  window.dispatchEvent(new CustomEvent("gunther:feeds-updated", {
+    detail: { ...detail, unread, newUnread: detail?.newUnread ?? 0 },
+  }));
 }
 
 // The page owns the verified ID. Bootstrapping here could silently retarget a draft.
@@ -29,6 +36,8 @@ async function responseFor(workspaceId: string, path: string, method = "GET", bo
     expectedWorkspaceId: workspaceId,
     jsonHeader: body !== undefined,
     logErrors: false,
+    // Validation errors on credential forms can echo the submitted access key.
+    errorDetails: !path.startsWith("/feeds/bridge"),
   });
 }
 
@@ -42,7 +51,7 @@ function segment(id: string) {
   return encodeURIComponent(id);
 }
 
-function query(params: FeedItemsParams) {
+function query(params: FeedItemsParams & { dueOnly?: boolean }) {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
     if (value !== undefined) search.set(key, String(value));
@@ -50,39 +59,51 @@ function query(params: FeedItemsParams) {
   return search.size ? `?${search}` : "";
 }
 
-// Manual checks and automatic checks for the same stream share one network request.
+// A due-only check does not satisfy a manual refresh of the same stream.
 const refreshing = new Map<string, Promise<FeedRefreshOut>>();
-function refresh(workspaceId: string, subscriptionId?: string) {
-  const key = JSON.stringify([workspaceId, subscriptionId]);
-  const running = refreshing.get(key) ?? refreshing.get(JSON.stringify([workspaceId, null]));
+function refresh(workspaceId: string, subscriptionId?: string, opts?: { dueOnly?: boolean; category?: FeedCategory }) {
+  const suffix = query({
+    ...(subscriptionId && { subscriptionId }),
+    ...(opts?.dueOnly && { dueOnly: true }),
+    ...(opts?.category && { category: opts.category }),
+  });
+  const key = JSON.stringify([workspaceId, suffix]);
+  const running = refreshing.get(key);
   if (running) return running;
-  const path = "/feeds/refresh" + (subscriptionId ? query({ subscriptionId }) : "");
-  const pending = json<FeedRefreshOut>(workspaceId, path, "POST").finally(() => refreshing.delete(key));
+  const pending = json<FeedRefreshOut>(workspaceId, `/feeds/refresh${suffix}`, "POST")
+    .finally(() => refreshing.delete(key));
   refreshing.set(key, pending);
   return pending;
 }
 
-// The state endpoint sets the requested value unconditionally. Only an earlier
-// read of the same item can overwrite a later dismissal. Leave bookmarks,
-// imports and other rows independent, even across visits to the desk.
-const reads = new Map<string, Promise<{ updated: number }>>();
+// The settings endpoints require the same desktop workspace header as the desk.
+async function bridge<T>(method: "GET" | "PUT" | "POST", workspaceId?: string, input?: FeedBridgeSettingsInput) {
+  const id = workspaceId ?? (await knowledgeApi.workspaceBootstrap()).workspaceId;
+  return json<T>(id, method === "POST" ? "/feeds/bridge/test" : "/feeds/bridge", method, input);
+}
+
+// Each state change must follow the last queued change to every item it touches.
+const stateTails = new Map<string, Promise<{ updated: number }>>();
 async function updateItemState(workspaceId: string, input: FeedItemStateInput) {
+  const send = () => json<{ updated: number }>(workspaceId, "/feeds/items/state", "POST", input);
+  if (input.state == null) return send();
+
   const keys = input.itemIds.map((id) => JSON.stringify([workspaceId, id]));
-  if (input.state === "dismissed") {
-    const preceding = keys.map((key) => reads.get(key)).filter((request) => request !== undefined);
-    if (preceding.length) {
-      for (const result of await Promise.allSettled(preceding)) {
-        if (result.status === "rejected" && isFeedWorkspaceConflict(result.reason)) throw result.reason;
-      }
+  const preceding = new Set(keys.map((key) => stateTails.get(key)).filter((tail) => tail !== undefined));
+  const request = preceding.size ? Promise.allSettled(preceding).then((results) => {
+    for (const result of results) {
+      if (result.status === "rejected" && isWorkspaceIdentityMismatch(result.reason)) throw result.reason;
     }
-  }
-  const request = json<{ updated: number }>(workspaceId, "/feeds/items/state", "POST", input);
-  if (input.state !== "read") return request;
-  for (const key of keys) reads.set(key, request);
+    return send();
+  }) : send();
+  // Publish the whole chain before yielding so later batches also wait for queued writes.
+  for (const key of keys) stateTails.set(key, request);
   try {
     return await request;
   } finally {
-    for (const key of keys) if (reads.get(key) === request) reads.delete(key);
+    for (const key of keys) {
+      if (stateTails.get(key) === request) stateTails.delete(key);
+    }
   }
 }
 
@@ -100,6 +121,17 @@ export const feedsApi = {
   refresh,
   listItems: (workspaceId: string, params: FeedItemsParams = {}) =>
     json<FeedItemsPageOut>(workspaceId, `/feeds/items${query(params)}`),
+  loadReader: (workspaceId: string, itemId: string, expectedVersion?: string | null) =>
+    json<FeedReaderOut>(workspaceId, `/feeds/items/${segment(itemId)}/reader`, "POST", { expectedVersion }),
+  async loadImageBlob(workspaceId: string, itemId: string, url: string): Promise<Blob> {
+    const response = await responseFor(workspaceId, `/feeds/items/${segment(itemId)}/image`, "POST", { url });
+    return response.blob();
+  },
+  getBridgeSettings: (workspaceId?: string) => bridge<FeedBridgeSettingsOut>("GET", workspaceId),
+  saveBridgeSettings: (input: FeedBridgeSettingsInput, workspaceId?: string) =>
+    bridge<FeedBridgeSettingsOut>("PUT", workspaceId, input),
+  testBridgeSettings: (input?: FeedBridgeSettingsInput, workspaceId?: string) =>
+    bridge<FeedBridgeTestOut>("POST", workspaceId, input),
   updateItemState,
   importItem: (workspaceId: string, itemId: string, input: FeedItemImportInput) =>
     json<FeedItemImportOut>(workspaceId, `/feeds/items/${segment(itemId)}/import`, "POST", input),
@@ -112,35 +144,25 @@ export const feedsApi = {
   },
 };
 
-export const FEED_CHECK_MS = 15 * 60_000;
+export const FEED_CHECK_MS = 5 * 60_000;
+const WAKE_COOLDOWN_MS = 60_000;
 
-/** Check the local schedule on wake. A failed poll may retry at the next interval,
- * but rapid visibility changes must never keep contacting the same publisher. */
+/** The service owns cadence, manual-only streams and publisher retry windows. */
 export async function refreshDueFeeds(workspaceId: string, signal: AbortSignal, lastAttempt: Map<string, number>) {
   if (signal.aborted) return;
-  const streams = await feedsApi.listSubscriptions(workspaceId);
-  const cutoff = Date.now() - FEED_CHECK_MS;
-  for (const [id, time] of lastAttempt) if (time <= cutoff) lastAttempt.delete(id);
-  let refreshed = false;
-  for (const stream of streams) {
-    if (signal.aborted) return;
-    if (!stream.enabled || stream.refreshIntervalMinutes <= 0 || lastAttempt.has(stream.id)) continue;
-    // A list imported from OPML has never been checked. Its first refresh is manual.
-    if (!stream.lastFetchedAt && stream.lastStatus === "idle") continue;
-    const now = Date.now();
-    if (stream.lastFetchedAt && now - Date.parse(stream.lastFetchedAt) < stream.refreshIntervalMinutes * 60_000) continue;
-    lastAttempt.set(stream.id, now);
-    try {
-      await feedsApi.refresh(workspaceId, stream.id);
-      refreshed = true;
-    } catch (reason) {
-      // A deleted subscription must not prevent the other due streams from refreshing.
-      if (isFeedWorkspaceConflict(reason)) throw reason;
-      if (!(reason instanceof ApiRequestError)) break;
-    }
+  const now = Date.now();
+  const last = lastAttempt.get(workspaceId);
+  if (last !== undefined && now >= last && now - last < WAKE_COOLDOWN_MS) return;
+  lastAttempt.set(workspaceId, now);
+  const result = await feedsApi.refresh(workspaceId, undefined, { dueOnly: true });
+  // Unchanged and failed polls still update stream status and retry times.
+  const checked = result.refreshed > 0 || result.failed > 0;
+  if (signal.aborted || !checked) return;
+  const { counts } = await feedsApi.listItems(workspaceId, { limit: 1 });
+  if (signal.aborted) return;
+  const arrivals: Record<string, number> = {};
+  for (const { subscriptionId, newUnread } of result.results) {
+    if (newUnread > 0) arrivals[subscriptionId] = newUnread;
   }
-  if (refreshed && !signal.aborted) {
-    const { counts } = await feedsApi.listItems(workspaceId, { limit: 1 });
-    if (!signal.aborted) announceFeeds(counts.unread);
-  }
+  announceFeeds(counts.unread, { workspaceId, newUnread: result.newUnread, refreshed: true, arrivals });
 }
