@@ -36,12 +36,7 @@ from gunther.database import (
     session_scope,
 )
 from gunther.developer_api import router as developer_router
-from gunther.device_auth import (
-    AuthPrincipal,
-    DeviceAuthError,
-    DeviceAuthService,
-    parse_bearer_authorization,
-)
+from gunther.device_auth import DeviceAuthError, DeviceAuthService
 from gunther.digest import create_digest_writer
 from gunther.document_parser import DoclingParser
 from gunther.embedding import OnnxEmbedder, default_model_directory, model_is_installed
@@ -69,6 +64,8 @@ from gunther.speech_api import router as speech_router
 from gunther.storage_api import router as storage_router
 from gunther.storage_budget import StorageBudget
 from gunther.structure_model import create_structure_reviser
+from gunther.system_api import MediaTicketStore, authenticate_local_request
+from gunther.system_api import require_sidecar_principal as require_sidecar_principal
 from gunther.transcription import AsrHttpTransport
 from gunther.trash import TrashService
 from gunther.trash_api import router as trash_router
@@ -413,6 +410,7 @@ def create_app(
         application.state.library_folders = library_folders
         application.state.storage_problem = storage_problem
         application.state.device_auth = device_auth
+        application.state.media_tickets = MediaTicketStore(active_settings.api_prefix)
         application.state.base_settings = base_settings
         application.state.service_settings = service_store
         application.state.dispose_resources = dispose_resources
@@ -467,8 +465,7 @@ def create_app(
 
             CORS response headers alone do not stop a browser from submitting a
             state-changing request. Origin validation therefore happens before the
-            route is called. A bearer token is accepted only from Authorization;
-            the legacy query fallback remains exclusively a sidecar-token channel.
+            route is called. Only a scoped media ticket may appear in a URL.
             """
 
             origin = request.headers.get("origin")
@@ -502,6 +499,8 @@ def create_app(
                         )
                 return await call_next(request)
 
+            if "token" in request.query_params:
+                return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
             if request.method == "OPTIONS":
                 return await call_next(request)
 
@@ -511,55 +510,19 @@ def create_app(
                     (
                         request.headers.get("authorization"),
                         request.headers.get("x-gunther-token"),
-                        request.query_params.get("token"),
+                        "ticket" in request.query_params,
                     )
                 ):
                     return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
                 request.state.auth_principal = None
                 return await call_next(request)
 
-            authorization = request.headers.get("authorization")
-            sidecar_candidates = [
-                value
-                for value in (
-                    request.headers.get("x-gunther-token"),
-                    request.query_params.get("token"),
-                )
-                if value
-            ]
-            if authorization is not None:
-                if sidecar_candidates:
-                    return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
-                bearer = parse_bearer_authorization(authorization)
-                if bearer is None:
-                    return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
-                try:
-                    principal = device_auth.authenticate_device(bearer)
-                except DeviceAuthError:
-                    principal = None
-                if principal is None:
-                    return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
-                if not principal.has_scope("api:access"):
-                    return JSONResponse(status_code=403, content={"detail": "Forbidden"})
-                request.state.auth_principal = principal
-                return await call_with_workspace_guard()
-
-            if not allow_sidecar_auth:
+            principal = authenticate_local_request(request)
+            if principal is None:
                 return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
-
-            expected = active_settings.auth_token
-            if sidecar_candidates and expected:
-                authorized = any(
-                    secrets.compare_digest(candidate, expected) for candidate in sidecar_candidates
-                )
-                if not authorized:
-                    return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
-                request.state.auth_principal = AuthPrincipal(kind="sidecar")
-            elif sidecar_candidates or expected:
-                return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
-            else:
-                request.state.auth_principal = AuthPrincipal(kind="development")
-
+            if not principal.has_scope("api:access"):
+                return JSONResponse(status_code=403, content={"detail": "Forbidden"})
+            request.state.auth_principal = principal
             return await call_with_workspace_guard()
 
         application.include_router(router, prefix=active_settings.api_prefix)

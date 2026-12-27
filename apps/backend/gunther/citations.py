@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from gunther.markup import Markup, Span, parse_markup
 
 UNSOURCED = "[?]"
+_MAX_REF_DIGITS = 6
 SENTENCE_END = re.compile(r"[.!?](?=\s|$)|[。！？]|\r\n?|\n")
 _MARKDOWN_ROW = r"^[ \t]*\|[^\r\n]*"
 _MARKDOWN_TABLE = re.compile(rf"(?:{_MARKDOWN_ROW}(?:\r\n?|\n|\Z))+", re.M)
@@ -32,7 +33,9 @@ def _matches(markup: Markup, pattern: re.Pattern[str]) -> Iterator[re.Match[str]
 
 
 def _refs(match: re.Match[str]) -> list[str]:
-    return [part.strip() for part in re.split(r"[,，、]", match[2] or match[3])]
+    # Bound each untrusted pool ordinal before any caller converts it to an int.
+    tokens = (part.strip() for part in re.split(r"[,，、]", match[2] or match[3]))
+    return [token for token in tokens if len(token) <= _MAX_REF_DIGITS]
 
 
 def citation_numbers(text: str | Markup, *, bare_only: bool = False) -> list[int]:

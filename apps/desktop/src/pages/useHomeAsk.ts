@@ -47,7 +47,9 @@ function isWorkspaceConflict(reason: unknown): reason is ApiRequestError {
 }
 
 /** A null identity means Home is still bootstrapping. Omitted for unbound callers. */
-export function useHomeAsk(workspaceId?: string | null, onWorkspaceConflict?: (error: ApiRequestError) => void) {
+export function useHomeAsk(
+  workspaceId?: string | null, onWorkspaceConflict?: (error: ApiRequestError) => void, onNotify?: (message: string) => void,
+) {
   const [session, setSession] = useState<KnowledgeSession | null>(null);
   const [shown, setShown] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -125,7 +127,10 @@ export function useHomeAsk(workspaceId?: string | null, onWorkspaceConflict?: (e
     if (sessionId) await updateBrief(sessionId, input);
   }, [sessionId, updateBrief]);
 
-  const { pending, live, follow, send, cancel, detach } = useAnswerRun({
+  const { pending, live, follow, send, cancel, detach, actions, deciding } = useAnswerRun({
+    session,
+    onNotify: onNotify ?? setError,
+    onToolError: handleConflict,
     expectedWorkspaceId: workspaceId ?? undefined,
     readSession,
     refreshAfterFollow: true,
@@ -142,7 +147,7 @@ export function useHomeAsk(workspaceId?: string | null, onWorkspaceConflict?: (e
           ? { ...current, ...turn.session, messages: [...current.messages, turn.userMessage, turn.assistantMessage] }
           : current);
       }
-      if (turn) void updateBrief(id);
+      if (turn && !turn.assistantMessage.context.pendingApproval) void updateBrief(id);
     },
     onFailure({ question, reason, fresh, message, readError }) {
       running.current = false;
@@ -152,8 +157,10 @@ export function useHomeAsk(workspaceId?: string | null, onWorkspaceConflict?: (e
       if (moved) activeId.current = null;
       if (message || moved) {
         setError(message || "That conversation is no longer available on Home.");
-        const restore = submitted.current ?? { ...emptyDraft, text: question };
-        setDrafts((current) => current.has(target) ? current : new Map(current).set(target, restore));
+        if (question) {
+          const restore = submitted.current ?? { ...emptyDraft, text: question };
+          setDrafts((current) => current.has(target) ? current : new Map(current).set(target, restore));
+        }
       }
       submitted.current = null;
       handleConflict(reason, readError);
@@ -163,7 +170,7 @@ export function useHomeAsk(workspaceId?: string | null, onWorkspaceConflict?: (e
 
   const ask = useCallback(async (question: string, options: AskOptions = {}) => {
     const content = question.trim();
-    if (workspaceId === null || !content || running.current || filingRequest.current !== null) return;
+    if (workspaceId === null || !content || deciding || running.current || filingRequest.current !== null) return;
     if (sessionId && activeId.current !== sessionId) return;
     const message = createSessionMessageSchema.safeParse({ ...options, content });
     if (!message.success) {
@@ -197,7 +204,7 @@ export function useHomeAsk(workspaceId?: string | null, onWorkspaceConflict?: (e
       }
       return created.id;
     }), payload);
-  }, [draftState, key, select, send, sessionId, setDraftState, workspace, workspaceId]);
+  }, [deciding, draftState, key, select, send, sessionId, setDraftState, workspace, workspaceId]);
 
   const close = useCallback(() => {
     navigation.current += 1;
@@ -280,7 +287,7 @@ export function useHomeAsk(workspaceId?: string | null, onWorkspaceConflict?: (e
   }, [open, workspaceId]);
 
   const file = useCallback(async (libraryId: string): Promise<string | null> => {
-    if (!sessionId || activeId.current !== sessionId || running.current || filingRequest.current !== null) return null;
+    if (!sessionId || activeId.current !== sessionId || deciding || running.current || filingRequest.current !== null) return null;
     const version = ++navigation.current;
     filingRequest.current = version;
     setFiling(true);
@@ -303,7 +310,7 @@ export function useHomeAsk(workspaceId?: string | null, onWorkspaceConflict?: (e
         setFiling(false);
       }
     }
-  }, [close, handleConflict, sessionId, setDraftState, workspace]);
+  }, [close, deciding, handleConflict, sessionId, setDraftState, workspace]);
 
   const shownId = shown ? sessionId : undefined;
   useEffect(() => { if (shownId) readAloud.focusSession(shownId); }, [shownId]);
@@ -311,7 +318,7 @@ export function useHomeAsk(workspaceId?: string | null, onWorkspaceConflict?: (e
   const messages = useMemo(() => session?.messages ?? [], [session?.messages]);
   const sessionScopeIds = useMemo(() => latestScope(messages), [messages]);
   return {
-    session, messages, pending: pending?.question ?? null, live, error, shown, sessionScopeIds,
+    session, messages, pending: pending?.question ?? null, live, actions, deciding, error, shown, sessionScopeIds,
     draft: draftState.text, setDraft, draftState, setDraftState,
     ask, cancel, close, fresh, open, file, filing, refreshBrief, saveBrief, briefUpdating,
   };

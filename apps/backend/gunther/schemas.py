@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 from typing import Annotated, Any, ClassVar, Literal
 
 from pydantic import (
@@ -148,6 +149,9 @@ class AssetOut(ApiModel):
 
 class SourceSummaryOut(ApiModel):
     id: str
+    origin: dict[str, object] | None = None
+    is_derived: bool = False
+    upstream_stale: bool = False
     title: str
     kind: SourceKind
     created_at: str
@@ -614,7 +618,10 @@ class UpdateKnowledgeSessionInput(ApiModel):
 class ConversationCitationOut(ApiModel):
     id: str
     # "web": a page found online (no source; ``source_id`` is empty and ``url`` is set).
-    kind: Literal["library", "web"] = "library"
+    kind: Literal["library", "web", "run"] = "library"
+    run_id: str | None = None
+    tool_name: str | None = None
+    epistemic_label: str | None = None
     url: str | None = None
     source_id: str
     source_title: str
@@ -659,6 +666,10 @@ class UsedKeyResultOut(ApiModel):
 
 
 class ConversationContextOut(ApiModel):
+    tools_enabled: bool = False
+    tool_runs: list[dict[str, object]] = Field(default_factory=list)
+    deliverables: list[dict[str, object]] = Field(default_factory=list)
+    pending_approval: dict[str, object] | None = None
     knowledge_base_ids: list[str] | None = None
     sources_considered: int = 0
     assertions_considered: int = 0
@@ -790,6 +801,9 @@ class KnowledgeSessionOut(KnowledgeSessionSummaryOut):
 
 
 class CreateSessionMessageInput(ApiModel):
+    use_tools: bool = False
+    attached_folder_ids: list[str] = Field(default_factory=list)
+    enabled_mcp_server_ids: list[str] = Field(default_factory=list)
     content: str = Field(min_length=1, max_length=20_000)
     # Bind a turn to the conversation owner the client opened, including @home.
     expected_knowledge_base_id: str | None = Field(default=None, min_length=1, max_length=160)
@@ -2194,7 +2208,7 @@ class HomeInboxSummaryOut(ApiModel):
 
 
 class HomeSectionIssueOut(ApiModel):
-    section: Literal["chats", "outputs", "captures", "key_results", "inbox"]
+    section: Literal["chats", "outputs", "captures", "key_results", "inbox", "feeds"]
     message: str
 
 
@@ -2207,6 +2221,8 @@ class HomeSummaryOut(ApiModel):
     key_results: list[HomeRowOut]
     inbox: HomeInboxSummaryOut
     issues: list[HomeSectionIssueOut]
+    feeds_unread: int = 0
+    feeds_subscribed: int = 0
 
 
 class HomeMatchSegmentOut(ApiModel):
@@ -2232,3 +2248,322 @@ class HomeSearchResponseOut(ApiModel):
     has_more: bool
     index_state: Literal["ready", "indexing", "lexical_only"]
     counts_by_kind: dict[HomeFacet, int]
+
+
+FeedAdapterKind = Literal["rss_atom", "arxiv", "pubmed", "web_watch"]
+FeedItemState = Literal["unread", "read", "dismissed"]
+
+
+class FeedLibraryMatchOut(ApiModel):
+    source_id: str
+    knowledge_base_id: str | None = None
+    library_title: str | None = None
+    in_inbox: bool
+
+
+class FeedPreviewInput(ApiModel):
+    adapter: FeedAdapterKind
+    config: dict[str, Any]
+
+
+class FeedSubscriptionInput(FeedPreviewInput):
+    title: str | None = None
+    knowledge_base_id: str | None = Field(default=None, max_length=160)
+    refresh_interval_minutes: int = Field(default=240, ge=0)
+
+
+class FeedSubscriptionUpdateInput(ApiModel):
+    title: str | None = None
+    knowledge_base_id: str | None = Field(default=None, max_length=160)
+    clear_knowledge_base: bool = False
+    refresh_interval_minutes: int | None = Field(default=None, ge=0)
+    enabled: bool | None = None
+
+
+class FeedSubscriptionOut(ApiModel):
+    id: str
+    adapter: FeedAdapterKind
+    title: str
+    config: dict[str, Any]
+    site_url: str | None = None
+    final_url: str | None = None
+    knowledge_base_id: str | None = None
+    library_title: str | None = None
+    refresh_interval_minutes: int
+    last_fetched_at: datetime | None = None
+    last_status: Literal["idle", "ok", "error"]
+    last_error: str | None = None
+    skipped_entries_count: int = 0
+    unread_count: int = 0
+    enabled: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class FeedDiscoveredLinkOut(ApiModel):
+    title: str
+    url: str
+    media_type: str
+
+
+class FeedPreviewEntryOut(ApiModel):
+    title: str
+    url: str
+    authors: list[str] = Field(default_factory=list)
+    venue: str | None = None
+    summary: str
+    published_at: datetime | None = None
+    published_text: str | None = None
+    identifiers: list[str] = Field(default_factory=list)
+
+
+class FeedPreviewOut(ApiModel):
+    adapter: FeedAdapterKind
+    suggested_title: str
+    site_url: str | None = None
+    final_url: str | None = None
+    resolved_config: dict[str, Any]
+    discovered_feeds: list[FeedDiscoveredLinkOut] = Field(default_factory=list)
+    entries: list[FeedPreviewEntryOut] = Field(default_factory=list)
+    skipped_count: int = 0
+
+
+class FeedItemSourceOut(ApiModel):
+    subscription_id: str
+    title: str
+    adapter: FeedAdapterKind
+    knowledge_base_id: str | None = None
+
+
+class FeedItemOut(FeedPreviewEntryOut):
+    id: str
+    canonical_url: str
+    host: str
+    pdf_url: str | None = None
+    first_seen_at: datetime
+    state: FeedItemState
+    bookmarked: bool
+    version_digest: str
+    subscription_ids: list[str]
+    sources: list[FeedItemSourceOut]
+    library_matches: list[FeedLibraryMatchOut] = Field(default_factory=list)
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class FeedCountsOut(ApiModel):
+    unread: int
+    saved: int
+    all: int
+
+
+class FeedItemsPageOut(ApiModel):
+    items: list[FeedItemOut]
+    next_cursor: str | None = None
+    counts: FeedCountsOut
+
+
+class FeedRefreshResultOut(ApiModel):
+    subscription_id: str
+    title: str
+    status: Literal["ok", "unchanged", "error"]
+    added: int
+    error: str | None = None
+
+
+class FeedRefreshOut(ApiModel):
+    refreshed: int
+    added: int
+    updated: int
+    unchanged: int
+    failed: int
+    results: list[FeedRefreshResultOut]
+
+
+class FeedItemStateInput(ApiModel):
+    item_ids: list[str] = Field(min_length=1)
+    state: FeedItemState | None = None
+    bookmarked: bool | None = None
+
+
+class FeedItemImportInput(ApiModel):
+    knowledge_base_id: str | None = Field(default=None, max_length=160)
+    expected_version: str | None = None
+
+
+class FeedItemImportOut(ApiModel):
+    item_id: str
+    source_id: str
+    knowledge_base_id: str | None = None
+    status: Literal["imported", "filed", "existing"]
+    note: str | None = None
+
+
+class FeedItemsAskInput(ApiModel):
+    item_ids: list[str] = Field(min_length=1, max_length=10)
+    knowledge_base_id: str | None = Field(default=None, max_length=160)
+    prompt: str | None = None
+
+
+class FeedItemsAskOut(ApiModel):
+    knowledge_base_id: str | None = None
+    prompt: str
+    source_ids: list[str]
+    urls: list[str]
+
+
+class FeedOpmlImportInput(ApiModel):
+    xml: str
+    knowledge_base_id: str | None = Field(default=None, max_length=160)
+
+
+class FeedOpmlImportOut(ApiModel):
+    added: int
+    existing: int
+    skipped: int
+    errors: list[str]
+
+
+class ToolRuntimeStatusOut(ApiModel):
+    available: bool
+    runner_path: str | None = None
+    runner_available: bool
+    uv_path: str | None = None
+    python_path: str | None = None
+    runtime_dir: str
+    starter_ready: bool
+    starter_packages: list[str]
+    containment_mode: str
+    containment_ok: bool
+    detail: str = ""
+    disk_bytes: int = 0
+
+
+class ToolDeliverableOut(ApiModel):
+    run_id: str
+    name: str
+    media_type: str
+    size_bytes: int
+    sha256: str
+    download_url: str
+    preview: dict[str, object] | None = None
+
+
+class ToolRunOut(ApiModel):
+    id: str
+    session_id: str | None = None
+    message_id: str | None = None
+    knowledge_base_id: str | None = None
+    tool_name: str
+    origin_kind: Literal["python", "web", "folder", "command", "mcp", "organize", "save"]
+    status: Literal["running", "paused", "completed", "failed", "stopped", "uncertain"]
+    input_manifest: list[dict[str, object]] = Field(default_factory=list)
+    code_text: str | None = None
+    code_hash: str | None = None
+    lock_hash: str | None = None
+    args: dict[str, object] = Field(default_factory=dict)
+    receipt: dict[str, object] = Field(default_factory=dict)
+    stdout_excerpt: str = ""
+    stderr_excerpt: str = ""
+    output_manifest: list[dict[str, object]] = Field(default_factory=list)
+    wall_ms: int = 0
+    parent_run_id: str | None = None
+    created_at: datetime
+    finished_at: datetime | None = None
+
+
+class ToolApprovalOut(ApiModel):
+    id: str
+    session_id: str | None = None
+    knowledge_base_id: str | None = None
+    run_id: str | None = None
+    kind: Literal[
+        "packages", "packages_lookup", "save_library", "export_folder", "web_url", "command",
+        "mcp_call", "organize",
+    ]
+    status: Literal["pending", "approved", "rejected", "expired", "consumed"]
+    title: str
+    summary: str
+    payload: dict[str, object]
+    payload_digest: str
+    batch_id: str | None = None
+    created_at: datetime
+    resolved_at: datetime | None = None
+
+
+class ToolApprovalDecisionInput(ApiModel):
+    decision: Literal["approve", "reject"]
+    expected_digest: str = Field(min_length=64, max_length=64)
+
+
+class ReproduceResultOut(ApiModel):
+    status: Literal["reproduced", "differs"]
+    diffs: list[dict[str, object]] = Field(default_factory=list)
+    new_run_id: str
+
+
+class AuthorizedFolderInput(ApiModel):
+    alias: str = Field(min_length=1, max_length=160)
+    root_path: str = Field(min_length=1)
+    read_only: bool = True
+
+
+class AuthorizedFolderOut(AuthorizedFolderInput):
+    id: str
+    created_at: datetime
+
+
+class RegisteredCommandInput(ApiModel):
+    name: str = Field(min_length=1, max_length=160)
+    description: str = ""
+    executable_path: str = Field(min_length=1)
+    argv_template: list[dict[str, object]] = Field(default_factory=list)
+    allow_write_export: bool = False
+
+
+class RegisteredCommandOut(RegisteredCommandInput):
+    id: str
+    executable_sha256: str
+    created_at: datetime
+
+
+class McpServerInput(ApiModel):
+    id: str | None = None
+    name: str = Field(min_length=1, max_length=160)
+    transport: Literal["stdio", "http"]
+    command: list[str] = Field(default_factory=list)
+    url: str | None = None
+    env_keys: list[str] = Field(default_factory=list)
+    auth_mode: str = "none"
+    enabled: bool = False
+    policy: dict[str, object] = Field(default_factory=dict)
+
+
+class McpServerOut(McpServerInput):
+    id: str
+    pinned_schema_digest: str | None = None
+    last_checked_at: datetime | None = None
+    created_at: datetime
+
+
+class McpTestOut(ApiModel):
+    ok: bool
+    tools: list[dict[str, object]] = Field(default_factory=list)
+    schema_digest: str | None = None
+    schema_drifted: bool = False
+    detail: str = ""
+
+
+class CustomSkillOut(ApiModel):
+    command: str
+    title: str
+    description: str
+    budgets: list[str] = Field(default_factory=list)
+    reach: list[str] = Field(default_factory=list)
+    tools: list[str] = Field(default_factory=list)
+    custom: bool = False
+    error: str | None = None
+
+
+class MediaTicketOut(ApiModel):
+    ticket: str
+    expires_at: datetime

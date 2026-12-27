@@ -178,15 +178,7 @@ export function useDictation(onText: (text: string, pieces: DictationText) => vo
     callbacks.current.onStart?.();
     if (current.current !== session || session.stopping) return;
 
-    let socket: WebSocket;
-    try {
-      socket = openLiveTranscription("", "dictation", { offsetMs: 0 });
-    } catch {
-      fail(session, SOCKET_UNAVAILABLE);
-      return;
-    }
-    session.socket = socket;
-    socket.onmessage = (message) => {
+    const onMessage = (message: MessageEvent) => {
       if (current.current !== session) return;
       const event = readLiveTranscriptionEvent(message);
       if (!event) { fail(session, "The transcription service returned an invalid response."); return; }
@@ -214,11 +206,15 @@ export function useDictation(onText: (text: string, pieces: DictationText) => vo
         callbacks.current.onComplete?.(text, text.trim() ? "completed" : "no_speech");
       }
     };
-    socket.onerror = () => fail(session, SOCKET_UNAVAILABLE);
-    socket.onclose = () => fail(session, SOCKET_CLOSED);
     session.socketTimer = window.setTimeout(() => {
       fail(session, "Could not connect to live transcription. Please try again.");
     }, WAIT_MS);
+    void openLiveTranscription(["", "dictation"], () => current.current === session, (socket) => {
+      session.socket = socket;
+      socket.onmessage = onMessage;
+      socket.onerror = () => fail(session, SOCKET_UNAVAILABLE);
+      socket.onclose = () => fail(session, SOCKET_CLOSED);
+    }).catch(() => fail(session, SOCKET_UNAVAILABLE));
 
     session.micTimer = window.setTimeout(() => {
       fail(session, "The microphone could not start. Please try again.");

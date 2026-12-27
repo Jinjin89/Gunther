@@ -23,6 +23,10 @@ from gunther.migrations import (
 from gunther.models import (
     Artifact,
     Base,
+    FeedEntry,
+    FeedItem,
+    FeedItemKey,
+    FeedSubscription,
     KeyResult,
     KeyResultEvidence,
     KnowledgeBaseRecord,
@@ -97,8 +101,73 @@ def test_empty_database_is_created_and_versioned(tmp_path: Path) -> None:
             (33, "key_result_indexes"),
             (34, "artifact_audio"),
             (35, "home_search_index"),
+            (36, "actions_v2_tables"),
+            (37, "tool_run_save_origin"),
+            (38, "knowledge_feeds"),
         ]
         assert get_schema_version(engine) == LATEST_SCHEMA_VERSION
+    finally:
+        engine.dispose()
+
+
+def test_v37_upgrade_adds_feed_indexes_and_preserves_independent_items(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path)
+    tables = {"feed_subscriptions", "feed_items", "feed_entries", "feed_item_keys"}
+    url_indexes = {"ix_web_snapshots_original_url", "ix_web_snapshots_final_url"}
+    previous = MetaData()
+    for table in Base.metadata.sorted_tables:
+        if table.name not in tables:
+            table.to_metadata(previous)
+    snapshots = previous.tables["web_snapshots"]
+    snapshots.indexes.difference_update({i for i in snapshots.indexes if i.name in url_indexes})
+    try:
+        run_migrations(engine, previous, MIGRATIONS[:37])
+        assert not tables.intersection(inspect(engine).get_table_names())
+        assert url_indexes.isdisjoint(
+            i["name"] for i in inspect(engine).get_indexes("web_snapshots")
+        )
+        run_migrations(engine, Base.metadata)
+        with engine.begin() as connection:
+            MIGRATIONS[37].upgrade(connection, Base.metadata)
+        inspector = inspect(engine)
+        assert tables.issubset(inspector.get_table_names())
+        assert url_indexes.issubset(i["name"] for i in inspector.get_indexes("web_snapshots"))
+        assert {i["name"] for i in inspector.get_indexes("feed_items")} == {
+            "ix_feed_items_stream", "ix_feed_items_bookmarked",
+        }
+        for name in ("feed_entries", "feed_item_keys"):
+            assert ["item_id"] in [i["column_names"] for i in inspector.get_indexes(name)]
+
+        sessions = create_session_factory(engine)
+        with sessions.begin() as session:
+            session.add(KnowledgeBaseRecord(id="kb", title="Study", question="", description=""))
+            session.flush()
+            subscription = FeedSubscription(
+                id="sub", title="Updates", adapter="rss_atom", config_json="{}",
+                config_fingerprint="fingerprint", knowledge_base_id="kb",
+            )
+            item = FeedItem(
+                id="item", url="https://example.org/", canonical_url="https://example.org/",
+                title="New entry", version_digest="version",
+            )
+            session.add_all([subscription, item])
+            session.flush()
+            assert subscription.refresh_interval_minutes == 240 and subscription.enabled
+            assert item.state == "unread" and not item.bookmarked and item.published_at is None
+            session.add(FeedEntry(subscription_id="sub", guid="guid", item_id="item"))
+            session.add(FeedItemKey(key="url:https://example.org/", item_id="item"))
+        with sessions.begin() as session:
+            session.delete(session.get(KnowledgeBaseRecord, "kb"))
+            session.flush()
+            subscription = session.get(FeedSubscription, "sub")
+            assert subscription.knowledge_base_id is None
+            session.delete(subscription)
+            session.flush()
+            assert not session.scalar(select(FeedEntry))
+            assert session.scalar(select(FeedItemKey))
+            session.delete(session.get(FeedItem, "item"))
+            session.flush()
+            assert not session.scalar(select(FeedItemKey))
     finally:
         engine.dispose()
 

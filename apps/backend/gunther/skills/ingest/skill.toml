@@ -1,0 +1,12 @@
+name = "ingest"
+kind = "ask"
+version = 1
+command = "ingest"
+title = "Find and import sources"
+description = "Find recent work, check for duplicates and propose one batch import."
+reach = ["web", "workbench", "library_write"]
+tools = ["search_web", "web.fetch", "run_python", "library.save"]
+
+[budgets.standard]
+runs = 4
+run_seconds = 90

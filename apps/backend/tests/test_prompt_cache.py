@@ -5,6 +5,8 @@ import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from fake_models import FakeProvider, gateway, is_orchestrating, model
@@ -21,9 +23,17 @@ from test_studio_pipeline import (
 )
 from test_studio_science import pixels, science_pool, science_router
 
-from gunther import usage
+from gunther import ask_research, citations, llm, usage
+from gunther.agent import CORE_SYSTEM, AskAgent, _history_excerpt
 from gunther.artifact_workspace import PartRec
-from gunther.context import ContextLimits, budget_for_limits
+from gunther.context import (
+    COMPACTED_MARKER,
+    STOPPED_MARKER,
+    ContextLimits,
+    Transcript,
+    budget_for_limits,
+    fit_transcript,
+)
 from gunther.evidence import Evidence, Tool
 from gunther.llm import (
     ContextLengthError,
@@ -34,6 +44,7 @@ from gunther.llm import (
 )
 from gunther.outputs import Draft, Notes, Spec
 from gunther.run_budget import BudgetedGateway, RunBudget
+from gunther.skillbook import ask_skills
 from gunther.studio import design as D
 from gunther.studio import format as fmt
 from gunther.studio import material
@@ -388,6 +399,218 @@ class Answer(BaseModel):
     answer: str
 
 
+@pytest.mark.parametrize(
+    "reported,cached",
+    [
+        ({"prompt_cache_hit_tokens": 0, "prompt_tokens_details": {"cached_tokens": 1}}, 0),
+        (
+            {
+                "prompt_tokens_details": {"cached_tokens": 2},
+                "input_tokens_details": {"cached_tokens": 3},
+            },
+            2,
+        ),
+        (
+            {
+                "input_tokens_details": SimpleNamespace(cached_tokens=3),
+                "cache_read_input_tokens": 4,
+            },
+            3,
+        ),
+        ({"prompt_tokens": 20, "cache_read_input_tokens": 4, "cached_tokens": 5}, 4),
+        ({"prompt_cache_hit_tokens": -1, "cache_read_input_tokens": True, "cached_tokens": 5}, 5),
+    ],
+)
+def test_cache_usage_preserves_provider_precedence_and_reported_zero(reported, cached):
+    counts = SimpleNamespace(input_tokens=20, output_tokens=7, **reported)
+    assert llm._usage(counts) == {"input": 20, "output": 7, "cached": cached, "reasoning": None}
+    chat = dict(vars(counts), prompt_tokens=19, completion_tokens=0)
+    assert llm._usage(chat) == {"input": 19, "output": 0, "cached": cached, "reasoning": None}
+
+
+@pytest.mark.parametrize(
+    "reported,total,cached",
+    [
+        (
+            {
+                "input_tokens": 50,
+                "cache_read_input_tokens": 1000,
+                "cache_creation_input_tokens": 100,
+            },
+            1150, 1000,
+        ),
+        ({"input_tokens": 1150, "input_tokens_details": {"cached_tokens": 1000}}, 1150, 1000),
+        ({"input_tokens": 50, "cache_read_input_tokens": 1000}, 1050, 1000),
+        ({"input_tokens": 0, "cache_creation_input_tokens": 100}, 100, None),
+        ({"input_tokens": 0, "cache_read_input_tokens": 0}, 0, 0),
+        ({"cache_read_input_tokens": 1000}, None, 1000),
+        ({"input_tokens": 20, "prompt_cache_hit_tokens": 0, "cache_read_input_tokens": 4}, 20, 0),
+        ({"input_tokens": 20, "prompt_tokens_details": {}, "cache_read_input_tokens": 4}, 20, 4),
+    ],
+)
+def test_usage_sums_only_split_input_counters(reported, total, cached):
+    counts = llm._usage(reported)
+    assert (counts["input"], counts["cached"]) == (total, cached)
+
+
+def test_oversized_citation_numbers_are_ignored_without_losing_other_references():
+    digits = "9" * 5000
+    assert citations.citation_numbers("[" + digits + "]") == []
+    assert citations.citation_numbers("[123456,1234567]") == [123456]
+    mixed = f"[2, {digits}，3][d:{digits}][1]"
+    assert citations.citation_numbers(mixed) == [2, 3, 1]
+    assert citations.check_citations(mixed, {1, 2, 3}) == ("[2][3][1]", [2, 3, 1])
+    assert citations.collapse_citations(mixed) == "[2][3][1]"
+    assert citations.renumber_citations(mixed, [2, 3, 1]) == "[1][2][3]"
+
+
+def test_transcript_preserves_the_verbatim_wire_prefix_through_twenty_exchanges():
+    info = model("gpt-4o", kind="openai")
+    fake = FakeProvider('{"answer":"ok"}')
+    models = gateway(fake, info)
+    history = tuple(
+        turn for i in range(20)
+        for turn in (Turn("user", f"问题 {i}"), Turn("assistant", f"Answer {i}\n" + "字" * 500))
+    )
+
+    def measure(turns):
+        return models.measure(info, system="Shared", messages=turns).input
+
+    budget = measure(history)
+    for end in (len(history) - 2, len(history)):
+        fitted = fit_transcript(
+            history[:end], budget_tokens=budget, measure=measure, excerpt_fn=_history_excerpt,
+        )
+        assert fitted == Transcript(list(history[:end]))
+        models.complete_json(
+            info, Answer, system="Shared", prompt=f"Task {end}", history=fitted.turns,
+            schema_at="end",
+        )
+    before, after = (request["messages"] for request in fake.requests)
+    prefix = json.dumps(before[:-1], ensure_ascii=False).encode()
+    assert json.dumps(after[:-3], ensure_ascii=False).encode() == prefix
+
+
+def _transcript_size(turns):
+    return sum(len(turn.content) for turn in turns)
+
+
+def test_transcript_cuts_a_stable_block_of_old_answers_only_on_overflow():
+    # The first cut would split a run of adjacent citations.
+    answer = "开头".ljust(264, "x") + "[1][2]" + "y" * 728 + "结尾"
+    history = [
+        turn for i in range(12)
+        for turn in (Turn("user", f"Q{i}"), Turn("assistant", answer, "model", "reasoning"))
+    ]
+    original = list(history)
+    budget = _transcript_size(history) - 1
+
+    def fit(turns):
+        return fit_transcript(
+            turns, budget_tokens=budget, measure=_transcript_size, excerpt_fn=_history_excerpt,
+        )
+
+    fitted = fit(history)
+    assert history == original and fit(history) == fitted
+    assert fitted.turns[::2] == history[::2]
+    assert 1 < fitted.excerpted < len(history) // 2 and fitted.omitted == 0
+    assert _transcript_size(history) - _transcript_size(fitted.turns) >= budget // 4
+    cut = fitted.excerpted * 2
+    assert fitted.turns[cut:] == history[cut:]
+    for turn in fitted.turns[1:cut:2]:
+        assert turn.role == "assistant" and turn.reasoning is None
+        assert turn.content == _history_excerpt(answer, 400)
+        assert turn.content.startswith("开头") and turn.content.endswith("结尾")
+        assert "[" not in turn.content and "]" not in turn.content
+    appended = fit([*history, Turn("user", "Next"), Turn("assistant", "New reply")])
+    assert appended.turns[:len(history)] == fitted.turns
+
+
+def test_transcript_omits_only_after_excerpts_and_preserves_unpaired_turns():
+    history = [
+        Turn("assistant", "A" * 900), Turn("user", "First"), Turn("user", "Correction"),
+        Turn("assistant", "B" * 900), Turn("user", "Latest"),
+        Turn("assistant", "C" * 700, "model", "original reasoning"),
+    ]
+    expected = [
+        Turn("assistant", COMPACTED_MARKER), *history[1:3],
+        Turn("assistant", _history_excerpt(history[3].content, 400)), *history[-2:],
+    ]
+    fitted = fit_transcript(
+        history, budget_tokens=_transcript_size(expected), measure=_transcript_size,
+        excerpt_fn=_history_excerpt,
+    )
+    assert fitted == Transcript(expected, excerpted=1, omitted=1)
+    mandatory = [Turn("user", "A question"), Turn("assistant", "Yes"), *history[-2:]]
+    assert fit_transcript(
+        mandatory, budget_tokens=1, measure=_transcript_size, excerpt_fn=_history_excerpt,
+    ) == Transcript(mandatory)
+
+
+def test_stopped_followups_protect_the_last_answer_and_markers_survive_refitting():
+    assert (STOPPED_MARKER, COMPACTED_MARKER) == ("<stopped/>", "<compacted/>")
+    history = [
+        Turn("user", "Old question"), Turn("assistant", "A" * 900),
+        Turn("user", "Explain"), Turn("assistant", "B" * 900, "model", "intact"),
+        Turn("user", "First correction"), Turn("assistant", STOPPED_MARKER),
+        Turn("user", "Second correction"), Turn("assistant", STOPPED_MARKER),
+    ]
+    fitted = fit_transcript(
+        history, budget_tokens=1, measure=_transcript_size, excerpt_fn=_history_excerpt,
+    )
+    assert fitted == Transcript(
+        [history[0], Turn("assistant", COMPACTED_MARKER), *history[2:]], omitted=1,
+    )
+
+    def excerpt(text, limit):
+        assert text == history[3].content
+        return _history_excerpt(text, limit)
+
+    extended = [*fitted.turns, Turn("user", "Continue"), Turn("assistant", "C" * 900)]
+    refitted = fit_transcript(
+        extended, budget_tokens=1, measure=_transcript_size, excerpt_fn=excerpt,
+    )
+    assert refitted.turns[:3] == extended[:3]
+    assert refitted.turns[3].content == COMPACTED_MARKER
+    assert refitted.turns[4:] == extended[4:]
+
+
+def test_research_frame_keeps_the_common_prefix_and_puts_the_schema_after_the_question():
+    fake = FakeProvider("{}")
+    models = gateway(fake)
+    skill = ask_skills()["research"]
+    history = [Turn("user", "Original question"), Turn("assistant", "Earlier answer")]
+    brief, question = "Goal: Compare costs", "What about maintenance?"
+    AskAgent(models).frame(models.models[0], question, history, brief, skill, skill.budget())
+    messages = fake.requests[0]["messages"]
+    assert messages[:-1] == [
+        {"role": "system", "content": CORE_SYSTEM},
+        *({"role": turn.role, "content": turn.content} for turn in history),
+    ]
+    assert messages[-1]["role"] == "user"
+    tail = messages[-1]["content"]
+    method = tail.index(skill.method("frame"))
+    assert tail.index(brief) < tail.index("You are the framing step") < method
+    assert method < tail.index(f"Latest message:\n{question}") < tail.index('"title": "Frame"')
+
+
+@pytest.mark.parametrize("research", [False, True])
+def test_relevance_grading_keeps_the_followup_and_its_resolved_focus(research):
+    work = ask_research.Notes()
+    if research:
+        work.sub_questions.append(ask_research.SubQuestion("q1", "Which costs differ?"))
+    fake = FakeProvider('{"keep":[]}')
+    models = gateway(fake)
+    item = Evidence("library", "Cost study", "Both methods were evaluated.")
+    tool = Tool("search_library", "library", lambda _: [item], "your library", grade=True)
+    question, focus = "比较它们的成本", "比较铁路与公路运输的成本"
+    AskAgent(models).grade_round(
+        models.models[0], question, [(tool, "成本", [item])], work, focus=focus,
+    )
+    prompt = fake.requests[0]["messages"][-1]["content"]
+    assert prompt.index(question) < prompt.index(focus) < prompt.index("Results:\n")
+
+
 def test_restyle_workers_and_json_use_the_job_active_at_request_time():
     fake = FakeProvider(build_router)
     info = model("gpt-4o", kind="openai")
@@ -457,11 +680,19 @@ def test_json_schema_placement_and_retry_preserve_history(schema_at):
     fake = FakeProvider('{"wrong": 1}', '{"answer": "ok"}')
     history = [Turn("user", "Earlier question"), Turn("assistant", "Earlier reply")]
     kwargs = {"schema_at": "end"} if schema_at == "end" else {}  # test the default too
-    result, _ = gateway(fake).complete_json(
-        model(), Answer, system="Shared rules", prompt="Task", history=history, **kwargs
+    models = gateway(fake)
+    info = models.models[0]
+    messages = [*history, Turn("user", "Task")]
+    with patch.object(llm, "_input_cost", wraps=llm._input_cost) as cost:
+        models.measure(info, system="Shared rules", messages=messages, schema=Answer, **kwargs)
+        measured = cost.call_args.args[0]
+    assert messages == [*history, Turn("user", "Task")]
+    result, _ = models.complete_json(
+        info, Answer, system="Shared rules", prompt="Task", history=history, **kwargs
     )
     assert result.answer == "ok"
     first, retry = [r["messages"] for r in fake.requests]
+    assert measured == first
     schema = "Reply with one JSON object and nothing else. It must match this JSON schema:\n" + (
         json.dumps(Answer.model_json_schema(), ensure_ascii=False)
     )

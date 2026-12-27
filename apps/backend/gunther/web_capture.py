@@ -8,15 +8,19 @@ import json
 import re
 import socket
 import ssl
+import tempfile
 import time
 import zlib
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from email.utils import format_datetime, parsedate_to_datetime
 from html.parser import HTMLParser
+from inspect import Parameter, signature
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from typing import Protocol
 from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
 from uuid import uuid4
@@ -34,6 +38,9 @@ from gunther.asset_service import (
     _ReadableHtml,
 )
 from gunther.database import session_scope
+from gunther.extraction import analysis_job_key
+from gunther.knowledge_index import enqueue, enqueue_asset_parse
+from gunther.llm import AnalysisNeedsModel
 from gunther.models import (
     Asset,
     KnowledgeBaseRecord,
@@ -53,6 +60,7 @@ from gunther.schemas import (
     WebSnapshotOut,
 )
 from gunther.service import KnowledgeService
+from gunther.service_records import HOME_SCOPE
 from gunther.source_identity import source_fingerprint
 
 CONNECT_TIMEOUT_SECONDS = 5.0
@@ -66,6 +74,7 @@ PDF_MEDIA_TYPE = "application/pdf"
 PDF_HEADER = b"%PDF-"
 PDF_FALLBACK_NOTE = "Saved the web page; the linked PDF needed separate access."
 ALLOWED_CONTENT_TYPES = frozenset({"text/html", "application/xhtml+xml", "text/plain"})
+DATA_TYPES = {"text/csv": ".csv", "application/json": ".json", "text/tab-separated-values": ".tsv"}
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _CAPTURE_REUSED = "web_capture_reused"
 _CAPTURE_PDF_FALLBACK = "web_capture_pdf_fallback"
@@ -94,6 +103,7 @@ _BLOCKED_IPV6_TRANSITION_NETWORKS = tuple(
 )
 _capture_locks_guard = Lock()
 _capture_locks: dict[str, tuple[Lock, int]] = {}
+_RequestSlot = Callable[[str, float], AbstractContextManager[None]]
 
 
 class WebCaptureError(RuntimeError):
@@ -113,7 +123,12 @@ class WebCaptureTimeoutError(WebCaptureError):
 
 
 class WebCaptureFetchError(WebCaptureError):
-    pass
+    def __init__(
+        self, message: str = "", *, status: int | None = None, retry_after: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
 
 
 class WebCaptureConflictError(WebCaptureError):
@@ -132,6 +147,9 @@ class ResolvedWebTarget:
     request_target: str
     host_header: str
     allow_pdf: bool = False
+    stop_event: Event | None = None
+    max_wire_bytes: int | None = None
+    max_response_bytes: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,6 +205,8 @@ class WebFetcher(Protocol):
         target: ResolvedWebTarget,
         *,
         timeout_seconds: float,
+        accept: str | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> WebFetchResponse: ...
 
 
@@ -352,6 +372,8 @@ class PublicWebUrlPolicy:
                 addresses = list(self.resolver.resolve(normalized.host, normalized.port))
             except WebCaptureError:
                 raise
+            except TimeoutError as error:
+                raise WebCaptureTimeoutError("The web host lookup timed out") from error
             except OSError as error:
                 raise WebCaptureFetchError("The web host could not be resolved") from error
             if not addresses:
@@ -428,12 +450,19 @@ def _decode_transfer_body(
     *,
     deadline: float,
     allow_pdf: bool = False,
+    stop_event: Event | None = None,
+    max_wire_bytes: int | None = None,
+    max_response_bytes: int | None = None,
 ) -> bytes:
+    if max_wire_bytes is None:
+        max_wire_bytes = MAX_WIRE_BYTES
+    if max_response_bytes is None:
+        max_response_bytes = MAX_RESPONSE_BYTES
     pdf_limit = asset_service.MAX_PDF_INPUT_BYTES
     is_pdf = allow_pdf and _media_type(response.getheader("Content-Type") or "") == PDF_MEDIA_TYPE
     sniffing = allow_pdf and not is_pdf
     declared_size = _fixed_body_length(response.status, response.getheader)
-    wire_limit = pdf_limit if is_pdf else MAX_WIRE_BYTES
+    wire_limit = pdf_limit if is_pdf else max_wire_bytes
     if sniffing:
         wire_limit = max(wire_limit, pdf_limit)
     if declared_size is not None and declared_size > wire_limit:
@@ -452,12 +481,14 @@ def _decode_transfer_body(
     wire_size = 0
     decoded = bytearray()
     while True:
+        if stop_event and stop_event.is_set():
+            raise WebCaptureFetchError("Web request stopped")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise WebCaptureTimeoutError("The web response timed out")
         if connection.sock is not None:
             connection.sock.settimeout(max(0.001, remaining))
-        chunk = response.read(READ_CHUNK_BYTES)
+        chunk = response.read(min(READ_CHUNK_BYTES, wire_limit - wire_size + 1))
         finished = not chunk
         wire_size += len(chunk)
 
@@ -473,12 +504,12 @@ def _decode_transfer_body(
             is_pdf = decoded.startswith(PDF_HEADER)
             sniffing = not is_pdf and PDF_HEADER.startswith(decoded)
 
-        wire_limit = pdf_limit if is_pdf else MAX_WIRE_BYTES
+        wire_limit = pdf_limit if is_pdf else max_wire_bytes
         if sniffing and not finished:
             wire_limit = max(wire_limit, pdf_limit)
         if max(wire_size, declared_size or 0) > wire_limit:
             raise WebCaptureTooLargeError("The compressed web response is too large")
-        decoded_limit = pdf_limit if is_pdf else MAX_RESPONSE_BYTES
+        decoded_limit = pdf_limit if is_pdf else max_response_bytes
         if finished:
             break
         if decompressor is None:
@@ -502,6 +533,43 @@ def _decode_transfer_body(
     return bytes(decoded)
 
 
+def _valid_validator(name: str, value: str | None) -> bool:
+    if not isinstance(value, str) or not value or len(value) > 256:
+        return False
+    if name == "if-none-match":
+        # A single strong or weak opaque tag. A wildcard could mask every change.
+        return re.fullmatch(r'(?:W/)?"[\x21\x23-\x7e\xa0-\xff]*"', value) is not None
+    if name == "if-modified-since":
+        try:
+            return format_datetime(parsedate_to_datetime(value), usegmt=True) == value
+        except (ValueError, TypeError, OverflowError, IndexError):
+            return False
+    return False
+
+
+def feed_validators(
+    etag: str | None, last_modified: str | None,
+) -> tuple[str | None, str | None]:
+    """Discard unusable validators independently, including on replay of old records."""
+    return (
+        etag if _valid_validator("if-none-match", etag) else None,
+        last_modified if _valid_validator("if-modified-since", last_modified) else None,
+    )
+
+
+def _check_request_headers(accept: str | None, headers: Mapping[str, str] | None) -> None:
+    # The transport owns Host, framing and credentials. Callers can supply validators.
+    for name, value in (headers or {}).items():
+        if not _valid_validator(name.casefold(), value):
+            raise WebCaptureValidationError("Invalid web request validator")
+    if accept is not None and (
+        not isinstance(accept, str) or any(
+            ord(char) < 32 or 127 <= ord(char) <= 159 or ord(char) > 255 for char in accept
+        )
+    ):
+        raise WebCaptureValidationError("Invalid Accept header value")
+
+
 class PinnedHttpFetcher:
     """Connect to the policy-approved IP while keeping Host and TLS SNI intact."""
 
@@ -513,12 +581,16 @@ class PinnedHttpFetcher:
         target: ResolvedWebTarget,
         *,
         timeout_seconds: float,
+        accept: str | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> WebFetchResponse:
         deadline = time.monotonic() + timeout_seconds
         connect_timeout = min(CONNECT_TIMEOUT_SECONDS, timeout_seconds)
-        accept = "text/html, application/xhtml+xml, text/plain;q=0.9"
-        if target.allow_pdf:
-            accept += f", {PDF_MEDIA_TYPE}"
+        _check_request_headers(accept, headers)
+        if accept is None:
+            accept = "text/html, application/xhtml+xml, text/plain;q=0.9"
+            if target.allow_pdf:
+                accept += f", {PDF_MEDIA_TYPE}"
         connection: http.client.HTTPConnection
         if target.scheme == "https":
             connection = _PinnedHttpsConnection(
@@ -542,17 +614,27 @@ class PinnedHttpFetcher:
                     "Accept": accept,
                     "Accept-Encoding": "gzip, deflate",
                     "Connection": "close",
+                    **(headers or {}),
                 },
             )
             response = connection.getresponse()
-            headers: dict[str, str] = {}
+            response_headers: dict[str, str] = {}
             for name, value in response.getheaders():
                 key = name.casefold()
-                headers[key] = f"{headers[key]}, {value}" if key in headers else value
+                if key in response_headers:
+                    value = f"{response_headers[key]}, {value}"
+                response_headers[key] = value
+            # Redirects, 304 and failures need only headers. Never inflate an error
+            # document or let its body mask the server's Retry-After instruction.
+            if not 200 <= response.status < 300:
+                return WebFetchResponse(status=response.status, headers=response_headers, body=b"")
             body = _decode_transfer_body(
                 response, connection, deadline=deadline, allow_pdf=target.allow_pdf,
+                stop_event=target.stop_event,
+                max_wire_bytes=target.max_wire_bytes,
+                max_response_bytes=target.max_response_bytes,
             )
-            return WebFetchResponse(status=response.status, headers=headers, body=body)
+            return WebFetchResponse(status=response.status, headers=response_headers, body=body)
         except WebCaptureError:
             raise
         except TimeoutError as error:
@@ -643,13 +725,17 @@ def _checked_response_type(
     return content_type or media_type, media_type
 
 
-def _read_page(response: WebFetchResponse, content_type: str, media_type: str) -> _PageReading:
-    if media_type not in ALLOWED_CONTENT_TYPES:
+def _read_page(
+    response: WebFetchResponse, content_type: str, media_type: str, *, allow_data_types=False,
+) -> _PageReading:
+    if media_type not in ALLOWED_CONTENT_TYPES and not (
+        allow_data_types and media_type in DATA_TYPES
+    ):
         raise WebCaptureValidationError("Only HTML, XHTML, and plain-text pages can be read")
     match = re.search(r"(?:^|;)\s*charset\s*=\s*[\"']?([^;\s\"']+)", content_type, re.I)
     charset = match[1] if match and len(match[1]) <= 40 else None
     decoded, _ = _decode_text(response.body, declared_encoding=charset)
-    if media_type == "text/plain":
+    if media_type == "text/plain" or media_type in DATA_TYPES:
         return _PageReading(decoded, decoded.strip(), None)
     metadata = _HtmlMetadata()
     metadata.feed(decoded)
@@ -667,33 +753,212 @@ def _fetch_response(
     *,
     deadline: float,
     allow_pdf: bool = False,
+    chain: list[str] | None = None,
+    stop_event: Event | None = None,
+    accept: str | None = None,
+    headers: Mapping[str, str] | None = None,
+    max_wire_bytes: int | None = None,
+    max_response_bytes: int | None = None,
+    allow_downgrade: bool = True,
+    request_slot: _RequestSlot | None = None,
 ) -> tuple[ResolvedWebTarget, WebFetchResponse]:
+    _check_request_headers(accept, headers)
+    options = {}
+    if accept is not None:
+        options["accept"] = accept
+    if headers is not None:
+        options["headers"] = dict(headers)
+    if options:
+        # Existing injected transports can implement the original timeout-only
+        # protocol. Determine support before sending, never retry a failed GET.
+        params = signature(fetcher.fetch).parameters
+        if not any(p.kind == Parameter.VAR_KEYWORD for p in params.values()):
+            options = {name: value for name, value in options.items() if name in params}
     for redirect_count in range(MAX_REDIRECTS + 1):
         if time.monotonic() >= deadline:
             raise WebCaptureTimeoutError("The web page timed out")
-        target = replace(policy.resolve(url), allow_pdf=allow_pdf)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise WebCaptureTimeoutError("The web page timed out")
-        try:
-            response = fetcher.fetch(target, timeout_seconds=remaining)
-        except WebCaptureError:
-            raise
-        except TimeoutError as error:
-            raise WebCaptureTimeoutError("The web page timed out") from error
-        except Exception as error:
-            raise WebCaptureFetchError("The web page could not be fetched") from error
+        target = replace(
+            policy.resolve(url), allow_pdf=allow_pdf, stop_event=stop_event,
+            max_wire_bytes=max_wire_bytes, max_response_bytes=max_response_bytes,
+        )
+        if stop_event and stop_event.is_set():
+            raise WebCaptureFetchError("Web request stopped")
+        if chain is not None:
+            chain.append(target.url)
+        # Hold only the current validated host's slot, including when a redirect
+        # changes host. Record a cooldown before another request can enter it.
+        with request_slot(target.host, deadline) if request_slot else nullcontext():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or (stop_event and stop_event.is_set()):
+                raise WebCaptureTimeoutError("The web page timed out")
+            try:
+                response = fetcher.fetch(target, timeout_seconds=remaining, **options)
+            except WebCaptureError:
+                raise
+            except TimeoutError as error:
+                raise WebCaptureTimeoutError("The web page timed out") from error
+            except Exception as error:
+                raise WebCaptureFetchError("The web page could not be fetched") from error
+            if response.status in {429, 503}:
+                raise WebCaptureFetchError(
+                    f"The web page returned HTTP status {response.status}",
+                    status=response.status, retry_after=response.header("Retry-After"),
+                )
+            if response.status == 304 and headers is not None and not options.get("headers"):
+                raise WebCaptureFetchError("The publisher returned an unexpected 304 response")
+        if stop_event and stop_event.is_set():
+            raise WebCaptureFetchError("Web request stopped")
         if time.monotonic() >= deadline:
             raise WebCaptureTimeoutError("The web page timed out")
-        if _content_encoding(response.header("Content-Encoding")) == "identity":
-            _check_body_length(
-                _fixed_body_length(response.status, response.header), len(response.body),
-            )
         redirected = _redirect_url(target, response, redirect_count)
-        if redirected is None:
-            return target, response
-        url = redirected
+        if redirected is not None:
+            if (
+                not allow_downgrade and target.scheme == "https"
+                and normalize_web_url(redirected).scheme != "https"
+            ):
+                raise WebCaptureValidationError("A feed cannot redirect from HTTPS to HTTP")
+            # Validators belong exclusively to the first URL, even on the same host.
+            if "headers" in options:
+                options["headers"] = {}
+            url = redirected
+            continue
+        if 200 <= response.status < 300:
+            # Also enforce the contract on injected fetchers that return decoded bytes.
+            declared = _fixed_body_length(response.status, response.header)
+            identity = _content_encoding(response.header("Content-Encoding")) == "identity"
+            wire_size = max(declared or 0, len(response.body) if identity else 0)
+            if max_wire_bytes is not None and wire_size > max_wire_bytes:
+                raise WebCaptureTooLargeError("The compressed web response is too large")
+            if max_response_bytes is not None and len(response.body) > max_response_bytes:
+                raise WebCaptureTooLargeError("The expanded web response is too large")
+            if identity:
+                _check_body_length(declared, len(response.body))
+        return target, response
     raise WebCaptureValidationError("The web page redirected too many times")
+
+
+# DNS and HTTP header reads can outlast a socket timeout. Match the two feed
+# worker slots and keep a late resolver in its slot until the system call ends.
+_feed_fetches = ThreadPoolExecutor(max_workers=2, thread_name_prefix="feed-http")
+
+
+def public_feed_urls(
+    urls: Iterable[str], policy: PublicWebUrlPolicy, *, deadline: float,
+) -> list[str]:
+    """Check discovery candidates once per endpoint within the preview deadline."""
+    public = {}
+    accepted = []
+    for url in urls:
+        target = normalize_web_url(url)
+        endpoint = (target.host, target.port)
+        if endpoint not in public:
+            if time.monotonic() >= deadline:
+                break
+            pending = _feed_fetches.submit(policy.resolve, target.url)
+            try:
+                pending.result(timeout=max(0, deadline - time.monotonic()))
+            except TimeoutError:
+                pending.cancel()
+                break
+            except WebCaptureError:
+                public[endpoint] = False
+            else:
+                public[endpoint] = True
+        if public[endpoint]:
+            accepted.append(url)
+    return accepted
+
+
+def fetch_feed_url(
+    url: str,
+    policy: PublicWebUrlPolicy,
+    fetcher: WebFetcher,
+    *,
+    accept: str,
+    etag: str | None = None,
+    last_modified: str | None = None,
+    max_wire_bytes: int = 2 * 1024 * 1024,
+    max_response_bytes: int = 4 * 1024 * 1024,
+    request_slot: _RequestSlot | None = None,
+    deadline: float | None = None,
+) -> tuple[WebFetchResponse | None, list[str]]:
+    """Fetch one bounded feed representation and its validated redirect chain."""
+    if max_wire_bytes <= 0 or max_response_bytes <= 0:
+        raise WebCaptureValidationError("Feed byte limits must be positive")
+    etag, last_modified = feed_validators(etag, last_modified)
+    headers = {}
+    if etag:
+        headers["If-None-Match"] = etag
+    if last_modified:
+        headers["If-Modified-Since"] = last_modified
+    chain: list[str] = []
+    timeout = time.monotonic() + TOTAL_TIMEOUT_SECONDS
+    deadline = min(deadline, timeout) if deadline is not None else timeout
+    stop = Event()
+    pending = _feed_fetches.submit(
+        _fetch_response, url, policy, fetcher, deadline=deadline, chain=chain, stop_event=stop,
+        accept=accept, headers=headers, allow_downgrade=False, request_slot=request_slot,
+        max_wire_bytes=max_wire_bytes, max_response_bytes=max_response_bytes,
+    )
+    try:
+        _, response = pending.result(timeout=max(0, deadline - time.monotonic()))
+    except TimeoutError as error:
+        stop.set()
+        pending.cancel()
+        raise WebCaptureTimeoutError("The feed request timed out") from error
+    if response.status == 304:
+        return None, chain
+    if response.status != 200:
+        raise WebCaptureFetchError(
+            f"The feed returned HTTP status {response.status}", status=response.status,
+        )
+    if response.header("Content-Range") is not None or not response.body:
+        raise WebCaptureFetchError("The feed response is partial or empty")
+    return response, chain
+
+
+@dataclass(frozen=True, slots=True)
+class StagedWebPage:
+    original_url: str
+    final_url: str
+    status: int
+    content_type: str
+    raw_bytes: bytes
+    content_hash: str
+    extracted_text: str
+    title: str
+    media_kind: str
+    warnings: tuple[str, ...] = ()
+    url_chain: tuple[str, ...] = ()
+    captured_at: datetime = field(default_factory=lambda: datetime.now(UTC).replace(tzinfo=None))
+
+
+def stage_web_page(
+    url: str, policy: PublicWebUrlPolicy, fetcher: WebFetcher, *, allow_data_types: bool = True,
+    stop_event: Event | None = None,
+) -> StagedWebPage:
+    """Acquire just the requested resource. Publishing it never follows secondary links."""
+    chain = []
+    target, response = _fetch_response(
+        url, policy, fetcher, deadline=time.monotonic() + TOTAL_TIMEOUT_SECONDS,
+        allow_pdf=True, chain=chain, stop_event=stop_event,
+    )
+    content_type, media = _checked_response_type(response, allow_pdf=True)
+    warnings = ()
+    if media == PDF_MEDIA_TYPE:
+        if not response.body.startswith(PDF_HEADER):
+            raise WebCaptureValidationError("The PDF header is missing")
+        title = Path(_asset_file_name(target.url, media)).stem
+        text = ""
+        warnings = ("PDF text extraction is deferred until this file is saved.",)
+    else:
+        reading = _read_page(response, content_type, media, allow_data_types=allow_data_types)
+        title, text = reading.title or target.host, reading.text
+    return StagedWebPage(
+        chain[0], target.url, response.status, content_type, response.body,
+        hashlib.sha256(response.body).hexdigest(), text, title[:160], media,
+        warnings, tuple(chain),
+    )
 
 
 def fetch_public_page(
@@ -808,62 +1073,72 @@ class WebCaptureService:
 
     def _find_receipt(self, client_capture_id: str) -> tuple[WebSnapshot, str | None] | None:
         with session_scope(self.knowledge.sessions) as session:
-            snapshot = session.scalar(
-                select(WebSnapshot).where(
-                    WebSnapshot.client_capture_id == client_capture_id
-                )
-            )
-            if snapshot is not None:
-                return snapshot, snapshot.request_fingerprint
-            alias = session.get(Revision, f"{_CAPTURE_REUSED}:{client_capture_id}")
-            if alias is None:
-                return None
-            snapshot = session.get(WebSnapshot, alias.target_id)
-            if snapshot is None:
-                raise WebCaptureConflictError("clientCaptureId belongs to a deleted web capture")
-            if alias.reason is None:
-                raise WebCaptureFetchError("The stored web capture receipt is incomplete")
-            return snapshot, alias.reason
+            return self._receipt(session, client_capture_id)
+
+    @staticmethod
+    def _receipt(session, client_capture_id):
+        snapshot = session.scalar(select(WebSnapshot).where(
+            WebSnapshot.client_capture_id == client_capture_id
+        ))
+        if snapshot is not None:
+            return snapshot, snapshot.request_fingerprint
+        alias = session.get(Revision, f"{_CAPTURE_REUSED}:{client_capture_id}")
+        if alias is None:
+            return None
+        snapshot = session.get(WebSnapshot, alias.target_id)
+        if snapshot is None:
+            raise WebCaptureConflictError("clientCaptureId belongs to a deleted web capture")
+        if alias.reason is None:
+            raise WebCaptureFetchError("The stored web capture receipt is incomplete")
+        return snapshot, alias.reason
 
     def _reuse_library_snapshot(
         self, intent: _WebCaptureIntent, client_capture_id: str | None, *urls: str,
+        session: Session | None = None, content_hash: str | None = None,
     ) -> WebCaptureOut | None:
-        knowledge_base_id = intent.knowledge_base_id
-        if knowledge_base_id is None:
-            return None
-        with session_scope(self.knowledge.sessions) as session:
-            if client_capture_id is not None:
-                # Keep eligibility stable until the new receipt is committed.
-                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
-            library = session.get(KnowledgeBaseRecord, knowledge_base_id)
-            if library is None or library.trashed_at is not None:
-                raise LookupError(f"Knowledge Base {knowledge_base_id} was not found")
-            snapshot = session.scalar(
-                select(WebSnapshot)
-                .join(Source)
-                .join(KnowledgeBaseSource, KnowledgeBaseSource.source_id == Source.id)
-                .where(
-                    KnowledgeBaseSource.knowledge_base_id == knowledge_base_id,
-                    Source.trashed_at.is_(None),
-                    or_(WebSnapshot.original_url.in_(urls), WebSnapshot.final_url.in_(urls)),
-                )
-                .order_by(WebSnapshot.captured_at, WebSnapshot.id)
-                .limit(1)
-            )
-            if snapshot is None:
+        base = intent.knowledge_base_id
+        if session is None:
+            if base is None:
                 return None
-            if client_capture_id is not None:
-                _record_snapshot_event(
-                    session, snapshot, action=_CAPTURE_REUSED,
-                    key=client_capture_id, reason=intent.fingerprint,
+            with session_scope(self.knowledge.sessions) as db:
+                if client_capture_id is not None:
+                    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                return self._reuse_library_snapshot(
+                    intent, client_capture_id, *urls, session=db, content_hash=content_hash,
                 )
-                # Check the primary receipt while holding the write transaction.
-                session.flush()
-                if session.scalar(select(WebSnapshot.id).where(
-                    WebSnapshot.client_capture_id == client_capture_id,
-                )) is not None:
-                    raise WebCaptureConflictError(_CAPTURE_REQUEST_CONFLICT)
-            return self._duplicate_result(session, snapshot)
+        memberships = select(KnowledgeBaseSource.source_id)
+        if base is None:
+            # Staged Home captures belong to the unfiled Inbox.
+            eligible = Source.id.not_in(memberships)
+        else:
+            library = session.get(KnowledgeBaseRecord, base)
+            if library is None or library.trashed_at is not None:
+                raise LookupError(f"Knowledge Base {base} was not found")
+            eligible = Source.id.in_(memberships.where(
+                KnowledgeBaseSource.knowledge_base_id == base,
+            ))
+        matches = [WebSnapshot.original_url.in_(urls), WebSnapshot.final_url.in_(urls)]
+        if content_hash:
+            matches.append(WebSnapshot.content_hash == content_hash)
+        snapshot = session.scalar(
+            select(WebSnapshot).join(Source)
+            .where(eligible, Source.trashed_at.is_(None), or_(*matches))
+            .order_by(WebSnapshot.captured_at, WebSnapshot.id)
+            .limit(1)
+        )
+        if snapshot is None:
+            return None
+        if client_capture_id is not None:
+            _record_snapshot_event(
+                session, snapshot, action=_CAPTURE_REUSED,
+                key=client_capture_id, reason=intent.fingerprint,
+            )
+            session.flush()
+            if session.scalar(select(WebSnapshot.id).where(
+                WebSnapshot.client_capture_id == client_capture_id,
+            )) is not None:
+                raise WebCaptureConflictError(_CAPTURE_REQUEST_CONFLICT)
+        return self._duplicate_result(session, snapshot)
 
     def _replay(
         self,
@@ -1149,10 +1424,20 @@ class WebCaptureService:
                 note=note,
             )
 
-    async def capture(self, payload: WebCaptureInput) -> WebCaptureOut:
+    async def capture(
+        self, payload: WebCaptureInput, *, internal_capture_id: str | None = None,
+    ) -> WebCaptureOut:
         intent = _capture_intent(payload)
         client_capture_id = payload.client_capture_id
-        async with _capture_lock(client_capture_id):
+        if internal_capture_id is not None:
+            if client_capture_id is not None or not (
+                8 <= len(internal_capture_id) <= 128
+                and re.fullmatch(r"[A-Za-z0-9_-]+:[A-Za-z0-9_-]+", internal_capture_id)
+            ):
+                raise WebCaptureValidationError("Expected a single namespaced internal capture ID")
+            client_capture_id = internal_capture_id
+        # Namespaced request IDs must never collide with the nested library lock.
+        async with _capture_lock(f"request:{client_capture_id}" if client_capture_id else None):
             if client_capture_id and (existing := self._find_receipt(client_capture_id)):
                 return self._replay(existing, intent)
             try:
@@ -1161,3 +1446,98 @@ class WebCaptureService:
                 if client_capture_id and (existing := self._find_receipt(client_capture_id)):
                     return self._replay(existing, intent)
                 raise
+
+
+class PublishedWebPage(WebCaptureOut):
+    """A staged save must distinguish existing sources from those owned by Undo."""
+
+    reused: bool = False
+
+
+def publish_staged_web_page(
+    session: Session,
+    knowledge_service: KnowledgeService,
+    asset_service: AssetService,
+    staged: StagedWebPage,
+    *,
+    knowledge_base_id: str | None = None,
+    client_capture_id: str | None = None,
+) -> PublishedWebPage:
+    """Attach the reviewed bytes and the reading in the caller's transaction."""
+    from gunther.actions_store import _store_asset
+    from gunther.asset_service import _safe_name
+
+    digest = hashlib.sha256(staged.raw_bytes).hexdigest()
+    if digest != staged.content_hash:
+        raise WebCaptureConflictError("The staged web file changed after review")
+    if knowledge_base_id == HOME_SCOPE:
+        knowledge_base_id = None
+    intent = _capture_intent(WebCaptureInput(
+        url=staged.original_url, knowledge_base_id=knowledge_base_id,
+        client_capture_id=client_capture_id,
+    ))
+    service = WebCaptureService(
+        asset_service, knowledge_service, SystemWebResolver(), PinnedHttpFetcher(),
+    )
+    if client_capture_id and (receipt := service._receipt(session, client_capture_id)):
+        prior, fingerprint = receipt
+        if fingerprint != intent.fingerprint or (
+            prior.client_capture_id == client_capture_id and prior.content_hash != digest
+        ):
+            raise WebCaptureConflictError(_CAPTURE_REQUEST_CONFLICT)
+        replay = service._duplicate_result(session, prior, idempotent_replay=True)
+        return PublishedWebPage(**replay.model_dump(), reused=True)
+    final_url = normalize_web_url(staged.final_url).url
+    if existing := service._reuse_library_snapshot(
+        intent, client_capture_id, intent.normalized_url, final_url,
+        session=session, content_hash=digest,
+    ):
+        return PublishedWebPage(**existing.model_dump(), reused=True)
+    suffix = DATA_TYPES.get(staged.media_kind)
+    name = _safe_name(
+        "snapshot" + suffix if suffix else _asset_file_name(staged.final_url, staged.media_kind)
+    )
+    with tempfile.TemporaryDirectory() as directory:
+        file = Path(directory) / name
+        file.write_bytes(staged.raw_bytes)
+        asset = _store_asset(session, file, staged.media_kind, asset_service, expected_hash=digest)
+    if asset.content_hash != digest:
+        raise WebCaptureConflictError("The managed web snapshot failed verification")
+    snapshot = WebSnapshot(
+        id=f"wbs_{uuid4().hex}", client_capture_id=client_capture_id,
+        request_fingerprint=intent.fingerprint, original_url=intent.normalized_url,
+        final_url=final_url, captured_at=staged.captured_at, status=staged.status,
+        content_type=staged.content_type, content_hash=digest,
+    )
+    pdf = staged.media_kind == PDF_MEDIA_TYPE
+    kind = "file" if pdf else "link"
+    source = Source(
+        id=f"src_{uuid4().hex}", title=staged.title, kind=kind, asset_id=asset.id,
+        content=WebCaptureService._source_content(snapshot, staged.extracted_text, ""),
+        content_hash=source_fingerprint(staged.title, kind, snapshot.id),
+    )
+    session.add(source)
+    session.flush()
+    WebCaptureService._link_snapshot(session, source, snapshot)
+    if knowledge_base_id:
+        knowledge_service._ensure_source_memberships(session, knowledge_base_id, [source.id])
+    if pdf:
+        enqueue_asset_parse(session, source.id)
+    else:
+        knowledge_service.index.add_source(session, source)
+        job = enqueue(
+            session, source.id, "extract_assertions",
+            analysis_job_key(source.id, source.content_hash),
+        )
+        if knowledge_service.extractor is None:
+            job.state, job.error = "needs_model", str(AnalysisNeedsModel())
+    session.flush()
+    return PublishedWebPage(
+        asset=asset_service._out(asset),
+        import_result=ImportResultOut(
+            source=knowledge_service._source_summary(session, source),
+            created=ImportCountsOut(entities=0, assertions=0),
+            extraction_mode=knowledge_service.extraction_mode, duplicate=False,
+        ),
+        snapshot=WebCaptureService._snapshot_out(snapshot),
+    )

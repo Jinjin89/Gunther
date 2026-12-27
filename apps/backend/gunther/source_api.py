@@ -4,7 +4,10 @@ from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse
+from sqlalchemy import select
+from sqlalchemy.orm import load_only
 
+from gunther.actions_store import compute_upstream_staleness, parse_source_origin
 from gunther.api_common import _declared_body_size, _service
 from gunther.asset_service import (
     AssetNotFoundError,
@@ -12,6 +15,7 @@ from gunther.asset_service import (
     AssetTooLargeError,
     AssetValidationError,
 )
+from gunther.models import Source
 from gunther.schemas import (
     AssertionOut,
     AssetCaptureOut,
@@ -128,8 +132,19 @@ async def capture_web(payload: WebCaptureInput, request: Request) -> WebCaptureO
 @capture_router.get("/assets/{asset_id}", response_class=FileResponse)
 def download_asset(asset_id: str, request: Request) -> FileResponse:
     try:
-        path, media_type, file_name = _assets(request).download(asset_id)
-        return FileResponse(path, media_type=media_type, filename=file_name)
+        assets = _assets(request)
+        path, media_type, file_name = assets.download(asset_id)
+        # The shared storage budget also covers non-asset data. Only serve the
+        # verified original inside this workspace's managed asset directory.
+        root = assets.assets_dir.absolute()
+        try:
+            assets.storage_budget.assert_safe_path(root)
+            original = path.resolve(strict=True)
+        except (ValueError, OSError, StorageBudgetError) as error:
+            raise AssetNotFoundError("Asset unavailable") from error
+        if root not in original.parents or not original.is_file():
+            raise AssetNotFoundError("Asset unavailable")
+        return FileResponse(original, media_type=media_type, filename=file_name)
     except AssetNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
 
@@ -185,15 +200,34 @@ def file_notebook_note(
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 
+def _with_origins[T: SourceSummaryOut](request: Request, entries: list[T]) -> list[T]:
+    """Attach live lineage without reloading the source text for every summary."""
+    if not entries:
+        return entries
+    ids = {entry.id for entry in entries}
+    with _service(request).sessions() as session:
+        sources = session.scalars(
+            select(Source).options(load_only(Source.id, Source.origin_json))
+            .where(Source.id.in_(ids), Source.origin_json.is_not(None))
+        )
+        origins = {source.id: parse_source_origin(source) for source in sources}
+        stale = compute_upstream_staleness(session, origins)
+    for entry in entries:
+        entry.origin = origins.get(entry.id)
+        entry.is_derived = (entry.origin or {}).get("kind") == "tool_run"
+        entry.upstream_stale = stale.get(entry.id, False)
+    return entries
+
+
 @router.get("/sources", response_model=list[SourceSummaryOut])
 def sources(request: Request) -> list[SourceSummaryOut]:
-    return _service(request).list_sources()
+    return _with_origins(request, _service(request).list_sources())
 
 
 @router.get("/sources/{source_id}", response_model=SourceDetailOut)
 def source(source_id: str, request: Request) -> SourceDetailOut:
     try:
-        return _service(request).get_source(source_id)
+        return _with_origins(request, [_service(request).get_source(source_id)])[0]
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
 
@@ -201,7 +235,8 @@ def source(source_id: str, request: Request) -> SourceDetailOut:
 @router.patch("/sources/{source_id}", response_model=SourceSummaryOut)
 def rename_source(source_id: str, payload: RenameSourceInput, request: Request) -> SourceSummaryOut:
     try:
-        return _service(request).rename_source(source_id, payload.title)
+        renamed = _service(request).rename_source(source_id, payload.title)
+        return _with_origins(request, [renamed])[0]
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
 
@@ -213,7 +248,9 @@ def file_source(
     request: Request,
 ) -> FileSourceOut:
     try:
-        return _service(request).file_source(source_id, payload)
+        result = _service(request).file_source(source_id, payload)
+        _with_origins(request, [result.source])
+        return result
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
 
@@ -223,7 +260,8 @@ def file_source(
     response_model=list[SourceSummaryOut],
 )
 def knowledge_base_sources(knowledge_base_id: str, request: Request) -> list[SourceSummaryOut]:
-    return _service(request).list_knowledge_base_sources(knowledge_base_id)
+    entries = _service(request).list_knowledge_base_sources(knowledge_base_id)
+    return _with_origins(request, entries)
 
 
 @router.post(

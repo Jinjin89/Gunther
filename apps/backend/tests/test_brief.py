@@ -16,6 +16,7 @@ from gunther.brief import (
     diff_brief,
     dump,
     edited_paths,
+    is_substring_quote,
     load,
     render,
 )
@@ -33,6 +34,15 @@ def keep(
         answered_id=answered_id,
     )
     return updated, fake
+
+
+def test_substring_quote_uses_the_users_contiguous_words() -> None:
+    text = "请翻译这句话：「Straße und\n  Platz」然后解释。"
+    assert is_substring_quote(quote="  “STRASSE  und Platz” ", text=text)
+    assert is_substring_quote("「请翻译这句话」", text)
+    assert not is_substring_quote("Straße Platz", text)
+    assert not is_substring_quote("请翻译这句话然后解释", text)
+    assert not is_substring_quote("  「   」 ", text)
 
 
 def test_settled_needs_sources_or_the_users_agreement() -> None:
@@ -283,17 +293,16 @@ def test_the_brief_reaches_the_planner_and_writer(tmp_path: Path) -> None:
         client.post(f"/api/sessions/{session_id}/brief/refresh", headers=SIDECAR)
         fake.requests.clear()
         ask(client, session_id, "And the lung?")
-    planning = str(requests_of(fake, is_planning)[0]["messages"][-1]["content"])
-    heading = "Conversation brief (what the user wants; follow its constraints):"
-    assert planning.startswith(f"{heading}\nGoal: Brief the mayor\nConstraints:\n- Under one page")
+    planning = requests_of(fake, is_planning)[0]["messages"][-1]["content"]
+    brief = "Goal: Brief the mayor\nConstraints:\n- Under one page"
     writing = [
-        str(r["messages"][-1]["content"])
+        r["messages"][-1]["content"]
         for r in fake.requests
-        if "Latest message:\nAnd the lung?" in str(r["messages"][-1]["content"])
-        and not is_planning(r)
-        and "The pool" in str(r["messages"][-1]["content"])
+        if not r.get("response_format") and "And the lung?" in r["messages"][-1]["content"]
     ]
-    assert writing and writing[0].startswith(heading)
+    assert writing
+    for prompt in (planning, writing[0]):
+        assert prompt.index("The pool:") < prompt.index(brief) < prompt.index("And the lung?")
 
 
 def test_brief_patch_schema_declares_optional_message_id(tmp_path: Path) -> None:

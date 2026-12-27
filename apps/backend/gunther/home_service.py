@@ -6,9 +6,11 @@ import json
 import logging
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from pydantic import ValidationError
 from sqlalchemy import (
     and_,
     case,
@@ -30,6 +32,7 @@ from gunther import key_result_index, vector_index
 from gunther.artifact_read import ArtifactIntegrityError, live_artifact_message
 from gunther.content import search_tokens
 from gunther.document_structure import evidence_eligible
+from gunther.feeds import feeds_home_counts
 from gunther.key_results import usable_links
 from gunther.library_service import inbox_queries
 from gunther.models import (
@@ -464,24 +467,29 @@ def home_summary(service: KnowledgeService, workspace_id: str) -> HomeSummaryOut
             raise LookupError("The verified workspace identity was not found")
         issues = []
 
-        def section(name, read):
+        def section(name, read, empty):
             try:
                 return read(session)
             except (ArtifactIntegrityError, ValueError, TypeError, IntegrityError, DataError,
                     OperationalError):
                 logger.warning("Home could not read %s", name, exc_info=True)
-                issues.append(HomeSectionIssueOut(
-                    section=name, message=f"Could not read {name.replace('_', ' ')}.",
-                ))
-                return HomeInboxSummaryOut() if name == "inbox" else []
+                # A section can ship before its issue label is in the shared
+                # contract. A diagnostic must never break the fallback.
+                with suppress(ValidationError):
+                    issues.append(HomeSectionIssueOut(
+                        section=name, message=f"Could not read {name.replace('_', ' ')}.",
+                    ))
+                return empty
 
+        unread, subscribed = section("feeds", feeds_home_counts, (0, 0))
         return HomeSummaryOut(
             workspace_id=workspace_id, as_of=_timestamp(utc_now()),
-            chats=section("chats", _chats),
-            outputs=section("outputs", lambda s: _outputs(s, workspace_id, issues)),
-            captures=section("captures", _captures),
-            key_results=section("key_results", _key_results),
-            inbox=section("inbox", _inbox), issues=issues,
+            feeds_unread=unread, feeds_subscribed=subscribed,
+            chats=section("chats", _chats, []),
+            outputs=section("outputs", lambda s: _outputs(s, workspace_id, issues), []),
+            captures=section("captures", _captures, []),
+            key_results=section("key_results", _key_results, []),
+            inbox=section("inbox", _inbox, HomeInboxSummaryOut()), issues=issues,
         )
 
 

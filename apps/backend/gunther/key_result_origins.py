@@ -29,6 +29,7 @@ from gunther.models import (
     KnowledgeUnit,
     KnowledgeUnitRevision,
     SessionMessage,
+    Source,
 )
 from gunther.outputs import document_units, section_hash
 from gunther.schemas import ConversationCitationOut
@@ -45,22 +46,42 @@ def _citations(saved: str) -> list[ConversationCitationOut]:
     return [ConversationCitationOut.model_validate(row) for row in json.loads(saved or "[]")]
 
 
-def _library_citation(citation: ConversationCitationOut) -> bool:
-    return citation.kind == "library" and bool(citation.source_id)
+def _derived_source_ids(session: Session, citations: list[ConversationCitationOut]) -> set[str]:
+    ids = {citation.source_id for citation in citations if citation.source_id}
+    if not ids:
+        return set()
+    return set(session.scalars(
+        select(Source.id).where(Source.id.in_(ids), Source.origin_field("kind") == "tool_run")
+    ))
 
 
-def _claims(rows: Iterable[dict], cited: dict[int, ConversationCitationOut]) -> list[Claim]:
+def _is_excluded_citation(citation: ConversationCitationOut, derived_source_ids: set[str]) -> bool:
+    return (
+        citation.kind != "library" or not citation.source_id
+        or citation.source_id in derived_source_ids
+    )
+
+
+def _claims(
+    rows: Iterable[dict], cited: dict[int, ConversationCitationOut], derived_source_ids: set[str],
+) -> list[Claim]:
     claims = []
     for row in rows:
         text = row.get("text") or ""
         if has_checker_marks(text):
             continue
-        citations = tuple(
-            cited[ref] for ref in row.get("refs", [])
-            if ref in cited and _library_citation(cited[ref])
-        )
-        if citations and (plain := claim_text(text)):
-            claims.append(Claim(plain, claim_text(row.get("tableHeader") or ""), citations))
+        # Dropping a single reference would misattribute a computed result to
+        # the remaining papers. Unknown references are unsafe for the same reason.
+        refs = row.get("refs") or []
+        if not refs or any(
+            ref not in cited or _is_excluded_citation(cited[ref], derived_source_ids)
+            for ref in refs
+        ):
+            continue
+        if plain := claim_text(text):
+            claims.append(Claim(
+                plain, claim_text(row.get("tableHeader") or ""), tuple(cited[ref] for ref in refs),
+            ))
     return claims
 
 
@@ -75,17 +96,16 @@ def _ignore_answer(message: SessionMessage, context: dict) -> bool:
 
 def enqueue_answer(session: Session, base_id: str, message: SessionMessage) -> None:
     """Called for a saved answer in a live library, including when Home is filed."""
-    if not _ignore_answer(message, json.loads(message.context_json or "{}")) and any(
-        _library_citation(citation) for citation in _citations(message.citations_json)
-    ):
+    if _answer_claims(session, message, message.content):
         key_results.enqueue(session, base_id, "answer", message.id)
 
 
-def _answer_claims(message: SessionMessage, text: str) -> list[Claim]:
+def _answer_claims(session: Session, message: SessionMessage, text: str) -> list[Claim]:
     context = json.loads(message.context_json or "{}")
     if _ignore_answer(message, context):
         return []
     citations = _citations(message.citations_json)
+    derived_source_ids = _derived_source_ids(session, citations)
     coverage = context.get("coverage") or {}
     if coverage.get("status") == "complete" and text == message.content:
         if coverage.get("answerHash") != hashlib.sha256(text.encode()).hexdigest():
@@ -95,15 +115,16 @@ def _answer_claims(message: SessionMessage, text: str) -> list[Claim]:
         by_pool = {citation.ref or n: citation for n, citation in enumerate(citations, 1)}
         return _claims(
             (row for row in coverage.get("claims", []) if row.get("verdict") == "supported"),
-            by_pool,
+            by_pool, derived_source_ids,
         )
     return _claims(
         check_claims(collapse_citations(text), {}), dict(enumerate(citations, 1)),
+        derived_source_ids,
     )
 
 
 def _output_claims(
-    artifact: Artifact, records: dict[str, dict],
+    session: Session, artifact: Artifact, records: dict[str, dict],
 ) -> list[Claim]:
     hashes = {section_hash(unit) for unit in document_units(artifact.content, artifact.kind)}
     citations = _citations(artifact.citations_json)
@@ -115,6 +136,7 @@ def _output_claims(
             if row["stage"] == "checker" and row.get("label", row["verdict"]) == "supported"
         ),
         {citation.ref or n: citation for n, citation in enumerate(citations, 1)},
+        _derived_source_ids(session, citations),
     )
 
 
@@ -136,13 +158,13 @@ def enqueue_output(
         checked_edit and artifact.origin == "edit"
     ):
         return
-    claims = _output_claims(artifact, records)
+    claims = _output_claims(session, artifact, records)
     if not claims:
         return
     if artifact.origin in ("revise", "rebuild") and artifact.supersedes_artifact_id:
         parent = session.get(Artifact, artifact.supersedes_artifact_id)
         if parent and _supported_pairs(claims) == _supported_pairs(
-            _output_claims(parent, latest_check_records(session, parent))
+            _output_claims(session, parent, latest_check_records(session, parent))
         ):
             return
     key_results.enqueue(session, artifact.knowledge_base_id, "output", artifact.id)
@@ -187,12 +209,12 @@ def read_claims(session: Session, job: KeyResultJob) -> list[Claim]:
         if artifact is None:
             return []
         _verified_payload(session, artifact)
-        return _output_claims(artifact, latest_check_records(session, artifact))
+        return _output_claims(session, artifact, latest_check_records(session, artifact))
     if job.origin_kind == "saved_answer":
         saved = _saved_answer(session, job)
-        return _answer_claims(saved[1], saved[0]) if saved else []
+        return _answer_claims(session, saved[1], saved[0]) if saved else []
     answer = _answer(session, job)
-    return _answer_claims(answer, answer.content) if answer else []
+    return _answer_claims(session, answer, answer.content) if answer else []
 
 
 def available(session: Session, job: KeyResultJob) -> bool:

@@ -297,6 +297,39 @@ describe("LiveAnswer", () => {
 });
 
 describe("AgentSteps", () => {
+  it.each([
+    ["run_python", "code-xml"],
+    ["write_file", "file-pen-line"],
+    ["web.fetch", "earth"],
+    ["library.save", "folder-plus"],
+    ["library.organize", "folder-plus"],
+    ["folder.export", "folder-output"],
+    ["command", "cpu"],
+    ["command.registered-id", "cpu"],
+    ["mcp.server-id.list", "plug"],
+  ])("labels %s with its icon and elapsed time, without a search count", (tool, icon) => {
+    render(<AgentSteps steps={[
+      { tool, label: "Prepared output", query: "", found: 0, error: null, wallMs: 1800, status: "completed" },
+    ]} />);
+    const step = screen.getByRole("listitem");
+    expect(step.querySelector(`svg.lucide-${icon}`)).toBeInTheDocument();
+    expect(within(step).getByText("1.8s")).toBeVisible();
+    expect(step).not.toHaveTextContent("nothing found");
+  });
+
+  it("shows the final error line and lets the reader reveal the earlier details of a saved run", async () => {
+    render(<AgentSteps steps={[
+      { tool: "run_python", label: "Generated table", query: "", found: 0, wall_ms: 1240,
+        status: "failed", error: "While reading row 7\nValueError: invalid number\n" },
+    ]} />);
+    expect(screen.getByText("1.2s")).toBeVisible();
+    const summary = screen.getByText("ValueError: invalid number");
+    expect(summary).toBeVisible();
+    expect(screen.getByText("While reading row 7")).not.toBeVisible();
+    await userEvent.click(summary);
+    expect(screen.getByText("While reading row 7")).toBeVisible();
+  });
+
   it("shows a spinner and the running label while checking citations", () => {
     render(<AgentSteps steps={[
       { tool: "check", label: "Checked citations", query: "", found: 0, error: null, running: true },

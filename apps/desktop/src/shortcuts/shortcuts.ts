@@ -9,7 +9,7 @@ import { isImeEvent } from "./ime";
  * disagree. Combos use `mod` for ⌘ on macOS and Ctrl elsewhere.
  */
 
-export type ShortcutGroup = "General" | "Go to" | "Capture" | "Inbox and items" | "Writing" | "Recordings";
+export type ShortcutGroup = "General" | "Go to" | "Capture" | "Inbox and items" | "Feeds" | "Writing" | "Recordings";
 
 export interface ShortcutSpec {
   id: string;
@@ -33,6 +33,7 @@ export const SHORTCUTS = [
   { id: "go-home", keys: ["mod+1"], label: "Home", group: "Go to" },
   { id: "go-libraries", keys: ["mod+2"], label: "Libraries", group: "Go to" },
   { id: "go-inbox", keys: ["mod+3"], label: "Inbox", group: "Go to" },
+  { id: "go-feeds", keys: ["mod+4"], label: "Feeds", group: "Go to" },
   { id: "dictate", keys: ["mod+shift+m"], label: "Speak your question (voice input)", group: "General" },
   { id: "global-dictation", keys: ["alt+space"], label: "Voice input to clipboard (macOS, global)", group: "General" },
   { id: "capture", keys: ["mod+shift+c"], label: "Open Capture", group: "Capture" },
@@ -46,6 +47,13 @@ export const SHORTCUTS = [
   { id: "item-primary", keys: ["mod+enter"], label: "File or accept the open item", group: "Inbox and items" },
   { id: "item-trash", keys: ["mod+backspace"], label: "Move to Trash", group: "Inbox and items" },
   { id: "undo", keys: ["mod+z"], label: "Undo moving to Trash", group: "Inbox and items" },
+  { id: "feed-import", keys: ["s"], label: "Import to a library", group: "Feeds" },
+  { id: "feed-inbox", keys: ["i"], label: "Import to Inbox", group: "Feeds" },
+  { id: "feed-bookmark", keys: ["b"], label: "Toggle bookmark", group: "Feeds" },
+  { id: "feed-dismiss", keys: ["e"], label: "Dismiss item", group: "Feeds" },
+  { id: "feed-ask", keys: ["a"], label: "Ask about selection", group: "Feeds" },
+  { id: "feed-refresh", keys: ["r"], label: "Refresh feeds", group: "Feeds" },
+  { id: "feed-select", keys: ["x"], label: "Toggle item selection", group: "Feeds" },
   { id: "note-edit", keys: ["e"], label: "Edit the open note", group: "Writing" },
   { id: "note-preview", keys: ["mod+e"], label: "Switch writing and preview", group: "Writing" },
   { id: "format-bold", keys: ["mod+b"], label: "Bold", group: "Writing" },

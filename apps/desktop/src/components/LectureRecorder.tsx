@@ -867,14 +867,31 @@ export const LectureRecorder = forwardRef<LectureRecorderHandle, LectureRecorder
   };
 
   const openTranscriptionSocket = (context: string) => {
-    if (!transcriptionEnabledRef.current) return;
+    const { signal } = transcriptWorkRef.current;
+    const isCurrent = () => !signal.aborted && transcriptionEnabledRef.current && !!streamRef.current
+      && phaseRef.current !== "stopped" && phaseRef.current !== "error";
+    if (!isCurrent()) return;
+    setProvider("connecting");
+    const reconnect = () => {
+      if (!isCurrent()) return;
+      reconnectAttemptsRef.current += 1;
+      if (reconnectAttemptsRef.current > 8) {
+        setProvider("local-only");
+        setNotice("Live transcription could not reconnect. The complete audio continues saving locally.");
+        return;
+      }
+      const delay = Math.min(8_000, 750 * 2 ** (reconnectAttemptsRef.current - 1));
+      reconnectTimerRef.current = window.setTimeout(() => openTranscriptionSocket(context), delay);
+    };
     // The connection starts at the oldest audio still waiting: queued audio keeps its true place.
-    const socket = openLiveTranscription(context, "recording", {
+    void openLiveTranscription([context, "recording", {
       offsetMs: pendingPcmRef.current[0]?.offsetMs ?? currentClockMs(),
       recordingId: recordingSessionRef.current?.id,
-    });
+    }], isCurrent, (socket) => attachTranscriptionSocket(socket, reconnect)).catch(reconnect);
+  };
+
+  const attachTranscriptionSocket = (socket: WebSocket, reconnect: () => void) => {
     socketRef.current = socket;
-    setProvider("connecting");
     // Whether this socket replaces one that dropped (the first connection has nothing to catch up on).
     const reconnecting = reconnectAttemptsRef.current > 0;
     // Audio captured while the socket opened goes first, in order, before anything new.
@@ -946,17 +963,11 @@ export const LectureRecorder = forwardRef<LectureRecorderHandle, LectureRecorder
       }
     };
     socket.onclose = () => {
+      if (socketRef.current !== socket) return;
+      socketRef.current = null;
       releaseFlushWaiters();
-      if (!transcriptionEnabledRef.current || !streamRef.current || phaseRef.current === "stopped" || phaseRef.current === "error") return;
-      if (socketRef.current === socket) requeueUnheardAudio();
-      reconnectAttemptsRef.current += 1;
-      if (reconnectAttemptsRef.current > 8) {
-        setProvider("local-only");
-        setNotice("Live transcription could not reconnect. The complete audio continues saving locally.");
-        return;
-      }
-      const delay = Math.min(8_000, 750 * 2 ** (reconnectAttemptsRef.current - 1));
-      reconnectTimerRef.current = window.setTimeout(() => openTranscriptionSocket(context), delay);
+      if (transcriptionEnabledRef.current) requeueUnheardAudio();
+      reconnect();
     };
   };
 

@@ -16,12 +16,8 @@ from fake_models import (
     agent_replies,
     api_error,
     gateway,
-    is_auditing,
-    is_checking,
     is_framing,
-    is_grading,
     is_grading_notes,
-    is_keeping_brief,
     is_looking_up,
     is_planning,
     is_revising,
@@ -33,7 +29,7 @@ from sqlalchemy import select
 
 from evals.sse import AnswerStreamError, ask_turn, read_events
 from gunther import online_search, trace
-from gunther.agent import FORMAT, WRITER, AskAgent, writer_prompt
+from gunther.agent import CORE_SYSTEM, FORMAT, WRITE_STAGE, AskAgent, writer_prompt
 from gunther.answer_runs import AnswerRun
 from gunther.ask_research import Budget
 from gunther.ask_turns import conversation_history
@@ -46,6 +42,7 @@ from gunther.citations import (
     sentence_spans,
 )
 from gunther.config import Settings
+from gunther.context import STOPPED_MARKER
 from gunther.database import session_scope
 from gunther.evidence import Evidence, Tool, Toolbox, ToolFailure
 from gunther.llm import Turn
@@ -102,16 +99,8 @@ def writer_prompts(fake: FakeProvider) -> list[str]:
     return [
         str(r["messages"][-1]["content"])
         for r in fake.requests
-        if not is_planning(r)
-        and not is_grading(r)
-        and not is_grading_notes(r)
-        and not is_checking(r)
-        and not is_auditing(r)
-        and not is_sentence_checking(r)
-        and not is_looking_up(r)
-        and not is_keeping_brief(r)
-        and not is_revising(r)
-        and not is_framing(r)
+        if r["messages"][0]["content"] == CORE_SYSTEM
+        and WRITE_STAGE in r["messages"][-1]["content"]
     ]
 
 
@@ -295,19 +284,19 @@ def claim_run(lookups: dict, found: list[Evidence], answer: str, listed: tuple[i
     fake = FakeProvider(
         agent_replies(answer, {"action": "answer"}, lookups=lookups, checked=facts(*listed))
     )
-    result = run(fake, box(web(lambda q: list(found))), "Tell me")
+    result = run(fake, box(lib(lambda q: list(found))), "Tell me")
     return fake, result
 
 
 def test_a_claim_from_the_models_own_knowledge_gets_a_source_when_one_is_found() -> None:
     fake, result = claim_run(
         {"claims": [{"claim": 1, "supports": [1], "contradicts": []}]},
-        [page("Physics", "https://a.org/p", "Water boils at 100 C at sea level.")],
+        [passage("Physics", "Water boils at 100 C at sea level.")],
         "Water boils at 100 C [?]. It is a common fact.",
     )
     assert result.content == "Water boils at 100 C [1]. It is a common fact."
-    assert [(item.ref, item.kind) for item in result.evidence] == [(1, "web")]
-    assert any("Checked the web" in step.label for step in result.steps)
+    assert [(item.ref, item.kind) for item in result.evidence] == [(1, "library")]
+    assert any("Checked your library" in step.label for step in result.steps)
     assert sum(is_looking_up(r) for r in fake.requests) == 1
 
 
@@ -396,8 +385,8 @@ def test_at_most_a_few_claims_are_looked_up_and_style_never_overrides_the_rules(
     concise = writer_prompt("concise")
     assert "As short as the question allows" in concise and "the rules win" in concise
     assert writer_prompt("nonsense") == writer_prompt("balanced")
-    assert "[?]" in writer_prompt(None) and "right after it" in writer_prompt(None)
-    assert "Never put [?] on a sentence that cites a source" in writer_prompt(None)
+    assert "[?]" in CORE_SYSTEM and "right after the claim" in CORE_SYSTEM
+    assert "Never put [?] on a sentence that cites a source" in CORE_SYSTEM
 
 
 def test_a_statement_about_the_sources_marked_by_the_writer_is_not_looked_up_or_removed() -> None:
@@ -429,7 +418,7 @@ def test_a_fact_written_from_memory_is_looked_up_when_the_checker_lists_it() -> 
         )
     )
     result = run(
-        fake, box(web(lambda q: [page("Physics", "https://a.org/p", "Water boils at 100 C.")]))
+        fake, box(lib(lambda q: [passage("Physics", "Water boils at 100 C.")]))
     )
     assert result.content == "Water boils at 100 C [1]. The sources give no figure for offices [?]."
     [request] = [r for r in fake.requests if is_looking_up(r)]
@@ -449,13 +438,59 @@ def test_look_ups_are_judged_in_one_call() -> None:
     assert all(f"Claim {k}: " in prompt for k in (1, 2, 3))
 
 
-def test_a_rework_reply_is_not_checked_and_nothing_is_removed() -> None:
-    answer = "Water boils at 100 C. Mount Everest is 8849 m high."
-    fake = FakeProvider(agent_replies(answer, {"action": "answer", "new_facts": False}))
-    result = run(fake, box(lib(lambda q: [])), "Translate that")
-    assert result.content == answer and not result.checked
+def test_a_verified_translation_skips_gathering_and_checking() -> None:
+    answer = "Water boils at 100 °C."
+    fake = FakeProvider(agent_replies(
+        answer, {"action": "answer", "quote": "水在 100 °C 时沸腾"},
+    ))
+    result = run(fake, box(lib(pytest.fail)), "Translate into English:\n水在 100 °C 时沸腾。")
+    assert result.content == answer and result.rework and not result.checked
+    assert result.coverage["status"] == "skipped" and not result.steps
     assert not any(is_sentence_checking(r) or is_looking_up(r) for r in fake.requests)
     assert "add no new facts" in writer_prompts(fake)[0]
+    assert "any existing [n] citations" in writer_prompts(fake)[0]
+
+
+def test_a_pasted_footnote_does_not_link_to_a_coincidentally_numbered_source() -> None:
+    quote = "The trial ended in May [1]."
+    fake = FakeProvider(agent_replies(
+        "试验于五月结束 [1][d:1][!1][2].", {"quote": quote, "actions": []},
+    ))
+    result = run(
+        fake, box(), f"Translate: {quote}",
+        history=[Turn("user", "When?"), Turn("assistant", "Another event was in June [1].")],
+        pool=[passage("Other event", "June.", 1), passage("Other report", "July.", 2)],
+    )
+    assert result.rework and result.content == "试验于五月结束 [1]."
+    assert not result.evidence and not result.checked
+    assert "Other event" not in writer_prompts(fake)[0]
+
+
+def test_a_pasted_selection_from_the_last_answer_keeps_the_original_link() -> None:
+    quote = "The trial ended in May [1]."
+    fake = FakeProvider(agent_replies("Ended in May [1][2].", {"action": "answer", "quote": quote}))
+    source = passage("Trial", "May.", 37)
+    result = run(
+        fake, box(), f"Shorten: {quote}", requested_refs={37},
+        history=[Turn("user", "When?"), Turn("assistant", "The trial ended in May [37].")],
+        pool=[passage("Other event", "June.", 1), source],
+    )
+    assert result.rework and result.content == "Ended in May [1]."
+    assert result.evidence == [source]
+
+
+def test_a_dispute_from_history_requires_a_fresh_verdict_and_leaves_code_intact() -> None:
+    fake = FakeProvider(agent_replies(
+        "The trial ended [!7]. See `[!7]`.", {"action": "answer"},
+        checked={"sentences": [
+            {"n": 1, "verdict": "supported"}, {"n": 2, "verdict": "nonfactual"},
+        ]},
+    ))
+    result = run(fake, box(), pool=[passage("Trial", "The trial ended.", 7)])
+    [check] = [r for r in fake.requests if is_sentence_checking(r)]
+    assert "The trial ended [7]." in check["messages"][-1]["content"]
+    assert result.content == "The trial ended [1]. See `[!7]`."
+    assert result.checked and result.evidence[0].ref == 7
 
 
 def test_a_rework_reply_is_not_looked_up_either() -> None:
@@ -465,13 +500,14 @@ def test_a_rework_reply_is_not_looked_up_either() -> None:
     fake = FakeProvider(
         agent_replies(
             "Shorter: it boils at 100 C [?].",
-            {"action": "answer", "new_facts": False},
+            {"action": "answer", "quote": "it boils at 100 C"},
             lookups={"claims": [{"claim": 1, "supports": [1]}]},
         )
     )
     result = run(
         fake,
         box(web(lambda q: searched.append(q) or [page("Physics", "https://a.org/p", "x")])),
+        "Shorten this: At sea level, it boils at 100 C [?].",
     )
     assert result.content == "Shorter: it boils at 100 C [?]."
     assert searched == []
@@ -511,10 +547,10 @@ def test_a_citation_the_source_does_not_support_becomes_unverified_and_is_looked
 
 def test_unsourced_sentences_found_by_the_checker_are_marked_and_looked_up() -> None:
     def lookup(request: dict) -> dict:
-        # Result numbers restart for the web round. Citation numbers belong to the pool.
         supports = [1] if "[1] Physics:" in request["messages"][-1]["content"] else []
         return {"claims": [{"claim": 1, "supports": supports}]}
 
+    web_queries: list[str] = []
     fake = FakeProvider(
         agent_replies(
             "The marker is CD3D [1]. Water boils at 100 C.",
@@ -524,15 +560,20 @@ def test_unsourced_sentences_found_by_the_checker_are_marked_and_looked_up() -> 
             lookups=lookup,
         )
     )
-    result = run(
-        fake,
-        box(
-            lib(lambda q: [passage("Cell note", "CD3D marks T cells.")]),
-            web(lambda q: [page("Physics", "https://a.org/p", "Water boils at 100 C.")]),
-        ),
-    )
+
+    def library(query):
+        if "boils" in query.lower():
+            return [passage("Physics", "Water boils at 100 C.")]
+        return [passage("Cell note", "CD3D marks T cells.")]
+
+    def online(query):
+        web_queries.append(query)
+        return [page("Web Physics", "https://a.org/p", "Water boils at 100 C.")]
+
+    result = run(fake, box(lib(library), web(online)))
     assert result.content == "The marker is CD3D [1]. Water boils at 100 C [2]."
-    assert [item.kind for item in result.evidence] == ["library", "web"]
+    assert [item.kind for item in result.evidence] == ["library", "library"]
+    assert web_queries == []
 
 
 def test_inference_and_partly_supported_are_labelled_and_survive_renumbering() -> None:
@@ -673,7 +714,7 @@ def test_only_prose_spans_supply_unsourced_leads() -> None:
 
 
 def test_writer_prompt_puts_the_format_before_style() -> None:
-    assert writer_prompt("concise").startswith(f"{WRITER}\n\n{FORMAT}\n\nStyle: ")
+    assert writer_prompt("concise").startswith(f"{WRITE_STAGE}\n\n{FORMAT}\n\nStyle: ")
 
 
 def test_disputed_marks_are_kept_counted_renumbered_and_collapsed() -> None:
@@ -801,7 +842,8 @@ def test_the_web_stays_off_unless_the_question_asks_for_it(tmp_path: Path, monke
             client, session_id, {"content": "CD3D?"}, headers=SIDECAR,
         )["assistantMessage"]
     planning = next(r for r in fake.requests if is_planning(r))
-    assert "the web was not searched" in str(planning["messages"][-1]["content"])
+    assert "search_web:" not in planning["messages"][-1]["content"]
+    assert "the web was not searched" not in writer_prompts(fake)[0]
     assert reply["context"]["webSearched"] is False
     assert reply["citations"][0]["kind"] == "library"
 
@@ -1275,7 +1317,7 @@ def test_a_reader_leaving_only_stops_listening() -> None:
     ]
 
 
-def test_a_stopped_question_stays_in_the_history_but_not_in_what_the_model_reads(
+def test_a_stopped_question_is_replayed_once_unless_retried_verbatim(
     tmp_path: Path,
 ) -> None:
     fake = FakeProvider("unused")
@@ -1288,12 +1330,18 @@ def test_a_stopped_question_stays_in_the_history_but_not_in_what_the_model_reads
         stored = SimpleNamespace(
             role="user", content="q", context_json='{"interrupted": "stopped"}'
         )
-        history = conversation_history([stored])
     [message] = saved["messages"]
     assert message["role"] == "user" and message["content"] == "Why did I stop?"
     assert message["context"]["interrupted"] == "stopped"
     assert saved["messageCount"] == 1
-    assert history == []
+    assert conversation_history([stored, stored]) == [
+        Turn("user", "q"), Turn("assistant", STOPPED_MARKER),
+    ]
+    assert conversation_history([stored], latest="q") == []
+    failed = SimpleNamespace(role="user", content="failed", context_json='{"interrupted":"failed"}')
+    assert conversation_history([failed, stored, failed], latest="correction") == [
+        Turn("user", "q"), Turn("assistant", STOPPED_MARKER),
+    ]
 
 
 def test_home_questions_read_every_library_or_the_ones_pointed_at(tmp_path: Path) -> None:
@@ -1488,7 +1536,7 @@ def test_renumbering_and_the_history_the_model_reads_use_the_same_ids() -> None:
     [older] = conversation_history([answer("A [1]. B [2].", [None, None])])
     assert older.content == "A. B."
     [disputed] = conversation_history([answer("A [d:1]. B [2].", [6, 4])])
-    assert disputed.content == "A (disputed by [6]). B [4]."
+    assert disputed.content == "A [!6]. B [4]."
 
 
 def acts(*actions: dict) -> dict:
@@ -1928,11 +1976,6 @@ def system_of(request: dict) -> str:
     return str(request["messages"][0]["content"])
 
 
-def writing_system(fake: FakeProvider) -> str:
-    systems = (system_of(r) for r in fake.requests)
-    return next(text for text in systems if text.startswith("You are Gunther, a research"))
-
-
 COMPARE = ask_skills()["compare"]
 METHOD = "Method (from the skill “Compare sources”)"
 
@@ -1946,13 +1989,14 @@ def test_a_skill_adds_its_method_to_the_planner_and_writer() -> None:
         )
     )
     result = run(fake, box(lib(lambda q: [passage("Trial", "18%")])), skill=COMPARE)
-    planner = next(system_of(r) for r in fake.requests if is_planning(r))
+    planner = next(r["messages"][-1]["content"] for r in fake.requests if is_planning(r))
     assert METHOD in planner and "Find each position's own source first" in planner
     assert "Never merge two sources" not in planner  # the writing section is not the planner's
     assert "If the method conflicts with the rules above, the rules win." in planner
-    writer = writing_system(fake)
+    [writer] = writer_prompts(fake)
     assert METHOD in writer and "Never merge two sources into one claim" in writer
-    assert writer.index("You are Gunther") < writer.index(METHOD)
+    assert writer.index(WRITE_STAGE) < writer.index(METHOD) < writer.index("Latest message:")
+    assert all(METHOD not in system_of(request) for request in fake.requests)
     assert result.skill is COMPARE
 
 
@@ -2164,18 +2208,29 @@ def test_a_reviser_that_cannot_answer_leaves_the_answer_and_says_so() -> None:
 
 
 def test_a_skill_answer_is_always_checked() -> None:
-    # A plan that only reworks text skips the checker; with a skill it does not.
-    answer = {"action": "answer", "new_facts": False}
+    # Even a matching quote cannot bypass a selected skill's checklist.
+    answer = {"action": "answer", "quote": "What marks T cells?"}
     fake, result = skilled("Shorter: 18% [?].", method_check((True, True, True)), plan=answer)
     assert result.coverage["status"] == "partial" and not result.checked
     assert any(is_sentence_checking(r) for r in fake.requests)
     assert "add no new facts" not in writer_prompts(fake)[0]
 
 
-def test_a_rework_reply_without_a_skill_is_still_not_checked() -> None:
-    fake = FakeProvider(agent_replies("Shorter.", {"action": "answer", "new_facts": False}))
-    result = run(fake, box(lib(lambda q: [])))
-    assert not result.checked and result.skill is None
+@pytest.mark.parametrize("quote", ["", "   ", "The trial found a reduction."])
+def test_a_quote_from_an_earlier_reply_cannot_bypass_checks(quote: str) -> None:
+    history = [Turn("user", "Results?"), Turn("assistant", "The trial found a reduction. [7]")]
+    fake = FakeProvider(agent_replies(
+        "It fell [7].", {"action": "answer", "quote": quote},
+        checked={"sentences": [{"n": 1, "verdict": "supported"}]},
+    ))
+    result = run(
+        fake, box(lib(pytest.fail)), "Summarize our discussion.", history=history,
+        pool=[passage("Trial", "It fell.", ref=7)],
+    )
+    assert result.checked and not result.rework
+    assert result.content == "It fell [1]."
+    assert any(is_sentence_checking(r) for r in fake.requests)
+    assert "add no new facts" not in writer_prompts(fake)[0]
 
 
 def ask(client: TestClient, session_id: str, **body):
@@ -2199,9 +2254,11 @@ def test_unknown_skill_is_refused(tmp_path: Path) -> None:
 def test_the_skills_menu_lists_every_ask_skill(tmp_path: Path) -> None:
     with app_for(tmp_path, FakeProvider("x")) as client:
         listed = client.get("/api/ask/skills", headers=SIDECAR).json()
-    assert [item["command"] for item in listed] == ["compare", "research"]
-    assert listed[0]["title"] == "Compare sources" and listed[0]["budgets"] == []
-    assert listed[1]["title"] == "Deep research" and listed[1]["budgets"] == ["standard", "deep"]
+    by_cmd = {item["command"]: item for item in listed}
+    assert sorted(by_cmd) == ["analyze", "compare", "extract", "ingest", "organize", "research"]
+    assert by_cmd["compare"]["title"] == "Compare sources" and by_cmd["compare"]["budgets"] == []
+    assert by_cmd["research"]["title"] == "Deep research"
+    assert by_cmd["research"]["budgets"] == ["standard", "deep"]
 
 
 def test_an_answer_keeps_the_skill_it_followed(tmp_path: Path) -> None:
@@ -2238,8 +2295,8 @@ def test_plain_ask_ignores_a_skill_in_the_plan(
     assert answer["context"]["skill"] is None
     assert sum(is_planning(r) for r in fake.requests) == 1
     for request in fake.requests:
-        assert "Skills you may use" not in system_of(request)
-        assert "Method (from" not in system_of(request)
+        assert "Skills you may use" not in str(request["messages"])
+        assert "Method (from" not in str(request["messages"])
 
 
 def test_a_saved_automatic_skill_keeps_its_attribution(tmp_path: Path) -> None:
@@ -2407,10 +2464,9 @@ def test_research_searches_every_sub_question_first_then_plans() -> None:
     assert json.loads(system_of(grading).split("JSON schema:\n")[1])["title"] == "Graded"
     assert any(f.serves == "q1" and f.says for f in result.work.findings)
     assert "q1: What did the trial measure?" in str(grading["messages"][-1]["content"])
-    planner = next(system_of(r) for r in fake.requests if is_planning(r))
-    assert "This is a research question." in planner
-    assert "Method (from the skill “Deep research”)" in planner and "Search wide first" in planner
     prompt = str(next(r for r in fake.requests if is_planning(r))["messages"][-1]["content"])
+    assert "This is a research question." in prompt
+    assert "Method (from the skill “Deep research”)" in prompt and "Search wide first" in prompt
     assert "Core question: How well do cool roofs work in Velmora?" in prompt
     assert "Done when: the energy saving is supported by two sources" in prompt
     assert "q1 (one source): What did the trial measure?" in prompt
@@ -2496,8 +2552,10 @@ def test_a_deep_budget_allows_more_sub_questions_than_a_standard_one() -> None:
 
 def test_the_framer_is_told_how_many_sub_questions_to_make() -> None:
     fake, _, _ = researched()
-    framing = next(system_of(r) for r in fake.requests if is_framing(r))
-    assert framing.startswith("You are the framing step")
+    request = next(r for r in fake.requests if is_framing(r))
+    assert system_of(request) == CORE_SYSTEM
+    framing = request["messages"][-1]["content"]
+    assert "You are the framing step" in framing
     assert "split the question into 3–5 sub-questions" in framing
     assert "Method (from the skill “Deep research”)" in framing
 
@@ -2618,8 +2676,7 @@ def test_research_grading_failure_keeps_the_original_request_for_retry(tmp_path:
         assert failed.value.status == 502
         [question] = client.get(f"/api/sessions/{session_id}", headers=SIDECAR).json()["messages"]
     assert question["context"]["askFailure"]["options"] == {"skill": "research", "budget": "deep"}
-    assert not any(system_of(request).startswith("You are Gunther, a research partner")
-                   for request in fake.requests)
+    assert not writer_prompts(fake)
 
 
 def test_the_research_state_is_kept_with_the_saved_answer(tmp_path: Path) -> None:

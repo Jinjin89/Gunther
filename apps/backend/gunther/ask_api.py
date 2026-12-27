@@ -1,28 +1,82 @@
 """Ask sessions, briefs, skills and streaming answer routes."""
 
+import shutil
 import threading
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import Response, StreamingResponse
 
+from gunther.actions_api import _context as action_context
 from gunther.answer_runs import AnswerRun, Stopped, check_stop, stopping_on
-from gunther.api_common import _answer_runs, _service, _sse
+from gunther.api_common import _answer_runs, _service, _sse, _sse_events
 from gunther.ask_turns import AskFailure, SessionConflict, check_session_owner
 from gunther.brief import BriefEditInput
 from gunther.schemas import (
     AskSkillOut,
     BriefOut,
+    ConversationTurnOut,
     CreateKnowledgeSessionInput,
     CreateSessionMessageInput,
     FileSessionInput,
     KnowledgeSessionOut,
     KnowledgeSessionSummaryOut,
+    SessionMessageOut,
     UpdateKnowledgeSessionInput,
 )
-from gunther.skillbook import ask_skills
+from gunther.skillbook import ask_skills, load_workspace_skills
+from gunther.system_api import _principal, require_sidecar_principal
 
 router = APIRouter()
+
+
+def _device_message(message: SessionMessageOut) -> SessionMessageOut:
+    """Keep the answer and published files, never desktop decisions or private receipts."""
+    context = message.context
+    published = (
+        message.role == "assistant" and context.pending_approval is None
+        and not context.interrupted and not context.ask_failure
+    )
+    visible = context.model_copy(update={
+        "pending_approval": None,
+        "tool_runs": [],
+        "deliverables": [
+            file for file in context.deliverables if published and file.get("downloadUrl")
+        ],
+        # Structured steps can include command diagnostics and local paths.
+        "steps": [step for step in context.steps if "status" not in step],
+        "reasoning": None if context.tools_enabled else context.reasoning,
+    })
+    # A paused answer stores its working pool as citations, including private stdout.
+    citations = [item for item in message.citations if published or item.kind != "run"]
+    return message.model_copy(update={"context": visible, "citations": citations})
+
+
+def _session_for(request: Request, session: KnowledgeSessionOut) -> KnowledgeSessionOut:
+    if _principal(request).kind != "device":
+        return session
+    return session.model_copy(update={"messages": [_device_message(m) for m in session.messages]})
+
+
+def _answer_stream(request: Request, run: AnswerRun, *, resumed: bool = False):
+    if _principal(request).kind != "device":
+        return _sse(run, resumed=resumed)
+
+    async def visible_events():
+        # A phone may attach to a desktop run. Never mutate the shared replay buffer.
+        async for name, data in run.follow(resumed=resumed):
+            if name == "approval":
+                continue
+            if name == "step" and "status" in data:
+                continue
+            if name == "done" and data is not None:
+                turn = ConversationTurnOut.model_validate(data)
+                turn.user_message = _device_message(turn.user_message)
+                turn.assistant_message = _device_message(turn.assistant_message)
+                data = turn.model_dump(mode="json", by_alias=True)
+            yield name, data
+
+    return _sse_events(visible_events())
 
 
 @router.get(
@@ -60,7 +114,7 @@ def create_knowledge_session(
 @router.get("/sessions/{session_id}", response_model=KnowledgeSessionOut)
 def knowledge_session(session_id: str, request: Request) -> KnowledgeSessionOut:
     try:
-        return _service(request).get_knowledge_session(session_id)
+        return _session_for(request, _service(request).get_knowledge_session(session_id))
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
 
@@ -74,7 +128,8 @@ def branch_knowledge_session(
     session_id: str, message_id: str, request: Request
 ) -> KnowledgeSessionOut:
     try:
-        return _service(request).branch_knowledge_session(session_id, message_id)
+        session = _service(request).branch_knowledge_session(session_id, message_id)
+        return _session_for(request, session)
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
 
@@ -94,9 +149,10 @@ def update_knowledge_session(
 
 
 @router.get("/ask/skills", response_model=list[AskSkillOut])
-def list_ask_skills() -> list[AskSkillOut]:
+def list_ask_skills(request: Request) -> list[AskSkillOut]:
     """The skills the composer's / menu offers."""
 
+    workspace, _ = load_workspace_skills(request.app.state.settings.library_root)
     return [
         AskSkillOut(
             command=skill.command,
@@ -104,7 +160,7 @@ def list_ask_skills() -> list[AskSkillOut]:
             description=skill.description,
             budgets=list(skill.budgets),
         )
-        for skill in ask_skills().values()
+        for skill in (*ask_skills().values(), *workspace.values())
     ]
 
 
@@ -153,6 +209,30 @@ async def stream_session_message(
     ``POST .../answer/stop`` ends it early, keeping the question marked stopped.
     """
 
+    if payload.use_tools:
+        require_sidecar_principal(request)
+    return _stream_turn(session_id, payload, request)
+
+
+@router.post("/sessions/{session_id}/approvals/{approval_id}/resume")
+def resume_after_approval(
+    session_id: str, approval_id: str, request: Request,
+) -> StreamingResponse:
+    """Continue the saved question using only its recorded options and decision."""
+    require_sidecar_principal(request)
+    try:
+        payload = _service(request).approved_message(session_id, approval_id)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except (ValueError, SessionConflict) as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return _stream_turn(session_id, payload, request, approval_id=approval_id)
+
+
+def _stream_turn(
+    session_id: str, payload: CreateSessionMessageInput, request: Request,
+    *, approval_id: str | None = None,
+) -> StreamingResponse:
     service = _service(request)
     researching = (payload.skill or "").strip().lstrip("/") == "research"
     activity = request.app.state.activity
@@ -175,12 +255,15 @@ async def stream_session_message(
     )
 
     abort = threading.Event()
+    tool_stop = threading.Event()
     phase_lock = threading.Lock()
     writing = False
 
     def on_stop(run: AnswerRun) -> None:
         # Research can consume a gathering Stop. Workers inherit only permanent cancellation.
         with phase_lock:
+            if run.stop_requested.is_set():
+                tool_stop.set()
             if run.stop_requested.is_set() and (writing or not researching):
                 abort.set()
 
@@ -210,6 +293,13 @@ async def stream_session_message(
             run.publish("error", data)
 
         def interrupt(failure: AskFailure | None = None) -> None:
+            if approval_id:
+                # The original question and checkpoint are already durable.
+                if failure:
+                    fail(failure.status, str(failure))
+                else:
+                    run.publish("stopped", {"type": "stopped"})
+                return
             try:
                 question_id = service.record_interrupted_question(
                     session_id, payload, "failed" if failure else "stopped", failure,
@@ -224,6 +314,11 @@ async def stream_session_message(
 
         def hear(event: dict) -> None:
             nonlocal writing
+            if event["type"] == "approval":
+                # The paused turn has already committed. A late Stop must not
+                # append a second, interrupted question.
+                run.publish("approval", event)
+                return
             with phase_lock:
                 first_text = event["type"] == "text" and not writing
                 if first_text:
@@ -252,14 +347,25 @@ async def stream_session_message(
                 run.stop_requested.clear()
                 return True
 
+        context = None
+        keep_inputs = approval_id is not None
         try:
             with stopping_on(abort):
                 check_stop()
-                turn = (
-                    service.create_session_turn(session_id, payload, hear, stopping)
-                    if researching
-                    else service.create_session_turn(session_id, payload, hear)
-                )
+                options = {}
+                state = request.app.state
+                if researching:
+                    options["stopping"] = stopping
+                if payload.skill and payload.skill not in ask_skills():
+                    options["library_root"] = state.settings.library_root
+                if payload.use_tools:
+                    context = action_context(request)
+                    context.stop_event = tool_stop
+                    options["approval_id"] = approval_id
+                    options["tool_context"] = context
+                turn = service.create_session_turn(session_id, payload, hear, **options)
+                if context:
+                    keep_inputs = turn.assistant_message.context.pending_approval is not None
             run.publish("done", turn.model_dump(mode="json", by_alias=True))
         except Stopped:
             interrupt()
@@ -276,6 +382,15 @@ async def stream_session_message(
 
             logger.exception("Answering a question failed")
             interrupt(AskFailure("The answer could not be written.", 500))
+        finally:
+            # Runs keep their own pinned inputs. Only the in-progress turn needs
+            # its working copies across a pause or a failed resume attempt.
+            if (
+                context and context.message_id and not keep_inputs
+                and context.work_root.parent == context.runs_dir / "turns"
+                and context.work_root.name == context.message_id
+            ):
+                shutil.rmtree(context.work_root, ignore_errors=True)
 
     run = runs.start(session_id, payload.content, work, on_stop=on_stop)
     if run is None:
@@ -283,7 +398,7 @@ async def stream_session_message(
             status_code=409,
             detail="Gunther is still answering the last question here. Wait, or stop it first.",
         )
-    return _sse(run)
+    return _answer_stream(request, run)
 
 
 @router.get("/sessions/{session_id}/answer/stream", response_model=None)
@@ -293,7 +408,7 @@ async def follow_session_answer(session_id: str, request: Request) -> Response:
     run = _answer_runs(request).get(session_id)
     if run is None or run.finished:
         return Response(status_code=204)
-    return _sse(run, resumed=True)
+    return _answer_stream(request, run, resumed=True)
 
 
 @router.post("/sessions/{session_id}/answer/stop", status_code=204)

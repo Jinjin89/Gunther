@@ -45,4 +45,16 @@ describe("Settings topics", () => {
     act(() => openSettings("search"));
     expect(screen.getByTestId("pane").textContent).toBe("search");
   });
+
+  it("opens Tools from the settings rail after Search or directly from Ask", async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+    const tools = screen.getByRole("button", { name: "Tools" });
+    expect(screen.getByRole("button", { name: "Search" }).nextElementSibling).toBe(tools);
+    await user.click(tools);
+    expect(screen.getByTestId("pane").textContent).toBe("tools");
+    act(() => openSettings("general"));
+    act(() => openSettings("tools"));
+    expect(tools.getAttribute("aria-current")).toBe("page");
+  });
 });

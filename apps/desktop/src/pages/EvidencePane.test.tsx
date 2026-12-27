@@ -1,9 +1,13 @@
-import type { ContentsSource, ConversationCitation, KnowledgeSession, SessionMessage } from "@gunther/contracts";
-import { render, screen, within } from "@testing-library/react";
+import type { ContentsSource, ConversationCitation, KnowledgeSession, SessionMessage, ToolRunOut } from "@gunther/contracts";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { knowledgeApi } from "../api";
+import { CitationButton, CitationDetails } from "../components/evidence/CitationButton";
 import { AnswerCitationNavigation } from "../components/evidence/EvidenceDetail";
+import * as downloads from "../saveBlob";
 import { makeSource } from "../test/fixtures";
+import { toolsApi } from "../toolsApi";
 import { EvidencePane, type EvidenceTarget } from "./EvidencePane";
 
 const at = "2026-10-01T00:05:00Z";
@@ -204,5 +208,243 @@ describe("EvidencePane", () => {
     await user.click(screen.getByRole("button", { name: "All 2 sources" }));
     expect(values.onStep).toHaveBeenCalledWith(0);
     expect(values.onBack).toHaveBeenCalledOnce();
+  });
+});
+
+const runCitation: ConversationCitation = {
+  ...web, kind: "run", id: "result", ref: 9, sourceTitle: "Sample total", locator: "Output",
+  toolName: "run_python", runId: "run-1", epistemicLabel: "Computed", quote: "Total 42",
+};
+const receipt: ToolRunOut = {
+  id: "run-1", sessionId: "chat", messageId: "result", knowledgeBaseId: "library",
+  toolName: "run_python", originKind: "python", status: "completed", wallMs: 1425,
+  inputManifest: [
+    { title: "First paper", source_id: "paper", revision_id: "revision-1", content_hash: "a".repeat(64) },
+    { path: "web/counts.csv", content_hash: "b".repeat(64) },
+  ],
+  codeText: "print(42)", codeHash: "c".repeat(64), lockHash: "d".repeat(64), args: {},
+  receipt: { ungrounded_script: true, extraction_warnings: [{ message: "Missing column headers" }] },
+  outputManifest: [{ name: "totals.csv", runId: "run-1", sha256: "e".repeat(64), sizeBytes: 40 }],
+  stdoutExcerpt: "Result 42", stderrExcerpt: "Check units", createdAt: at, finishedAt: at, parentRunId: null,
+};
+
+describe("Run evidence", () => {
+  it("distinguishes tooltips, cited runs and output matches from verified passages and web actions", async () => {
+    const user = userEvent.setup();
+    const external = { ...runCitation, id: "remote", ref: 10, runId: "run-2", toolName: "Inventory", epistemicLabel: "From Inventory" };
+    const message = answer("answer", [runCitation, external]);
+    message.context.coverage = { status: "complete", considered: 2, checked: 2, unchecked: 0, claims: [
+      { id: "computed", n: 1, text: "Count", verdict: "supported", refs: [9], reason: "Matches output" },
+      { id: "remote", n: 2, text: "Stock", verdict: "matches_output", refs: [10], reason: "" },
+    ] };
+    const values = props();
+    render(<>
+      <CitationDetails.Provider value={message.citations}>
+        <CitationButton number={1} index={0} onCite={vi.fn()}>1</CitationButton>
+        <CitationButton number={2} index={1} onCite={vi.fn()}>2</CitationButton>
+      </CitationDetails.Provider>
+      <EvidencePane {...values} selected={message} session={null} />
+    </>);
+    await user.hover(screen.getByRole("button", { name: "Inspect citation 1" }));
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Computed · run_python");
+    await user.hover(screen.getByRole("button", { name: "Inspect citation 2" }));
+    expect(screen.getByRole("tooltip")).toHaveTextContent("From Inventory");
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    const cited = screen.getByRole("region", { name: "Cited sources" });
+    expect(cited.querySelectorAll(".kind-run")).toHaveLength(2);
+    expect(cited.querySelector(".gx-web-find-actions")).toBeNull();
+    expect(within(cited).getByText("From Inventory")).toHaveClass("evidence-pill");
+    await user.click(within(cited).getByText("Computed"));
+    expect(values.onOpen).toHaveBeenCalledWith(message.citations, 0);
+    const check = within(screen.getByRole("region", { name: "Answer check" }));
+    expect(check.queryByText(/verified/)).toBeNull();
+    await user.click(check.getByText("2 claims match output"));
+    expect(check.getAllByText("Matches output")).toHaveLength(2);
+  });
+
+  it("loads the pinned receipt in the shared navigation, folds logs and downloads by run ID", async () => {
+    const user = userEvent.setup();
+    const get = vi.spyOn(toolsApi, "getRun").mockResolvedValue(receipt);
+    const sourceRead = vi.spyOn(knowledgeApi, "source");
+    const file = new Blob(["total\n42"]);
+    const download = vi.spyOn(toolsApi, "downloadDeliverable").mockResolvedValue(file);
+    const save = vi.spyOn(downloads, "saveBlob").mockImplementation(() => {});
+    const values = props();
+    const showInAnswer = vi.fn();
+    render(<AnswerCitationNavigation.Provider value={{ detailIndex: 1, showInAnswer }}>
+      <EvidencePane {...values} detail={{ contextKey: "chat", citations: [paper, runCitation, web], index: 1 }} />
+    </AnswerCitationNavigation.Provider>);
+    const region = within(await screen.findByRole("region", { name: "Run status" }));
+    expect(get).toHaveBeenCalledWith("run-1");
+    expect(sourceRead).not.toHaveBeenCalled();
+    expect(region.getByText("Computed")).toBeVisible();
+    expect(region.getByText(/1.425 s/)).toBeVisible();
+    expect(region.getByText(/No reads of the staged inputs/)).toBeVisible();
+    expect(region.getByText("Missing column headers")).toBeVisible();
+    const items = within(screen.getByRole("region", { name: "Pinned inputs" })).getAllByRole("listitem");
+    expect(items[0]).toHaveTextContent("First paper");
+    expect(items[0]).toHaveTextContent("revision-1");
+    expect(items[0]).toHaveTextContent("a".repeat(64));
+    expect(items[1]).toHaveTextContent("web/counts.csv");
+    expect(screen.getByText("d".repeat(64))).toBeVisible();
+    expect(screen.getByText("e".repeat(64))).toBeVisible();
+    expect(screen.getByText("print(42)")).not.toBeVisible();
+    await user.click(screen.getByText("Python script"));
+    expect(screen.getByText("print(42)")).toBeVisible();
+    expect(screen.getByText("Result 42")).not.toBeVisible();
+    await user.click(screen.getByText("Execution log"));
+    expect(screen.getByText("Result 42")).toBeVisible();
+    expect(screen.getByText("Check units")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Download totals.csv" }));
+    expect(download).toHaveBeenCalledWith(receipt.id, "totals.csv");
+    expect(save).toHaveBeenCalledWith(file, "totals.csv");
+    await user.click(screen.getByRole("button", { name: "Show in answer" }));
+    expect(showInAnswer).toHaveBeenCalledWith(1);
+    await user.click(screen.getByRole("button", { name: "Previous source" }));
+    await user.click(screen.getByRole("button", { name: "Next source" }));
+    expect(values.onStep.mock.calls).toEqual([[0], [2]]);
+    await user.click(screen.getByRole("button", { name: "All 3 sources" }));
+    expect(values.onBack).toHaveBeenCalledOnce();
+  });
+
+  it("reports each comparison and clears old verdicts if a later attempt fails", async () => {
+    const user = userEvent.setup();
+    const onNotify = vi.fn();
+    vi.spyOn(toolsApi, "getRun").mockResolvedValue(receipt);
+    const rerun = vi.spyOn(toolsApi, "rerunRun")
+      .mockResolvedValueOnce({ status: "reproduced", newRunId: "matched", diffs: [] })
+      .mockResolvedValueOnce({ status: "differs", newRunId: "changed", diffs: [{ name: "totals.csv" }, { name: "stdout" }] })
+      .mockRejectedValueOnce(new Error("Pinned inputs unavailable"));
+    render(<EvidencePane {...props()} onNotify={onNotify} detail={{ contextKey: "chat", citations: [runCitation], index: 0 }} />);
+    const button = await screen.findByRole("button", { name: "Re-run" });
+    await user.click(button);
+    expect(rerun).toHaveBeenCalledWith(receipt.id);
+    expect(await screen.findByText("Reproduced — outputs match pinned inputs")).toBeVisible();
+    expect(screen.getByText("Reproduced")).toHaveClass("evidence-pill");
+    await user.click(button);
+    expect(await screen.findByText("Differs — totals.csv, stdout")).toBeVisible();
+    expect(screen.getByText("Differs")).toHaveClass("evidence-pill");
+    await user.click(button);
+    expect(screen.getByRole("alert")).toHaveTextContent("Pinned inputs unavailable");
+    expect(onNotify).toHaveBeenCalledWith("Pinned inputs unavailable");
+    expect(screen.queryByText(/Differs/)).toBeNull();
+  });
+
+  it("retains the citation and allows retry when the receipt belongs to another run", async () => {
+    const user = userEvent.setup();
+    const get = vi.spyOn(toolsApi, "getRun")
+      .mockResolvedValueOnce({ ...receipt, id: "other" })
+      .mockResolvedValueOnce(receipt);
+    const citation = { ...runCitation, epistemicLabel: "Matches output" };
+    render(<EvidencePane {...props()} detail={{ contextKey: "chat", citations: [citation], index: 0 }} />);
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    expect(screen.getByText("Total 42")).toBeVisible();
+    expect(screen.queryByText("print(42)")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Re-run" })).toBeNull();
+    await user.click(retry);
+    expect(await screen.findByRole("button", { name: "Re-run" })).toBeVisible();
+    expect(screen.getByText("Matches output")).toHaveClass("evidence-pill");
+    expect(get.mock.calls).toEqual([[receipt.id], [receipt.id]]);
+  });
+
+  it("does not replay external actions or leave a previous receipt in a citation without a run ID", async () => {
+    const user = userEvent.setup();
+    const external = { ...runCitation, toolName: "Inventory", epistemicLabel: "From Inventory" };
+    const get = vi.spyOn(toolsApi, "getRun").mockResolvedValue({
+      ...receipt, originKind: "mcp", status: "uncertain", toolName: "Inventory",
+      args: { quantity: 12 }, receipt: { write: true }, codeText: null, outputManifest: [],
+    });
+    const detail = { contextKey: "chat", citations: [external, { ...runCitation, id: "missing", runId: null }], index: 0 };
+    const { rerender } = render(<EvidencePane {...props()} detail={detail} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("The write may have completed");
+    expect(screen.queryByRole("button", { name: "Re-run" })).toBeNull();
+    await user.click(screen.getByText("Arguments"));
+    expect(screen.getByText(/"quantity": 12/)).toBeVisible();
+    rerender(<EvidencePane {...props()} detail={{ ...detail, index: 1 }} />);
+    expect(screen.getByText("This citation has no saved run ID.")).toBeVisible();
+    expect(screen.getByText("Total 42")).toBeVisible();
+    expect(screen.queryByText("Arguments")).toBeNull();
+    expect(get).toHaveBeenCalledOnce();
+  });
+
+  it("uses the answer's action timings and expandable errors in the process timeline", async () => {
+    const steps = [
+      { tool: "run_python", label: "Computed totals", query: "", found: 0, error: null, wallMs: 1250 },
+      { tool: "write_file", label: "Wrote a file", query: "", found: 1, error: "Trace\nWrite failed", wall_ms: 80 },
+    ];
+    render(<EvidencePane {...props()} selected={{ ...selected, context: { ...selected.context, steps } }} />);
+    await userEvent.click(screen.getByText("Process"));
+    const list = within(screen.getByRole("list", { name: "How this was answered" }));
+    expect(list.getByText("Computed totals").closest("li")).toHaveTextContent("1.3s");
+    expect(list.getByText("Wrote a file").closest("li")).toHaveTextContent("0.1s");
+    expect(list.queryByText(/results?|nothing found/)).toBeNull();
+    await userEvent.click(list.getByText("Write failed"));
+    expect(list.getByText("Trace")).toBeVisible();
+  });
+
+  it("loads provenance for compact contents rows, refreshes a stale derived source and announces success", async () => {
+    const user = userEvent.setup();
+    const item = { ...source, kind: "file" as const, title: "Totals" };
+    const detail = { ...makeSource({ id: item.id, title: item.title, kind: item.kind }),
+      content: "Computed", assertions: [], webSnapshot: null, upstreamStale: true,
+      origin: { kind: "tool_run", runId: receipt.id, inputs: [{ sourceId: "one", title: "Input table" }, { sourceId: "two" }] } };
+    vi.spyOn(knowledgeApi, "source").mockResolvedValueOnce(detail).mockResolvedValue({
+      ...detail, isDerived: true, upstreamStale: false, origin: { ...detail.origin, runId: "updated", toolName: "run_python" },
+    });
+    const results = vi.spyOn(knowledgeApi, "keyResults").mockResolvedValue([]);
+    vi.spyOn(toolsApi, "getRun").mockResolvedValue(receipt);
+    const refresh = vi.spyOn(toolsApi, "refreshDerivedSource").mockRejectedValueOnce(new Error("Source is busy"))
+      .mockResolvedValue({ ...detail, upstreamStale: false });
+    const onNotify = vi.fn();
+    const changed = vi.fn();
+    window.addEventListener("gunther:sources-updated", changed);
+    try {
+      const values = props();
+      render(<EvidencePane {...values} sources={[item]} sourceId={item.id} baseId="library" onNotify={onNotify} />);
+      const card = within(await screen.findByRole("region", { name: "Derived source" }));
+      expect(card.getByText("Derived")).toBeVisible();
+      expect(await card.findByText("run_python")).toBeVisible();
+      expect(card.getByText("run-1")).toBeVisible();
+      expect(card.getByText("2 pinned inputs")).toBeVisible();
+      await user.click(card.getByRole("button", { name: "Input table" }));
+      await user.click(card.getByRole("button", { name: "two" }));
+      expect(values.onOpenSource.mock.calls).toEqual([["one"], ["two"]]);
+      await user.click(card.getByRole("button", { name: "Run run-1" }));
+      expect(values.onOpen).toHaveBeenCalledWith([expect.objectContaining({
+        kind: "run", runId: receipt.id, toolName: "run_python",
+      })], 0);
+      expect(card.getByText("Derived sources stay out of Key Results.")).toBeVisible();
+      expect(screen.queryByRole("region", { name: "Source key results" })).toBeNull();
+      expect(card.getByText("An upstream source changed since this file was generated.")).toBeVisible();
+      const button = card.getByRole("button", { name: "Update derived source" });
+      await user.click(button);
+      expect(card.getByRole("alert")).toHaveTextContent("Source is busy");
+      expect(changed).not.toHaveBeenCalled();
+      await user.click(button);
+      expect(refresh).toHaveBeenCalledWith(item.id);
+      await waitFor(() => expect(changed).toHaveBeenCalledOnce());
+      expect(onNotify).toHaveBeenCalledWith("Derived source updated.");
+      expect(await screen.findByText("updated")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Update derived source" })).toBeNull();
+      expect(results).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("gunther:sources-updated", changed);
+    }
+  });
+
+  it("uses supplied provenance without reloading the source or requesting Key Results", () => {
+    const item = { ...source, isDerived: true, origin: { runId: "saved", toolName: "Inventory", inputs: [{}] } };
+    const read = vi.spyOn(knowledgeApi, "source");
+    const results = vi.spyOn(knowledgeApi, "keyResults");
+    const get = vi.spyOn(toolsApi, "getRun");
+    render(<EvidencePane {...props()} sources={[item]} sourceId={item.id} baseId="library" />);
+    const card = within(screen.getByRole("region", { name: "Derived source" }));
+    expect(card.getByText("Inventory")).toBeVisible();
+    expect(card.getByText("1 pinned input")).toBeVisible();
+    expect(card.queryByRole("button", { name: "Update derived source" })).toBeNull();
+    expect(results).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+    expect(get).not.toHaveBeenCalled();
   });
 });

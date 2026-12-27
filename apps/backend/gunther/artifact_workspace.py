@@ -30,7 +30,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
-from gunther.brief import _quoted
+from gunther.brief import is_substring_quote
 from gunther.checks import (
     Verdicts,
     complete,
@@ -1008,7 +1008,7 @@ def _is_theirs(quote: str, said: str, clicked: str) -> bool:
     """Whether a quote is the user's: found in their latest message (spaces and case folded,
     as the brief of an Ask conversation does), or the option they clicked."""
 
-    if _quoted(quote, said):
+    if is_substring_quote(quote, said):
         return True
     return bool(_fold(quote)) and _fold(quote) == _fold(clicked)
 

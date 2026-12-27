@@ -851,6 +851,65 @@ def _create_home_search_index(connection: Connection, metadata: MetaData) -> Non
             )
 
 
+def _actions_v2_tables(connection: Connection, metadata: MetaData) -> None:
+    if inspect(connection).has_table("sources"):
+        add_column_if_missing(connection, "sources", "origin_json", "TEXT")
+    for name in (
+        "tool_runs", "tool_approvals", "approved_package_locks",
+        "authorized_folders", "registered_commands", "mcp_servers",
+    ):
+        table = metadata.tables.get(name)
+        if table is not None:
+            table.create(bind=connection, checkfirst=True)
+
+
+def _tool_run_save_origin(connection: Connection, metadata: MetaData) -> None:
+    """SQLite requires rebuilding the v36 table to widen its origin CHECK."""
+    table = metadata.tables.get("tool_runs")
+    if table is None or connection.dialect.name != "sqlite":
+        return
+    ddl = connection.exec_driver_sql(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name='tool_runs'"
+    ).scalar_one_or_none()
+    if not ddl or "'save'" in ddl:
+        return
+    legacy = _set_aside_as_legacy(connection, table.name)
+    table.create(bind=connection)
+    quote = connection.dialect.identifier_preparer.quote
+    columns = ", ".join(quote(column.name) for column in table.columns)
+    connection.exec_driver_sql(
+        f"INSERT INTO tool_runs ({columns}) SELECT {columns} FROM {quote(legacy)}"
+    )
+    connection.exec_driver_sql(f"DROP TABLE {quote(legacy)}")
+
+
+def _create_knowledge_feeds(connection: Connection, metadata: MetaData) -> None:
+    for name in ("feed_subscriptions", "feed_items", "feed_entries", "feed_item_keys"):
+        table = metadata.tables.get(name)
+        if table is None:
+            continue
+        table.create(bind=connection, checkfirst=True)
+        # create(checkfirst=True) skips indexes on an existing table.
+        for index in table.indexes:
+            index.create(bind=connection, checkfirst=True)
+
+    snapshots = metadata.tables.get("web_snapshots")
+    if snapshots is not None and inspect(connection).has_table(snapshots.name):
+        for index in snapshots.indexes:
+            if index.name in {"ix_web_snapshots_original_url", "ix_web_snapshots_final_url"}:
+                index.create(bind=connection, checkfirst=True)
+
+    if inspect(connection).has_table("source_papers"):
+        # Match the expressions used for secondary identifiers in library_lookup.
+        connection.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_source_papers_doi_lower ON source_papers (lower(doi))"
+        )
+        connection.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_source_papers_arxiv_lower "
+            "ON source_papers (lower(arxiv_id))"
+        )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "baseline_current_schema", _create_current_schema),
     Migration(2, "durable_recording_lifecycle", _create_recording_lifecycle_tables),
@@ -887,6 +946,9 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(33, "key_result_indexes", _create_key_result_indexes),
     Migration(34, "artifact_audio", _create_artifact_audio),
     Migration(35, "home_search_index", _create_home_search_index),
+    Migration(36, "actions_v2_tables", _actions_v2_tables),
+    Migration(37, "tool_run_save_origin", _tool_run_save_origin),
+    Migration(38, "knowledge_feeds", _create_knowledge_feeds),
 )
 
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1].version

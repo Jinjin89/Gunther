@@ -629,47 +629,57 @@ def test_checker_shares_system_and_sources_across_drafts_and_checklists():
     assert item not in after and "Whole answer:" not in after
 
 
-def test_web_lookup_has_its_own_result_numbers_after_eight_local_candidates():
+def test_automatic_lookup_checks_local_library_only_never_web():
     local = [
         Evidence("library", f"Record {n}", f"Archive register entry {n}.", ref=n)
         for n in range(1, 9)
     ]
     local[0] = replace(local[0], text="The archive opened in 1990.")
-    web = Evidence("web", "Notice", "The archive closed in 2001.", url="https://example.test")
+    extra = Evidence("library", "Notice", "The observatory closed in 2001.")
     fake = FakeProvider(
-        '{"claims":[{"claim":1,"supports":[1]},{"claim":2,"supports":[]}]}',
-        '{"claims":[{"claim":1,"supports":[1]}]}',
+        '{"claims":[{"claim":1,"supports":[1]},{"claim":2,"supports":[1]}]}',
     )
     target = model("custom", kind="compatible")
     agent = AskAgent(gateway(fake, target))
     adopted = []
-    queries = []
+    lib_queries = []
+    web_queries = []
 
     def adopt(item):
         adopted.append(item)
         return item if item.ref else replace(item, ref=9)
 
-    def search_web(query):
-        queries.append(query)
-        return [local[0], web]
+    def search_library(query):
+        lib_queries.append(query)
+        return [extra]
 
-    claims = ["The archive opened in 1990", "The archive closed in 2001"]
+    def search_web(query):
+        web_queries.append(query)
+        return [
+            Evidence(
+                "web", "Web Notice", "The observatory closed in 2001.", url="https://example.test",
+            )
+        ]
+
+    claims = ["The archive opened in 1990", "The observatory closed in 2001"]
     draft = f"{claims[0]} [?]. {claims[1]} [?]."
     coverage = {"claims": check_claims(draft, {})}
     text = agent.look_up(
         target, draft,
-        Toolbox((Tool("search_web", "Search", search_web, "the web"),)),
+        Toolbox((
+            Tool("search_library", "Search", search_library, "the library"),
+            Tool("search_web", "Search", search_web, "the web"),
+        )),
         adopt, [], [], lambda _: None, pool=local, coverage=coverage, cache_key="ask-2",
     )
     assert text == f"{claims[0]} [1]. {claims[1]} [9]."
-    assert queries == [claims[1]] and adopted == [local[0], web]
+    assert lib_queries == [claims[1]] and web_queries == [] and adopted == [local[0], extra]
     assert [claim["refs"] for claim in coverage["claims"]] == [[1], [9]]
-    assert coverage["claims"][1]["evidence"] == [list(web.key)]
-    assert coverage["claims"][1]["evidenceHash"] == check_evidence_hash([9], {9: web})
-    first, second = (req["messages"][-1]["content"] for req in fake.requests)
-    assert "[8] Record 8" in first and "Notice" not in first
-    assert "Claim 1: " + claims[1] in second and "[1] Notice" in second
-    assert "Record" not in second and "Claim 2" not in second
+    assert coverage["claims"][1]["evidence"] == [list(extra.key)]
+    assert coverage["claims"][1]["evidenceHash"] == check_evidence_hash([9], {9: extra})
+    prompt = fake.requests[0]["messages"][-1]["content"]
+    assert "Claim 1: " + claims[0] in prompt and "[8] Record 8" in prompt
+    assert "Claim 2: " + claims[1] in prompt and "[1] Notice" in prompt
     assert all(req["prompt_cache_key"] == "ask-2" for req in fake.requests)
 
 
@@ -703,7 +713,7 @@ def test_lookup_uses_the_eligible_occurrence_after_earlier_markers_change_length
     assert "Claim 2:" not in fake.requests[-1]["messages"][-1]["content"]
 
 
-@pytest.mark.parametrize("tool_name", ["search_library", "search_web"])
+@pytest.mark.parametrize("tool_name", ["search_library"])
 def test_repeated_claims_share_one_search_but_get_independent_verdicts(tool_name):
     fake = FakeProvider(agent_replies(
         "unused",
@@ -871,21 +881,76 @@ def test_source_budget_splits_batches_and_never_silently_drops_a_claim():
     assert "context budget" in check._coverage["claims"][0]["reason"]
 
 
-def test_transform_mode_admits_no_search_in_gathering_or_post_answer_lookup():
+def test_normalized_current_quote_admits_no_search_in_gathering_or_post_answer_lookup():
     searches = []
     fake = FakeProvider(
         agent_replies(
             "Shortened supplied text.",
-            {"action": "search_library", "query": "ignored", "mode": "transform"},
+            {"action": "answer", "quote": "“SUPPLIED paragraph”"},
         )
     )
     chosen = gateway(fake)
     tool = Tool("search_library", "Library", lambda query: searches.append(query) or [], "library")
     result = AskAgent(chosen).run(
-        "Shorten this supplied paragraph.", [], Toolbox((tool,)), chosen.models[0], "off"
+        "Shorten this text:\nA long supplied\n   paragraph.", [], Toolbox((tool,)),
+        chosen.models[0], "off",
     )
     assert searches == [] and result.budget_usage["used"]["searches"] == 0
-    assert result.coverage["status"] == "skipped"
+    assert result.rework and result.coverage["status"] == "skipped"
+
+
+@pytest.mark.parametrize("quote", ["the", "the trial results"])
+def test_a_matching_quote_never_cancels_a_requested_search_or_claim_checks(quote):
+    searches = []
+    fake = FakeProvider(agent_replies(
+        "Measured twice [1].",
+        {"action": "search_library", "query": "trial", "quote": quote},
+        {"action": "answer"}, checked=accept_batch,
+    ))
+    chosen = gateway(fake)
+
+    def find(query):
+        searches.append(query)
+        return [Evidence("library", "Trial", "Measured twice.")]
+
+    tool = Tool("search_library", "Library", find, "library")
+    result = AskAgent(chosen).run(
+        "Compare the trial results", [], Toolbox((tool,)), chosen.models[0], "off",
+    )
+    assert searches == ["trial"] and not result.rework
+    assert result.checked and any(is_sentence_checking(r) for r in fake.requests)
+
+
+@pytest.mark.parametrize("quote", ["the", "「数字银行」", "…", "“one two”"])
+def test_an_answer_action_with_a_short_quoted_entity_still_gets_checked(quote):
+    fake = FakeProvider(agent_replies(
+        "It differs.", {"action": "answer", "quote": quote}, checked=accept_batch,
+    ))
+    chosen = gateway(fake)
+    result = AskAgent(chosen).run(
+        f"Compare {quote}", [], Toolbox(), chosen.models[0], "off",
+    )
+    assert not result.rework and any(is_sentence_checking(r) for r in fake.requests)
+
+
+def test_matching_quote_after_gathering_cannot_skip_claim_checks():
+    fake = FakeProvider(agent_replies(
+        "Measured twice [1].",
+        {"action": "search_library", "query": "measurement"},
+        {"action": "answer", "quote": "Measured twice"},
+        checked=accept_batch,
+    ))
+    chosen = gateway(fake)
+    tool = Tool(
+        "search_library", "Library",
+        lambda _: [Evidence("library", "Trial", "Measured twice.")], "library",
+    )
+    result = AskAgent(chosen).run(
+        "Check the statement: Measured twice.", [], Toolbox((tool,)), chosen.models[0], "off",
+    )
+    assert not result.rework and result.checked
+    assert result.coverage["checked"] == 1
+    assert any(is_sentence_checking(r) for r in fake.requests)
 
 
 class StructuredReply(BaseModel):

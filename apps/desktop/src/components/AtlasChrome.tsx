@@ -1,12 +1,13 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useLayoutEffect, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
-import { ChevronRight, Home, Inbox, Library, Moon, PanelLeft, PanelLeftClose, PanelLeftOpen, Plus, Search, Settings, Sun, Trash2, UserRound } from "lucide-react";
+import { useId, useLayoutEffect, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { ChevronRight, Home, Inbox, Library, Moon, PanelLeft, PanelLeftClose, PanelLeftOpen, Plus, Rss, Search, Settings, Sun, Trash2, UserRound } from "lucide-react";
 import type { KnowledgeBase } from "../atlas";
 import { BrandMark } from "../design/BrandMark";
 import { LibraryGlyph } from "../design/LibraryGlyph";
+import type { ItemOrigin } from "../items/itemRef";
 import { comboKeys, formatCombo } from "../shortcuts/shortcuts";
 
-export type AtlasView = "home" | "library" | "base" | "notebook" | "inbox" | "settings" | "account" | "item" | "trash";
+export type AtlasView = ItemOrigin | "feeds" | "item";
 
 interface BreadcrumbSegment {
   label: string;
@@ -88,6 +89,7 @@ export function AtlasTitlebar({ path, theme, status = null, navigation = null, s
 interface AtlasRailProps {
   active: AtlasView;
   inboxCount: number;
+  feedsUnread?: number;
   bases?: KnowledgeBase[];
   basesReady?: boolean;
   activeBaseId?: string | null;
@@ -100,10 +102,12 @@ interface AtlasRailProps {
 }
 
 const MAX_SIDEBAR_LIBRARIES = 7;
+const FEEDS_NOTICE = "New items in Feeds";
 
 const initialsOf = (name: string) => name.trim().split(/\s+/).slice(0, 2).map((part) => part[0] ?? "").join("").toUpperCase() || "G";
 
-export function AtlasRail({ active, inboxCount, bases = [], basesReady = true, activeBaseId = null, profileName = "", onNavigate, onOpenBase, onCreateBase, onSidebarAuto, sidebarAutomatic }: AtlasRailProps) {
+export function AtlasRail({ active, inboxCount, feedsUnread = 0, bases = [], basesReady = true, activeBaseId = null, profileName = "", onNavigate, onOpenBase, onCreateBase, onSidebarAuto, sidebarAutomatic }: AtlasRailProps) {
+  const unreadId = useId();
   const item = (view: AtlasView, label: string, icon: ReactNode, trailing?: ReactNode, isActive = active === view, describedBy?: string) => (
     <button
       type="button"
@@ -127,6 +131,9 @@ export function AtlasRail({ active, inboxCount, bases = [], basesReady = true, a
       {inboxCount > 99 && <span aria-hidden="true">99+</span>}
     </i>
   );
+  const feedsNotice = feedsUnread > 0 && (
+    <i className="gx-nav-dot"><span className="gx-sr-only" id={unreadId}>{FEEDS_NOTICE}</span></i>
+  );
 
   return (
     <aside className="gx-sidebar" aria-label="Primary navigation">
@@ -134,6 +141,7 @@ export function AtlasRail({ active, inboxCount, bases = [], basesReady = true, a
         {item("home", "Home", <Home size={18} />)}
         {item("library", "Libraries", <Library size={18} />)}
         {item("inbox", "Inbox", <Inbox size={18} />, waiting, active === "inbox", waiting ? "gx-inbox-count" : undefined)}
+        {item("feeds", "Feeds", <Rss size={18} />, feedsNotice, active === "feeds", feedsNotice ? unreadId : undefined)}
       </nav>
 
       {onOpenBase && (

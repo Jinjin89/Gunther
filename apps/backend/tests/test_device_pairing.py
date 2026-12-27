@@ -178,7 +178,7 @@ def test_pairing_is_one_time_hashed_and_device_is_revocable(tmp_path: Path) -> N
             == 401
         )
         assert client.get(f"/api/health?token={access_token}").status_code == 401
-        assert client.get(f"/api/health?token={SIDECAR_TOKEN}").status_code == 200
+        assert client.get(f"/api/health?token={SIDECAR_TOKEN}").status_code == 401
 
         revoked = client.post(f"/api/devices/{device_id}/revoke", headers=SIDECAR_HEADERS)
         assert revoked.status_code == 200
@@ -281,11 +281,15 @@ def test_device_bearer_authenticates_websocket_but_never_from_query(
             pass
         assert wrong_rejected.value.code == 1008
 
-        with client.websocket_connect(
-            f"/api/recordings/live?token={SIDECAR_TOKEN}",
-            headers={"Origin": ALLOWED_ORIGIN},
-        ) as legacy_sidecar:
-            assert legacy_sidecar.receive_json()["type"] == "service.error"
+        with (
+            pytest.raises(WebSocketDisconnect) as sidecar_rejected,
+            client.websocket_connect(
+                f"/api/recordings/live?token={SIDECAR_TOKEN}",
+                headers={"Origin": ALLOWED_ORIGIN},
+            ),
+        ):
+            pass
+        assert sidecar_rejected.value.code == 1008
 
         device_id = str(credential["device"]["id"])
         assert (

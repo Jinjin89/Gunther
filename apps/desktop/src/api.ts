@@ -51,6 +51,7 @@ import type {
   KnowledgeSession,
   KnowledgeSessionSummary,
   KnowledgeUnit,
+  MediaTicketOut,
   PendingSavedAnswer,
   LectureSummary,
   CreateLectureSummaryInput,
@@ -260,6 +261,9 @@ export const ensureBackendReady = (): Promise<void> => waitForDesktopBackend();
 export async function reconnectBackend(): Promise<void> {
   connectionInitialization = null;
   desktopBackendReady = null;
+  mediaTickets.clear();
+  mediaRequests.clear();
+  authToken = "";
   await waitForDesktopBackend();
 }
 
@@ -268,32 +272,121 @@ async function backendFetch(path: string, init?: RequestInit): Promise<Response>
   return authenticatedFetch(path, init);
 }
 
-function withQueryToken(url: string): string {
-  if (!authToken) return url;
-  return `${url}${url.includes("?") ? "&" : "?"}token=${encodeURIComponent(authToken)}`;
+const mediaTickets = new Map<string, MediaTicketOut>();
+const mediaRequests = new Map<string, Promise<void>>();
+// Allow a seek or a queued image request to reach the service before the 60 s ticket expires.
+const MEDIA_RENEW_MS = 5_000;
+const LIVE_PATH = "/api/recordings/live";
+const isLivePath = (path: string) => path === LIVE_PATH || path.startsWith(`${LIVE_PATH}?`);
+
+function mediaPath(input: string) {
+  const base = configuredBase ?? window.location.href;
+  const target = new URL(input, base);
+  if (target.origin.replace(/^ws/, "http") !== new URL(base).origin
+    || target.username || target.password || target.searchParams.has("token")) {
+    throw new Error("Expected a local media path.");
+  }
+  if (target.searchParams.has("ticket")) target.searchParams.delete("ticket");
+  const path = target.pathname.startsWith("/api/") ? target.pathname : `/api${target.pathname}`;
+  return path + target.search;
 }
 
-export const recordingSocketUrl = (
+async function fetchMediaTicket(path: string): Promise<MediaTicketOut> {
+  await waitForDesktopBackend();
+  if (!authToken || !configuredBase || !isLocalServiceAddress(configuredBase)) {
+    throw new Error("The local knowledge service is not connected.");
+  }
+  const target = new URL(path, configuredBase);
+  const workspaceId = target.pathname.startsWith("/api/tools/runs/")
+    ? (await knowledgeApi.workspaceBootstrap()).workspaceId : target.searchParams.get("workspace_id");
+  const response = await authenticatedFetch("/auth/media-ticket", {
+    method: "POST", cache: "no-store", redirect: "error",
+    headers: { "Content-Type": "application/json", ...(workspaceId && { "X-Gunther-Workspace-Id": workspaceId }) },
+    // The service compares the decoded route and parses the original query separately.
+    body: JSON.stringify({ path: decodeURIComponent(target.pathname) + target.search }),
+  });
+  if (!response.ok) throw new Error("The local service could not authorize this file.");
+  const grant = await response.json() as MediaTicketOut;
+  if (typeof grant?.ticket !== "string" || !grant.ticket || !(Date.parse(grant.expiresAt) > Date.now())) {
+    throw new Error("The local service returned an invalid media ticket.");
+  }
+  return grant;
+}
+
+/** Share one asynchronous request per resource, including its recording or render parameters. */
+export async function warmMediaTicket(input: string): Promise<void> {
+  if (!tauriRuntime) return;
+  const path = mediaPath(input);
+  const cached = mediaTickets.get(path);
+  if (cached && Date.parse(cached.expiresAt) - Date.now() > MEDIA_RENEW_MS) return;
+  const existing = mediaRequests.get(path);
+  if (existing) return existing;
+  const pending: Promise<void> = fetchMediaTicket(path).then((grant) => {
+    // A reconnect invalidates even requests that were still in flight.
+    if (mediaRequests.get(path) !== pending) throw new Error("The local service reconnected.");
+    // Ordered by insertion, with refreshed grants moved to the end.
+    const now = Date.now();
+    mediaTickets.delete(path);
+    for (const [key, entry] of mediaTickets) {
+      if (Date.parse(entry.expiresAt) > now) break;
+      mediaTickets.delete(key);
+    }
+    mediaTickets.set(path, grant);
+  }).finally(() => {
+    if (mediaRequests.get(path) === pending) mediaRequests.delete(path);
+  });
+  mediaRequests.set(path, pending);
+  return pending;
+}
+
+function mediaUrl(path: string, warm = true): string {
+  const live = isLivePath(path);
+  const origin = configuredBase?.replace(/\/$/, "") ?? "";
+  const url = live ? (origin || window.location.origin).replace(/^http/, "ws") + path : origin + path;
+  if (!tauriRuntime) return url;
+  const grant = mediaTickets.get(path);
+  const remaining = grant ? Date.parse(grant.expiresAt) - Date.now() : 0;
+  if (warm && remaining <= MEDIA_RENEW_MS) {
+    void warmMediaTicket(path).catch(() => log.warn("media", "The local service did not issue a media ticket."));
+  }
+  if (!grant || remaining <= 0) return url;
+  if (live) mediaTickets.delete(path); // Each socket handshake consumes its own ticket.
+  return `${url}${path.includes("?") ? "&" : "?"}ticket=${encodeURIComponent(grant.ticket)}`;
+}
+
+/** Use before a download, a new playback or a socket that cannot wait for another render. */
+export async function resolveMediaUrl(input: string): Promise<string> {
+  const path = mediaPath(input);
+  if (tauriRuntime) {
+    await warmMediaTicket(path);
+    // A simultaneous socket opener may already have consumed the warmed ticket.
+    while (isLivePath(path) && !mediaTickets.has(path)) await warmMediaTicket(path);
+  }
+  return mediaUrl(path, false);
+}
+
+function recordingSocketPath(
   context: string,
   purpose: "recording" | "dictation" = "recording",
   live: { offsetMs: number; recordingId?: string | undefined } = { offsetMs: 0 },
-) => {
-  const origin = configuredBase
-    ? configuredBase.replace(/^http/, "ws").replace(/\/$/, "")
-    : `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}`;
+) {
   const clock = `&protocol=2&sample_rate=16000&offset_ms=${Math.max(0, Math.round(live.offsetMs))}`;
   const mode = purpose === "dictation" ? "&purpose=dictation" : "";
   const stream = purpose === "dictation" ? "&stream=true" : "";
   const recording = live.recordingId ? `&recording_id=${encodeURIComponent(live.recordingId)}` : "";
-  return withQueryToken(`${origin}/api/recordings/live?context=${encodeURIComponent(context)}${mode}${clock}${stream}${recording}`);
-};
+  return `${LIVE_PATH}?context=${encodeURIComponent(context)}${mode}${clock}${stream}${recording}`;
+}
 
+export const recordingSocketUrl = (...options: Parameters<typeof recordingSocketPath>) =>
+  mediaUrl(recordingSocketPath(...options));
+export const recordingSocketUrlAsync = (...options: Parameters<typeof recordingSocketPath>) =>
+  resolveMediaUrl(recordingSocketPath(...options));
 export const recordingAssetUrl = (id: string) =>
-  withQueryToken(`${apiBase}/recordings/${encodeURIComponent(id)}`);
+  mediaUrl(`/api/recordings/${encodeURIComponent(id)}`);
 export const sourceAssetUrl = (id: string) =>
-  withQueryToken(`${apiBase}/assets/${encodeURIComponent(id)}`);
+  mediaUrl(`/api/assets/${encodeURIComponent(id)}`);
 export const artifactRenderUrl = (baseId: string, artifactId: string, workspaceId: string, snapshot: string, name: string) =>
-  withQueryToken(`${apiBase}/knowledge-bases/${encodeURIComponent(baseId)}/artifacts/${encodeURIComponent(artifactId)}/renders/${encodeURIComponent(snapshot)}/${encodeURIComponent(name)}?workspace_id=${encodeURIComponent(workspaceId)}`);
+  mediaUrl(`/api/knowledge-bases/${encodeURIComponent(baseId)}/artifacts/${encodeURIComponent(artifactId)}/renders/${encodeURIComponent(snapshot)}/${encodeURIComponent(name)}?workspace_id=${encodeURIComponent(workspaceId)}`);
 
 async function uploadAsset(
   file: File,
@@ -1017,3 +1110,5 @@ export const knowledgeApi = {
   checkOutput: (baseId: string, artifactId: string, workspaceId: string) =>
     request<Artifact>(`${outputsPath(baseId)}/artifacts/${encodeURIComponent(artifactId)}/check`, { method: "POST" }, workspaceId),
 };
+
+export { requestResponse, answerTerminal };

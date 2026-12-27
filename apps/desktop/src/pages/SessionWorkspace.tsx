@@ -4,6 +4,7 @@ import type {
   ConversationCitation,
   ConversationContext,
   KnowledgeSession,
+  ModelChoice,
   SessionMessage,
 } from "@gunther/contracts";
 import {
@@ -27,6 +28,8 @@ import {
   X,
 } from "lucide-react";
 import { useAutosize } from "../services/useAutosize";
+import { AnswerTools } from "../components/search/HomeAsk";
+import { ToolsToggle, selectSkillTools, toolsDisclosure, useAskTools } from "../components/search/SearchComposer";
 import { SkillChip, useAskSkills, useSkillMenu, type SkillBudget } from "../components/search/skills";
 import { withoutTrigger } from "../components/search/TriggerMenu";
 import { InterruptedNote, isInterrupted } from "./interrupted";
@@ -40,13 +43,13 @@ import { lastAnswerChoice, MODELS_CHANGED_EVENT, readAnswerStyle, usableChoice, 
 import { SpeakerButton } from "../speech/SpeakerButton";
 import { readAloud } from "../speech/readAloud";
 import { AgentSteps, AnswerBody, LiveAnswer, ResearchPlan, citationNumbers, noSourcesNeeded, usedSkill } from "./AnswerBody";
-import { useAnswerRun } from "./useAnswerRun";
+import { useAnswerRun, type ApprovalActions } from "./useAnswerRun";
 import { KeyResultsStatus } from "../keyResults/KeyResultsStatus";
 import { ModelPicker } from "../models/ModelPicker";
 import { BrandMark } from "../design/BrandMark";
 import { PopMenu } from "../contents/SectionMenu";
 import { CitationDetails } from "../components/evidence/CitationButton";
-import { isWebCitation } from "../components/evidence/citationKind";
+import { citationSummary } from "./EvidencePrimitives";
 import { LibraryWelcome } from "./LibraryWelcome";
 import type { UseLibraryChats } from "./useLibraryChats";
 import { isImeEvent } from "../shortcuts/ime";
@@ -105,9 +108,11 @@ function AnswerModel({ context }: { context: ConversationContext }) {
   </span>;
 }
 
-export function ConversationMessage({ message, libraryId, visible, retryDisabled, onRetry, onEdit, onCite,
+export function ConversationMessage({ message, libraryId, visible, actions, onNotify, retryDisabled, onRetry, onEdit, onCite,
   selected, latest = false, branching, onSelect, onSources, onCopy, onBranch, onTrace }: {
   message: SessionMessage;
+  actions?: ApprovalActions;
+  onNotify?: (message: string) => void;
   libraryId?: string;
   visible?: boolean;
   retryDisabled: boolean;
@@ -126,13 +131,7 @@ export function ConversationMessage({ message, libraryId, visible, retryDisabled
   const isAssistant = message.role === "assistant";
   // Small talk and follow-ups on the conversation itself need no sources.
   const conversational = noSourcesNeeded(message.context);
-  const sources = new Set<string>();
-  const webSources = new Set<string>();
-  message.citations.forEach((citation) => {
-    const key = citation.sourceId || citation.url || citation.id;
-    sources.add(key);
-    if (isWebCitation(citation)) webSources.add(key);
-  });
+  const evidence = citationSummary(message.citations, true);
   return (
     <article className={`conversation-message role-${message.role} ${selected ? "is-selected" : ""} ${latest ? "is-latest" : ""} ${isInterrupted(message) ? "is-interrupted" : ""}`} onClick={isAssistant ? onSelect : undefined}>
       <div className="message-author">
@@ -145,13 +144,15 @@ export function ConversationMessage({ message, libraryId, visible, retryDisabled
       <div className="message-body">{isAssistant ? <CitationDetails.Provider value={message.citations}>
         <AnswerBody content={message.content} numbers={citationNumbers(message.citations)} onCitation={(index) => { onSelect(); const citation = message.citations[index]; if (citation) onCite(citation, index); }} supportNotes={message.context.supportNotes} coverage={message.context.coverage} />
       </CitationDetails.Provider> : <MessageContent content={message.content} />}</div>
+      {isAssistant && onNotify && <AnswerTools message={message} actions={actions} onNotify={onNotify}
+        onInspect={(index) => { onSelect(); onCite(message.citations[index]!, index); }} />}
       {message.context.interrupted && <InterruptedNote message={message} disabled={retryDisabled} onRetry={onRetry} onEdit={onEdit} />}
       {isAssistant && message.context.modelError && <p className="message-model-error" role="note"><CircleAlert size={13} /><span>{message.context.modelError}{message.citations.length > 0 && " The quotes stand in for its answer."}</span></p>}
       {isAssistant && message.context.reasoning && <details className="message-thinking" onClick={(event) => event.stopPropagation()}><summary><ChevronRight size={12} />Thinking</summary><pre>{message.context.reasoning}</pre></details>}
       {isAssistant && <footer className="message-footer">
-        <div className="message-actions">{sources.size > 0 ? <button type="button" className="message-sources-button" data-opens-evidence onClick={(event) => {
+        <div className="message-actions">{evidence ? <button type="button" className="message-sources-button" data-opens-evidence onClick={(event) => {
           event.stopPropagation(); onSelect(); onSources?.();
-        }}>{sources.size} {sources.size === 1 ? "source" : "sources"}{webSources.size > 0 ? ` · ${webSources.size} web` : ""}</button>
+        }}>{evidence}</button>
           : conversational ? null : <span className="no-citation-state"><CircleAlert size={12} />Not from your sources</span>}
         {onTrace && <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" onClick={(event) => { event.stopPropagation(); onTrace(); }}>Trace</button>}
         <button className="copy-answer" onClick={(event) => { event.stopPropagation(); onCopy(); }}><Copy size={12} />Copy</button>
@@ -168,7 +169,10 @@ export function ConversationMessage({ message, libraryId, visible, retryDisabled
 
 export function Composer({
   picker,
+  activeModel,
   web,
+  access,
+  deciding = false,
   value,
   sending,
   sourceCount,
@@ -199,6 +203,9 @@ export function Composer({
   stopLabel?: string;
   /** The model and effort chips. */
   picker?: ReactNode;
+  activeModel?: ModelChoice | undefined;
+  access?: ReturnType<typeof useAskTools>;
+  deciding?: boolean;
   /** The Web switch: whether web search is set up, and whether it is on for questions. */
   web?: { available: boolean; enabled: boolean; onChange: (next: boolean) => void };
   value: string;
@@ -216,7 +223,7 @@ export function Composer({
   allowDraft?: boolean;
   offline?: boolean;
 }) {
-  const canSend = ready && !readOnly && !sourceScopeEmpty;
+  const canSend = ready && !readOnly && !sourceScopeEmpty && !deciding;
   const composerDisabled = (!ready && !allowDraft && !offline) || readOnly;
   const dictation = useDictatedField(value, onChange, { enabled: canSend });
   const field = useRef<HTMLTextAreaElement>(null);
@@ -229,6 +236,7 @@ export function Composer({
   const pick = (command: string, at: { start: number; query: string }) => {
     onChange(withoutTrigger(value, at, field.current?.selectionStart ?? caret));
     onSkillChange?.(command);
+    if (access) selectSkillTools(command, access, !!web?.available, (next) => web?.onChange(next));
     slash.reset();
     pendingCaret.current = at.start;
     field.current?.focus();
@@ -260,12 +268,21 @@ export function Composer({
         <div className="composer-toolbar">
           <div className="composer-options">{onSources && <div className="scope-chip-group"><button type="button" className="scope-chip" onClick={onSources} aria-describedby={sourceScopeEmpty ? "empty-source-scope" : undefined}>
             <FolderOpen size={13} /><span>{sourceScopeSelected ? `${sourceCount} selected` : "All sources"}</span>
-          </button>{sourceScopeSelected && onClearSources && <button type="button" className="scope-clear" aria-label="Clear source selection" onClick={onClearSources}>Clear</button>}</div>}{picker}{web && <button type="button" className={`web-toggle ${web.enabled ? "is-on" : ""}`} disabled={!web.available} aria-pressed={web.enabled} onClick={() => web.onChange(!web.enabled)} title={web.available ? (web.enabled ? "Ask may search the web. Click to keep it to your library." : "Ask is limited to your library. Click to let it search the web.") : WEB_SEARCH_HINT}><Globe2 size={13} /><span>Web</span></button>}</div>
+          </button>{sourceScopeSelected && onClearSources && <button type="button" className="scope-clear" aria-label="Clear source selection" onClick={onClearSources}>Clear</button>}</div>}{picker}{web && <button type="button" className={`web-toggle ${web.enabled ? "is-on" : ""}`} disabled={!web.available} aria-pressed={web.enabled} onClick={() => web.onChange(!web.enabled)} title={web.available ? (web.enabled ? "Ask may search the web. Click to keep it to your library." : "Ask is limited to your library. Click to let it search the web.") : WEB_SEARCH_HINT}><Globe2 size={13} /><span>Web</span></button>}
+            {access && <ToolsToggle {...access} />}
+          </div>
           <div className="composer-actions"><button type="button" className={`mic-button ${dictation.dictating ? "is-on" : ""} is-${dictation.state}`} disabled={!canSend || sending} onClick={dictation.toggle} aria-pressed={dictation.listening} aria-label={dictation.listening ? "Stop voice input" : "Voice input"} title={dictation.error ?? withShortcut(dictation.listening ? "Stop voice input" : "Speak instead of typing", "dictate")}><MicGlyph state={dictation.state} /></button><button type="button" className={`gx-send send-button ${sending ? "is-stop" : ""} ${sending && stopLabel !== "Stop" ? "has-label" : ""}`} disabled={!sending && (!canSend || !value.trim() || dictation.dictating)} onClick={sending ? onStop : submit} aria-label={sending ? (stopLabel === "Stop" ? "Stop waiting for response" : stopLabel) : "Send message"}>{sending ? <><Square size={12} fill="currentColor" />{stopLabel !== "Stop" && <span>{stopLabel}</span>}</> : <ArrowUp size={16} />}</button></div>
         </div>
         {slash.menu}
       </div>
-      <p className="composer-note" role={dictation.error ? "alert" : undefined}>{dictation.error ? dictation.error : dictation.dictating ? <DictationStatus state={dictation.state} level={dictation.level} /> : offline ? "Reconnect to send your draft." : !ready ? (allowDraft ? "Load the Ask settings to send your draft." : "Preparing a durable conversation before accepting questions…") : readOnly ? "Archived sessions are read-only. Restore this session from its options to continue." : "Gunther can be wrong. Verify important conclusions in the cited source."}</p>
+      <p className="composer-note" role={dictation.error ? "alert" : undefined}>
+        {dictation.error || (dictation.dictating ? <DictationStatus state={dictation.state} level={dictation.level} />
+          : offline ? "Reconnect to send your draft."
+          : !ready ? (allowDraft ? "Load the Ask settings to send your draft." : "Preparing a durable conversation before accepting questions…")
+          : readOnly ? "Archived sessions are read-only. Restore this session from its options to continue."
+          : access?.tools ? toolsDisclosure(activeModel, !!web?.enabled)
+          : "Gunther can be wrong. Verify important conclusions in the cited source.")}
+      </p>
     </div>
   );
 }
@@ -293,6 +310,7 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
   const online = chats.online && !sendReads.some((read) => reads[read]?.error instanceof ServiceUnavailableError);
   const ready = activeSession !== null && activeSession.id === activeId
     && !chats.loading && !chats.readError && sendReads.every(readReady);
+  const access = useAskTools(activeId ?? "", !!activeId && online && visible && !activeSession?.archived);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => { onOnlineStatus?.(online); }, [online, onOnlineStatus]);
   const [renameOpen, setRenameOpen] = useState(false);
@@ -333,13 +351,15 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
     if (mounted.current) setReads((current) => ({ ...current, [read]: { pending: false, error } }));
   }, []);
 
-  const { pending, live, follow, detach, send: sendAnswer, cancel: stopResponse } = useAnswerRun({
+  const { pending, live, follow, detach, send: sendAnswer, cancel: stopResponse, actions, deciding } = useAnswerRun({
+    session: activeSession?.id === activeId ? activeSession : null,
+    onNotify,
     readSession: knowledgeApi.session,
     onStart() { followTail.current = true; },
-    onSaved(id, turn) {
-      if (!turn) return;
-      chats.saveTurn(turn);
-      void chats.refreshBrief(id);
+    onSaved(id, turn, fresh) {
+      if (fresh) chats.mergeSession(fresh, fresh.messages);
+      else if (turn) chats.saveTurn(turn);
+      if (turn && !turn.assistantMessage.context.pendingApproval) void chats.refreshBrief(id);
     },
     onFailure({ question, fresh, readError, stopped, message }) {
       chats.reportReadError(readError);
@@ -403,7 +423,7 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
   useEffect(() => {
     const pane = scrollPane.current;
     if (visible && pane && followTail.current) pane.scrollTop = pane.scrollHeight;
-  }, [activeSession?.messages.length, sending, asking, live?.steps.length, live?.text.length, visible]);
+  }, [activeSession?.messages.length, sending, asking, live?.steps.length, live?.text.length, live?.pendingApproval, visible]);
   useEffect(() => {
     if (visible && scrollPane.current && !followTail.current) scrollPane.current.scrollTop = scrollOffset.current;
   }, [visible]);
@@ -434,7 +454,7 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
   const archiveSession = chats.archiveSession;
   const restoreSession = chats.restoreSession;
 
-  const canAsk = ready && !activeSession?.archived && !sending && !sourceScopeEmpty;
+  const canAsk = ready && !activeSession?.archived && !sending && !deciding && !sourceScopeEmpty;
   const send = async (again?: string, retry?: AskRetryOptions) => {
     const question = (again ?? draft).trim();
     if (!question || !canAsk || !activeSession) return;
@@ -445,7 +465,11 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
     const session = activeSession;
     const chosen = askChoice.model && modelMenu?.models.length ? { model: askChoice.model, effort: askChoice.effort } : {};
     const options = retry ?? { style: readAnswerStyle(), ...(webSearch.enabled ? { web: true } : {}), ...(skillUsed ? { skill: skillUsed } : {}), ...(budgeted ? { budget } : {}) };
-    await sendAnswer(session.id, { content: question, ...chosen, ...options, selectedSourceIds: sourceIds, focusChapterId: null });
+    // Retries inherit this chat's current grants, including any revocations since the interruption.
+    await sendAnswer(session.id, {
+      content: question, ...chosen, ...options, selectedSourceIds: sourceIds, focusChapterId: null,
+      useTools: access.tools, attachedFolderIds: access.attachedFolderIds, enabledMcpServerIds: access.enabledMcpIds,
+    });
   };
 
   useImperativeHandle(chatActions, () => ({
@@ -602,8 +626,8 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
             ? <LibraryWelcome key={currentChat.id} base={base} visible={visible && !currentChat.archived} canAsk={canAsk} onAsk={(question) => void send(question)} />
             : <h1 className="gx-sr-only">Ask {base.title}</h1>}
           {activeSession?.messages.map((message) => <ConversationMessage key={message.id}
-            message={message} libraryId={base.id} visible={visible}
-            retryDisabled={!ready || sending || sourceScopeEmpty || Boolean(activeSession?.archived)}
+            message={message} libraryId={base.id} visible={visible} actions={actions} onNotify={onNotify}
+            retryDisabled={!ready || sending || deciding || sourceScopeEmpty || Boolean(activeSession?.archived)}
             onRetry={() => void send(message.content, message.context.askFailure?.options)}
             onEdit={() => setDraft(message.content)} onCite={(_citation, index) => onInspectCitation(message, index)} selected={selectedMessageId === message.id} latest={message.id === latestAnswerId}
             branching={branchingMessageId === message.id} onSelect={() => setSelectedMessageId(message.id)}
@@ -612,8 +636,11 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
             onTrace={traceEnabled && onOpenTrace ? () => onOpenTrace(message) : undefined} />)}
           {sending && asking && <article className="conversation-message role-user"><div className="message-author"><span className="user-mark"><UserRound size={13} /></span><span>You</span></div><div className="message-body"><MessageContent content={asking} /></div></article>}
           {sending && (live ? <LiveAnswer state={live} /> : <div className="thinking-row"><span className="assistant-mark"><BrandMark size={14} busy /></span><span><i /><i /><i /></span><small>Working out what to look up…</small></div>)}
+          {live?.pendingApproval && <AnswerTools live={live} actions={actions} disabled onNotify={onNotify} />}
         </div>
-        <Composer picker={<ModelPicker menu={modelMenu} choice={askChoice} onChange={chooseModel} disabled={sending || Boolean(activeSession?.archived)} />} web={{ available: webSearch.available, enabled: webSearch.enabled, onChange: webSearch.setEnabled }} value={draft} sending={sending} sourceCount={sourceIds.length} sourceScopeEmpty={sourceScopeEmpty} sourceScopeSelected={sourceScopeSelected} readOnly={Boolean(activeSession?.archived)} ready={ready} allowDraft={activeSession !== null} offline={!online} skill={skill} onSkillChange={setSkill} budget={budget} onBudgetChange={setBudget} stopLabel={stopLabel} onChange={setDraft} onSend={() => void send()} onStop={stopResponse} onSources={onFocusSources} onClearSources={onClearSources} />
+        <Composer access={access} deciding={deciding}
+          activeModel={modelMenu?.models.find((model) => model.ref === askChoice.model)}
+          picker={<ModelPicker menu={modelMenu} choice={askChoice} onChange={chooseModel} disabled={sending || Boolean(activeSession?.archived)} />} web={{ available: webSearch.available, enabled: webSearch.enabled, onChange: webSearch.setEnabled }} value={draft} sending={sending} sourceCount={sourceIds.length} sourceScopeEmpty={sourceScopeEmpty} sourceScopeSelected={sourceScopeSelected} readOnly={Boolean(activeSession?.archived)} ready={ready} allowDraft={activeSession !== null} offline={!online} skill={skill} onSkillChange={setSkill} budget={budget} onBudgetChange={setBudget} stopLabel={stopLabel} onChange={setDraft} onSend={() => void send()} onStop={stopResponse} onSources={onFocusSources} onClearSources={onClearSources} />
       </section>
     </div>
   );

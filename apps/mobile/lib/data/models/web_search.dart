@@ -1,17 +1,24 @@
 class WebSearchSource {
-  const WebSearchSource({required this.title, required this.url, this.snippet});
+  const WebSearchSource({
+    required this.title,
+    this.url = '',
+    this.snippet,
+    this.kind = 'web',
+  });
 
   factory WebSearchSource.fromJson(Map<String, Object?> json) {
     return WebSearchSource(
       title: json['title']! as String,
-      url: json['url']! as String,
+      url: json['url'] as String? ?? '',
       snippet: json['snippet'] as String?,
+      kind: json['kind'] as String? ?? 'web',
     );
   }
 
   final String title;
   final String url;
   final String? snippet;
+  final String kind;
 }
 
 class WebSearchResult {

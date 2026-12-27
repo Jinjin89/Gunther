@@ -13,6 +13,12 @@ from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
+from gunther.actions_store import (
+    compute_upstream_stale,
+    compute_upstream_staleness,
+    is_derived_source,
+    parse_source_origin,
+)
 from gunther.database import session_scope
 from gunther.extraction import (
     CandidateAssertion,
@@ -85,7 +91,9 @@ class SourceService:
     def extraction_mode(self) -> Literal["local", "model"]:
         return "model" if self.extractor is not None else "local"
 
-    def _source_summary(self, session: Session, source: Source) -> SourceSummaryOut:
+    def _source_summary(
+        self, session: Session, source: Source, *, upstream_stale: bool | None = None,
+    ) -> SourceSummaryOut:
         assertions = session.scalars(
             select(Assertion).where(Assertion.source_id == source.id)
         ).all()
@@ -100,6 +108,8 @@ class SourceService:
             recording_timing(session, source.id, source.content, reference)
             if reference or source.kind in {"recording", "course"} else (None, False)
         )
+        origin = parse_source_origin(source)
+        derived = is_derived_source(source)
         return SourceSummaryOut(
             id=source.id,
             title=source.title,
@@ -124,6 +134,13 @@ class SourceService:
                 )
                 if asset
                 else None
+            ),
+            origin=origin,
+            is_derived=derived,
+            upstream_stale=(
+                upstream_stale
+                if upstream_stale is not None
+                else (compute_upstream_stale(session, source) if derived else False)
             ),
         )
 
@@ -554,7 +571,21 @@ class SourceService:
             sources = session.scalars(
                 select(Source).where(Source.trashed_at.is_(None)).order_by(Source.created_at.desc())
             ).all()
-            return [self._source_summary(session, source) for source in sources]
+            derived_origins = {
+                source.id: parse_source_origin(source)
+                for source in sources
+                if is_derived_source(source)
+            }
+            staleness = (
+                compute_upstream_staleness(session, derived_origins)
+                if derived_origins else {}
+            )
+            return [
+                self._source_summary(
+                    session, source, upstream_stale=staleness.get(source.id, False),
+                )
+                for source in sources
+            ]
 
     def file_source(self, source_id: str, payload: FileSourceInput) -> FileSourceOut:
         with session_scope(self.sessions) as session:

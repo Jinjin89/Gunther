@@ -40,7 +40,8 @@ BRIEF_KEEPER = """You are the memory step of Gunther, a research assistant. Keep
 of this conversation: the user's goal, their constraints (what to include or exclude, for whom, \
 how long), conclusions that are settled, and questions still open. Update the brief with \
 the latest exchange: keep what still holds, drop what the user has moved away from, one \
-line per item.
+line per item. Write every line of "goal", "constraints", "settled" and "open" in the \
+language of the user's messages, with no English boilerplate in other languages.
 
 A conclusion is "settled" only if (a) the user agreed to it in their latest message: set \
 "by" to "you" and quote their words in "because"; or (b) it is explicitly listed among \
@@ -289,11 +290,13 @@ def edited_paths(before: Stored, after: Brief) -> list[str]:
     return paths
 
 
-def _quoted(because: str, said: str) -> bool:
-    """Whether the words given as the user's agreement are in what the user said."""
+def is_substring_quote(quote: str, text: str) -> bool:
+    """Match a nonempty, contiguous quote despite outer quotes, spacing or case."""
 
-    words = " ".join(because.strip().strip("\"'“”‘’「」").split()).casefold()
-    return bool(words) and words in " ".join(said.split()).casefold()
+    words = " ".join(quote.strip().strip("\"'“”‘’「」").split()).casefold()
+    return bool(words) and words in " ".join(text.split()).casefold()
+
+
 
 
 def _same_conclusion(previous: SettledItem, item: SettledItem) -> bool:
@@ -345,7 +348,7 @@ def _enforce(
                     "refs": refs, "because": "",
                 }))
                 continue
-        elif item.by == "you" and _quoted(item.because, said):
+        elif item.by == "you" and is_substring_quote(item.because, said):
             settled.append(item.model_copy(update={"refs": []}))
             continue
         open_items.append(item.text)

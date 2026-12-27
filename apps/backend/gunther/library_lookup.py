@@ -1,14 +1,23 @@
 """Search provenance and live library matches for web evidence."""
 
-from collections.abc import Collection, Iterable
+from collections import defaultdict
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from typing import Any
 from urllib.parse import unquote, urlsplit
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select, union_all
 from sqlalchemy.orm import Session
 
 from gunther.evidence import Evidence, EvidenceKey, KeyResultRefs, Tool
-from gunther.models import KnowledgeBaseSource, Source, SourcePaper, WebSnapshot
+from gunther.models import (
+    KnowledgeBaseRecord,
+    KnowledgeBaseSource,
+    Source,
+    SourcePaper,
+    WebSnapshot,
+    Work,
+)
 from gunther.online_search import SNIPPET_LIMIT
 from gunther.papers import ARXIV, DOI, _clean_doi
 from gunther.schemas import ConversationCitationOut, SearchedHitOut, UsedKeyResultOut
@@ -16,6 +25,10 @@ from gunther.service_records import HOME_SCOPE
 
 MAX_SEARCHED = 20
 MAX_SEARCHED_WEB = 12
+# Only registered resolver routes can establish paper identity from a URL.
+_DOI_HOSTS = {"doi.org", "dx.doi.org"}  # Current and legacy DOI resolvers.
+_ARXIV_HOSTS = {"arxiv.org", "www.arxiv.org", "export.arxiv.org"}  # Abstract and PDF routes.
+PUBMED_HOST = "pubmed.ncbi.nlm.nih.gov"  # The article path is the PMID.
 
 
 def _canonical_url(url: str) -> str | None:
@@ -28,30 +41,183 @@ def _canonical_url(url: str) -> str | None:
         return None
 
 
-def _identifiers(values: tuple[str | None, ...]) -> tuple[str, ...]:
-    urls, dois, arxiv_ids = [], [], []
-    for position, value in enumerate(values):
+def _pmid(number: str) -> str | None:
+    return f"pmid:{number}" if number.isascii() and number.isdecimal() else None
+
+
+def _paper_identifier(value: str) -> str | None:
+    """Parse a complete identifier field. A bare number has no namespace."""
+    value = value.strip().casefold()
+    if match := DOI.fullmatch(value.removeprefix("doi:").strip()):
+        return f"doi:{_clean_doi(match[1])}"
+    if match := ARXIV.fullmatch(f"arxiv:{value.removeprefix('arxiv:')}"):
+        return f"arxiv:{match[1]}"
+    if value.startswith("pmid:"):
+        return _pmid(value[5:].strip())
+    return None
+
+
+def _resolver_identifier(url: str) -> str | None:
+    """Only an identifier resolver's own routes confer identity on a URL."""
+    parsed = urlsplit(url)
+    path = unquote(parsed.path.removeprefix("/"))
+    if parsed.hostname in _DOI_HOSTS:
+        return _paper_identifier(f"doi:{path}")
+    if parsed.hostname in _ARXIV_HOSTS:
+        route, _, number = path.removesuffix("/").partition("/")
+        if route in {"abs", "pdf"}:
+            if route == "pdf":
+                number = number.removesuffix(".pdf")
+            return _paper_identifier(f"arxiv:{number}")
+    if parsed.hostname == PUBMED_HOST:
+        return _pmid(path.removesuffix("/"))
+    return None
+
+
+def normalize_feed_identifiers(urls: Sequence[str], identifiers: Sequence[str]) -> tuple[str, ...]:
+    """Keep exact URL, DOI, arXiv and PMID matches in that order of preference."""
+    keys: dict[str, None] = {}
+    for value in urls:
+        if value and (url := _canonical_url(value)):
+            keys[f"url:{url}"] = None
+    for value in identifiers:
         if not value:
             continue
-        if url := _canonical_url(value):
-            urls.append(url)
-            path = unquote(urlsplit(url).path).strip("/")
-            doi = DOI.search(path)
-            route, _, identifier = path.casefold().partition("/")
-            if route == "pdf":
-                identifier = identifier.removesuffix(".pdf")
-            arxiv = ARXIV.fullmatch(f"arXiv:{identifier}") if route in {"abs", "pdf"} else None
-        elif position > 0:
-            value = value.strip().casefold()
-            doi = DOI.fullmatch(value.removeprefix("doi:"))
-            arxiv = ARXIV.fullmatch(f"arXiv:{value.removeprefix('arxiv:')}")
-        else:
-            continue
-        if doi:
-            dois.append(f"doi:{_clean_doi(doi[1])}")
-        if arxiv:
-            arxiv_ids.append(f"arxiv:{arxiv[1]}")
-    return (*urls, *dois, *arxiv_ids)
+        if key := _paper_identifier(value):
+            keys[key] = None
+        elif url := _canonical_url(value.removeprefix("url:")):
+            keys[f"url:{url}"] = None
+    for key in tuple(keys):
+        if key.startswith("url:") and (identifier := _resolver_identifier(key[4:])):
+            keys[identifier] = None
+    return tuple(
+        key for prefix in ("url:", "doi:", "arxiv:", "pmid:") for key in keys
+        if key.startswith(prefix)
+    )
+
+
+def _identifiers(values: tuple[str | None, ...]) -> tuple[str, ...]:
+    return normalize_feed_identifiers(
+        [values[0]] if values and values[0] else [], [v for v in values[1:] if v],
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _Placement:
+    source_id: str
+    library_id: str | None
+    title: str | None
+    keys: tuple[str, ...]
+
+
+def _matches_by_key(
+    session: Session, wanted: set[str], *, base_id: str | None = None,
+) -> dict[str, list[_Placement]]:
+    """Resolve a page of identifiers and their live placements in one SQL statement."""
+    # Trash imports the artifact reader, which also uses this lookup.
+    from gunther.trash import live_membership_source_ids
+
+    if not wanted:
+        return {}
+    urls = {key[4:] for key in wanted if key.startswith("url:")}
+    paper_keys = {key for key in wanted if not key.startswith("url:")}
+    # A captured PubMed page can have no parsed paper metadata. Its canonical
+    # landing URL still identifies it when the feed only supplies a PMID.
+    for key in paper_keys:
+        if key.startswith("pmid:"):
+            for scheme in ("https", "http"):
+                page = f"{scheme}://{PUBMED_HOST}/{key[5:]}"
+                urls.update((page, page + "/"))
+
+    candidates = []
+    if urls:
+        for column in (WebSnapshot.original_url, WebSnapshot.final_url):
+            candidates.append(select(WebSnapshot.source_id).where(column.in_(urls)))
+    if paper_keys:
+        # The work index can find copies whose stored identifiers still need
+        # normalization. A title can also group distinct papers into that work.
+        candidates.append(
+            select(SourcePaper.source_id)
+            .join(Work, SourcePaper.work_id == Work.id)
+            .where(Work.identifier.in_(paper_keys))
+        )
+        for prefix, field in (("doi:", SourcePaper.doi), ("arxiv:", SourcePaper.arxiv_id)):
+            values = {key[len(prefix):] for key in paper_keys if key.startswith(prefix)}
+            if values:
+                candidates.append(
+                    select(SourcePaper.source_id).where(func.lower(field).in_(values))
+                )
+
+    # Filter before the outer join so a restored source with only trashed
+    # libraries receives exactly one unfiled row, just as it does in Inbox.
+    live = live_membership_source_ids().add_columns(
+        KnowledgeBaseSource.knowledge_base_id, KnowledgeBaseSource.created_at,
+    ).subquery()
+    query = (
+        select(
+            Source.id, live.c.knowledge_base_id, KnowledgeBaseRecord.title,
+            WebSnapshot.original_url, WebSnapshot.final_url, SourcePaper.doi, SourcePaper.arxiv_id,
+        )
+        .select_from(Source)
+        .outerjoin(WebSnapshot, WebSnapshot.source_id == Source.id)
+        .outerjoin(SourcePaper, SourcePaper.source_id == Source.id)
+        .outerjoin(live, live.c.source_id == Source.id)
+        .outerjoin(KnowledgeBaseRecord, KnowledgeBaseRecord.id == live.c.knowledge_base_id)
+        .where(
+            Source.id.in_(union_all(*candidates)),
+            Source.trashed_at.is_(None),
+            or_(live.c.knowledge_base_id.is_(None), KnowledgeBaseRecord.id.is_not(None)),
+        )
+        .order_by(live.c.created_at, Source.id, live.c.knowledge_base_id)
+    )
+    if base_id is not None:
+        query = query.where(live.c.knowledge_base_id == base_id)
+    matches = defaultdict(list)
+    for source_id, library_id, title, original, final, doi, arxiv in session.execute(query):
+        # Only evidence from the source itself can establish a match.
+        keys = normalize_feed_identifiers([original or "", final or ""], [doi or "", arxiv or ""])
+        placement = _Placement(source_id, library_id, title, keys)
+        for key in keys:
+            if key in wanted:
+                matches[key].append(placement)
+    return matches
+
+
+def _ranked_placements(
+    keys: tuple[str, ...], matches: Mapping[str, list[_Placement]],
+) -> list[_Placement]:
+    """Prefer the landing URL, then source-confirmed IDs. A contradiction vetoes either."""
+    requested = set(keys)
+    families = {key.partition(":")[0] for key in keys if not key.startswith("url:")}
+    landing = keys[0] if keys and keys[0].startswith("url:") else None
+    scores = {}
+    candidates = dict.fromkeys(row for key in keys for row in matches.get(key, ()))
+    for row in candidates:
+        comparable = {key for key in row.keys if key.partition(":")[0] in families}
+        if comparable <= requested:
+            scores[row] = (landing in row.keys, len(comparable))
+    return sorted(scores, key=scores.__getitem__, reverse=True)
+
+
+def batch_library_matches(
+    session: Session, keys_by_id: Mapping[str, Sequence[str]],
+) -> dict[str, list[dict[str, Any]]]:
+    keys = {
+        item_id: normalize_feed_identifiers((), values) for item_id, values in keys_by_id.items()
+    }
+    matches = _matches_by_key(session, {key for group in keys.values() for key in group})
+    result = {}
+    for item_id, group in keys.items():
+        result[item_id] = [
+            {
+                "source_id": row.source_id,
+                "knowledge_base_id": row.library_id,
+                "library_title": row.title,
+                "in_inbox": row.library_id is None,
+            }
+            for row in _ranked_placements(group, matches)
+        ]
+    return result
 
 
 def resolve_library_sources(
@@ -62,37 +228,14 @@ def resolve_library_sources(
         return {}
     requests = {values: _identifiers(values) for values in dict.fromkeys(item_identifiers)}
     wanted = {key for keys in requests.values() for key in keys}
-    if not wanted:
-        return {}
-    rows = session.execute(
-        select(Source.id, WebSnapshot.original_url, WebSnapshot.final_url,
-               SourcePaper.doi, SourcePaper.arxiv_id)
-        .select_from(KnowledgeBaseSource)
-        .join(Source, Source.id == KnowledgeBaseSource.source_id)
-        .outerjoin(WebSnapshot, WebSnapshot.source_id == Source.id)
-        .outerjoin(SourcePaper, SourcePaper.source_id == Source.id)
-        .where(
-            KnowledgeBaseSource.knowledge_base_id == base_id,
-            Source.trashed_at.is_(None),
-            or_(WebSnapshot.source_id.is_not(None), SourcePaper.source_id.is_not(None)),
-        )
-        .order_by(KnowledgeBaseSource.created_at, Source.id)
-    )
-    matches: dict[str, str] = {}
-    for source_id, original, final, doi, arxiv_id in rows:
-        for key in (
-            _canonical_url(original) if original else None,
-            _canonical_url(final) if final else None,
-            f"doi:{_clean_doi(doi)}" if doi else None,
-            f"arxiv:{arxiv_id}" if arxiv_id else None,
-        ):
-            if key is not None and key in wanted:
-                matches.setdefault(key, source_id)
-    return {
-        values: source_id
-        for values, keys in requests.items()
-        if (source_id := next((matches[key] for key in keys if key in matches), None)) is not None
-    }
+    matches = _matches_by_key(session, wanted, base_id=base_id)
+    result = {}
+    for values, keys in requests.items():
+        for key in keys:
+            if key in matches:
+                result[values] = matches[key][0].source_id
+                break
+    return result
 
 
 def annotate_library_sources(

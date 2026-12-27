@@ -33,6 +33,8 @@ class Budget:
     sub_questions: tuple[int, int] = (3, 5)
     # None reserves fourteen requests for writing, checking and one revision.
     total_calls: int | None = None
+    runs: int = 0
+    run_seconds: int = 0
 
 
 class Kept(BaseModel):
@@ -206,7 +208,6 @@ class AskResearch:
         toolbox: Toolbox | None = None,
         cache_key: str | None = None,
         *,
-        earlier: Sequence[Turn] = (),
         stopping: Callable[[], bool] | None = None,
         can_retry: Callable[[], bool] | None = None,
     ) -> Frame:
@@ -217,19 +218,21 @@ class AskResearch:
         Raises ``ModelError``: there is no research without a plan, and none is made up.
         """
 
+        # AskAgent defines the shared system prompt and imports this mixin.
+        from gunther.agent import CORE_SYSTEM
+
         low, high = budget.sub_questions
-        system = with_method(FRAMER.format(low=low, high=high), skill, "frame")
-        searchable: list[str] = []
+        stage = with_method(FRAMER.format(low=low, high=high), skill, "frame")
+        lines = _brief_lines(brief)
         if toolbox is not None:
-            searchable = ["", "What can be searched:"]
-            searchable += [f"- {tool.name}: {tool.about}" for tool in toolbox.tools]
-            searchable += [f"({note})" for note in toolbox.notes]
-        prompt = "\n".join(
-            [*_brief_lines(brief), *searchable, f"Latest message:\n{question}"]
-        )
+            lines.append("What can be searched:")
+            lines.extend(f"- {tool.name}: {tool.about}" for tool in toolbox.tools)
+            lines.extend(f"({note})" for note in toolbox.notes)
+            lines.append("")
+        prompt = "\n".join([*lines, stage, "", f"Latest message:\n{question}"])
         with trace.step("frame", "Planning the research") as framing:
             framed, _ = self._decide(
-                model, Frame, system, history, earlier, lambda _pool, _level: prompt,
+                model, Frame, CORE_SYSTEM, history, lambda _pool, _level: prompt,
                 cache_key, stopping, can_retry,
             )
             trace.update(
@@ -250,6 +253,7 @@ class AskResearch:
         work: Notes,
         cache_key: str | None = None,
         *,
+        focus: str = "",
         stopping: Callable[[], bool] | None = None,
         can_retry: Callable[[], bool] | None = None,
         notes: list[str] | None = None,
@@ -264,7 +268,10 @@ class AskResearch:
         if not every:
             return {}, False
         searched = "; ".join(query for _, query, _ in results)
-        parts = [f"Question:\n{question}", f"Search: {searched}"]
+        parts = [f"Question:\n{question}"]
+        if focus := focus.strip():
+            parts.append(f"Conversation focus (resolve references in the question):\n{focus}")
+        parts.append(f"Search: {searched}")
         system, schema = GRADE_SELECTION, Selected
         if work.sub_questions:
             system, schema = GRADE_NOTES, Graded

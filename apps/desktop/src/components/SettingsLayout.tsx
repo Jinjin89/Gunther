@@ -1,11 +1,11 @@
 import { persistentStorage } from "../persistentStorage";
-import { AudioLines, BarChart3, Brain, HardDrive, Search, Settings2, Smartphone, SquareTerminal } from "lucide-react";
+import { AudioLines, BarChart3, Brain, HardDrive, Search, Settings2, Smartphone, SquareTerminal, Wrench } from "lucide-react";
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useState } from "react";
 import { knowledgeApi } from "../api";
 import { MODELS_CHANGED_EVENT, OPEN_SETTINGS_EVENT } from "../models/askModel";
 
-export type SettingsPaneId = "general" | "models" | "usage" | "voice" | "search" | "library" | "devices" | "developer";
+export type SettingsPaneId = "general" | "models" | "usage" | "voice" | "search" | "tools" | "library" | "devices" | "developer";
 
 export interface SettingsPane {
   id: SettingsPaneId;
@@ -21,6 +21,7 @@ export const SETTINGS_PANES: SettingsPane[] = [
   { id: "usage", label: "Usage", description: "Tokens used by model requests, by model and job.", icon: <BarChart3 size={15} /> },
   { id: "voice", label: "Voice", description: "How Gunther hears you and reads answers aloud.", icon: <AudioLines size={15} /> },
   { id: "search", label: "Search", description: "Finding things by meaning in your libraries, and on the web.", icon: <Search size={15} /> },
+  { id: "tools", label: "Tools", description: "Python runtime, connected MCP servers, authorized folders, local commands and custom skills.", icon: <Wrench size={15} /> },
   { id: "library", label: "Library & storage", description: "Where your libraries and their files live on this computer.", icon: <HardDrive size={15} /> },
   { id: "devices", label: "Devices", description: "Phones paired with this computer.", icon: <Smartphone size={15} /> },
   { id: "developer", label: "Developer", description: "How answers are made, the local service's recent lines, and background jobs.", icon: <SquareTerminal size={15} /> },

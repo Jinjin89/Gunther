@@ -1,8 +1,16 @@
-import { recordingSocketUrl } from "../api";
+import { recordingSocketUrl, recordingSocketUrlAsync } from "../api";
 import { log } from "../log";
 
-export function openLiveTranscription(...options: Parameters<typeof recordingSocketUrl>): WebSocket {
-  return new WebSocket(recordingSocketUrl(...options));
+export async function openLiveTranscription(
+  options: Parameters<typeof recordingSocketUrlAsync>,
+  isCurrent: () => boolean,
+  onSocket: (socket: WebSocket) => void,
+) {
+  // Browser connections need no ticket and can start alongside the microphone immediately.
+  const url = "__TAURI_INTERNALS__" in window
+    ? await recordingSocketUrlAsync(...options)
+    : recordingSocketUrl(...options);
+  if (isCurrent()) onSocket(new WebSocket(url));
 }
 
 export function appendLiveAudio(socket: WebSocket, audio: string, offsetMs?: number) {

@@ -1,7 +1,7 @@
 import type {
-  AskRetryOptions, ConversationBriefInput, ConversationCitation, KnowledgeSession, SessionMessage, WebCaptureInput,
+  AskRetryOptions, ConversationBriefInput, ConversationCitation, KnowledgeSession, SessionMessage, ToolDeliverableOut, WebCaptureInput,
 } from "@gunther/contracts";
-import { ArrowLeft, Check, ClipboardCheck, Globe2, Inbox, Plus, RotateCcw, X } from "lucide-react";
+import { ArrowLeft, Check, ClipboardCheck, Code2, Globe2, Inbox, Plus, RotateCcw, X } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { knowledgeApi } from "../../api";
@@ -11,15 +11,19 @@ import type { ItemRef } from "../../items/itemRef";
 import { LibraryPicker } from "../../items/LibraryPicker";
 import { AgentSteps, AnswerBody, LiveAnswer, ResearchPlan, citationNumbers, usedSkill } from "../../pages/AnswerBody";
 import { EvidencePane, type EvidenceTarget } from "../../pages/EvidencePane";
-import { claimVerdict } from "../../pages/EvidencePrimitives";
+import { citationSummary, claimVerdict, evidenceClaims, runReceiptCitation } from "../../pages/EvidencePrimitives";
 import { InterruptedNote, isInterrupted } from "../../pages/interrupted";
-import type { LiveAnswerState } from "../../pages/liveAnswer";
+import { isApproval, type LiveAnswerState } from "../../pages/liveAnswer";
+import type { ApprovalActions } from "../../pages/useAnswerRun";
 import { webFindKey } from "../../pages/useImportWebFind";
 import { useEscape } from "../../shortcuts/shortcuts";
 import { SpeakerButton } from "../../speech/SpeakerButton";
 import type { SourceUpdate } from "../../trash/trash";
 import { CitationDetails } from "../evidence/CitationButton";
-import { isWebCitation } from "../evidence/citationKind";
+import { isRunCitation, isWebCitation } from "../evidence/citationKind";
+import { RunReceiptDetail } from "../evidence/RunReceiptDetail";
+import { ApprovalCard } from "../tools/ApprovalCard";
+import { DeliverableList } from "../tools/DeliverableCard";
 import { FollowUpEditor, FollowUpState } from "./SearchComposer";
 
 export interface HomeAskProps {
@@ -28,6 +32,7 @@ export interface HomeAskProps {
   messages: SessionMessage[];
   pending: string | null;
   live: LiveAnswerState | null;
+  actions?: ApprovalActions;
   error: string | null;
   active: boolean;
   composer: ReactNode;
@@ -50,19 +55,64 @@ export interface HomeAskProps {
   };
 }
 
+function isDeliverable(item: Record<string, unknown>): item is Record<string, unknown> & ToolDeliverableOut {
+  return typeof item?.runId === "string" && typeof item.name === "string" && typeof item.sizeBytes === "number";
+}
+
+/** Home and Library Chat share the same saved cards and live approval preview. */
+export function AnswerTools({ message, live, actions, onInspect, onNotify, disabled }: {
+  message?: SessionMessage;
+  live?: LiveAnswerState;
+  actions?: ApprovalActions | undefined;
+  onInspect?: (index: number) => void;
+  onNotify: (message: string) => void;
+  disabled?: boolean;
+}) {
+  const [receipt, setReceipt] = useState<ToolDeliverableOut | null>(null);
+  const receiptOpener = useRef<HTMLElement | null>(null);
+  const closeReceipt = () => {
+    setReceipt(null);
+    receiptOpener.current?.focus({ preventScroll: true });
+  };
+  useEscape(closeReceipt, Boolean(receipt));
+  const files = (message?.context.deliverables ?? []).filter(isDeliverable);
+  const card = live?.pendingApproval ?? message?.context.pendingApproval;
+  const approval = isApproval(card) ? actions ? actions.resolve(card) : card : undefined;
+  if (!files.length && approval === undefined) return null;
+
+  const inspect = (runId: string) => {
+    const index = message?.citations.findIndex((item) => item.kind === "run" && item.runId === runId) ?? -1;
+    if (index >= 0 && onInspect) onInspect(index);
+    else {
+      receiptOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      setReceipt(files.find((file) => file.runId === runId) ?? null);
+    }
+  };
+  return <>
+    <DeliverableList deliverables={files} onInspectRun={inspect} onNotify={onNotify} />
+    {/* A file need not be cited in the answer. Open its receipt without adding to the citation pool. */}
+    {receipt && <div className="gx-tool-card">
+      <button type="button" autoFocus className="gx-btn gx-btn-quiet gx-btn-sm" onClick={closeReceipt}>Close receipt</button>
+      <RunReceiptDetail onNotify={onNotify} citation={runReceiptCitation(receipt.runId, receipt.name)} />
+    </div>}
+    {approval && <ApprovalCard approval={approval} busy={disabled || !actions || actions.busy}
+      onApprove={(card) => actions?.decide(card, "approve")} onReject={(card) => actions?.decide(card, "reject")}
+      onUndoBatch={(batchId) => actions?.undo(approval, batchId)} />}
+  </>;
+}
+
 function checkSummary(message: SessionMessage) {
   let verified = 0;
   let flagged = 0;
-  for (const claim of message.context.coverage?.claims ?? []) {
+  for (const claim of evidenceClaims(message)) {
     const { tone } = claimVerdict(claim.verdict);
     if (tone === "verified") verified++;
     else if (tone !== "neutral") flagged++;
   }
-  const count = message.citations.length;
   return [
     verified > 0 && `${verified} verified`,
     flagged > 0 && `${flagged} flagged`,
-    `${count} ${count === 1 ? "source" : "sources"}`,
+    citationSummary(message.citations) || "0 sources",
   ].filter(Boolean).join(" · ");
 }
 
@@ -70,6 +120,9 @@ function retryOptions({ context }: SessionMessage): AskRetryOptions {
   const options = { ...context.askFailure?.options };
   if (context.knowledgeBaseIds != null) options.knowledgeBaseIds = context.knowledgeBaseIds;
   delete options.web;
+  delete options.useTools;
+  delete options.attachedFolderIds;
+  delete options.enabledMcpServerIds;
   return options;
 }
 
@@ -146,7 +199,7 @@ interface Inspection {
 }
 
 export function HomeAsk({
-  session, bases, messages, pending, live, error, active, composer, scopeSummary, webUsedInSession, workspaceId = null,
+  session, bases, messages, pending, live, actions, error, active, composer, scopeSummary, webUsedInSession, workspaceId = null,
   focusMessageId, filing = false, onAsk, onBackToSearch, onNew, onFile, onOpenSource, onNotify, brief,
 }: HomeAskProps) {
   const [inspection, setInspection] = useState<Inspection | null>(null);
@@ -209,7 +262,7 @@ export function HomeAsk({
         <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" onClick={onBackToSearch}><ArrowLeft size={13} />Back to Home</button>
         <div className="gx-home-filing">
           {bases.length > 0 && <span aria-hidden="true">File in</span>}
-          <LibraryPicker bases={bases} value="" onChange={onFile} label="File in a library" disabled={busy || filing || !messages.length} />
+          <LibraryPicker bases={bases} value="" onChange={onFile} label="File in a library" disabled={busy || filing || actions?.busy || !messages.length} />
         </div>
         <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" onClick={onNew}><Plus size={13} />New</button>
       </div>
@@ -222,7 +275,7 @@ export function HomeAsk({
           return <article key={id} data-message-id={id} ref={matchId === id ? match : undefined}
             className={`gx-home-question${interrupted ? " is-interrupted" : ""}`}>
             <p>{content}</p>
-            {interrupted && <InterruptedNote message={message} disabled={busy || filing}
+            {interrupted && <InterruptedNote message={message} disabled={busy || filing || !!actions?.busy}
               onRetry={() => onAsk(content, retryOptions(message))} onEdit={() => editor.current?.(content)} />}
           </article>;
         }
@@ -235,13 +288,15 @@ export function HomeAsk({
             <AnswerBody content={content} numbers={citationNumbers(citations)} onCitation={(index) => inspect(message, index)}
               supportNotes={context.supportNotes} coverage={context.coverage} />
           </CitationDetails.Provider>
+          <AnswerTools message={message} actions={actions} disabled={filing} onNotify={onNotify} onInspect={(index) => inspect(message, index)} />
           {context.modelError && <p className="message-model-error" role="note">{context.modelError}{citations.length > 0 && " The quotes stand in for its answer."}</p>}
           {citations.length > 0 && <ol className="gx-home-sources" aria-label="Sources cited">
             {citations.map((citation, index) => <li key={citation.id}>
               <i>{index + 1}</i>
               <button type="button" onClick={() => inspect(message, index)} title={citation.quote}
                 aria-label={`Show evidence ${index + 1}: ${citation.sourceTitle}`}>
-                {isWebCitation(citation) && <Globe2 size={12} />}<span>{citation.sourceTitle}</span><small>{citation.locator}</small>
+                {isRunCitation(citation) ? <Code2 size={12} aria-hidden /> : isWebCitation(citation) && <Globe2 size={12} />}
+                <span>{citation.sourceTitle}</span><small>{citation.locator}</small>
               </button>
               {!(expanded && page?.id === citation.id) && captureButton(citation, true)}
             </li>)}
@@ -258,8 +313,9 @@ export function HomeAsk({
         </article>;
       })}
       {pending !== null && <>
-        <article className="gx-home-question"><p>{pending}</p></article>
+        {pending && <article className="gx-home-question"><p>{pending}</p></article>}
         {live && <LiveAnswer state={live} className="gx-home-live" />}
+        {live?.pendingApproval && <AnswerTools live={live} actions={actions} disabled onNotify={onNotify} />}
       </>}
       {error && <p className="gx-inline-alert" role="alert">{error}</p>}
       <div ref={tail} />

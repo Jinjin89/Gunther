@@ -3,7 +3,7 @@ import { useRef } from "react";
 import { comboKeys, SHORTCUTS, useEscape, type ShortcutGroup } from "./shortcuts";
 import { useModalFocusTrap } from "./useModalFocusTrap";
 
-const GROUPS: ShortcutGroup[] = ["General", "Go to", "Capture", "Inbox and items", "Writing", "Recordings"];
+const GROUPS: ShortcutGroup[] = ["General", "Go to", "Capture", "Inbox and items", "Feeds", "Writing", "Recordings"];
 
 function Combo({ combo }: { combo: string }) {
   return <span className="gx-combo">{comboKeys(combo).map((key, index) => <kbd key={`${key}-${index}`}>{key}</kbd>)}</span>;

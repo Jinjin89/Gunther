@@ -575,6 +575,93 @@ describe("desktop knowledge API contract", () => {
     expect(fetchMock.mock.calls[0]?.[1].method).toBe("POST");
   });
 
+  async function installedMediaApi() {
+    const invoke = vi.fn().mockResolvedValue({ baseUrl: "http://127.0.0.1:28789", authToken: "desktop-token" });
+    vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+    vi.resetModules();
+    const api = await import("./api");
+    fetchMock.mockResolvedValueOnce(response({ status: "ok", extractionMode: "local" }));
+    await api.ensureBackendReady();
+    fetchMock.mockClear();
+    return api;
+  }
+
+  const ticket = (value: string) => response({ ticket: value, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+
+  it("warms a cold media URL asynchronously and shares a single header-authenticated request", async () => {
+    const api = await installedMediaApi();
+    const xhr = vi.fn();
+    vi.stubGlobal("XMLHttpRequest", xhr);
+    fetchMock.mockResolvedValueOnce(ticket("asset-grant"));
+    const plain = "http://127.0.0.1:28789/api/assets/image";
+    expect(api.sourceAssetUrl("image")).toBe(plain);
+    expect(api.sourceAssetUrl("image")).toBe(plain);
+    const [resolved] = await Promise.all([api.resolveMediaUrl("/api/assets/image"), api.warmMediaTicket("/api/assets/image")]);
+    expect(resolved).toBe(`${plain}?ticket=asset-grant`);
+    expect(api.sourceAssetUrl("image")).toBe(resolved);
+    expect(xhr).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("http://127.0.0.1:28789/api/auth/media-ticket");
+    expect(init).toMatchObject({ method: "POST", redirect: "error", cache: "no-store" });
+    expect(new Headers(init.headers).get("X-Gunther-Token")).toBe("desktop-token");
+    expect(JSON.parse(init.body as string)).toEqual({ path: "/api/assets/image" });
+    await expect(api.resolveMediaUrl("https://example.org/api/assets/image")).rejects.toThrow("local media path");
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("renews playback tickets before expiry and never serves expired credentials", async () => {
+    const api = await installedMediaApi();
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const path = "/api/recordings/lecture";
+      fetchMock.mockResolvedValueOnce(ticket("first"));
+      await api.warmMediaTicket(path);
+      clock.mockReturnValue(now + 58_000);
+      fetchMock.mockResolvedValueOnce(ticket("next"));
+      expect(api.recordingAssetUrl("lecture")).toContain("?ticket=first");
+      await api.warmMediaTicket(path);
+      expect(api.recordingAssetUrl("lecture")).toContain("?ticket=next");
+      clock.mockReturnValue(now + 120_000);
+      fetchMock.mockResolvedValueOnce(ticket("fresh"));
+      expect(api.recordingAssetUrl("lecture")).not.toContain("ticket=");
+      expect(await api.resolveMediaUrl(path)).toContain("?ticket=fresh");
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("binds tickets to the full live query and reserves a separate grant for every socket", async () => {
+    const api = await installedMediaApi();
+    fetchMock.mockResolvedValueOnce(ticket("one")).mockResolvedValueOnce(ticket("two"));
+    const options = ["lecture & lab", "recording", { offsetMs: 42, recordingId: "rec_1" }] as const;
+    const plain = api.recordingSocketUrl(...options);
+    const sockets = await Promise.all([api.recordingSocketUrlAsync(...options), api.recordingSocketUrlAsync(...options)]);
+    expect(new Set(sockets)).toEqual(new Set([`${plain}&ticket=one`, `${plain}&ticket=two`]));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const [, init] of fetchMock.mock.calls) {
+      expect(JSON.parse(init.body)).toEqual({ path: "/api/recordings/live?context=lecture%20%26%20lab&protocol=2&sample_rate=16000&offset_ms=42&recording_id=rec_1" });
+    }
+  });
+
+  it("keeps the render workspace in the grant and drops tickets on reconnect", async () => {
+    const api = await installedMediaApi();
+    fetchMock.mockResolvedValueOnce(ticket("render"));
+    const plain = api.artifactRenderUrl("base", "deck", "workspace", "snapshot", "page.png");
+    const rendered = await api.resolveMediaUrl(plain);
+    expect(rendered).toBe(`${plain}&ticket=render`);
+    const init = fetchMock.mock.calls[0]?.[1] as RequestInit;
+    expect(JSON.parse(init.body as string)).toEqual({ path: new URL(plain).pathname + "?workspace_id=workspace" });
+    expect(new Headers(init.headers).get("X-Gunther-Workspace-Id")).toBe("workspace");
+    fetchMock.mockResolvedValueOnce(response({ status: "ok", extractionMode: "local" })).mockResolvedValueOnce(response({}, 401));
+    await api.reconnectBackend();
+    await expect(api.resolveMediaUrl(plain)).rejects.toThrow("authorize");
+    fetchMock.mockResolvedValueOnce(ticket("renewed"));
+    expect(await api.resolveMediaUrl(plain)).toBe(`${plain}&ticket=renewed`);
+  });
+
   it("builds encoded web asset and live recording routes without touching port 8787", () => {
     expect(recordingSocketUrl("lecture & lab")).toBe("ws://localhost:3000/api/recordings/live?context=lecture%20%26%20lab&protocol=2&sample_rate=16000&offset_ms=0");
     expect(recordingSocketUrl("lab", "recording", { offsetMs: 61_230.4, recordingId: "rec_1" })).toBe("ws://localhost:3000/api/recordings/live?context=lab&protocol=2&sample_rate=16000&offset_ms=61230&recording_id=rec_1");

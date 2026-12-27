@@ -2,6 +2,7 @@ import type { ConversationCitation } from "@gunther/contracts";
 import { createContext, useContext, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { isImeEvent } from "../../shortcuts/ime";
+import { isRunCitation, runCitationLabel } from "./citationKind";
 import "./citationPreview.css";
 
 export const CitationDetails = createContext<readonly ConversationCitation[]>([]);
@@ -57,6 +58,7 @@ export function CitationButton({ number, index, onCite, title, note, className, 
   }, [open, citation]);
 
   const quote = citation?.quote.trim();
+  const run = citation && isRunCitation(citation) ? runCitationLabel(citation) : null;
   return <>
     <button ref={button} type="button" className={className} title={citation ? undefined : note ?? title}
       aria-label={`Inspect citation ${number}`} aria-describedby={open ? id : undefined} data-opens-evidence data-citation-index={index}
@@ -68,8 +70,9 @@ export function CitationButton({ number, index, onCite, title, note, className, 
       {children}
     </button>
     {open && citation && createPortal(<div ref={popover} id={id} className="gx-citation-preview" role="tooltip">
-      <strong>{citation.sourceTitle}</strong>
-      {citation.locator && <small>{citation.locator}</small>}
+      <strong>{run === "Computed" && citation.toolName ? `Computed · ${citation.toolName}` : run ?? citation.sourceTitle}</strong>
+      {run ? citation.sourceTitle !== citation.toolName && <small>{citation.sourceTitle}</small>
+        : citation.locator && <small>{citation.locator}</small>}
       {quote && <p>{quote.length > QUOTE_LIMIT ? `${quote.slice(0, QUOTE_LIMIT).trimEnd()}…` : quote}</p>}
       {note && <small>{note}</small>}
     </div>, document.body)}

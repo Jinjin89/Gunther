@@ -940,14 +940,32 @@ def _usage(counted: Any) -> dict[str, int | None]:
     def count(*values: Any) -> int | None:
         return next((v for v in values if type(v) is int and v >= 0), None)
 
+    prompt = field(counted, "prompt_tokens")
+    chat_details = field(counted, "prompt_tokens_details")
+    input_details = field(counted, "input_tokens_details")
+    cache_hit = field(counted, "prompt_cache_hit_tokens")
+    cache_read = count(field(counted, "cache_read_input_tokens"))
+    cache_creation = count(field(counted, "cache_creation_input_tokens"))
+    total_input = count(prompt, field(counted, "input_tokens"))
+    # Anthropic reports uncached input separately. Proxies can also return
+    # these cache counters alongside an already inclusive Chat or Responses total.
+    if (
+        total_input is not None and prompt is None and cache_hit is None
+        and chat_details is None and input_details is None
+        and (cache_read is not None or cache_creation is not None)
+    ):
+        total_input += (cache_read or 0) + (cache_creation or 0)
+
     return {
-        "input": count(field(counted, "prompt_tokens")),
+        "input": total_input,
         "cached": count(
-            field(counted, "prompt_cache_hit_tokens"),
-            field(field(counted, "prompt_tokens_details"), "cached_tokens"),
+            cache_hit,
+            field(chat_details, "cached_tokens"),
+            field(input_details, "cached_tokens"),
+            cache_read,
             field(counted, "cached_tokens"),
         ),
-        "output": count(field(counted, "completion_tokens")),
+        "output": count(field(counted, "completion_tokens"), field(counted, "output_tokens")),
         "reasoning": count(field(field(counted, "completion_tokens_details"), "reasoning_tokens")),
     }
 

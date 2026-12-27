@@ -50,6 +50,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, aliased, sessionmaker
 
 from gunther import key_results
+from gunther.actions_store import parse_source_origin
 from gunther.database import session_scope
 from gunther.models import (
     Assertion,
@@ -477,6 +478,7 @@ class LibraryFolders:
                         "durationSeconds": session_row.effective_duration_seconds,
                     }
                 snapshot = snapshots.get(source.id)
+                origin = parse_source_origin(source)
                 membership_ids = memberships.get(source.id, [])
                 plan.file(folder / "source.json", _json({
                     "format": "gunther.source/1",
@@ -485,6 +487,7 @@ class LibraryFolders:
                     "kind": source.kind,
                     "capturedAt": _iso(source.created_at),
                     "fingerprint": source.content_hash,
+                    **({"origin": origin, "derived": True} if origin is not None else {}),
                     "libraries": [
                         {"id": library_id, "title": titles.get(library_id, library_id)}
                         for library_id in membership_ids

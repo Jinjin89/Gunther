@@ -6,6 +6,9 @@ class SourceSummary {
     required this.createdAt,
     required this.assertionCount,
     required this.entityCount,
+    this.isDerived = false,
+    this.upstreamStale = false,
+    this.origin,
   });
 
   factory SourceSummary.fromJson(Map<String, Object?> json) {
@@ -16,6 +19,9 @@ class SourceSummary {
       createdAt: DateTime.parse(json['createdAt']! as String),
       assertionCount: json['assertionCount']! as int,
       entityCount: json['entityCount']! as int,
+      isDerived: json['isDerived'] as bool? ?? false,
+      upstreamStale: json['upstreamStale'] as bool? ?? false,
+      origin: json['origin'] as Map<String, Object?>?,
     );
   }
 
@@ -25,6 +31,9 @@ class SourceSummary {
   final DateTime createdAt;
   final int assertionCount;
   final int entityCount;
+  final bool isDerived;
+  final bool upstreamStale;
+  final Map<String, Object?>? origin;
 
   Map<String, Object?> toJson() => {
     'id': id,
@@ -33,6 +42,9 @@ class SourceSummary {
     'createdAt': createdAt.toUtc().toIso8601String(),
     'assertionCount': assertionCount,
     'entityCount': entityCount,
+    if (isDerived) 'isDerived': true,
+    if (upstreamStale) 'upstreamStale': true,
+    if (origin != null) 'origin': origin,
   };
 }
 

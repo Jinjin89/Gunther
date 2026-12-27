@@ -1,11 +1,14 @@
-import type { ConversationTurn, KeyResultJob, KnowledgeSession, SessionMessage } from "@gunther/contracts";
+import type { ConversationTurn, KeyResultJob, KnowledgeSession, SessionMessage, ToolApprovalOut, ToolRuntimeStatusOut } from "@gunther/contracts";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AnswerStoppedError, ServiceUnavailableError, knowledgeApi, type AnswerEvent } from "../api";
+import { forgetAskSkills } from "../components/search/skills";
 import { WEB_PREFERENCE_KEY, WEB_SEARCH_HINT } from "../models/askModel";
 import { persistentStorage } from "../persistentStorage";
 import { makeBase, makeSource } from "../test/fixtures";
+import { toolsApi } from "../toolsApi";
+import { HomePage } from "./HomePage";
 import { KnowledgeBaseWorkspace } from "./KnowledgeBaseWorkspace";
 import { Composer, ConversationMessage, SessionWorkspace } from "./SessionWorkspace";
 import { useLibraryChats } from "./useLibraryChats";
@@ -110,6 +113,22 @@ describe("Library Chat actions", () => {
   const base = makeBase({ id: "chat-actions" });
   const first = sessionWithAnswer(base.id);
   const second = { ...first, id: "second", title: "Reading notes", messageCount: 0, messages: [] };
+  const runtime: ToolRuntimeStatusOut = {
+    available: true, runnerAvailable: true, starterReady: true, containmentOk: true, containmentMode: "landlock+seccomp",
+    runnerPath: null, uvPath: null, pythonPath: null, runtimeDir: "", starterPackages: [], detail: "", diskBytes: 0,
+  };
+  const approval: ToolApprovalOut = {
+    id: "permission", sessionId: first.id, knowledgeBaseId: base.id, runId: "run", kind: "web_url",
+    status: "pending", title: "Review URL", summary: "", payload: { url: "https://example.org" },
+    payloadDigest: "exact-digest", batchId: null, createdAt: answer.createdAt, resolvedAt: null,
+  };
+  const original: SessionMessage = { ...answer, id: "question", role: "user", content: "Analyze this data", citations: [] };
+  const withCard = (card: ToolApprovalOut): KnowledgeSession => ({
+    ...first, messageCount: 2, messages: [original, {
+      ...answer, content: "Awaiting approval", citations: [],
+      context: { ...answer.context, pendingApproval: { ...card } },
+    }],
+  });
 
   beforeEach(() => {
     const saved = new Map([first, second].map((chat) => [chat.id, chat]));
@@ -124,7 +143,252 @@ describe("Library Chat actions", () => {
     });
     vi.spyOn(knowledgeApi, "followAnswer").mockResolvedValue(null);
     vi.spyOn(knowledgeApi, "modelMenu").mockResolvedValue({ models: [], default: null, efforts: [] });
+    vi.spyOn(toolsApi, "getRuntime").mockResolvedValue(runtime);
+    vi.spyOn(toolsApi, "listFolders").mockResolvedValue([]);
+    vi.spyOn(toolsApi, "listMcpServers").mockResolvedValue([]);
+    vi.spyOn(toolsApi, "listApprovals").mockResolvedValue([approval]);
     vi.stubGlobal("fetch", vi.fn(async () => Response.json([])));
+  });
+
+  it("keeps Tools off if the containment check failed and points to settings", async () => {
+    vi.mocked(toolsApi.getRuntime).mockResolvedValue({ ...runtime, containmentOk: false });
+    renderWorkspace(base);
+    const tools = screen.getByRole("button", { name: "Tools" });
+    await waitFor(() => expect(tools.title).toContain("containment"));
+    expect(tools.title).toContain("Settings → Tools");
+    expect(tools).toBeDisabled();
+    expect(tools).toHaveAttribute("aria-pressed", "false");
+    vi.mocked(toolsApi.getRuntime).mockResolvedValue(runtime);
+    act(() => { window.dispatchEvent(new CustomEvent("gunther:tools-runtime-updated")); });
+    await waitFor(() => expect(tools).toBeEnabled());
+    vi.mocked(toolsApi.getRuntime).mockResolvedValue({ ...runtime, starterReady: false });
+    act(() => { window.dispatchEvent(new CustomEvent("gunther:tools-runtime-updated")); });
+    await waitFor(() => expect(tools.title).toContain("starter pack"));
+    expect(tools).toBeDisabled();
+  });
+
+  it("sends only the selected grants with Web and remembers them only in their chat", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(knowledgeApi, "health").mockResolvedValue({
+      status: "ok", extractionMode: "local", webSearchMode: "tavily", transcriptionMode: "not_configured",
+      transcriptionProvider: "none", transcriptionModel: "", summaryMode: "off",
+    });
+    vi.spyOn(knowledgeApi, "workspaceBootstrap").mockResolvedValue({
+      workspaceId: "local", workspaceName: "Local", authKind: "sidecar", capabilities: [], deviceId: null,
+      protocolVersion: 1, minimumProtocolVersion: 1, scopes: [],
+    });
+    vi.mocked(toolsApi.listFolders).mockResolvedValue([{ id: "folder", alias: "Samples", rootPath: "/files", createdAt: answer.createdAt }]);
+    const server = { name: "Data", id: "server", enabled: true, transport: "http" as const,
+      pinnedSchemaDigest: null, lastCheckedAt: null, createdAt: answer.createdAt };
+    vi.mocked(toolsApi.listMcpServers).mockResolvedValue([server, { ...server, id: "other", name: "Other", enabled: false }]);
+    const send = vi.spyOn(knowledgeApi, "sendMessageStream").mockResolvedValue({
+      session: first, userMessage: original, assistantMessage: { ...answer, id: "new" },
+    });
+    vi.spyOn(knowledgeApi, "refreshBrief").mockResolvedValue(first.brief!);
+    renderWorkspace(base);
+    const tools = screen.getByRole("button", { name: "Tools" });
+    await waitFor(() => expect(tools).toBeEnabled());
+    expect(tools).toHaveAttribute("aria-pressed", "false");
+    await user.click(screen.getByRole("button", { name: "Web" }));
+    await user.click(tools);
+    const menu = await screen.findByRole("button", { name: "Folders and MCP servers" });
+    await user.click(menu);
+    expect(screen.queryByRole("menuitem", { name: /Other/ })).toBeNull();
+    await user.click(screen.getByRole("menuitem", { name: /Attach folder · Samples/ }));
+    await user.click(menu);
+    await user.click(screen.getByRole("menuitem", { name: /Enable MCP · Data/ }));
+    await user.type(screen.getByRole("textbox", { name: "Message Gunther" }), "Analyze{Enter}");
+    await waitFor(() => expect(send).toHaveBeenCalledWith(first.id, expect.objectContaining({
+      useTools: true, web: true, attachedFolderIds: ["folder"], enabledMcpServerIds: ["server"],
+    }), expect.any(Function), expect.any(AbortSignal), "local"));
+    expect(tools).toHaveAttribute("aria-pressed", "true");
+    const open = async (session: KnowledgeSession) => {
+      act(() => { window.dispatchEvent(new CustomEvent("gunther:open-session", {
+        detail: { libraryId: base.id, sessionId: session.id },
+      })); });
+      await screen.findByText(session.title);
+    };
+    await open(second);
+    expect(tools).toHaveAttribute("aria-pressed", "false");
+    await open(first);
+    expect(tools).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("shows both grants for an explicit Home skill, resets after send and separates run matches from verified sources", async () => {
+    const user = userEvent.setup();
+    const session = { ...first, knowledgeBaseId: "@home", messages: [], messageCount: 0 };
+    vi.mocked(knowledgeApi.modelMenu).mockResolvedValue({
+      models: [{ ref: "analysis", label: "Analysis", display: "Analysis", provider: "Provider", vision: false, levels: [] }],
+      default: { model: "analysis", effort: "high" }, efforts: [],
+    });
+    vi.spyOn(knowledgeApi, "homeSummary").mockResolvedValue({
+      workspaceId: "local", asOf: answer.createdAt, chats: [], outputs: [], captures: [], keyResults: [], issues: [],
+      inbox: { unfiled: 0, needsReview: 0, total: 0, latestTitle: null },
+    });
+    vi.spyOn(knowledgeApi, "health").mockResolvedValue({
+      status: "ok", extractionMode: "local", webSearchMode: "tavily", transcriptionMode: "not_configured",
+      transcriptionProvider: "none", transcriptionModel: "", summaryMode: "off",
+    });
+    vi.spyOn(knowledgeApi, "createSession").mockResolvedValue(session);
+    vi.spyOn(knowledgeApi, "refreshBrief").mockResolvedValue(first.brief!);
+    vi.spyOn(knowledgeApi, "askSkills").mockResolvedValue([{ command: "ingest", title: "Ingest", description: "", budgets: [] }]);
+    const send = vi.spyOn(knowledgeApi, "sendMessageStream").mockResolvedValue({
+      session, userMessage: original, assistantMessage: {
+        ...answer, content: "Computed result [1].", citations: [{ ...answer.citations[0]!, kind: "run", runId: "run" }],
+        context: { ...answer.context, coverage: {
+          status: "complete", considered: 1, checked: 1, unchecked: 0,
+          claims: [{ id: "c", n: 1, text: "Computed result", verdict: "supported", refs: [1], reason: "" }],
+        } },
+      },
+    });
+    forgetAskSkills();
+    try {
+      render(<HomePage bases={[base]} inboxCount={0} resolveWorkspaceId={async () => "local"} onCapture={vi.fn()}
+        onOpenBase={vi.fn()} onOpenNote={vi.fn()} onCreateBase={vi.fn()} onOpenInbox={vi.fn()} onNotify={vi.fn()} />);
+      await waitFor(() => expect(toolsApi.getRuntime).toHaveBeenCalled());
+      expect(screen.queryByRole("button", { name: "Tools" })).toBeNull();
+      await user.type(screen.getByRole("textbox", { name: "Search your workspace" }), "/ingest");
+      await user.click(await screen.findByRole("option", { name: "Ingest, /ingest" }));
+      const toggle = (name: string) => screen.getByRole("button", { name });
+      await waitFor(() => expect(toggle("Tools")).toHaveAttribute("aria-pressed", "true"));
+      expect(toggle("Web")).toHaveAttribute("aria-pressed", "true");
+      expect(screen.getByRole("textbox", { name: "Ask Gunther" }))
+        .toHaveAccessibleDescription(/Analysis \(Provider\).*file names and tool output.*offline sandbox/);
+      await user.type(screen.getByRole("textbox", { name: "Ask Gunther" }), "Analyze this data{Enter}");
+      const checks = await screen.findByRole("button", { name: /Evidence & checks/ });
+      expect(checks).not.toHaveTextContent("verified");
+      expect(checks).toHaveTextContent("1 run");
+      expect(checks).not.toHaveTextContent("1 source");
+      expect(send).toHaveBeenCalledExactlyOnceWith(session.id, expect.objectContaining({
+        skill: "ingest", web: true, useTools: true, expectedKnowledgeBaseId: "@home",
+      }), expect.any(Function), expect.any(AbortSignal), "local");
+      expect(toggle("Tools")).toHaveAttribute("aria-pressed", "false");
+      expect(toggle("Web")).toHaveAttribute("aria-pressed", "false");
+    } finally {
+      forgetAskSkills();
+    }
+  });
+
+  it("approves once and streams the continuation into the existing message pair", async () => {
+    const paused = withCard(approval);
+    vi.mocked(knowledgeApi.session).mockResolvedValue(paused);
+    vi.spyOn(knowledgeApi, "refreshBrief").mockResolvedValue(first.brief!);
+    const decide = vi.spyOn(toolsApi, "decideApproval").mockResolvedValue({ ...approval, status: "approved" });
+    const result = deferred<ConversationTurn>();
+    const resume = vi.spyOn(toolsApi, "resumeApprovalStream").mockImplementation((_session, _approval, hear) => {
+      hear({ type: "text", text: "Continuing" });
+      return result.promise;
+    });
+    renderWorkspace(base, false, true);
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Fetch & continue" }));
+    expect(decide).toHaveBeenCalledExactlyOnceWith(approval.id, "approve", approval.payloadDigest);
+    expect(resume).toHaveBeenCalledExactlyOnceWith(first.id, approval.id, expect.any(Function), expect.any(AbortSignal));
+    expect(await screen.findByText("Continuing")).toBeVisible();
+    const file = { runId: "run", name: "data.csv", sizeBytes: 8, mediaType: "text/csv", sha256: "hash", preview: null, downloadUrl: "" };
+    await act(async () => result.resolve({ session: paused, userMessage: original, assistantMessage: {
+      ...answer, content: "Finished", context: { ...answer.context, deliverables: [file] },
+    } }));
+    expect(await screen.findByText("data.csv")).toBeVisible();
+    expect(screen.queryByText("Awaiting approval")).toBeNull();
+    expect(JSON.parse(screen.getByTestId("active-session").textContent!).messages.map((item: SessionMessage) => item.content))
+      .toEqual([original.content, "Finished"]);
+  });
+
+  it("resumes a skipped action so the writer can finish the saved answer", async () => {
+    const paused = withCard(approval);
+    vi.mocked(knowledgeApi.session).mockResolvedValue(paused);
+    vi.spyOn(knowledgeApi, "refreshBrief").mockResolvedValue(first.brief!);
+    const decide = vi.spyOn(toolsApi, "decideApproval").mockResolvedValue({ ...approval, status: "rejected" });
+    const resume = vi.spyOn(toolsApi, "resumeApprovalStream").mockResolvedValue({
+      session: paused, userMessage: original, assistantMessage: { ...answer, content: "Finished without fetching." },
+    });
+    renderWorkspace(base);
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Skip" }));
+    expect(decide).toHaveBeenCalledExactlyOnceWith(approval.id, "reject", approval.payloadDigest);
+    expect(resume).toHaveBeenCalledExactlyOnceWith(first.id, approval.id, expect.any(Function), expect.any(AbortSignal));
+    expect(await screen.findByText("Finished without fetching.")).toBeVisible();
+    expect(screen.queryByText("Awaiting approval")).toBeNull();
+  });
+
+  it("offers Stop while approved work resumes in the same session", async () => {
+    const paused = withCard(approval);
+    vi.mocked(knowledgeApi.session).mockResolvedValue(paused);
+    vi.spyOn(toolsApi, "decideApproval").mockResolvedValue({ ...approval, status: "consumed" });
+    const result = deferred<ConversationTurn>();
+    vi.spyOn(toolsApi, "resumeApprovalStream").mockReturnValue(result.promise);
+    const stop = vi.spyOn(knowledgeApi, "stopAnswer").mockResolvedValue(undefined);
+    renderWorkspace(base);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Fetch & continue" }));
+    await user.click(await screen.findByRole("button", { name: "Stop waiting for response" }));
+    expect(stop).toHaveBeenCalledExactlyOnceWith(first.id);
+    await act(async () => { result.reject(new AnswerStoppedError()); });
+    expect(screen.getByRole("button", { name: "Send message" })).toBeVisible();
+  });
+
+  it.each(["approved", "consumed", "rejected"] as const)("preserves a saved %s batch when the pending list is empty", async (status) => {
+    const saved = withCard({ ...approval, kind: "save_library", batchId: "saved", status });
+    vi.mocked(knowledgeApi.session).mockResolvedValue(saved);
+    vi.mocked(toolsApi.listApprovals).mockResolvedValue([]);
+    renderWorkspace(base);
+    expect(await screen.findByText(status === "rejected" ? "Rejected" : "Saved to library")).toBeVisible();
+    expect(Boolean(screen.queryByRole("button", { name: "Undo" }))).toBe(status !== "rejected");
+    expect(screen.queryByRole("button", { name: "Apply" })).toBeNull();
+  });
+
+  it("does not offer a copied or already decided approval when reopening a chat", async () => {
+    const stale = withCard(approval);
+    const copied = withCard({ ...approval, id: "copied", sessionId: second.id, title: "Original session" });
+    vi.mocked(knowledgeApi.session).mockResolvedValue({
+      ...stale, messages: [...stale.messages, { ...copied.messages[1]!, id: "copy" }],
+    });
+    vi.mocked(toolsApi.listApprovals).mockResolvedValue([]);
+    renderWorkspace(base);
+    await waitFor(() => expect(toolsApi.listApprovals).toHaveBeenCalledWith(first.id));
+    await waitFor(() => expect(screen.queryByText(approval.title)).toBeNull());
+    expect(screen.queryByText("Original session")).toBeNull();
+  });
+
+  it("counts a run once and restores focus after dismissing an uncited file's receipt", async () => {
+    const run = { ...answer.citations[0]!, id: "computed", kind: "run" as const, sourceId: "", runId: "compute" };
+    const file = { runId: "export", name: "output.csv", sizeBytes: 12, preview: null };
+    vi.mocked(knowledgeApi.session).mockResolvedValue({ ...first, messages: [{
+      ...answer, citations: [...answer.citations, run, { ...run, id: "another" }],
+      context: { ...answer.context, deliverables: [file] },
+    }] });
+    const load = vi.spyOn(toolsApi, "getRun").mockRejectedValue(new Error("Unavailable"));
+    const user = userEvent.setup();
+    renderWorkspace(base);
+    expect(await screen.findByRole("button", { name: "1 source · 1 run" })).toBeVisible();
+    const inspect = screen.getByRole("button", { name: "Inspect run" });
+    await user.click(inspect);
+    expect(load).toHaveBeenCalledWith("export");
+    expect(screen.getByRole("button", { name: "Close receipt" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("button", { name: "Close receipt" })).toBeNull();
+    expect(inspect).toHaveFocus();
+  });
+
+  it("refreshes library sources on batch approval and Undo, without replaying a stale card", async () => {
+    const user = userEvent.setup();
+    const card: ToolApprovalOut = { ...approval, kind: "save_library", title: "Save report", payload: {}, batchId: "batch" };
+    vi.mocked(knowledgeApi.session).mockResolvedValue(withCard(card));
+    vi.spyOn(toolsApi, "decideApproval").mockResolvedValue({ ...card, status: "approved" });
+    const undo = vi.spyOn(toolsApi, "undoBatch").mockResolvedValue({ undonePlacements: 0, undoneSources: 1 });
+    const refresh = vi.fn();
+    window.addEventListener("gunther:sources-updated", refresh);
+    try {
+      renderWorkspace(base);
+      await user.click(await screen.findByRole("button", { name: "Apply" }));
+      expect(await screen.findByText("Saved to library")).toBeVisible();
+      await user.click(screen.getByRole("button", { name: "Undo" }));
+      expect(undo).toHaveBeenCalledExactlyOnceWith("batch");
+      expect(await screen.findByText("Undone")).toBeVisible();
+      expect(refresh).toHaveBeenCalledTimes(2);
+      expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+    } finally {
+      window.removeEventListener("gunther:sources-updated", refresh);
+    }
   });
 
   it.each([

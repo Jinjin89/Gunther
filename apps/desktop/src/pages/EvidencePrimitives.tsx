@@ -1,15 +1,18 @@
-import type { AgentStep, ContentsSource, ConversationCitation, ConversationContext, SourceKind } from "@gunther/contracts";
-import { BookOpen, Check, ChevronRight, ClipboardCheck, FileText, Globe2, Library, ListChecks, PenLine, type LucideIcon } from "lucide-react";
+import type { AgentStep, ContentsSource, ConversationCitation, ConversationContext, SessionMessage, SourceKind } from "@gunther/contracts";
+import { BookOpen, Check, ChevronRight, ClipboardCheck, FileOutput, FileText, Globe2, Library, ListChecks, PenLine, Terminal, type LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
-import { isWebCitation } from "../components/evidence/citationKind";
+import { isDerivedSource, isRunCitation, isWebCitation } from "../components/evidence/citationKind";
 import { withoutMarks } from "../components/evidence/citationMarks";
 import { kindIcon } from "../contents/ContentsRow";
 import { SOURCE_KIND_LABEL } from "../items/itemRef";
 import { hostOf } from "../items/sourceContent";
+import { AgentSteps } from "./AnswerBody";
 import { stepResult } from "./stepResult";
 import "./evidencePrimitives.css";
 
-export function sourceKindMeta(kind: SourceKind | "web" | undefined) {
+export function sourceKindMeta(kind: SourceKind | "web" | "run" | "derived" | undefined) {
+  if (kind === "run") return { icon: Terminal, tone: "run", kindLabel: "Run receipt" } as const;
+  if (kind === "derived") return { icon: FileOutput, tone: "derived", kindLabel: "Derived" } as const;
   if (kind === "web") return { icon: Globe2, tone: "link", kindLabel: "Web" } as const;
   if (kind) return { icon: kindIcon[kind], tone: kind, kindLabel: SOURCE_KIND_LABEL[kind] };
   return { icon: FileText, tone: undefined, kindLabel: "Source" };
@@ -24,9 +27,40 @@ export function evidenceLocator(value: string, url?: string | null) {
 }
 
 export function citationMeta(citation: ConversationCitation, sources: readonly ContentsSource[]) {
+  if (isRunCitation(citation)) return { ...sourceKindMeta("run"), locator: citation.locator };
   const web = isWebCitation(citation);
-  const kind = web ? "web" : sources.find((source) => source.id === citation.sourceId)?.kind;
+  const source = web ? undefined : sources.find((item) => item.id === citation.sourceId);
+  const kind = web ? "web" : source && isDerivedSource(source) ? "derived" : source?.kind;
   return { ...sourceKindMeta(kind), locator: evidenceLocator(citation.locator, web ? citation.url : null) };
+}
+
+/** Several passages or files may refer to the same source or run. */
+export function citationSummary(citations: ConversationCitation[], includeWebCount = false) {
+  const sources = new Set<string>();
+  const web = new Set<string>();
+  const runs = new Set<string>();
+  for (const item of citations) {
+    if (isRunCitation(item)) {
+      runs.add(item.runId || item.id);
+      continue;
+    }
+    const key = item.sourceId || item.url || item.id;
+    sources.add(key);
+    if (isWebCitation(item)) web.add(key);
+  }
+  return [
+    sources.size && `${sources.size} ${sources.size === 1 ? "source" : "sources"}`,
+    includeWebCount && web.size && `${web.size} web`,
+    runs.size && `${runs.size} ${runs.size === 1 ? "run" : "runs"}`,
+  ].filter(Boolean).join(" · ");
+}
+
+/** Open a saved run without introducing a new source or reference in the answer. */
+export function runReceiptCitation(runId: string, title: string, toolName?: string): ConversationCitation {
+  return {
+    id: runId, kind: "run", runId, toolName: toolName ?? null, sourceTitle: title, sourceId: "",
+    locator: title, quote: "", assertionId: null, status: "provisional", confidence: 0,
+  };
 }
 
 export function SourceKindMark({ icon: Icon, tone }: Pick<ReturnType<typeof sourceKindMeta>, "icon" | "tone">) {
@@ -35,11 +69,23 @@ export function SourceKindMark({ icon: Icon, tone }: Pick<ReturnType<typeof sour
 
 type CoverageSegment = { count: number; tone: "verified" | "warning" | "danger" | "neutral" };
 type Claim = NonNullable<ConversationContext["coverage"]>["claims"][number];
+
+/** A supported claim referencing computed evidence matches an output, including in older answers. */
+export function evidenceClaims({ context, citations }: Pick<SessionMessage, "context" | "citations">): Claim[] {
+  const claims = context.coverage?.claims ?? [];
+  const runs = new Set(citations.flatMap((citation, index) => isRunCitation(citation) ? [citation.ref ?? index + 1] : []));
+  if (!runs.size) return claims;
+  return claims.map((claim) => claim.verdict === "supported" && claim.refs.some((ref) => runs.has(ref))
+    ? { ...claim, verdict: "matches_output" } : claim);
+}
+
 type ClaimVerdict = { tone: "verified" | "neutral" }
+  | { tone: "neutral"; label: "Matches output" }
   | { tone: "warning" | "danger"; label: string; tally: string; markCitation?: boolean };
 const UNCHECKED = { tone: "warning", label: "Unchecked", tally: "unchecked" } as const;
 const CLAIM_VERDICTS = new Map<string, ClaimVerdict>([
   ["supported", { tone: "verified" }], ["nonfactual", { tone: "neutral" }],
+  ["matches_output", { tone: "neutral", label: "Matches output" }],
   ["partly", { tone: "warning", label: "Partly supported", tally: "partial", markCitation: true }],
   ["inference", { tone: "warning", label: "Inference", tally: "inferred" }],
   ["disputed", { tone: "danger", label: "Disputed", tally: "disputed", markCitation: true }],
@@ -76,18 +122,23 @@ export function CoverageMeter({ summary, segments, claims = [] }: {
   return <details className="evidence-coverage">
     <summary>{meter}</summary>
     <ul>{flagged.map(({ id, label, text, reason }) => <li key={id}>
-      <strong>{label}</strong> {withoutMarks(text)}{reason && <small>{reason}</small>}
+      <strong>{label}</strong> {withoutMarks(text)}{reason && reason !== label && <small>{reason}</small>}
     </li>)}</ul>
   </details>;
 }
 
 const STEP_ICONS: ReadonlyMap<string, LucideIcon> = new Map([
+  ["search_library", Library],
   ["search_web", Globe2], ["read_source", BookOpen], ["check", ClipboardCheck],
   ["revise", PenLine], ["frame", ListChecks],
 ]);
 
 export function StepTimeline({ steps }: { steps: readonly AgentStep[] }) {
   if (!steps.length) return null;
+  // The answer renderer owns action icons, timing and expandable diagnostics.
+  if (steps.some((step) => !STEP_ICONS.has(step.tool) || "wallMs" in step || "wall_ms" in step)) {
+    return <AgentSteps steps={[...steps]} />;
+  }
   return <ol className="evidence-timeline" aria-label="How this was answered">
     {steps.map((step, index) => {
       const Icon = STEP_ICONS.get(step.tool) ?? Library;

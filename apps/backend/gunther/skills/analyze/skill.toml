@@ -1,0 +1,12 @@
+name = "analyze"
+kind = "ask"
+version = 1
+command = "analyze"
+title = "Analyze data"
+description = "Reconcile measurements across papers and produce a workbook or plot."
+reach = ["workbench"]
+tools = ["run_python", "write_file"]
+
+[budgets.standard]
+runs = 6
+run_seconds = 90

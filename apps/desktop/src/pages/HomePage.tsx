@@ -1,10 +1,10 @@
 import type {
-  ActivityItem, ActivityOpen, AskRetryOptions, ConversationCitation, HomeInboxSummary, HomeRow,
+  ActivityItem, ActivityOpen, AskRetryOptions, ConversationCitation, FeedItemsAskOut, HomeInboxSummary, HomeRow,
   HomeSearchKind, HomeSectionIssue, HomeSummary,
 } from "@gunther/contracts";
 import {
   ArrowRight, BookPlus, CircleAlert, CircleCheck, Clock3, FileText, Globe2, LoaderCircle,
-  MessageSquareText, Plus, Presentation,
+  MessageSquareText, Plus, Presentation, Rss, X,
 } from "lucide-react";
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { kickActivity } from "../activity/events";
@@ -15,7 +15,7 @@ import type { AtlasMode, KnowledgeBase } from "../atlas";
 import { isWebCitation } from "../components/evidence/citationKind";
 import { EvidencePanel } from "../components/evidence/EvidencePanel";
 import { HomeAsk } from "../components/search/HomeAsk";
-import { SearchComposer, type HomeComposerMode, type SearchComposerHandle } from "../components/search/SearchComposer";
+import { SearchComposer, useAskTools, type HomeComposerMode, type SearchComposerHandle } from "../components/search/SearchComposer";
 import { SearchResults } from "../components/search/SearchResults";
 import { useAskSkills } from "../components/search/skills";
 import { useKnowledgeSearch, type SubmittedSearch } from "../components/search/useKnowledgeSearch";
@@ -47,6 +47,9 @@ interface HomePageProps {
   resumeSearch?: boolean;
   onCreateBase: () => void;
   onOpenInbox: () => void;
+  onOpenFeeds?: () => void;
+  onFeedsUnreadChange?: (count: number) => void;
+  initialFeedAsk?: (FeedItemsAskOut & { workspaceId: string }) | null;
   onNotify: (message: string) => void;
   resolveWorkspaceId: () => Promise<string>;
 }
@@ -125,11 +128,13 @@ function useHomeSummary(resolveWorkspaceId: HomePageProps["resolveWorkspaceId"],
     const visible = () => { if (document.visibilityState === "visible") refresh(); };
     window.addEventListener("gunther:sources-updated", refresh);
     window.addEventListener("gunther:inbox-updated", refresh);
+    window.addEventListener("gunther:feeds-updated", refresh);
     window.addEventListener("focus", refresh);
     document.addEventListener("visibilitychange", visible);
     return () => {
       window.removeEventListener("gunther:sources-updated", refresh);
       window.removeEventListener("gunther:inbox-updated", refresh);
+      window.removeEventListener("gunther:feeds-updated", refresh);
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", visible);
       if (scheduled.current !== null) window.cancelAnimationFrame(scheduled.current);
@@ -149,8 +154,8 @@ function useHomeSummary(resolveWorkspaceId: HomePageProps["resolveWorkspaceId"],
 
 const plural = (count: number, singular: string) => `${count} ${singular}${count === 1 ? "" : "s"}`;
 const shortDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
-const issueLabel: Record<HomeSectionIssue["section"], string> = {
-  chats: "Chats", outputs: "Outputs", captures: "Recent captures", key_results: "Checked key results", inbox: "Inbox",
+const issueLabel: Record<HomeSectionIssue["section"] | "feeds", string> = {
+  chats: "Chats", outputs: "Outputs", captures: "Recent captures", key_results: "Checked key results", inbox: "Inbox", feeds: "Feeds",
 };
 
 function inboxDetail(inbox?: HomeInboxSummary) {
@@ -217,7 +222,7 @@ function DeskRow({ row, base, onOpen }: { row: HomeRow; base: KnowledgeBase | un
 }
 
 function HomeDesk({
-  bases, basesReady, inboxCount, items, summary, error, refresh, onOpenActivity, onOpenInbox,
+  bases, basesReady, inboxCount, items, summary, error, refresh, onOpenActivity, onOpenInbox, onOpenFeeds,
   onOpenRow, onCapture, onCreateBase, onAskWithWeb, webAvailable,
 }: Pick<HomePageProps, "bases" | "basesReady" | "inboxCount" | "onOpenInbox" | "onCapture" | "onCreateBase"> & {
   items: ActivityItem[];
@@ -225,6 +230,7 @@ function HomeDesk({
   error: string | null;
   refresh: () => void;
   onOpenActivity: HomePageProps["onOpenActivity"];
+  onOpenFeeds: HomePageProps["onOpenFeeds"];
   onOpenRow: (row: HomeRow, queue: HomeRow[]) => void;
   onAskWithWeb: () => void;
   webAvailable: boolean;
@@ -232,7 +238,8 @@ function HomeDesk({
   const [expanded, setExpanded] = useState(false);
   const jobs = items.filter((item) => isActive(item) || item.state === "failed");
   const waiting = summary?.inbox.total ?? inboxCount;
-  const attention = jobs.length > 0 || waiting > 0;
+  const feedsUnread = (summary?.feedsSubscribed ?? 0) > 0 ? summary?.feedsUnread ?? 0 : 0;
+  const attention = jobs.length > 0 || waiting > 0 || feedsUnread > 0;
   const recent = summary ? [...summary.chats, ...summary.outputs].sort((a, b) => Date.parse(b.at) - Date.parse(a.at)) : [];
   const captures = summary?.captures ?? [];
   const results = summary?.keyResults ?? [];
@@ -258,6 +265,14 @@ function HomeDesk({
         <span className="gx-desk-copy">
           <strong>{plural(waiting, "capture")} waiting in Inbox</strong>
           <small>{inboxDetail(summary?.inbox)}</small>
+        </span>
+        <ArrowRight size={15} />
+      </button>}
+      {feedsUnread > 0 && <button className="gx-desk-row" type="button" onClick={onOpenFeeds}>
+        <span className="gx-desk-mark" aria-hidden="true"><Rss size={15} /></span>
+        <span className="gx-desk-copy">
+          <strong>{feedsUnread} new in Feeds</strong>
+          <small>Browse daily literature &amp; news streams</small>
         </span>
         <ArrowRight size={15} />
       </button>}
@@ -300,11 +315,16 @@ function HomeDesk({
 export function HomePage({
   bases, basesReady = true, inboxCount, focusRequest = 0, resumeSearch = false,
   onCapture, onOpenBase, onOpenActivity, onOpenNote, onOpenItem, onCreateBase,
-  onOpenInbox, onNotify, resolveWorkspaceId,
+  onOpenInbox, onOpenFeeds, onFeedsUnreadChange, initialFeedAsk, onNotify, resolveWorkspaceId,
 }: HomePageProps) {
   const { items } = useActivity();
   const { summary, error, refresh, workspaceId, checking, rebootstrap } = useHomeSummary(resolveWorkspaceId, items);
-  const [mode, setMode] = useState<HomeComposerMode>("search");
+  useEffect(() => {
+    if (summary && summary.workspaceId === workspaceId) onFeedsUnreadChange?.(summary.feedsUnread ?? 0);
+  }, [summary, workspaceId, onFeedsUnreadChange]);
+  const [mode, setMode] = useState<HomeComposerMode>(initialFeedAsk ? "ask" : "search");
+  const [feedDraft, setFeedDraft] = useState(initialFeedAsk);
+  const [feedSelection, setFeedSelection] = useState<string[] | null>(null);
   const [searchDraft, setSearchDraft] = useState("");
   const [searchKind, setSearchKind] = useState<HomeSearchKind>("all");
   const [searchIds, setSearchIds] = useState<string[]>([]);
@@ -317,11 +337,21 @@ export function HomePage({
   const composer = useRef<SearchComposerHandle>(null);
   const search = useKnowledgeSearch(rebootstrap);
   const { submitted, run, reset } = search;
-  const homeAsk = useHomeAsk(workspaceId, rebootstrap);
-  const { shown, session, messages, pending, live, filing, draftState, setDraftState, open } = homeAsk;
+  const homeAsk = useHomeAsk(workspaceId, rebootstrap, onNotify);
+  const { shown, session, messages, pending, live, filing, deciding, draftState, setDraftState, open } = homeAsk;
+  // Once saved, selected sources belong to this conversation. An explicit empty
+  // selection also clears that server-side scope on the next question.
+  const feedSources = feedSelection ?? session?.selectedSourceIds ?? [];
+  useLayoutEffect(() => { setFeedSelection(null); }, [session?.id]);
   const { skill, budget } = draftState;
   const composerMode = shown ? "ask" : mode;
   const asking = composerMode === "ask";
+  const access = useAskTools("home", Boolean(workspaceId && !checking));
+  const { onToolsChange } = access;
+  const resetAccess = useCallback(() => {
+    setWeb(false);
+    onToolsChange(false);
+  }, [onToolsChange]);
   const hasResults = !shown && submitted !== null;
   const queued = useRef(false);
   const { menu } = useModelMenu();
@@ -345,6 +375,20 @@ export function HomePage({
     }
   }, [workspaceId, draftState, setDraftState]);
 
+  // Do not let an incoming draft pass through the unbound composer during bootstrap.
+  useLayoutEffect(() => {
+    if (!feedDraft || !workspaceId || checking) return;
+    setFeedDraft(null);
+    if (workspaceId !== feedDraft.workspaceId) {
+      onNotify("The workspace changed. Choose the entries again in Feeds.");
+      return;
+    }
+    const { prompt, knowledgeBaseId, sourceIds } = feedDraft;
+    setMode("ask");
+    setDraftState({ text: prompt, mentionIds: knowledgeBaseId ? [knowledgeBaseId] : [], skill: null, budget: "standard" });
+    setFeedSelection([...new Set(sourceIds)]);
+  }, [checking, feedDraft, onNotify, setDraftState, workspaceId]);
+
   const clearSearch = useCallback(() => {
     setSearchDraft("");
     setSearchKind("all");
@@ -358,10 +402,11 @@ export function HomePage({
     setEvidence([]);
     setMatch(null);
     queued.current = false;
-    setWeb(false);
+    setFeedSelection(null);
+    resetAccess();
     setMode("search");
     clearSearch();
-  }, [checking, clearSearch]);
+  }, [checking, clearSearch, resetAccess]);
 
   // Chips, wrapping controls and multiline drafts all change how much of the
   // scrollport the sticky composer covers when focus moves between rows.
@@ -374,7 +419,7 @@ export function HomePage({
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
     observer?.observe(bar);
     return () => observer?.disconnect();
-  }, [shown, checking]);
+  }, [shown, checking, feedDraft]);
 
   useEffect(() => {
     let active = true;
@@ -432,8 +477,8 @@ export function HomePage({
   });
   useEffect(() => { restoreReturn(); }, [resumeSearch, workspaceId, checking, basesReady]);
 
-  // Web permission belongs to just one question, even across Activity handoffs.
-  useEffect(() => { setWeb(false); }, [session?.id]);
+  // Permissions belong to just one question, even across Activity handoffs.
+  useEffect(resetAccess, [session?.id, resetAccess]);
 
   const lastMessage = messages.at(-1);
   const wasPending = useRef(false);
@@ -457,13 +502,13 @@ export function HomePage({
     homeAsk.close();
     queued.current = false;
     setMatch(null);
-    setWeb(false);
+    resetAccess();
     setMode("search");
     composer.current?.focus();
   };
   const focusSearch = useEffectEvent(returnToSearch);
   useEffect(() => { if (focusRequest > 0) focusSearch(); }, [focusRequest]);
-  useEffect(() => { if (!shown) composer.current?.focus(); }, [shown, mode]);
+  useEffect(() => { if (!shown && !feedDraft) composer.current?.focus(); }, [shown, mode, feedDraft]);
 
   const changeMode = (next: HomeComposerMode, query = searchDraft) => {
     if (shown || mode === next) return;
@@ -476,21 +521,22 @@ export function HomePage({
         setSearchDraft(homeAsk.draft);
         if (!submitted && !searchIds.length) setSearchIds(mentionIds);
       }
-      setWeb(false);
+      resetAccess();
     }
     setMode(next);
   };
 
   const clear = () => {
-    setWeb(false);
+    resetAccess();
     if (asking) {
+      setFeedSelection([]);
       setDraftState({ text: "", mentionIds: [], skill: null, budget: "standard" });
     } else clearSearch();
   };
 
   const askNow = (question: string, retry?: AskRetryOptions) => {
     const text = question.trim();
-    if (!workspaceId || checking || !text || pending !== null || filing || !scopeAvailable(mentionIds)) return;
+    if (!workspaceId || checking || !text || pending !== null || deciding || filing || !scopeAvailable(mentionIds)) return;
     if (retry?.knowledgeBaseIds && !scopeAvailable(retry.knowledgeBaseIds)) {
       onNotify("This question used an unavailable library. Edit the question and choose its scope before sending.");
       return;
@@ -499,10 +545,11 @@ export function HomePage({
     const options: AskRetryOptions = retry ? { ...retry } : {
       style: readAnswerStyle(),
       ...(mentionIds.length ? { knowledgeBaseIds: mentionIds } : {}),
+      ...(feedSources.length || session?.selectedSourceIds?.length ? { selectedSourceIds: feedSources } : {}),
       ...(skill ? { skill } : {}),
       ...(budgeted ? { budget } : {}),
     };
-    // A retry also requires Web consent for this turn.
+    // Retries use only this turn's Web and Tools choices.
     if (web && webAvailable) options.web = true;
     else delete options.web;
     // A fast reply can be saved before React paints the pending state.
@@ -511,9 +558,12 @@ export function HomePage({
     setPendingScope(options.knowledgeBaseIds ?? []);
     void homeAsk.ask(text, {
       ...options,
+      useTools: access.tools,
+      attachedFolderIds: access.attachedFolderIds,
+      enabledMcpServerIds: access.enabledMcpIds,
       ...(choice.model && menu?.models.length ? { model: choice.model, effort: choice.effort } : {}),
     });
-    setWeb(false);
+    resetAccess();
   };
 
   const submit = () => {
@@ -530,7 +580,7 @@ export function HomePage({
   // authorized the original draft, scope and Web choice.
   useEffect(() => {
     if (!workspaceId) queued.current = false;
-  }, [workspaceId, error, mode, searchDraft, searchIds, draftState, web, deviceChoice]);
+  }, [workspaceId, error, mode, searchDraft, searchIds, draftState, web, access.tools, access.attachedFolderIds, access.enabledMcpIds, deviceChoice]);
   const resumeSubmit = useEffectEvent(() => {
     if (!queued.current || shown) return;
     queued.current = false;
@@ -634,11 +684,15 @@ export function HomePage({
     first?.focus();
     return Boolean(first);
   };
-  if (checking) return <div className="gx-home">
-    <div className="gx-desk" role="status"><h1 className="gx-desk-notice">Refreshing workspace…</h1></div>
+  if (checking || feedDraft) return <div className="gx-home">
+    <div className="gx-desk" role="status">
+      {error && !checking
+        ? <div className="gx-desk-notice">{error}<button className="gx-btn gx-btn-quiet gx-btn-sm" onClick={refresh}>Retry</button></div>
+        : <h1 className="gx-desk-notice">{checking ? "Refreshing workspace…" : "Opening Feeds draft…"}</h1>}
+    </div>
   </div>;
 
-  const scopeSummary = !mentionIds.length ? "All libraries" : unavailable ? "Unavailable library"
+  const scopeSummary = feedSources.length ? plural(feedSources.length, "source") : !mentionIds.length ? "All libraries" : unavailable ? "Unavailable library"
     : mentionIds.length > 1 ? `${mentionIds.length} libraries`
     : bases.find((base) => base.id === mentionIds[0])?.title ?? "Loading library…";
   const unifiedComposer = <>
@@ -649,14 +703,23 @@ export function HomePage({
       onModeChange={changeMode}
       bases={bases}
       value={asking ? homeAsk.draft : searchDraft}
-      onValueChange={asking ? homeAsk.setDraft : setSearchDraft}
+      onValueChange={asking ? (text) => {
+        if (!text && feedSources.length) setFeedSelection([]);
+        homeAsk.setDraft(text);
+      } : setSearchDraft}
       mentionIds={mentionIds}
-      onMentionsChange={(ids) => asking ? setDraftState({ mentionIds: ids }) : changeFilters(ids, searchKind)}
+      onMentionsChange={(ids) => {
+        if (!asking) return changeFilters(ids, searchKind);
+        if (feedSources.length) setFeedSelection([]);
+        setDraftState({ mentionIds: ids });
+      }}
+      {...access}
+      activeModel={menu?.models.find((model) => model.ref === choice.model)}
       web={web}
       webAvailable={webAvailable}
       onWebChange={setWeb}
       busy={asking ? pending !== null : search.searching}
-      disabled={filing || !scopeAvailable(mentionIds)}
+      disabled={filing || deciding || !scopeAvailable(mentionIds)}
       stopLabel={live?.research && !live.text ? "Stop and write" : "Stop"}
       onStop={homeAsk.cancel}
       skill={asking ? skill : null}
@@ -669,6 +732,12 @@ export function HomePage({
       onArrowDown={hasResults ? focusFirstResult : undefined}
       picker={<ModelPicker menu={menu} choice={choice} onChange={setDeviceChoice} placement={shown ? "up" : "down"} />}
     />
+    {asking && feedSources.length > 0 && <div className="feed-ask-scope">
+      <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" onClick={() => setFeedSelection([])}
+        title="Clear source selection" aria-label={`Clear selection of ${plural(feedSources.length, "source")} from Feeds`}>
+        <Rss size={13} />{plural(feedSources.length, "source")} from Feeds<X size={12} />
+      </button>
+    </div>}
     {unavailable && <div className="gx-inline-alert" role="alert">
       <CircleAlert size={14} />Unavailable library — remove or choose another
     </div>}
@@ -682,6 +751,7 @@ export function HomePage({
       messages={messages}
       pending={pending}
       live={live}
+      actions={homeAsk.actions}
       error={homeAsk.error}
       active={shown}
       composer={unifiedComposer}
@@ -693,9 +763,10 @@ export function HomePage({
       onAsk={askNow}
       onBackToSearch={returnToSearch}
       onNew={() => {
+        setFeedSelection(null);
         homeAsk.fresh();
         setMatch(null);
-        setWeb(false);
+        resetAccess();
         setMode("ask");
         clearSearch();
       }}
@@ -731,6 +802,7 @@ export function HomePage({
         refresh={refresh}
         onOpenActivity={onOpenActivity}
         onOpenInbox={onOpenInbox}
+        onOpenFeeds={onOpenFeeds}
         onOpenRow={openHomeRow}
         onCapture={() => { if (workspaceId) onCapture(); }}
         onCreateBase={onCreateBase}

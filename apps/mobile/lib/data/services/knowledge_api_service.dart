@@ -141,6 +141,29 @@ class KnowledgeApiService {
 
   void invalidateReadCache() => _readRevision++;
 
+  /// Credentials stay in the paired client's headers, even for binary files.
+  Future<Uint8List> downloadToolDeliverable(String runId, String fileName) async {
+    for (final part in [runId, fileName]) {
+      if (part.isEmpty || part == '.' || part == '..') {
+        throw ArgumentError('Expected a run ID and a file name.');
+      }
+    }
+    return _sendBytes(
+      'tools/runs/${Uri.encodeComponent(runId)}/files/'
+      '${Uri.encodeComponent(fileName)}',
+    );
+  }
+
+  Future<Uint8List> _sendBytes(String path) async {
+    final bytes = await _request(
+      'GET',
+      path,
+      headers: const {HttpHeaders.acceptHeader: '*/*'},
+      download: true,
+    );
+    return bytes! as Uint8List;
+  }
+
   Future<Object?> post(
     String path,
     Map<String, Object?> body, {
@@ -180,9 +203,11 @@ class KnowledgeApiService {
     Map<String, String> headers = const {},
     Uint8List? bytes,
     File? file,
+    bool download = false,
   }) async {
     if (_closed) throw StateError('Workspace client is closed.');
-    final transfer = file != null || bytes != null;
+    final upload = file != null || bytes != null;
+    final transfer = upload || download;
     final deadline = HttpDeadline(
       transfer ? _transferTimeout : timeout ?? _requestTimeout,
       progressTimeout: transfer ? _transferProgressTimeout : null,
@@ -210,7 +235,7 @@ class KnowledgeApiService {
           _applyCommonHeaders(request);
           safeHeaders.forEach(request.headers.set);
           if (size != null) request.contentLength = size;
-          if (transfer) {
+          if (upload) {
             await _sendTransfer(
               request,
               file == null ? _byteChunks(bytes!) : _fileChunks(file),
@@ -221,7 +246,12 @@ class KnowledgeApiService {
             request.write(jsonEncode(body));
           }
           response = await request.close().timeout(deadline.stepTimeout);
-          final result = await _readResponse(response, deadline, pool);
+          final result = await _readResponse(
+            response,
+            deadline,
+            pool,
+            download: download,
+          );
           if (_closed) throw StateError('Workspace client is closed.');
           if (method != 'GET') invalidateReadCache();
           _report(observer, ApiRequestOutcome.success);
@@ -324,8 +354,9 @@ class KnowledgeApiService {
   Future<Object?> _readResponse(
     HttpClientResponse response,
     HttpDeadline deadline,
-    _ClientPool pool,
-  ) async {
+    _ClientPool pool, {
+    required bool download,
+  }) async {
     final status = response.statusCode;
     if (status < 200 || status >= 300) {
       final code = response.headers['X-Gunther-Error-Code']?.firstOrNull;
@@ -350,6 +381,10 @@ class KnowledgeApiService {
         // Even a truncated, malformed or stalled error page has a valid status.
       }
       throw ApiException(message, status, errorCode: code);
+    }
+    if (download) {
+      // A published file cannot exceed the backend's 64 MiB output budget.
+      return deadline.read(response, limit: 64 * 1024 * 1024);
     }
     final bytes = await deadline.read(response);
     return bytes.isEmpty ? null : jsonDecode(utf8.decode(bytes));

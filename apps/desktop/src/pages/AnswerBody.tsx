@@ -1,5 +1,8 @@
-import type { AgentStep, ConversationContext, OutputSection, ResearchUsed } from "@gunther/contracts";
-import { BookOpen, ChevronRight, CircleAlert, ClipboardCheck, Globe2, Library, ListChecks, LoaderCircle, PenLine } from "lucide-react";
+import type { ConversationContext, OutputSection, ResearchUsed } from "@gunther/contracts";
+import {
+  BookOpen, ChevronRight, CircleAlert, ClipboardCheck, Code2, Cpu, FilePenLine, FolderOutput,
+  FolderPlus, Globe2, Library, ListChecks, LoaderCircle, PenLine, Plug,
+} from "lucide-react";
 import type { Root } from "mdast";
 import { useMemo, useRef, type ReactNode } from "react";
 import Markdown, { type Components } from "react-markdown";
@@ -7,10 +10,10 @@ import { CitationButton } from "../components/evidence/CitationButton";
 import { MarkdownLink, markdownUrlTransform, richComponents } from "../components/markdown/rich/components";
 import { richRemarkPlugins } from "../components/markdown/rich/plugins";
 import { remarkCitations } from "../components/markdown/rich/remarkCitations";
-import type { LiveStep } from "./liveAnswer";
 import { BrandMark } from "../design/BrandMark";
-import type { LiveAnswerState } from "./liveAnswer";
+import type { LiveAnswerState, LiveStep } from "./liveAnswer";
 import { stepResult } from "./stepResult";
+import "../components/tools/tools.css";
 
 const CITE_LINK = /^#cite-(\d+)$/;
 const UNSOURCED_LINK = "#unverified";
@@ -128,20 +131,50 @@ function runningLabel(label: string): string {
     .replace(/^Revised /, "Revising ");
 }
 
-/** What the agent did to answer: each search, with what it found. */
-export function AgentSteps({ steps }: { steps: Array<AgentStep | LiveStep> }) {
+// Saved step dictionaries keep their wire keys. Live steps use the desktop names.
+type AnswerStep = LiveStep & { wall_ms?: number };
+
+const methodIcons = new Map([
+  ["search_web", Globe2], ["read_source", BookOpen], ["check", ClipboardCheck],
+  ["revise", PenLine], ["frame", ListChecks],
+]);
+
+const actionIcons = new Map([
+  ["run_python", Code2], ["write_file", FilePenLine], ["web.fetch", Globe2],
+  ["library.save", FolderPlus], ["library.organize", FolderPlus], ["folder.export", FolderOutput],
+  ["command", Cpu], ["mcp", Plug],
+]);
+
+function StepError({ error }: { error: string }) {
+  const lines = error.trim().split(/\r?\n/);
+  const last = lines.pop();
+  if (!lines.length) return <small className="gx-step-error">{last}</small>;
+  return <details className="gx-step-error" onClick={(event) => event.stopPropagation()}>
+    <summary>{last}</summary>
+    <div>{lines.join("\n")}</div>
+  </details>;
+}
+
+/** What the agent did to answer, including the time spent on each action. */
+export function AgentSteps({ steps }: { steps: AnswerStep[] }) {
   if (!steps.length) return null;
   return <ol className="message-steps" aria-label="How this was answered">
     {steps.map((step, index) => {
-      const Icon = step.tool === "search_web" ? Globe2 : step.tool === "read_source" ? BookOpen : step.tool === "check" ? ClipboardCheck : step.tool === "revise" ? PenLine : step.tool === "frame" ? ListChecks : Library;
-      const running = "running" in step && step.running;
-      const result = running ? null : stepResult(step);
+      const action = actionIcons.get(step.tool) ?? actionIcons.get(step.tool.split(".", 1)[0] ?? "");
+      const Icon = action ?? methodIcons.get(step.tool) ?? Library;
+      const running = step.running ?? step.status === "running";
+      const error = running ? null : step.error || (step.status === "failed" ? "Failed" : null);
+      const elapsed = step.wallMs ?? step.wall_ms;
+      const result = running || error || action ? null : stepResult(step);
       const detail = result === 0 ? "nothing found" : typeof result === "number"
         ? `${result} ${result === 1 ? "result" : "results"}` : result;
-      return <li key={index} className={step.error ? "is-error" : ""}>
-        {running ? <LoaderCircle size={12} className="spin" /> : step.error ? <CircleAlert size={12} /> : <Icon size={12} />}
+      return <li key={index} className={error ? "is-error" : ""}>
+        {running ? <LoaderCircle size={12} className="spin" /> : error ? <CircleAlert size={12} /> : <Icon size={12} />}
         <span>{running ? runningLabel(step.label) : step.label}</span>
         {detail !== null && <small>{detail}</small>}
+        {!running && typeof elapsed === "number" && Number.isFinite(elapsed) && elapsed >= 0 &&
+          <small className="gx-step-duration">{(elapsed / 1000).toFixed(1)}s</small>}
+        {error && <StepError error={error} />}
       </li>;
     })}
   </ol>;

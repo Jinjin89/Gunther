@@ -1147,7 +1147,6 @@ def _serve(args: argparse.Namespace) -> None:
     # Avoid constructing the development app while PyInstaller imports this
     # module. The desktop server owns its settings and creates exactly one app.
     os.environ["GUNTHER_DESKTOP_SIDECAR"] = "1"
-    from gunther.main import create_app
 
     launch_nonce = _validate_launch_nonce(args.launch_nonce)
     # Do not resolve the final path: doing so would follow a data-dir symlink.
@@ -1206,6 +1205,8 @@ def _serve(args: argparse.Namespace) -> None:
             # One store for both apps, so a change saved in Settings reaches the phone too.
             service_settings = ServiceSettingsStore(settings.service_settings_file)
             pairing_exchange_guard = PairingExchangeGuard()
+            from gunther.main import create_app
+
             sidecar_app = create_app(
                 settings,
                 mobile_gateway=gateway_runtime,

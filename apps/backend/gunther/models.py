@@ -13,6 +13,8 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    case,
+    func,
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -148,11 +150,18 @@ class Source(Base):
     asset_id: Mapped[str | None] = mapped_column(
         ForeignKey("assets.id", ondelete="SET NULL"), nullable=True, index=True
     )
+    origin_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(default=utc_now)
     # Set while in Trash. Everything one "Move to Trash" put there shares a batch,
     # so Restore brings it all back as it was.
     trashed_at: Mapped[datetime | None] = mapped_column(nullable=True, index=True)
     trash_batch_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
+
+    @classmethod
+    def origin_field(cls, name: str):
+        """Query lineage safely even when an older row contains invalid JSON."""
+        origin = case((func.json_valid(cls.origin_json), cls.origin_json), else_="{}")
+        return func.json_extract(origin, f"$.{name}")
 
     fragments: Mapped[list[Fragment]] = relationship(back_populates="source", cascade="all, delete")
     assertions: Mapped[list[Assertion]] = relationship(back_populates="source")
@@ -181,8 +190,8 @@ class WebSnapshot(Base):
     request_fingerprint: Mapped[str | None] = mapped_column(
         String(64), nullable=True
     )
-    original_url: Mapped[str] = mapped_column(Text)
-    final_url: Mapped[str] = mapped_column(Text)
+    original_url: Mapped[str] = mapped_column(Text, index=True)
+    final_url: Mapped[str] = mapped_column(Text, index=True)
     captured_at: Mapped[datetime] = mapped_column(index=True)
     status: Mapped[int] = mapped_column(Integer)
     content_type: Mapped[str] = mapped_column(String(160))
@@ -190,6 +199,88 @@ class WebSnapshot(Base):
     created_at: Mapped[datetime] = mapped_column(default=utc_now)
 
     source: Mapped[Source] = relationship(back_populates="web_snapshot")
+
+
+class FeedSubscription(Base):
+    __tablename__ = "feed_subscriptions"
+    __table_args__ = (
+        CheckConstraint("adapter IN ('rss_atom', 'arxiv', 'pubmed', 'web_watch')"),
+        CheckConstraint("last_status IN ('idle', 'ok', 'error')"),
+    )
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    adapter: Mapped[str] = mapped_column(String(24))
+    title: Mapped[str] = mapped_column(Text)
+    config_json: Mapped[str] = mapped_column(Text)
+    config_fingerprint: Mapped[str] = mapped_column(String(64), unique=True)
+    site_url: Mapped[str | None] = mapped_column(Text)
+    final_url: Mapped[str | None] = mapped_column(Text)
+    knowledge_base_id: Mapped[str | None] = mapped_column(
+        ForeignKey("knowledge_bases.id", ondelete="SET NULL")
+    )
+    refresh_interval_minutes: Mapped[int] = mapped_column(default=240)
+    etag: Mapped[str | None] = mapped_column(Text)
+    last_modified: Mapped[str | None] = mapped_column(Text)
+    last_fetched_at: Mapped[datetime | None]
+    last_status: Mapped[str] = mapped_column(String(16), default="idle")
+    last_error: Mapped[str | None] = mapped_column(Text)
+    skipped_entries_count: Mapped[int] = mapped_column(default=0)
+    enabled: Mapped[bool] = mapped_column(default=True)
+    position: Mapped[int] = mapped_column(default=0)
+    created_at: Mapped[datetime] = mapped_column(default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(default=utc_now, onupdate=utc_now)
+
+
+class FeedItem(Base):
+    """One listing and its triage state, shared across all feeds that reported it."""
+
+    __tablename__ = "feed_items"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    url: Mapped[str] = mapped_column(Text)
+    canonical_url: Mapped[str] = mapped_column(Text)
+    pdf_url: Mapped[str | None] = mapped_column(Text)
+    title: Mapped[str] = mapped_column(Text)
+    summary: Mapped[str] = mapped_column(Text, default="")
+    authors_json: Mapped[str] = mapped_column(Text, default="[]")
+    venue: Mapped[str | None] = mapped_column(Text)
+    identifiers_json: Mapped[str] = mapped_column(Text, default="[]")
+    published_at: Mapped[datetime | None]
+    published_text: Mapped[str | None] = mapped_column(Text)
+    first_seen_at: Mapped[datetime] = mapped_column(default=utc_now)
+    last_seen_at: Mapped[datetime] = mapped_column(default=utc_now)
+    state: Mapped[str] = mapped_column(String(16), default="unread")
+    bookmarked: Mapped[bool] = mapped_column(default=False)
+    extra_json: Mapped[str] = mapped_column(Text, default="{}")
+    version_digest: Mapped[str] = mapped_column(String(64))
+
+    __table_args__ = (
+        CheckConstraint("state IN ('unread', 'read', 'dismissed')"),
+        Index("ix_feed_items_stream", "state", first_seen_at.desc()),
+        Index("ix_feed_items_bookmarked", "bookmarked", first_seen_at.desc()),
+    )
+
+
+class FeedEntry(Base):
+    __tablename__ = "feed_entries"
+
+    subscription_id: Mapped[str] = mapped_column(
+        ForeignKey("feed_subscriptions.id", ondelete="CASCADE"), primary_key=True
+    )
+    guid: Mapped[str] = mapped_column(Text, primary_key=True)
+    item_id: Mapped[str] = mapped_column(
+        ForeignKey("feed_items.id", ondelete="CASCADE"), index=True
+    )
+    first_seen_at: Mapped[datetime] = mapped_column(default=utc_now)
+
+
+class FeedItemKey(Base):
+    __tablename__ = "feed_item_keys"
+
+    key: Mapped[str] = mapped_column(Text, primary_key=True)
+    item_id: Mapped[str] = mapped_column(
+        ForeignKey("feed_items.id", ondelete="CASCADE"), index=True
+    )
 
 
 class RecordingSession(Base):
@@ -1072,4 +1163,122 @@ class TopicSynthesis(Base):
     citations_json: Mapped[str] = mapped_column(Text, default="[]")
     method: Mapped[str] = mapped_column(String(120))
     source_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(default=utc_now)
+
+
+class ToolRun(Base):
+    __tablename__ = "tool_runs"
+    __table_args__ = (
+        CheckConstraint(
+            "origin_kind IN ('python','web','folder','command','mcp','organize','save')"
+        ),
+        CheckConstraint(
+            "status IN ('running','paused','completed','failed','stopped','uncertain')"
+        ),
+        Index("ix_tool_runs_session_created", "session_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    session_id: Mapped[str | None] = mapped_column(
+        ForeignKey("knowledge_sessions.id", ondelete="SET NULL")
+    )
+    message_id: Mapped[str | None] = mapped_column(String)
+    knowledge_base_id: Mapped[str | None] = mapped_column(String(160))
+    tool_name: Mapped[str] = mapped_column(String(160))
+    origin_kind: Mapped[str] = mapped_column(String(24))
+    status: Mapped[str] = mapped_column(String(24), default="running")
+    input_manifest_json: Mapped[str] = mapped_column(Text, default="[]")
+    code_text: Mapped[str | None] = mapped_column(Text)
+    code_hash: Mapped[str | None] = mapped_column(String(64))
+    lock_hash: Mapped[str | None] = mapped_column(String(64))
+    args_json: Mapped[str] = mapped_column(Text, default="{}")
+    receipt_json: Mapped[str] = mapped_column(Text, default="{}")
+    stdout_excerpt: Mapped[str] = mapped_column(Text, default="")
+    stderr_excerpt: Mapped[str] = mapped_column(Text, default="")
+    output_manifest_json: Mapped[str] = mapped_column(Text, default="[]")
+    wall_ms: Mapped[int] = mapped_column(Integer, default=0)
+    parent_run_id: Mapped[str | None] = mapped_column(String(40))
+    created_at: Mapped[datetime] = mapped_column(default=utc_now)
+    finished_at: Mapped[datetime | None]
+
+
+class ToolApproval(Base):
+    __tablename__ = "tool_approvals"
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('packages','packages_lookup','save_library','export_folder','web_url',"
+            "'command','mcp_call','organize')"
+        ),
+        CheckConstraint("status IN ('pending','approved','rejected','expired','consumed')"),
+        Index("ix_tool_approvals_status_session", "status", "session_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    session_id: Mapped[str | None] = mapped_column(String)
+    knowledge_base_id: Mapped[str | None] = mapped_column(String(160))
+    run_id: Mapped[str | None] = mapped_column(String(40))
+    kind: Mapped[str] = mapped_column(String(24))
+    status: Mapped[str] = mapped_column(String(24), default="pending")
+    title: Mapped[str] = mapped_column(String(240))
+    summary: Mapped[str] = mapped_column(Text)
+    payload_json: Mapped[str] = mapped_column(Text)
+    payload_digest: Mapped[str] = mapped_column(String(64))
+    batch_id: Mapped[str | None] = mapped_column(String(40), index=True)
+    created_at: Mapped[datetime] = mapped_column(default=utc_now)
+    resolved_at: Mapped[datetime | None]
+
+
+class ApprovedPackageLock(Base):
+    __tablename__ = "approved_package_locks"
+    __table_args__ = (CheckConstraint("source_kind IN ('starter','user')"),)
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    target_platform: Mapped[str] = mapped_column(String(160))
+    python_version: Mapped[str] = mapped_column(String(40))
+    packages_json: Mapped[str] = mapped_column(Text)
+    lock_text: Mapped[str] = mapped_column(Text)
+    lock_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    wheel_hashes_json: Mapped[str] = mapped_column(Text)
+    source_kind: Mapped[str] = mapped_column(String(24), default="user")
+    approved_at: Mapped[datetime] = mapped_column(default=utc_now)
+
+
+class AuthorizedFolder(Base):
+    __tablename__ = "authorized_folders"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    alias: Mapped[str] = mapped_column(String(160), unique=True)
+    root_path: Mapped[str] = mapped_column(Text, unique=True)
+    read_only: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(default=utc_now)
+
+
+class RegisteredCommand(Base):
+    __tablename__ = "registered_commands"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    name: Mapped[str] = mapped_column(String(160), unique=True)
+    description: Mapped[str] = mapped_column(Text)
+    executable_path: Mapped[str] = mapped_column(Text)
+    executable_sha256: Mapped[str] = mapped_column(String(64))
+    argv_template_json: Mapped[str] = mapped_column(Text)
+    allow_write_export: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(default=utc_now)
+
+
+class McpServerConfig(Base):
+    __tablename__ = "mcp_servers"
+    __table_args__ = (CheckConstraint("transport IN ('stdio','http')"),)
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    name: Mapped[str] = mapped_column(String(160), unique=True)
+    transport: Mapped[str] = mapped_column(String(24))
+    command_json: Mapped[str] = mapped_column(Text, default="[]")
+    url: Mapped[str | None] = mapped_column(Text)
+    env_keys_json: Mapped[str] = mapped_column(Text, default="[]")
+    auth_mode: Mapped[str] = mapped_column(String(40), default="none")
+    pinned_schema_digest: Mapped[str | None] = mapped_column(String(64))
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    policy_json: Mapped[str] = mapped_column(Text, default="{}")
+    last_checked_at: Mapped[datetime | None]
     created_at: Mapped[datetime] = mapped_column(default=utc_now)

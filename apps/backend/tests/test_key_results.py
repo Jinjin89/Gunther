@@ -316,9 +316,14 @@ def test_home_queues_on_filing_and_ignores_rework_asking_and_web_only(tmp_path: 
         origin = ask(client, home, knowledgeBaseIds=[base_id])
         assert origin["citations"][0]["kind"] == "library" and origin["keyResults"] is None
         fake.replies[:] = [agent_replies(
-            "It measured moisture [1].", {"action": "answer", "mode": "transform"},
+            "It measured moisture [1].",
+            {"action": "answer", "quote": "The trial measured soil moisture [1]."},
         )]
-        rework = ask(client, home, content="Shorten that.", knowledgeBaseIds=[base_id])
+        rework = ask(
+            client, home,
+            content="Shorten this: The trial measured soil moisture [1].",
+            knowledgeBaseIds=[base_id],
+        )
         assert rework["citations"] and rework["context"]["rework"]
         fake.replies[:] = [agent_replies(
             "", framed={"clear": False, "ask_user": ["Which trial?"]},

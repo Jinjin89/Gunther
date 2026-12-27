@@ -1,13 +1,13 @@
-import type { Artifact, ContentsSource, ConversationBriefInput, ConversationCitation, ConversationContext, KnowledgeSession, SessionMessage } from "@gunther/contracts";
+import type { Artifact, ContentsSource, ConversationBriefInput, ConversationCitation, KnowledgeSession, SessionMessage } from "@gunther/contracts";
 import { useMemo, useRef, useState } from "react";
 import { EvidenceDetail, ShowInAnswerButton } from "../components/evidence/EvidenceDetail";
-import { isWebCitation } from "../components/evidence/citationKind";
+import { isRunCitation, isWebCitation, runCitationLabel } from "../components/evidence/citationKind";
 import { WebFindActions } from "../components/evidence/WebFindActions";
 import { kindCounts } from "../contents/contentsTree";
 import { AnswerTrace } from "../developer/AnswerTrace";
 import { ResearchPlan, noSourcesNeeded, savedResearchPlan, verificationNotice } from "./AnswerBody";
 import { BriefPanel, type BriefCitation } from "./ConversationBrief";
-import { claimVerdict, citationMeta, CoverageMeter, EvidenceDisclosure, SourceKindMark, StepTimeline } from "./EvidencePrimitives";
+import { claimVerdict, citationMeta, CoverageMeter, evidenceClaims, EvidenceDisclosure, SourceKindMark, StepTimeline } from "./EvidencePrimitives";
 import { CitedHeader, SearchEvidence } from "./EvidenceSearch";
 import { OutputEvidence } from "./OutputEvidence";
 import { SourceEvidence } from "./SourceEvidence";
@@ -24,15 +24,18 @@ export interface TraceTarget { kind: "trace"; contextKey: string; sessionId: str
 
 const identity = (citation: ConversationCitation) => citation.ref != null ? `ref:${citation.ref}` : `id:${citation.id}`;
 
-function answerCoverage({ coverage, checked }: ConversationContext) {
-  const claims = coverage?.claims ?? [];
+function answerCoverage(message: SessionMessage) {
+  const { coverage, checked } = message.context;
+  const claims = evidenceClaims(message);
+  let matches = 0;
   const counts = { verified: 0, warning: 0, danger: 0, neutral: 0 };
   const flags = new Map<string, number>();
   const marks = new Map<number, { label: string; tone: "warning" | "danger" }>();
   for (const claim of claims) {
     const verdict = claimVerdict(claim.verdict);
     counts[verdict.tone] += 1;
-    if ("label" in verdict) {
+    if (claim.verdict === "matches_output") matches += 1;
+    if ("tally" in verdict) {
       flags.set(verdict.tally, (flags.get(verdict.tally) ?? 0) + 1);
       if (verdict.markCitation) for (const ref of claim.refs) {
         if (verdict.tone === "danger" || !marks.has(ref)) marks.set(ref, verdict);
@@ -49,6 +52,10 @@ function answerCoverage({ coverage, checked }: ConversationContext) {
       ...[...flags].map(([label, count]) => `${count} ${label}`)].join(" · ");
   } else if (claims.length > 0) {
     summary = "No factual claims to check";
+  }
+  if (matches) {
+    const matched = matches === 1 ? "1 claim matches output" : `${matches} claims match output`;
+    summary = total ? `${summary} · ${matched}` : matched;
   }
   return { summary, segments, claims, marks };
 }
@@ -152,12 +159,12 @@ export function EvidencePane({ session, selected, chatVisible, sources, selected
     onBack={onBack} position={detail.index} total={detail.citations.length}
     onPrevious={detail.index > 0 ? () => onStep(detail.index - 1) : undefined}
     onNext={detail.index + 1 < detail.citations.length ? () => onStep(detail.index + 1) : undefined}
-    onOpenSource={onOpenSource} webImports={imports} />;
+    onOpenSource={onOpenSource} webImports={imports} onNotify={onNotify} />;
 
   if (output) return <OutputEvidence key={output.id} artifact={output} sources={sources} partInView={partInView ?? null} imports={imports} onOpen={onOpen} />;
   const source = sourceId ? sources.find((item) => item.id === sourceId) : undefined;
   if (source && baseId) return <SourceEvidence key={`${baseId}:${source.id}`} baseId={baseId} source={source}
-    onCount={onSourceCount} onInspect={(passages) => onOpen(passages, 0, true)} />;
+    onCount={onSourceCount} onOpen={onOpen} onOpenSource={onOpenSource} onNotify={onNotify} />;
   if (!chatVisible) return <div className="evidence-overview evidence-bands" aria-label="Evidence overview"><p>Loading evidence…</p></div>;
   const pendingBrief = session && pendingBriefs.get(session.id);
   const briefPanel = session && brief && <BriefPanel key={session.id}
@@ -190,9 +197,10 @@ export function EvidencePane({ session, selected, chatVisible, sources, selected
   const processSummary = [searches > 0 && `${searches} ${searches === 1 ? "search" : "searches"}`,
     steps.length > 0 && `${steps.length} ${steps.length === 1 ? "step" : "steps"}`].filter(Boolean).join(" · ");
   const noSources = !citations.length && noSourcesNeeded(context);
-  const coverage = answerCoverage(context);
+  const coverage = answerCoverage(selected);
   const card = (item: ConversationCitation, index: number, list: ConversationCitation[], numbered: boolean) => {
     const meta = citationMeta(item, sources);
+    const run = isRunCitation(item);
     // Cards show the answer's numbering. The Checker records references to the conversation pool.
     const mark = numbered ? coverage.marks.get(item.ref ?? index + 1) : undefined;
     const key = `${identity(item)}:${index}`;
@@ -203,7 +211,8 @@ export function EvidencePane({ session, selected, chatVisible, sources, selected
       <span className="evidence-citation-copy">
         <strong>{item.sourceTitle}</strong>
         <span className="evidence-citation-meta">
-          <span className="evidence-meta">{[meta.kindLabel, meta.locator].filter(Boolean).join(" · ")}</span>
+          {run ? <span className="evidence-pill" style={{ maxWidth: "100%", whiteSpace: "normal", overflowWrap: "anywhere" }}>{runCitationLabel(item)}</span>
+            : <span className="evidence-meta">{[meta.kindLabel, meta.locator].filter(Boolean).join(" · ")}</span>}
           {mark && <span className={`evidence-pill is-${mark.tone}`}>{mark.label}</span>}
         </span>
         {quote && <span className="evidence-card-quote">{quote}</span>}
@@ -212,7 +221,7 @@ export function EvidencePane({ session, selected, chatVisible, sources, selected
     return <article className="evidence-card evidence-source-group" key={key}>
       <button type="button" className="evidence-card-open evidence-citation" onClick={() => onOpen(list, index)}>{content}</button>
       {numbered && <ShowInAnswerButton index={index} />}
-      {isWebCitation(item) && <WebFindActions find={webFindOf(item)} imports={imports} />}
+      {!run && isWebCitation(item) && <WebFindActions find={webFindOf(item)} imports={imports} />}
     </article>;
   };
   return <div className="evidence-overview evidence-bands" aria-label="Evidence overview">

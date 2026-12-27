@@ -22,6 +22,9 @@ dependencies = [
   "av>=14,<20",
   "markdown-it-py>=4,<5",
   "mdit-py-plugins>=0.5,<1",
+  "jsonschema>=4.23,<5",
+  "packaging>=24,<27",
+  "defusedxml>=0.7.1,<1",
 ]
 
 [dependency-groups]

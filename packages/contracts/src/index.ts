@@ -97,6 +97,9 @@ export type WebCaptureInput = z.input<typeof webCaptureSchema> & (
 );
 
 export interface SourceSummary {
+  origin?: Record<string, unknown> | null;
+  isDerived?: boolean;
+  upstreamStale?: boolean;
   id: string;
   title: string;
   kind: SourceKind;
@@ -979,7 +982,10 @@ export interface KnowledgeBaseMetadata {
 export interface ConversationCitation {
   id: string;
   /** "web": a page found online. It has a url and no source (sourceId is empty). */
-  kind?: "library" | "web";
+  kind?: "library" | "web" | "run";
+  runId?: string | null;
+  toolName?: string | null;
+  epistemicLabel?: string | null;
   url?: string | null;
   sourceId: string;
   sourceTitle: string;
@@ -1021,6 +1027,10 @@ export interface UsedKeyResult {
 }
 
 export interface ConversationContext {
+  toolsEnabled?: boolean;
+  toolRuns?: Array<Record<string, unknown>>;
+  deliverables?: Array<Record<string, unknown>>;
+  pendingApproval?: Record<string, unknown> | null;
   knowledgeBaseIds?: string[] | null;
   sourcesConsidered: number;
   assertionsConsidered: number;
@@ -1239,6 +1249,9 @@ export const EFFORTS = ["off", "low", "medium", "high", "max"] as const;
 export type Effort = (typeof EFFORTS)[number];
 
 export const createSessionMessageSchema = z.object({
+  useTools: z.boolean().optional(),
+  attachedFolderIds: z.array(z.string()).optional(),
+  enabledMcpServerIds: z.array(z.string()).optional(),
   content: z.string().trim().min(1).max(20_000),
   selectedSourceIds: z.array(z.string()).max(200).optional(),
   focusChapterId: z.string().max(160).nullable().optional(),
@@ -2164,7 +2177,7 @@ export interface HomeInboxSummary {
 }
 
 export interface HomeSectionIssue {
-  section: "chats" | "outputs" | "captures" | "key_results" | "inbox";
+  section: "chats" | "outputs" | "captures" | "key_results" | "inbox" | "feeds";
   message: string;
 }
 
@@ -2177,6 +2190,8 @@ export interface HomeSummary {
   keyResults: HomeRow[];
   inbox: HomeInboxSummary;
   issues: HomeSectionIssue[];
+  feedsUnread?: number;
+  feedsSubscribed?: number;
 }
 
 export interface HomeMatchSegment {
@@ -2202,6 +2217,178 @@ export interface HomeSearchResponse {
   hasMore: boolean;
   indexState: "ready" | "indexing" | "lexical_only";
   countsByKind: Partial<Record<Exclude<HomeSearchKind, "all">, number>>;
+}
+
+export type FeedAdapterKind = "rss_atom" | "arxiv" | "pubmed" | "web_watch";
+export type FeedItemState = "unread" | "read" | "dismissed";
+
+export interface FeedLibraryMatchOut {
+  sourceId: string;
+  knowledgeBaseId: string | null;
+  libraryTitle: string | null;
+  inInbox: boolean;
+}
+
+export interface FeedPreviewInput {
+  adapter: FeedAdapterKind;
+  config: Record<string, unknown>;
+}
+
+export interface FeedSubscriptionInput extends FeedPreviewInput {
+  title?: string | null;
+  knowledgeBaseId?: string | null;
+  refreshIntervalMinutes?: number;
+}
+
+export interface FeedSubscriptionUpdateInput {
+  title?: string | null;
+  knowledgeBaseId?: string | null;
+  clearKnowledgeBase?: boolean;
+  refreshIntervalMinutes?: number;
+  enabled?: boolean;
+}
+
+export interface FeedSubscriptionOut {
+  id: string;
+  adapter: FeedAdapterKind;
+  title: string;
+  config: Record<string, unknown>;
+  siteUrl: string | null;
+  finalUrl: string | null;
+  knowledgeBaseId: string | null;
+  libraryTitle: string | null;
+  refreshIntervalMinutes: number;
+  lastFetchedAt: string | null;
+  lastStatus: "idle" | "ok" | "error";
+  lastError: string | null;
+  skippedEntriesCount: number;
+  unreadCount: number;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface FeedDiscoveredLinkOut {
+  title: string;
+  url: string;
+  mediaType: string;
+}
+
+export interface FeedPreviewEntryOut {
+  title: string;
+  url: string;
+  authors: string[];
+  venue: string | null;
+  summary: string;
+  publishedAt: string | null;
+  publishedText: string | null;
+  identifiers: string[];
+}
+
+export interface FeedPreviewOut {
+  adapter: FeedAdapterKind;
+  suggestedTitle: string;
+  siteUrl: string | null;
+  finalUrl: string | null;
+  resolvedConfig: Record<string, unknown>;
+  discoveredFeeds: FeedDiscoveredLinkOut[];
+  entries: FeedPreviewEntryOut[];
+  skippedCount: number;
+}
+
+export interface FeedItemSourceOut {
+  subscriptionId: string;
+  title: string;
+  adapter: FeedAdapterKind;
+  knowledgeBaseId: string | null;
+}
+
+export interface FeedItemOut extends FeedPreviewEntryOut {
+  id: string;
+  canonicalUrl: string;
+  host: string;
+  pdfUrl: string | null;
+  firstSeenAt: string;
+  state: FeedItemState;
+  bookmarked: boolean;
+  versionDigest: string;
+  subscriptionIds: string[];
+  sources: FeedItemSourceOut[];
+  libraryMatches: FeedLibraryMatchOut[];
+  extra: Record<string, unknown>;
+}
+
+export interface FeedCountsOut {
+  unread: number;
+  saved: number;
+  all: number;
+}
+
+export interface FeedItemsPageOut {
+  items: FeedItemOut[];
+  nextCursor: string | null;
+  counts: FeedCountsOut;
+}
+
+export interface FeedRefreshResultOut {
+  subscriptionId: string;
+  title: string;
+  status: "ok" | "unchanged" | "error";
+  added: number;
+  error: string | null;
+}
+
+export interface FeedRefreshOut {
+  refreshed: number;
+  added: number;
+  updated: number;
+  unchanged: number;
+  failed: number;
+  results: FeedRefreshResultOut[];
+}
+
+export interface FeedItemStateInput {
+  itemIds: string[];
+  state?: FeedItemState | null;
+  bookmarked?: boolean | null;
+}
+
+export interface FeedItemImportInput {
+  knowledgeBaseId?: string | null;
+  expectedVersion?: string | null;
+}
+
+export interface FeedItemImportOut {
+  itemId: string;
+  sourceId: string;
+  knowledgeBaseId: string | null;
+  status: "imported" | "filed" | "existing";
+  note: string | null;
+}
+
+export interface FeedItemsAskInput {
+  itemIds: string[];
+  knowledgeBaseId?: string | null;
+  prompt?: string | null;
+}
+
+export interface FeedItemsAskOut {
+  knowledgeBaseId: string | null;
+  prompt: string;
+  sourceIds: string[];
+  urls: string[];
+}
+
+export interface FeedOpmlImportInput {
+  xml: string;
+  knowledgeBaseId?: string | null;
+}
+
+export interface FeedOpmlImportOut {
+  added: number;
+  existing: number;
+  skipped: number;
+  errors: string[];
 }
 
 export interface LectureSummary {
@@ -2351,3 +2538,146 @@ export const updateKnowledgeProposalSchema = z.object({
   reason: z.string().trim().max(500).optional(),
 });
 export type UpdateKnowledgeProposalInput = z.infer<typeof updateKnowledgeProposalSchema>;
+
+export interface ToolRuntimeStatusOut {
+  available: boolean;
+  runnerPath: string | null;
+  runnerAvailable: boolean;
+  uvPath: string | null;
+  pythonPath: string | null;
+  runtimeDir: string;
+  starterReady: boolean;
+  starterPackages: string[];
+  containmentMode: string;
+  containmentOk: boolean;
+  detail: string;
+  diskBytes: number;
+}
+
+export interface ToolDeliverableOut {
+  runId: string;
+  name: string;
+  mediaType: string;
+  sizeBytes: number;
+  sha256: string;
+  downloadUrl: string;
+  preview: Record<string, unknown> | null;
+}
+
+export interface ToolRunOut {
+  id: string;
+  sessionId: string | null;
+  messageId: string | null;
+  knowledgeBaseId: string | null;
+  toolName: string;
+  originKind: "python" | "web" | "folder" | "command" | "mcp" | "organize" | "save";
+  status: "running" | "paused" | "completed" | "failed" | "stopped" | "uncertain";
+  inputManifest: Array<Record<string, unknown>>;
+  codeText: string | null;
+  codeHash: string | null;
+  lockHash: string | null;
+  args: Record<string, unknown>;
+  receipt: Record<string, unknown>;
+  stdoutExcerpt: string;
+  stderrExcerpt: string;
+  outputManifest: Array<Record<string, unknown>>;
+  wallMs: number;
+  parentRunId: string | null;
+  createdAt: string;
+  finishedAt: string | null;
+}
+
+export interface ToolApprovalOut {
+  id: string;
+  sessionId: string | null;
+  knowledgeBaseId: string | null;
+  runId: string | null;
+  kind: "packages" | "packages_lookup" | "save_library" | "export_folder" | "web_url" | "command" | "mcp_call" | "organize";
+  status: "pending" | "approved" | "rejected" | "expired" | "consumed";
+  title: string;
+  summary: string;
+  payload: Record<string, unknown>;
+  payloadDigest: string;
+  batchId: string | null;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
+export interface ToolApprovalDecisionInput {
+  decision: "approve" | "reject";
+  expectedDigest: string;
+}
+
+export interface ReproduceResultOut {
+  status: "reproduced" | "differs";
+  diffs: Array<Record<string, unknown>>;
+  newRunId: string;
+}
+
+export interface AuthorizedFolderInput {
+  alias: string;
+  rootPath: string;
+  readOnly?: boolean;
+}
+
+export interface AuthorizedFolderOut extends AuthorizedFolderInput {
+  id: string;
+  createdAt: string;
+}
+
+export interface RegisteredCommandInput {
+  name: string;
+  description?: string;
+  executablePath: string;
+  argvTemplate?: Array<Record<string, unknown>>;
+  allowWriteExport?: boolean;
+}
+
+export interface RegisteredCommandOut extends RegisteredCommandInput {
+  id: string;
+  executableSha256: string;
+  createdAt: string;
+}
+
+export interface McpServerInput {
+  id?: string | null;
+  name: string;
+  transport: "stdio" | "http";
+  command?: string[];
+  url?: string | null;
+  envKeys?: string[];
+  authMode?: string;
+  enabled?: boolean;
+  policy?: Record<string, unknown>;
+}
+
+export interface McpServerOut extends McpServerInput {
+  id: string;
+  pinnedSchemaDigest: string | null;
+  lastCheckedAt: string | null;
+  createdAt: string;
+}
+
+export interface McpTestOut {
+  ok: boolean;
+  tools: Array<Record<string, unknown>>;
+  schemaDigest: string | null;
+  schemaDrifted: boolean;
+  detail: string;
+}
+
+export interface CustomSkillOut {
+  command: string;
+  title: string;
+  description: string;
+  budgets: string[];
+  reach: string[];
+  tools: string[];
+  custom: boolean;
+  error: string | null;
+}
+
+export interface MediaTicketOut {
+  ticket: string;
+  expiresAt: string;
+}

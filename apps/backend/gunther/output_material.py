@@ -14,6 +14,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, load_only, selectinload
 
 from gunther import artifact_workspace as workspaces
+from gunther.actions_store import parse_source_origin
 from gunther.artifact_plans import PlanConflictError, ReviewedMaterial
 from gunther.ask_turns import conversation_pool
 from gunther.evidence import Evidence, Tool, ToolFailure
@@ -51,6 +52,13 @@ NOTHING_TO_BUILD_FROM = "There is nothing to build from yet. Add sources."
 _NOTE_PAYLOAD = TypeAdapter(Notes)
 AssetReader = Callable[[str], tuple[Path, str, str]]
 _ASSET_BLOCKER = "A reviewed figure is unavailable or failed its integrity check. Plan again."
+
+
+def _derived_metadata(source: Source) -> dict[str, Any]:
+    origin = parse_source_origin(source)
+    if origin and origin.get("kind") == "tool_run":
+        return {"derived": True, "origin": origin}
+    return {}
 
 
 def scope_members(
@@ -485,7 +493,8 @@ class OutputMaterialService:
                     .where(Source.id.in_(resolved.source_ids))
                     .order_by(Source.created_at.desc())
                     .options(*(
-                        (load_only(Source.id, Source.title),) if not include_readings else ()
+                        (load_only(Source.id, Source.title, Source.origin_json),)
+                        if not include_readings else ()
                     ))
                 )
             )
@@ -515,17 +524,24 @@ class OutputMaterialService:
             if sources
             else {}
         )
+        origins = {source.id: _derived_metadata(source) for source in sources}
         notes = Notes(
             knowledge=tuple((item.title, item.content) for item in snapshots[:20]),
             discussions=tuple(discussions[:10]),
             sources=tuple(
-                (source.title, digests.get(source.id) or source.content[:300])
+                (
+                    source.title,
+                    ("Computed deliverable. Cite calculations as run output and check "
+                     "primary findings against originals. " if origins[source.id] else "")
+                    + (digests.get(source.id) or source.content[:300]),
+                )
                 for source in sources[:40] if include_readings
             ),
         )
         inputs = {
             "sources": [
-                {"id": source.id, "title": source.title, "revisionId": heads.get(source.id)}
+                {"id": source.id, "title": source.title, "revisionId": heads.get(source.id),
+                 **origins[source.id]}
                 for source in sources
             ],
             "units": [{"id": item.unit_id, "revisionId": item.revision_id} for item in snapshots],
@@ -678,6 +694,7 @@ class OutputMaterialService:
             if revision_id is None:
                 continue
             blocks = list(session.scalars(readable_blocks(revision_id)))
+            derived = _derived_metadata(source)
             elements = list(
                 session.scalars(
                     select(DocumentElement)
@@ -748,7 +765,8 @@ class OutputMaterialService:
                     source_origin="selected",
                     figures=figures,
                     extraction_warnings=warnings,
-                    source_metadata=source_metadata,
+                    source_metadata={**source_metadata, **derived},
+                    epistemic_label="computed" if derived else None,
                 )
                 held = pool.adopt(
                     Evidence(
@@ -759,6 +777,7 @@ class OutputMaterialService:
                         status="provisional",
                         confidence=1.0,
                         payload=(citation, None),
+                        epistemic_label=citation.epistemic_label,
                         # The checker reads ``context`` whole (up to 6,000 characters) and
                         # only the start of ``text``: a fact late in a passage must be seen.
                         context=snapshot.text,

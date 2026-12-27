@@ -172,7 +172,10 @@ PLANNER_MARK = "You are the planning step"
 
 
 def is_planning(request: dict[str, Any]) -> bool:
-    return PLANNER_MARK in str(request["messages"][0]["content"])
+    if PLANNER_MARK in str(request["messages"][0]["content"]):
+        return True
+    tail = str(request["messages"][-1]["content"])
+    return PLANNER_MARK in tail and '"title": "Plan"' in tail
 
 
 GRADER_MARK = "You are the relevance step"
@@ -249,7 +252,10 @@ FRAMER_MARK = "You are the framing step"
 
 
 def is_framing(request: dict[str, Any]) -> bool:
-    return FRAMER_MARK in str(request["messages"][0]["content"])
+    if FRAMER_MARK in str(request["messages"][0]["content"]):
+        return True
+    tail = str(request["messages"][-1]["content"])
+    return FRAMER_MARK in tail and '"title": "Frame"' in tail
 
 
 def agent_replies(

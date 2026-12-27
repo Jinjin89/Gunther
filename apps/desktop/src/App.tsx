@@ -3,13 +3,15 @@ import { ActivityStatus } from "./activity/ActivityStatus";
 import { publishRecordingStatus } from "./activity/recordingStatus";
 import { ActivityProvider } from "./activity/useActivity";
 import { Check } from "lucide-react";
-import type { ActivityOpen, CreateKnowledgeBaseInput, NotebookNote, OutputActivityOpen, TrashItem } from "@gunther/contracts";
-import { useCallback, useEffect, useRef, useState } from "react";
+import type { ActivityOpen, CreateKnowledgeBaseInput, FeedItemsAskOut, NotebookNote, OutputActivityOpen, TrashItem } from "@gunther/contracts";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { KnowledgeBase } from "./atlas";
 import { AtlasPage, AtlasRail, AtlasTitlebar, type AtlasView } from "./components/AtlasChrome";
 import { useSidebarLayout } from "./components/useSidebarLayout";
 import { AccountPageV2, CaptureSheet, CreateKnowledgeBaseSheet, SettingsPageV2, type CaptureKind } from "./components/AtlasUtilities";
+import { openSettings } from "./components/SettingsLayout";
 import { AtlasLibraryPage } from "./pages/AtlasLibraryPage";
+import { FeedsPage } from "./pages/FeedsPage";
 import { HomePage, type HomeCaptureKind } from "./pages/HomePage";
 import { InboxPageV3 } from "./pages/InboxPage";
 import { KnowledgeBaseWorkspace } from "./pages/KnowledgeBaseWorkspace";
@@ -19,6 +21,7 @@ import { discardOutputEdit } from "./outputs/EditPane";
 import { NotebookPage } from "./pages/NotebookPage";
 import { TrashPage } from "./pages/TrashPage";
 import { knowledgeApi } from "./api";
+import { FEED_CHECK_MS, feedsApi, isFeedWorkspaceConflict, refreshDueFeeds } from "./feedsApi";
 import { loadStoredCaptures } from "./localCaptureQueue";
 import { isTauriRuntime, listenForCaptureSaved, listenForMenuCommand, listenForOpenSearch, openCaptureWindow, type MenuCommand } from "./capture/captureBridge";
 import { persistAssetCapture, persistTextCapture } from "./capture/capturePersistence";
@@ -28,18 +31,19 @@ import { applyTheme, readThemePreference, resolveTheme, THEME_STORAGE_KEY, watch
 import { ItemPage } from "./items/ItemPage";
 import { OPEN_SETTINGS_EVENT } from "./models/askModel";
 import { OPEN_HOME_SESSION_KEY } from "./pages/useHomeAsk";
-import { itemKey, sameItem, type ItemOrigin, type ItemRef } from "./items/itemRef";
+import { itemKey, sameItem, type ItemRef } from "./items/itemRef";
 import { ShortcutSheet } from "./shortcuts/ShortcutSheet";
 import { formatCombo, useShortcut } from "./shortcuts/shortcuts";
 import { moveToTrash, restoreFromTrash, trashedMessage } from "./trash/trash";
 import "./atlas.css";
 
 type RecordingContext = "lecture" | "meeting" | "memo";
+type PageView = Exclude<AtlasView, "item">;
 
 const WORKSPACE_ID_STORAGE_KEY = "gunther:workspace-id";
 const PROFILE_STORAGE_KEY = "gunther:profile";
 const DEFAULT_PROFILE_NAME = "Knowledge explorer";
-const VIEW_LABEL: Record<ItemOrigin, string> = { home: "Home", library: "Libraries", base: "Library", notebook: "Notebook", inbox: "Inbox", settings: "Settings", account: "Account", trash: "Trash" };
+const VIEW_LABEL: Record<PageView, string> = { home: "Home", library: "Libraries", base: "Library", notebook: "Notebook", inbox: "Inbox", feeds: "Feeds", settings: "Settings", account: "Account", trash: "Trash" };
 
 /** A toast's one follow-up, such as Undo after moving something to Trash. */
 interface ToastAction {
@@ -51,7 +55,7 @@ export type Notify = (message: string, action?: ToastAction) => void;
 
 interface OpenItemState {
   ref: ItemRef;
-  from: ItemOrigin;
+  from: PageView;
   queue: ItemRef[];
 }
 
@@ -127,6 +131,15 @@ export default function App() {
   const [toast, setToast] = useState<{ id: number; message: string; action?: ToastAction } | null>(null);
   const [focusNoteId, setFocusNoteId] = useState<string | null>(null);
   const [inboxCount, setInboxCount] = useState(0);
+  const [feedsUnread, setUnreadCount] = useState(0);
+  const unreadRevision = useRef(0);
+  const setFeedsUnread = useCallback((count: number) => {
+    // A page update supersedes any count request started by an earlier event.
+    unreadRevision.current++;
+    setUnreadCount(count);
+  }, []);
+  const [feedAsk, setFeedAsk] = useState<(FeedItemsAskOut & { workspaceId: string }) | null>(null);
+  const feedVisit = useRef(0);
   const [searchFocusRequest, setSearchFocusRequest] = useState(0);
   const [serviceOnline, setServiceOnline] = useState(true);
   const checkServiceRef = useRef<() => void>(() => undefined);
@@ -216,7 +229,7 @@ export default function App() {
     setSearchFocusRequest((current) => current + 1);
   }, [navigate]);
 
-  const openItem = useCallback((ref: ItemRef, from: ItemOrigin, queue: ItemRef[] = [ref]) => {
+  const openItem = useCallback((ref: ItemRef, from: PageView, queue: ItemRef[] = [ref]) => {
     if (!discardOutputEdit(editDirty)) return;
     setOpenItemState({ ref, from, queue: queue.some((candidate) => sameItem(candidate, ref)) ? queue : [ref, ...queue] });
     setItemTitle("");
@@ -224,7 +237,7 @@ export default function App() {
     setView("item");
   }, []);
 
-  const originOf = useCallback((current: AtlasView): ItemOrigin => current === "item" ? openItemState?.from ?? "inbox" : current, [openItemState]);
+  const originOf = useCallback((current: AtlasView): PageView => current === "item" ? openItemState?.from ?? "inbox" : current, [openItemState]);
 
   const closeItem = useCallback(() => {
     const from = openItemState?.from ?? "inbox";
@@ -324,6 +337,43 @@ export default function App() {
     return true;
   }, [activeBaseId, view]);
 
+  useLayoutEffect(() => {
+    // A delayed create must never take over a later visit or a different workspace.
+    return () => { feedVisit.current++; };
+  }, [view, workspaceId]);
+
+  const handleAskFromFeeds = useCallback(async (handoff: FeedItemsAskOut) => {
+    if (!workspaceId) return;
+    const id = handoff.knowledgeBaseId;
+    if (id && bases.some((base) => base.id === id)) {
+      const visit = feedVisit.current;
+      const selectedSourceIds = [...new Set(handoff.sourceIds)];
+      const session = await knowledgeApi.createSession(id, { focusChapterId: null, selectedSourceIds }, workspaceId);
+      if (visit !== feedVisit.current) return;
+      if (session.knowledgeBaseId !== id || session.archived) throw new Error("Could not start a new library chat.");
+      // The chat and its source picker must agree on the scope before either mounts.
+      const selection = selectedSourceIds.length ? { mode: "selected", sourceIds: selectedSourceIds } : { mode: "all" };
+      persistentStorage.setItem(`gunther:library-sources:${id}`, JSON.stringify(selection));
+      persistentStorage.setItem(`gunther:active-session:${id}`, session.id);
+      persistentStorage.removeItem(`gunther:selected-message:${id}`);
+      persistentStorage.removeItem(`gunther:open-source:${id}`);
+      persistentStorage.setItem(`gunther:ask-draft:${id}`, handoff.prompt);
+      setOutputActivity(null);
+      openBase(id);
+      return;
+    }
+    // Home keeps a missing library as an unavailable mention until the user edits it.
+    persistentStorage.removeItem(OPEN_HOME_SESSION_KEY);
+    setSearchFocusRequest(0);
+    setFeedAsk({ ...handoff, workspaceId });
+    navigate("home");
+  }, [bases, navigate, openBase, workspaceId]);
+
+  useEffect(() => {
+    // Home takes ownership on mount. A later visit must never replay the prompt.
+    if (feedAsk) setFeedAsk(null);
+  }, [feedAsk]);
+
   /** Go to the page an Activity row stands for; also works when that page is already open. */
   const openActivity = useCallback((target: ActivityOpen) => {
     if (target.view === "item") {
@@ -419,10 +469,56 @@ export default function App() {
   }, [refreshKnowledgeBases]);
   useEffect(() => {
     // Anything can ask for Settings to open.
-    const openSettings = () => navigate("settings");
-    window.addEventListener(OPEN_SETTINGS_EVENT, openSettings);
-    return () => window.removeEventListener(OPEN_SETTINGS_EVENT, openSettings);
+    const showSettings = () => navigate("settings");
+    window.addEventListener(OPEN_SETTINGS_EVENT, showSettings);
+    return () => window.removeEventListener(OPEN_SETTINGS_EVENT, showSettings);
   }, [navigate]);
+  useLayoutEffect(() => { setFeedsUnread(0); }, [workspaceId, setFeedsUnread]);
+  useEffect(() => {
+    if (!workspaceId) return;
+    const controller = new AbortController();
+    const attempts = new Map<string, number>();
+    let checking = false;
+    const check = async () => {
+      if (checking || controller.signal.aborted) return;
+      checking = true;
+      try {
+        await refreshDueFeeds(workspaceId, controller.signal, attempts);
+      } catch (reason) {
+        // Keep cached entries available offline. The next check will retry.
+        if (!controller.signal.aborted && isFeedWorkspaceConflict(reason)) checkServiceRef.current();
+      } finally {
+        checking = false;
+      }
+    };
+    const visible = () => { if (document.visibilityState === "visible") void check(); };
+    void check();
+    const interval = window.setInterval(check, FEED_CHECK_MS);
+    document.addEventListener("visibilitychange", visible);
+    return () => {
+      controller.abort();
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", visible);
+    };
+  }, [workspaceId]);
+  useEffect(() => {
+    const refresh = (event: Event) => {
+      const detail = (event as CustomEvent<number | { unread?: number; feedsUnread?: number }>).detail;
+      const count = typeof detail === "number" ? detail : detail?.feedsUnread ?? detail?.unread;
+      if (typeof count === "number") return setFeedsUnread(count);
+      // Home already refreshes its summary on this event.
+      if (view === "home" || !workspaceId) return;
+      const current = ++unreadRevision.current;
+      void feedsApi.listItems(workspaceId, { limit: 1 }).then(({ counts }) => {
+        if (current === unreadRevision.current) setFeedsUnread(counts.unread);
+      }).catch(() => undefined);
+    };
+    window.addEventListener("gunther:feeds-updated", refresh);
+    return () => {
+      unreadRevision.current++;
+      window.removeEventListener("gunther:feeds-updated", refresh);
+    };
+  }, [view, workspaceId, setFeedsUnread]);
   useEffect(() => {
     const refreshInboxCount = () => void knowledgeApi.inbox().then((items) => setInboxCount(items.length)).catch(() => undefined);
     refreshInboxCount();
@@ -511,6 +607,7 @@ export default function App() {
   useShortcut("mod+1", () => navigate("home"));
   useShortcut("mod+2", () => navigate("library"));
   useShortcut("mod+3", () => navigate("inbox"));
+  useShortcut("mod+4", () => navigate("feeds"));
   useShortcut("mod+shift+c", () => openCapture(), { enabled: !menuOwnsKeys });
   useShortcut("mod+shift+r", () => openCapture("recording", "lecture", view === "base" ? activeBase?.id ?? null : null), { enabled: !menuOwnsKeys });
   useShortcut("mod+shift+l", toggleTheme, { enabled: !menuOwnsKeys });
@@ -552,9 +649,10 @@ export default function App() {
     <div className={`app-shell atlas-app-shell has-adaptive-sidebar${sidebar.collapsed ? " is-sidebar-collapsed" : " is-sidebar-expanded"}`}>
       <AtlasTitlebar path={path} theme={theme} sidebarCollapsed={sidebar.collapsed} onSidebar={sidebar.toggle} status={<ActivityStatus serviceOnline={serviceOnline} onOpen={openActivity} isHere={isActivityHere} />} navigation={view === "base" && activeBase ? <LibraryActions onEdit={() => setEditingBaseId(activeBase.id)} onExport={exportBase} /> : null} showSearch={view !== "home"} onHome={() => navigate("home")} onSearch={openSearch} onCapture={() => openCapture()} onTheme={() => setThemePreference(theme === "light" ? "dark" : "light")} />
       <div className="atlas-app-body">
-        <AtlasRail active={view} inboxCount={pendingCount} bases={bases} basesReady={basesReady} activeBaseId={activeBaseId} profileName={profileName} onNavigate={navigate} onOpenBase={(id) => openBase(id)} onCreateBase={() => setCreateBaseOpen(true)} onSidebarAuto={sidebar.reset} sidebarAutomatic={sidebar.automatic} />
+        <AtlasRail active={view} inboxCount={pendingCount} feedsUnread={feedsUnread} bases={bases} basesReady={basesReady} activeBaseId={activeBaseId} profileName={profileName} onNavigate={navigate} onOpenBase={(id) => openBase(id)} onCreateBase={() => setCreateBaseOpen(true)} onSidebarAuto={sidebar.reset} sidebarAutomatic={sidebar.automatic} />
         <main className="atlas-workspace" id="main-content">
-          {view === "home" && <AtlasPage className="gx-page-home"><HomePage bases={bases} onOpenActivity={openActivity} basesReady={basesReady} inboxCount={pendingCount} focusRequest={searchFocusRequest} onCapture={(kind?: HomeCaptureKind) => openCapture(kind ?? null)} onOpenBase={openBase} onOpenNote={(id) => openItem({ type: "note", id }, "home")} onOpenItem={(ref, queue) => openItem(ref, "home", queue)} resumeSearch={homeResume} onCreateBase={() => setCreateBaseOpen(true)} onOpenInbox={() => navigate("inbox")} onNotify={notify} resolveWorkspaceId={refreshWorkspaceId} /></AtlasPage>}
+          {view === "home" && <AtlasPage className="gx-page-home"><HomePage bases={bases} onOpenActivity={openActivity} basesReady={basesReady} inboxCount={pendingCount} focusRequest={searchFocusRequest} onCapture={(kind?: HomeCaptureKind) => openCapture(kind ?? null)} onOpenBase={openBase} onOpenNote={(id) => openItem({ type: "note", id }, "home")} onOpenItem={(ref, queue) => openItem(ref, "home", queue)} resumeSearch={homeResume} onCreateBase={() => setCreateBaseOpen(true)} onOpenInbox={() => navigate("inbox")} onNotify={notify} resolveWorkspaceId={refreshWorkspaceId}
+            onOpenFeeds={() => navigate("feeds")} onFeedsUnreadChange={setFeedsUnread} initialFeedAsk={feedAsk} /></AtlasPage>}
           {view === "library" && <AtlasPage><AtlasLibraryPage bases={bases} loading={!basesReady} onOpen={openBase} onAdd={() => openCapture()} onCreateBase={() => setCreateBaseOpen(true)} /></AtlasPage>}
           {view === "base" && (activeBase ? <KnowledgeBaseWorkspace key={activeBase.id} base={activeBase} workspaceId={workspaceId} editDirty={editDirty} onChatVisible={onChatVisible} onOpenSource={(id, queue) => openItem({ type: "source", id }, "base", queue.map((sourceId): ItemRef => ({ type: "source", id: sourceId })))} onAdd={(kind) => openCapture(kind, "lecture", activeBase.id)} onNotify={notify} onTrashed={trashed}
             outputActivity={outputActivity?.libraryId === activeBase.id ? outputActivity : null} onOutputActivity={clearOutputActivity} /> : <AtlasPage>
@@ -574,6 +672,17 @@ export default function App() {
             notify(base ? `Filed “${note.title}” into ${base.title}.` : `Filed “${note.title}”.`);
           }} />}
           {view === "inbox" && <AtlasPage><InboxPageV3 bases={bases} onOpenBase={openBase} onOpenNote={(id) => openItem({ type: "note", id }, "inbox")} onOpenItem={(ref, queue) => openItem(ref, "inbox", queue)} focusItemKey={lastItemKey} onCapture={() => openCapture()} onCreateBase={() => setCreateBaseOpen(true)} onCountChange={setInboxCount} onNotify={notify} onTrashed={trashed} /></AtlasPage>}
+          {view === "feeds" && <AtlasPage className="gx-page-feeds">{workspaceId ? <FeedsPage
+            workspaceId={workspaceId}
+            onWorkspaceConflict={() => checkServiceRef.current()}
+            bases={bases}
+            onOpenBase={openBase}
+            onOpenItem={(ref) => openItem(ref, "feeds")}
+            onAskFromFeeds={handleAskFromFeeds}
+            onUnreadChange={setFeedsUnread}
+            onNotify={notify}
+            onOpenSearchSettings={() => openSettings("search")}
+          /> : <div className="feed-message" role="status">Connecting to your workspace…</div>}</AtlasPage>}
           {view === "item" && openItemState && <AtlasPage className="gx-page-item"><ItemPage
             item={openItemState.ref}
             bases={bases}

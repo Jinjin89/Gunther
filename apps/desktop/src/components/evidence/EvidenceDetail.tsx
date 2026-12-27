@@ -4,7 +4,8 @@ import { createContext, lazy, Suspense, useContext, useEffect, useId, useLayoutE
 import { knowledgeApi, sourceAssetUrl } from "../../api";
 import { evidenceLocator, sourceKindMeta, SourceKindMark } from "../../pages/EvidencePrimitives";
 import { webFindOf, type WebFindImports } from "../../pages/useImportWebFind";
-import { isWebCitation } from "./citationKind";
+import { isDerivedSource, isRunCitation, isWebCitation } from "./citationKind";
+import { RunReceiptDetail } from "./RunReceiptDetail";
 import { WebFindActions } from "./WebFindActions";
 import "../../design/evidence.css";
 
@@ -169,7 +170,7 @@ function LibraryEvidence({ citation, locator, source, failed, onOpenSource }: {
     </div>
     <footer className="gx-evidence-foot">
       {onOpenSource && <button type="button" className="gx-btn gx-btn-primary gx-btn-sm" onClick={() => onOpenSource(citation.sourceId)}>Open source<ArrowUpRight size={13} /></button>}
-      {source && citation.status === "verified" && <small>Trusted</small>}
+      {source && !isDerivedSource(source) && citation.status === "verified" && <small>Trusted</small>}
     </footer>
   </>;
 }
@@ -199,7 +200,7 @@ function PassagePicker({ passages, selectedId, onPassage }: {
 
 /** A citation's shared passage or original viewer, optionally within a source list. */
 export function EvidenceDetail({ citation, index, passages, onPassage, onOpenSource, headerAction, onBack,
-  position, total, onPrevious, onNext, webImports }: {
+  position, total, onPrevious, onNext, webImports, onNotify }: {
   citation: ConversationCitation;
   index?: number | undefined;
   passages?: readonly ConversationCitation[] | undefined;
@@ -212,9 +213,11 @@ export function EvidenceDetail({ citation, index, passages, onPassage, onOpenSou
   onPrevious?: (() => void) | undefined;
   onNext?: (() => void) | undefined;
   webImports?: WebFindImports | undefined;
+  onNotify?: ((message: string) => void) | undefined;
 }) {
+  const run = isRunCitation(citation);
   const web = isWebCitation(citation);
-  const sourceId = web ? null : citation.sourceId;
+  const sourceId = web || run ? null : citation.sourceId;
   const [read, setRead] = useState<{ id: string; source: SourceDetail | null }>();
   useEffect(() => {
     if (sourceId === null) return;
@@ -227,12 +230,12 @@ export function EvidenceDetail({ citation, index, passages, onPassage, onOpenSou
   }, [sourceId]);
   const loaded = read?.id === sourceId ? read : undefined;
   const source = loaded?.source ?? null;
-  const mark = sourceKindMeta(web ? "web" : source?.kind);
+  const mark = sourceKindMeta(run ? "run" : web ? "web" : source && isDerivedSource(source) ? "derived" : source?.kind);
   const locator = locatorOf(citation);
   const kind = citation.sourceOrigin === "web_supplement" ? "Web supplement" : mark.kindLabel;
   const scope = citation.sourceOrigin === "selected" ? "Selected material"
     : citation.sourceOrigin === "library_supplement" ? "Library supplement" : null;
-  const metadata = [kind, locator, scope].filter(Boolean).join(" · ");
+  const metadata = (run ? [mark.kindLabel, citation.toolName] : [kind, locator, scope]).filter(Boolean).join(" · ");
   return <div className="gx-evidence-detail">
     {onBack && <nav className="gx-evidence-navigation" aria-label="Evidence navigation">
       <button type="button" onClick={onBack}><ArrowLeft size={14} />All {total ?? 0} {total === 1 ? "source" : "sources"}</button>
@@ -251,7 +254,8 @@ export function EvidenceDetail({ citation, index, passages, onPassage, onOpenSou
       {headerAction}
     </header>
     {passages && passages.length > 1 && onPassage && <PassagePicker passages={passages} selectedId={citation.id} onPassage={onPassage} />}
-    {web ? <WebEvidence citation={citation} locator={locator} imports={webImports} />
+    {run ? <RunReceiptDetail key={citation.runId ?? citation.id} citation={citation} onNotify={onNotify} />
+      : web ? <WebEvidence citation={citation} locator={locator} imports={webImports} />
       : <LibraryEvidence citation={citation} locator={locator} source={source} failed={loaded?.source === null}
         onOpenSource={onOpenSource} />}
   </div>;

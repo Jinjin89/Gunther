@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 EVIDENCE_CHARS = 900
 # What the writer and the checker read of a source that was read further.
@@ -16,7 +16,7 @@ KeyResultRefs = dict[str, tuple[str, dict[EvidenceKey, int]]]
 
 @dataclass(frozen=True)
 class Evidence:
-    """One numbered thing the answer may lean on: a passage or a web page."""
+    """One numbered passage, web page or tool receipt the answer may cite."""
 
     kind: str
     title: str
@@ -32,6 +32,9 @@ class Evidence:
     # More of the source than the card shows, for the model to read; the card keeps `text`.
     context: str = ""
     extraction_warnings: tuple[dict[str, Any], ...] = ()
+    run_id: str | None = None
+    tool_name: str | None = None
+    epistemic_label: str | None = None
 
     @property
     def citation(self) -> Any:
@@ -41,6 +44,9 @@ class Evidence:
 
     @property
     def key(self) -> EvidenceKey:
+        if self.kind == "run":
+            digest = hashlib.sha256(self.text.encode()).hexdigest()
+            return (self.kind, self.run_id or self.title, digest)
         citation = self.citation
         source = getattr(citation, "source_id", "")
         revision = getattr(citation, "source_revision_id", "")
@@ -145,6 +151,11 @@ class Tool:
     grade: bool = False
     # Checked library findings that can lead Ask to other original passages.
     key_results: Callable[[str], list[KeyResultMatch]] | None = None
+    kind: Literal["search", "read", "run", "fetch", "stage", "mcp"] = "search"
+    reach: frozenset[str] = frozenset()
+    serial: bool = False
+    input_schema: dict[str, Any] | None = None
+    run_call: Callable[[dict[str, Any]], Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -174,6 +185,9 @@ class Step:
     query: str = ""
     found: int = 0
     error: str | None = None
+    run_id: str | None = None
+    status: str | None = None
+    wall_ms: int | None = None
 
     def out(self) -> dict[str, Any]:
         return {
@@ -182,6 +196,9 @@ class Step:
             "query": self.query,
             "found": self.found,
             "error": self.error,
+            **{key: value for key, value in (
+                ("run_id", self.run_id), ("status", self.status), ("wall_ms", self.wall_ms)
+            ) if value is not None},
         }
 
 

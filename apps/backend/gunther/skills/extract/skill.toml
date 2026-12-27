@@ -1,0 +1,12 @@
+name = "extract"
+kind = "ask"
+version = 1
+command = "extract"
+title = "Extract a table"
+description = "Turn selected papers into a normalized table with row-level provenance."
+reach = ["workbench"]
+tools = ["run_python", "write_file"]
+
+[budgets.standard]
+runs = 6
+run_seconds = 90

@@ -1,33 +1,43 @@
 """Service health, workspace bootstrap, mobile gateway and device pairing routes."""
 
 import asyncio
-from datetime import UTC, datetime
+import secrets
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from threading import Lock
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, HTTPException, Request, Response, status
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import QueryParams
+from starlette.requests import HTTPConnection
 
 from gunther import speech_registry
 from gunther.api_common import _service
 from gunther.device_auth import (
     WORKSPACE_PROTOCOL_VERSION,
     AuthPrincipal,
+    DeviceAuthError,
     PairedDeviceNotFoundError,
     PairedDeviceView,
     PairingAlreadyUsedError,
     PairingCodeInvalidError,
     PairingExpiredError,
     PairingNotFoundError,
+    parse_bearer_authorization,
 )
 from gunther.mobile_gateway_runtime import MobileGatewaySnapshot
 from gunther.pairing_exchange_guard import PairingExchangeRejected
 from gunther.schemas import (
+    ApiModel,
     CreateDevicePairingInput,
     DeviceCredentialOut,
     DevicePairingSessionOut,
     ExchangeDevicePairingInput,
     HealthOut,
+    MediaTicketOut,
     MobileGatewayStatusOut,
     MobileRelaySettingsOut,
     PairedDeviceOut,
@@ -98,6 +108,203 @@ def _principal(request: Request) -> AuthPrincipal:
     if not isinstance(principal, AuthPrincipal):
         raise HTTPException(status_code=401, detail="Unauthorized")
     return principal
+
+
+def verified_workspace_id(connection: HTTPConnection, *, require_header: bool) -> str:
+    try:
+        actual = connection.app.state.device_auth.workspace().workspace_id
+    except DeviceAuthError as error:
+        raise HTTPException(status_code=503, detail="Workspace identity is unavailable") from error
+    if not actual:
+        raise HTTPException(status_code=503, detail="Workspace identity is unavailable")
+    supplied = connection.headers.getlist("x-gunther-workspace-id")
+    if (require_header or supplied) and (len(supplied) != 1 or not supplied[0]):
+        raise HTTPException(status_code=400, detail="One X-Gunther-Workspace-Id required")
+    if supplied and not secrets.compare_digest(supplied[0].encode(), actual.encode()):
+        raise HTTPException(
+            status_code=409, detail="Workspace identity changed",
+            headers={"X-Gunther-Error-Code": "workspace_identity_mismatch"},
+        )
+    return actual
+
+
+def require_sidecar_principal(
+    request: Request, *, require_workspace_id: bool = True,
+) -> AuthPrincipal:
+    principal = _principal(request)
+    state = request.app.state
+    if not state.allow_sidecar_auth or not (
+        principal.kind == "sidecar"
+        or (principal.kind == "development" and not state.settings.auth_token)
+    ):
+        raise HTTPException(status_code=403, detail="Local desktop access required")
+    if require_workspace_id or "x-gunther-workspace-id" in request.headers:
+        verified_workspace_id(request, require_header=require_workspace_id)
+    return principal
+
+
+class MediaTicketInput(ApiModel):
+    path: str
+
+
+@dataclass(frozen=True)
+class _MediaResource:
+    method: str
+    path: str
+    query: tuple[tuple[str, str], ...]
+    workspace_id: str
+
+
+@dataclass(frozen=True)
+class _MediaGrant:
+    resource: _MediaResource
+    principal: AuthPrincipal
+    expires: float
+
+
+def _media_query(params: QueryParams) -> tuple[tuple[str, str], ...]:
+    # Keep duplicate keys and blank values visible when comparing a presented URL.
+    return tuple(sorted((k, v) for k, v in params.multi_items() if k != "ticket"))
+
+
+class MediaTicketStore:
+    """Per-service, exact-resource grants. Only playback needs repeated range requests."""
+
+    ttl_seconds = 60
+
+    def __init__(self, api_prefix: str = "/api") -> None:
+        self._prefix = api_prefix.rstrip("/") + "/"
+        self._grants: dict[str, _MediaGrant] = {}
+        self._lock = Lock()
+
+    def _prune(self, now: float) -> None:
+        # Constant TTL, issued in order under the same lock.
+        while self._grants:
+            oldest = next(iter(self._grants))
+            if self._grants[oldest].expires > now:
+                break
+            del self._grants[oldest]
+
+    def issue(self, target: str, principal: AuthPrincipal, request: Request) -> MediaTicketOut:
+        # Compare the same decoded path that Starlette uses to select a route.
+        path, _, query_string = target.partition("?")
+        query = QueryParams(query_string)
+        parts = path.removeprefix(self._prefix).split("/")
+        if (
+            not path.startswith(self._prefix) or not target.isprintable() or "#" in target
+            or any(c in path for c in "\\%") or any(p in ("", ".", "..") for p in parts)
+        ):
+            raise ValueError("Invalid media path")
+        method = "GET"
+        require_header = False
+        allowed: set[str] = set()
+        match parts:
+            case ["recordings", "live"]:
+                method = "WEBSOCKET"
+                allowed = {
+                    "purpose", "context", "recording_id", "protocol", "stream",
+                    "sample_rate", "offset_ms",
+                }
+            case ["knowledge-bases", _, "artifacts", _, "renders", _, _]:
+                allowed = {"workspace_id"}
+            case ["tools", "runs", _, "files", _]:
+                require_header = True
+            case ["assets", _] | ["recordings", _]:
+                pass
+            case _:
+                raise ValueError("A media resource path is required")
+        if len(query.multi_items()) != len(query) or not allowed.issuperset(query):
+            raise ValueError("Invalid media query")
+        scope = "transcription:stream" if method == "WEBSOCKET" else "api:access"
+        if principal.kind == "development" or not principal.has_scope(scope):
+            raise HTTPException(status_code=403, detail="Forbidden")
+        workspace_id = verified_workspace_id(request, require_header=require_header)
+        if "workspace_id" in allowed and query.get("workspace_id") != workspace_id:
+            raise ValueError("Render workspace must match the active workspace")
+        resource = _MediaResource(method, path, _media_query(query), workspace_id)
+        with self._lock:
+            now = time.monotonic()
+            self._prune(now)
+            ticket = secrets.token_urlsafe(32)
+            self._grants[ticket] = _MediaGrant(resource, principal, now + self.ttl_seconds)
+            return MediaTicketOut(
+                ticket=ticket, expires_at=datetime.now(UTC) + timedelta(seconds=self.ttl_seconds),
+            )
+
+    def redeem(self, ticket: str, connection: HTTPConnection) -> AuthPrincipal | None:
+        try:
+            workspace_id = verified_workspace_id(connection, require_header=False)
+        except HTTPException:
+            return None
+        scope = connection.scope
+        method = "WEBSOCKET" if scope["type"] == "websocket" else scope["method"]
+        resource = _MediaResource(
+            method, scope["path"], _media_query(connection.query_params), workspace_id,
+        )
+        with self._lock:
+            self._prune(time.monotonic())
+            grant = self._grants.get(ticket)
+            if grant is None or grant.resource != resource:
+                return None
+            if method == "WEBSOCKET":
+                del self._grants[ticket]
+            return grant.principal
+
+
+def authenticate_local_request(connection: HTTPConnection) -> AuthPrincipal | None:
+    """HTTP and WebSocket requests may present exactly one credential."""
+    state = connection.app.state
+    headers = connection.headers
+    query = connection.query_params
+    bearer = headers.getlist("authorization")
+    sidecar = headers.getlist("x-gunther-token")
+    tickets = query.getlist("ticket")
+    if "token" in query or len(bearer) + len(sidecar) + len(tickets) > 1:
+        return None
+    if tickets:
+        websocket = connection.scope["type"] == "websocket"
+        if not websocket and connection.scope["method"] != "GET":
+            return None
+        principal = state.media_tickets.redeem(tickets[0], connection)
+        if principal and principal.kind == "device":
+            # A ticket must not extend the life or scope of a revoked credential.
+            device = next((
+                d for d in state.device_auth.list_devices() if d.id == principal.device_id
+            ), None)
+            if device is None or device.revoked_at is not None:
+                return None
+            return AuthPrincipal(kind="device", device_id=device.id, scopes=device.scopes)
+        if principal and state.allow_sidecar_auth:
+            return principal
+        return None
+    if bearer:
+        token = parse_bearer_authorization(bearer[0])
+        try:
+            return state.device_auth.authenticate_device(token) if token else None
+        except DeviceAuthError:
+            return None
+    if not state.allow_sidecar_auth:
+        return None
+    expected = state.settings.auth_token
+    if expected and sidecar and secrets.compare_digest(sidecar[0].encode(), expected.encode()):
+        return AuthPrincipal(kind="sidecar")
+    if not expected and not sidecar:
+        return AuthPrincipal(kind="development")
+    return None
+
+
+@router.post("/auth/media-ticket", response_model=MediaTicketOut)
+def issue_media_ticket(
+    payload: MediaTicketInput, request: Request, response: Response,
+) -> MediaTicketOut:
+    principal = _principal(request)
+    if principal.kind == "development":
+        raise HTTPException(status_code=401, detail="Header authentication required")
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return request.app.state.media_tickets.issue(payload.path, principal, request)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 def _require_sidecar_admin(request: Request) -> None:

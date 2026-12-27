@@ -1,9 +1,17 @@
 """Shared estimates and ordered reductions for model input."""
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from gunther.llm import Turn
 
 SOFT_INPUT_TOKENS = 60_000
+STOPPED_MARKER = "<stopped/>"
+COMPACTED_MARKER = "<compacted/>"
 
 
 def _quarters(text: str) -> int:
@@ -47,6 +55,112 @@ class Cost:
     input: int
     reserve: int
     uncertain: bool = False
+
+
+@dataclass(frozen=True)
+class Transcript:
+    turns: list[Turn]
+    excerpted: int = 0
+    omitted: int = 0
+
+
+def fit_transcript(
+    history: Sequence[Turn],
+    *,
+    budget_tokens: int,
+    measure: Callable[[Sequence[Turn]], int],
+    excerpt_fn: Callable[[str, int], str],
+    allow_retire: bool = False,
+) -> Transcript:
+    """Shorten old answers in place, preserving every question and the last real answer.
+
+    The mandatory turns can exceed the requested share. Leave them intact for
+    the caller to measure against the full request budget.
+    """
+    turns = list(history)
+    size = measure(turns)
+    if size <= budget_tokens:
+        return Transcript(turns)
+
+    # Structural markers are already final. Stopped follow-ups cannot displace
+    # the last real answer, even when refitting an already compacted transcript.
+    answers = [
+        i for i, turn in enumerate(turns)
+        if turn.role == "assistant" and turn.content not in (STOPPED_MARKER, COMPACTED_MARKER)
+    ]
+    protected_from = answers[-1] if answers else len(turns)
+    if protected_from > 0 and turns[protected_from - 1].role == "user":
+        protected_from -= 1
+
+    # Anchor each block at the oldest remaining answer. Saving a quarter of the
+    # share at a time lets subsequent appends reuse the same prefix until full.
+    block = max(1, budget_tokens // 4)
+    excerpted: set[int] = set()
+    omitted = 0
+    older_answers = answers[:-1] if len(answers) >= 2 else []
+    for omit in (False, True):
+        if not older_answers:
+            break
+        freed = 0
+        for i in older_answers:
+            answer = turns[i]
+            content = COMPACTED_MARKER if omit else excerpt_fn(answer.content, 400)
+            if content == answer.content and not answer.reasoning:
+                continue
+            # A changed answer cannot replay the original model's reasoning.
+            candidate = replace(answer, content=content, reasoning=None)
+            # The fixed prompt cost cancels. Avoid remeasuring the entire
+            # conversation for each answer, and never expand a short reply.
+            saving = measure([answer]) - measure([candidate])
+            if saving <= 0:
+                continue
+            turns[i] = candidate
+            if omit:
+                excerpted.discard(i)
+                omitted += 1
+            else:
+                excerpted.add(i)
+            freed += saving
+            size -= saving
+            if freed < block:
+                continue
+            freed = 0
+            if size <= budget_tokens:
+                size = measure(turns)
+                if size <= budget_tokens:
+                    return Transcript(turns, len(excerpted), omitted)
+        size = measure(turns)
+        if size <= budget_tokens:
+            return Transcript(turns, len(excerpted), omitted)
+
+    # Final fallback (hard context overflow only): if questions and markers alone
+    # still exceed a small window, excerpt older questions first, then retire
+    # oldest turns while preserving the latest real exchange.
+    if allow_retire and size > budget_tokens and protected_from > 0:
+        for i in range(protected_from):
+            if turns[i].role != "user":
+                continue
+            short = excerpt_fn(turns[i].content, 400)
+            if short == turns[i].content:
+                continue
+            candidate = replace(turns[i], content=short)
+            if measure([turns[i]]) - measure([candidate]) > 0:
+                turns[i] = candidate
+                size = measure(turns)
+                if size <= budget_tokens:
+                    return Transcript(turns, len(excerpted), omitted)
+        cut = 0
+        while cut < protected_from and measure(turns[cut:]) > budget_tokens:
+            paired = (
+                cut + 1 < protected_from
+                and turns[cut].role == "user"
+                and turns[cut + 1].role == "assistant"
+            )
+            cut += 2 if paired else 1
+        if cut:
+            turns = turns[cut:]
+            omitted += cut
+    return Transcript(turns, len(excerpted), omitted)
 
 
 @dataclass(frozen=True)

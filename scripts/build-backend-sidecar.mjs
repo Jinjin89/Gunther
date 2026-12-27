@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { runBuildStep } from "./build-step.mjs";
 import { parserManifestIsCurrent } from "./parser-inputs.mjs";
 import { readPreparedChisel } from "./prepare-chisel.mjs";
+import { readPreparedUv } from "./prepare-uv.mjs";
 
 // A folder, not --onefile: one-file helpers unpack ~200 MB on every launch.
 const root = resolve(import.meta.dirname, "..");
@@ -30,6 +31,22 @@ if (withChisel && !existsSync(join(chiselCacheDir, "manifest.json"))) {
 }
 if (!withChisel) process.stderr.write("WARN: Building backend helper without bundled Chisel relay client.\n");
 const chisel = withChisel ? readPreparedChisel(chiselCacheDir) : null;
+const uvCacheDir = join(root, "tools/uv/.cache");
+const withActionsRuntime = !process.argv.includes("--without-actions-runtime")
+  && (!process.argv.includes("--if-missing") || existsSync(join(uvCacheDir, "manifest.json")));
+if (withActionsRuntime && !existsSync(join(uvCacheDir, "manifest.json"))) {
+  runBuildStep(process.execPath, [join(root, "scripts/prepare-uv.mjs")], { cwd: root });
+}
+const uvPrepared = withActionsRuntime ? readPreparedUv(uvCacheDir) : null;
+const runnerCrateDir = join(root, "tools/gunther-runner");
+const runnerExeName = process.platform === "win32" ? "gunther-runner.exe" : "gunther-runner";
+const runnerBinaryPath = join(runnerCrateDir, "target", "release", runnerExeName);
+if (withActionsRuntime && (!process.argv.includes("--if-missing") || !existsSync(runnerBinaryPath))) {
+  runBuildStep("cargo", ["build", "--release", "--manifest-path", join(runnerCrateDir, "Cargo.toml")], { cwd: root });
+}
+const runnerSha256 = withActionsRuntime && existsSync(runnerBinaryPath)
+  ? createHash("sha256").update(readFileSync(runnerBinaryPath)).digest("hex")
+  : null;
 const pyinstallerRoot = join(backendRoot, ".pyinstaller");
 const isMac = process.platform === "darwin";
 const frozenName = isMac ? "GuntherBackend" : "gunther-backend";
@@ -45,7 +62,8 @@ const withParser = !process.argv.includes("--without-document-parser")
   && (!process.argv.includes("--if-missing") || existsSync(join(parserDir, "manifest.json")));
 const variantFile = join(pyinstallerRoot, "build-variant.json");
 const chiselSha256 = chisel?.manifest.sha256 ?? null;
-const variant = JSON.stringify({ withParser, withSlideBrowser, chiselSha256 });
+const uvSha256 = uvPrepared?.manifest.sha256 ?? null;
+const variant = JSON.stringify({ withParser, withSlideBrowser, chiselSha256, uvSha256, runnerSha256 });
 const helperEntitlements = join(root, "apps", "desktop", "src-tauri", "HelperEntitlements.plist");
 // Same variable Tauri reads to sign the outer app; notarization needs both signed alike.
 const signingIdentity = isMac ? process.env.APPLE_SIGNING_IDENTITY?.trim() : undefined;
@@ -76,6 +94,8 @@ const inputs = [
   join(root, "scripts/build-step.mjs"),
   join(root, "scripts/parser-inputs.mjs"),
   join(root, "scripts/prepare-chisel.mjs"),
+  join(root, "scripts/prepare-uv.mjs"),
+  ...(withActionsRuntime ? [join(runnerCrateDir, "Cargo.toml"), join(runnerCrateDir, "src")] : []),
 ];
 if (withParser && !existsSync(join(parserDir, "manifest.json"))) {
   process.stderr.write("Release builds require the pinned layout parser. Run uv run --frozen --project tools/document-parser scripts/build-document-parser.py first, or explicitly use --without-document-parser for a reduced build.\n");
@@ -176,6 +196,7 @@ runBuildStep("uv", [
   // The slide styles the designer reads (gunther/studio/design.py).
   "--add-data", `${join(backendRoot, "gunther", "studio", "styles")}:gunther/studio/styles`,
   "--add-data", `${join(backendRoot, "gunther", "data")}:gunther/data`,
+  "--add-data", `${join(backendRoot, "pyproject.toml")}:.`,
   ...(isMac ? ["--add-binary", `${visionBinary}:.`] : []),
   join(backendRoot, "gunther", "desktop_server.py"),
 ], {
@@ -210,6 +231,33 @@ if (chisel) {
   if (isMac) signMacBinary(destination);
   const sha256 = createHash("sha256").update(readFileSync(destination)).digest("hex");
   writeFileSync(join(manifestDir, "chisel-manifest.json"), JSON.stringify({ version, executable, sha256 }, null, 2));
+}
+
+if (uvPrepared) {
+  const binaryDir = join(completedOutput, isMac ? "Contents/MacOS" : "_internal");
+  const manifestDir = join(completedOutput, isMac ? "Contents/Resources" : "_internal");
+  const { version, executable } = uvPrepared.manifest;
+  const destination = join(binaryDir, executable);
+  mkdirSync(binaryDir, { recursive: true });
+  mkdirSync(manifestDir, { recursive: true });
+  writeFileSync(destination, uvPrepared.binary);
+  chmodSync(destination, 0o755);
+  if (isMac) signMacBinary(destination);
+  const sha256 = createHash("sha256").update(readFileSync(destination)).digest("hex");
+  writeFileSync(join(manifestDir, "uv-manifest.json"), JSON.stringify({ version, executable, sha256 }, null, 2));
+}
+
+if (withActionsRuntime && existsSync(runnerBinaryPath)) {
+  const binaryDir = join(completedOutput, isMac ? "Contents/MacOS" : "_internal");
+  const manifestDir = join(completedOutput, isMac ? "Contents/Resources" : "_internal");
+  const destination = join(binaryDir, runnerExeName);
+  mkdirSync(binaryDir, { recursive: true });
+  mkdirSync(manifestDir, { recursive: true });
+  writeFileSync(destination, readFileSync(runnerBinaryPath));
+  chmodSync(destination, 0o755);
+  if (isMac) signMacBinary(destination);
+  const sha256 = createHash("sha256").update(readFileSync(destination)).digest("hex");
+  writeFileSync(join(manifestDir, "gunther-runner-manifest.json"), JSON.stringify({ version: 1, executable: runnerExeName, sha256 }, null, 2));
 }
 
 // Chromium is an independent runtime: PyInstaller must not rewrite its dylib install

@@ -2,7 +2,6 @@
 
 import asyncio
 import re
-import secrets
 from dataclasses import replace
 from typing import Annotated, Any, Literal
 
@@ -13,7 +12,6 @@ from pydantic import Field
 from gunther import listen_copy, speech_registry, usage
 from gunther.api_common import _declared_body_size, _service
 from gunther.database import session_scope
-from gunther.device_auth import AuthPrincipal, DeviceAuthError, parse_bearer_authorization
 from gunther.lecture import LectureSummaryError
 from gunther.paragraphs import ParagraphsError, group_paragraphs
 from gunther.realtime import proxy_realtime_transcription
@@ -35,6 +33,7 @@ from gunther.schemas import (
     RecordingSessionOut,
 )
 from gunther.storage_budget import StorageBudgetError
+from gunther.system_api import authenticate_local_request, verified_workspace_id
 from gunther.transcription import RELISTEN_PAD_MS, ListenError, relisten_audio
 
 router = APIRouter()
@@ -64,61 +63,18 @@ async def _authorize_websocket(websocket: WebSocket) -> bool:
         await websocket.close(code=1008)
         return False
 
-    authorization = websocket.headers.get("authorization")
-    sidecar_candidates = [
-        value
-        for value in (
-            websocket.headers.get("x-gunther-token"),
-            websocket.query_params.get("token"),
-        )
-        if value
-    ]
-    if authorization is not None:
-        if sidecar_candidates:
-            await websocket.close(code=1008)
-            return False
-        bearer = parse_bearer_authorization(authorization)
-        if bearer is None:
-            await websocket.close(code=1008)
-            return False
+    principal = authenticate_local_request(websocket)
+    if principal is None or not principal.has_scope("transcription:stream"):
+        await websocket.close(code=1008)
+        return False
+    # A ticket checks the current workspace and any supplied header before consumption.
+    if "ticket" not in websocket.query_params and "x-gunther-workspace-id" in websocket.headers:
         try:
-            principal = websocket.app.state.device_auth.authenticate_device(bearer)
-        except DeviceAuthError:
-            principal = None
-        if principal is None or not principal.has_scope("transcription:stream"):
+            verified_workspace_id(websocket, require_header=True)
+        except HTTPException:
             await websocket.close(code=1008)
             return False
-        expected = websocket.headers.get("x-gunther-workspace-id")
-        if expected is not None:
-            try:
-                actual = websocket.app.state.device_auth.workspace().workspace_id
-                matches = secrets.compare_digest(expected.encode("utf-8"), actual.encode("utf-8"))
-            except DeviceAuthError:
-                matches = False
-            if not matches:
-                await websocket.close(code=1008)
-                return False
-        websocket.state.auth_principal = principal
-        return True
-
-    if not websocket.app.state.allow_sidecar_auth:
-        await websocket.close(code=1008)
-        return False
-
-    expected = settings.auth_token
-    if sidecar_candidates and expected:
-        authorized = any(
-            secrets.compare_digest(candidate, expected) for candidate in sidecar_candidates
-        )
-        if not authorized:
-            await websocket.close(code=1008)
-            return False
-        websocket.state.auth_principal = AuthPrincipal(kind="sidecar")
-    elif sidecar_candidates or expected:
-        await websocket.close(code=1008)
-        return False
-    else:
-        websocket.state.auth_principal = AuthPrincipal(kind="development")
+    websocket.state.auth_principal = principal
     return True
 
 

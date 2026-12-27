@@ -37,11 +37,11 @@ from test_agent import (
 )
 
 from gunther import brief, trace
-from gunther.agent import AskAgent, _earlier_history_extract
-from gunther.ask_research import Budget, Notes
-from gunther.ask_turns import MAX_KEPT_REASONING, _uncovered_history, conversation_history
+from gunther.agent import CORE_SYSTEM, PLAN_STAGE, WRITE_STAGE, AskAgent, Plan, _history_excerpt
+from gunther.ask_research import Budget, Frame, Notes
+from gunther.ask_turns import MAX_KEPT_REASONING, conversation_history
 from gunther.claim_checks import check_evidence_hash
-from gunther.context import ContextLimits, Cost
+from gunther.context import SOFT_INPUT_TOKENS, STOPPED_MARKER, ContextLimits, Cost
 from gunther.evidence import KeyResultMatch, Toolbox
 from gunther.llm import ContextLengthError, ModelError, Turn
 from gunther.models import KnowledgeSession, SessionMessage, utc_now
@@ -60,9 +60,7 @@ def user(request):
 
 
 def writer(request):
-    return request["messages"][0]["content"].startswith(
-        "You are Gunther, a research partner"
-    ) and not is_revising(request)
+    return request["messages"][0]["content"] == CORE_SYSTEM and WRITE_STAGE in user(request)
 
 
 def cards():
@@ -92,26 +90,24 @@ def test_under_budget_planning_and_writing_have_identical_wire_requests(monkeypa
         brief="Goal: Summarize",
     )
     plan, write = fake.requests[:2]
-    header = (
-        "Conversation brief (what the user wants; follow its constraints):\nGoal: Summarize\n\n"
-    )
-    assert user(plan) == (
-        header + "(Library note)\nActions offered:\n- answer\n\n"
-        "The pool (sources already held):\n[7] library · Report: Passage\n\n"
-        "Latest message:\nNew question\n\nAlready tried: nothing yet.\n\n"
-        "Budget left: searches 4/4, reads 3/3"
-    )
-    assert user(write) == (
-        header + "Note: Library note\n\nThe pool:\n[7] (library · Report · line 1) Passage\n\n"
-        "Latest message:\nNew question"
-    )
-    # Pin the system instructions, schema, history and provider options too.
-    assert [
-        hashlib.sha256(json.dumps(r, sort_keys=True).encode()).hexdigest() for r in (plan, write)
-    ] == [
-        "3de6ae2a98c41ad283fef525d2139d786dd9dc421bd24145506b1bc2a195ba43",
-        "4f3dc57c8f2503ce5984702fca90f575eb25429038fe53e3b584081f903ec351",
+    assert is_planning(plan) and writer(write)
+    assert plan["messages"][:-1] == write["messages"][:-1] == [
+        {"role": "system", "content": CORE_SYSTEM},
+        {"role": "user", "content": "Q"},
+        {"role": "assistant", "content": "A"},
     ]
+    assert plan["reasoning_effort"] == "low" and write["reasoning_effort"] == "high"
+    assert plan["prompt_cache_key"] == write["prompt_cache_key"] == "session"
+    task, schema = user(plan).split("JSON schema:\n")
+    assert json.loads(schema) == Plan.model_json_schema()
+    assert "JSON schema:" not in CORE_SYSTEM
+    for request, stage in ((plan, PLAN_STAGE), (write, WRITE_STAGE)):
+        prompt = user(request)
+        assert prompt.index("[7]") < prompt.index("Goal: Summarize") < prompt.index(stage)
+        assert prompt.index(stage) < prompt.index("Latest message:\nNew question")
+        assert "Library note" in prompt
+    assert task.index("Already tried:") < task.index("Budget left:") < task.index("New question")
+    assert user(write).endswith("Latest message:\nNew question")
 
 
 def test_four_expanded_passages_share_the_full_writer_and_checker_snapshot():
@@ -176,7 +172,7 @@ def test_irreducible_plan_never_triggers_the_generic_search_fallback():
     assert len(fake.requests) == 1
 
 
-def test_reactive_writer_learns_limit_retires_whole_reasoning_and_freezes_evidence():
+def test_reactive_writer_learns_limit_keeps_transcript_and_freezes_evidence():
     target = model("custom", kind="compatible", dialect="always_thinks")
     history = [
         Turn("user", "Earlier goal"),
@@ -189,7 +185,7 @@ def test_reactive_writer_learns_limit_retires_whole_reasoning_and_freezes_eviden
         if writer(request):
             sent.append(request)
             if len(sent) == 1:
-                raise api_error(openai.BadRequestError, 400, "maximum input tokens is 3,500")
+                raise api_error(openai.BadRequestError, 400, "maximum input tokens is 5,000")
 
     fake = FakeProvider(
         agent_replies(
@@ -204,9 +200,9 @@ def test_reactive_writer_learns_limit_retires_whole_reasoning_and_freezes_eviden
     recording = trace.Trace()
     with trace.tracing(recording):
         result = agent.run("Compare", history, Toolbox(), target, "high", pool=pool)
-    assert len(sent) == 2 and models.context_limits(target).input == 3500
+    assert len(sent) == 2 and models.context_limits(target).input == 5000
     assert sent[0]["messages"][2]["reasoning_content"] == history[1].reasoning
-    assert len(sent[1]["messages"]) == 2 and "R" * 12 not in user(sent[1])
+    assert sent[1]["messages"][:-1] == sent[0]["messages"][:-1]
     assert pool[-1].context in user(sent[1]) and "Body 1." not in user(sent[1])
     assert result.content == "Seen [1]. Absent."
     assert result.evidence == [pool[-1]]
@@ -420,32 +416,87 @@ def test_checker_never_retries_repair_overflow_or_spends_missing_calls():
         assert len(fake.requests) == limit.model_calls == 1
 
 
-def test_research_frame_fits_complete_exchanges_without_touching_the_question():
-    frames = []
-
-    def rule(request):
-        if is_framing(request):
-            frames.append(request)
-            if len(frames) == 1:
-                raise overflow()
-
-    fake = FakeProvider(
-        agent_replies("Unused", framed={"clear": False, "ask_user": ["Clarify?"]}), rule=rule
-    )
+def test_research_frame_uses_the_same_fitted_transcript(monkeypatch):
+    fake = FakeProvider(agent_replies(
+        "Done.", ANSWER,
+        framed={"sub_questions": [{"text": "Which result?", "query": "result"}]},
+    ))
     chosen = model("custom", kind="compatible", dialect="always_thinks")
     models = gateway(fake, chosen)
+    monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(input=8000))
     history = [
         Turn("user", "Original purpose"),
-        Turn("assistant", "Prior result", chosen.ref, "hidden" * 3000),
+        Turn("assistant", "Prior result", chosen.ref, "hidden" * 6000),
+        Turn("user", "New constraint"),
+        Turn("assistant", "Latest answer", chosen.ref, "intact"),
     ]
     result = AskAgent(models).run(
         "Research this.", history, Toolbox(), chosen, "high", skill=RESEARCH
     )
-    assert result.content == "Clarify?" and len(frames) == 2
-    assert frames[0]["messages"][2]["reasoning_content"] == history[1].reasoning
-    assert len(frames[1]["messages"]) == 2
-    assert "hidden" not in user(frames[1]) and "Original purpose" in user(frames[1])
-    assert user(frames[1]).endswith("Latest message:\nResearch this.")
+    assert result.content == "Done."
+    frame, plan, write = [r for r in fake.requests if is_framing(r) or is_planning(r) or writer(r)]
+    assert frame["messages"][:-1] == plan["messages"][:-1] == write["messages"][:-1]
+    assert frame["messages"][0] == {"role": "system", "content": CORE_SYSTEM}
+    assert "reasoning_content" not in frame["messages"][2]
+    assert frame["messages"][4]["reasoning_content"] == "intact"
+    assert [m["content"] for m in frame["messages"][1:-1]] == [turn.content for turn in history]
+    task, schema = user(frame).split("JSON schema:\n")
+    assert task.index("You are the framing step") < task.index("Latest message:\nResearch this.")
+    assert json.loads(schema) == Frame.model_json_schema()
+
+
+def test_small_evidence_pool_leaves_more_than_half_the_window_for_conversation(monkeypatch):
+    fake = FakeProvider(agent_replies("Done.", ANSWER))
+    models = gateway(fake)
+    monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(input=20_000))
+    history = [
+        turn for n in range(10)
+        for turn in (Turn("user", str(n)), Turn("assistant", "detail " * 700))
+    ]
+    # Roughly 12k of a 17.5k usable window. The evidence and both stage tails fit.
+    result = AskAgent(models).run(
+        "Summarize", history, Toolbox(), models.models[0], "high",
+        pool=[passage("Report", "A short conclusion.", 1)],
+    )
+    plan, write = fake.requests[:2]
+    assert plan["messages"][:-1] == write["messages"][:-1]
+    assert [m["content"] for m in plan["messages"][1:-1]] == [turn.content for turn in history]
+    assert not any("compacted" in note for note in result.notes)
+
+
+@pytest.mark.parametrize("stage", [is_framing, is_planning, writer])
+def test_smaller_learned_window_refits_the_shared_history_before_emission(stage):
+    attempts = []
+
+    def reject_first(request):
+        if stage(request):
+            attempts.append(request)
+            if len(attempts) == 1:
+                raise api_error(openai.BadRequestError, 400, "maximum input tokens is 8,000")
+
+    fake = FakeProvider(agent_replies(
+        "Done.", ANSWER, framed={"sub_questions": [{"text": "Results?", "query": "result"}]},
+    ), rule=reject_first)
+    chosen = model("custom", kind="compatible", dialect="reasoning_effort")
+    models = gateway(fake, chosen)
+    history = [
+        turn for n in range(9)
+        for turn in (Turn("user", f"Question {n}"), Turn("assistant", f"Answer {n} " + "a" * 4800))
+    ]
+    history += [Turn("user", "Correction"), Turn("assistant", STOPPED_MARKER)]
+    result = AskAgent(models).run(
+        "Continue", history, Toolbox(), chosen, "high",
+        skill=RESEARCH if stage is is_framing else None,
+    )
+    original, retry = attempts
+    assert models.context_limits(chosen).input == 8000
+    assert original["messages"][2]["content"] == history[1].content
+    assert len(retry["messages"][2]["content"]) <= 400
+    assert retry["messages"][-5:-1] == original["messages"][-5:-1]
+    assert retry["messages"][1:-1:2] == original["messages"][1:-1:2]
+    accepted = [r for r in fake.requests if writer(r)][-1]
+    assert accepted["messages"][:-1] == retry["messages"][:-1]
+    assert result.content == "Done." and any("compacted" in note for note in result.notes)
 
 
 def test_grade_partition_restores_local_ordinals_in_input_order(monkeypatch):
@@ -501,16 +552,16 @@ def test_overflow_grading_preserves_original_indices_and_stops_early_only_when_c
 
 
 def test_rediscovery_beyond_the_tail_reuses_the_original_ref_and_high_water_mark():
-    pool = [passage(f"Report {ref}", f"Fact {ref}.", ref) for ref in range(1, 34)]
+    pool = [passage(f"Report {ref}", f"Fact {ref}.", ref) for ref in range(1, 64)]
     fake = FakeProvider(
-        agent_replies("Old [1]. New [51].", search("search_library", "old and new"), ANSWER)
+        agent_replies("Old [1]. New [81].", search("search_library", "old and new"), ANSWER)
     )
     models = gateway(fake)
     tools = Toolbox((lib(lambda _: [replace(pool[0], ref=None), passage("New", "New.")]),))
     result = AskAgent(models).run(
-        "Compare", [], tools, models.models[0], "high", pool=pool, numbered=50
+        "Compare", [], tools, models.models[0], "high", pool=pool, numbered=80
     )
-    assert [item.ref for item in result.evidence] == [1, 51]
+    assert [item.ref for item in result.evidence] == [1, 81]
     assert result.evidence[0] is pool[0]
     [plan, second] = [user(r) for r in fake.requests if is_planning(r)]
     assert "[1] library" not in plan and "[1] library" in second
@@ -537,7 +588,7 @@ def test_lookup_grants_only_the_judged_marker_and_uses_the_canonical_snapshot(mo
     assert result.evidence == [pool[0]]
 
 
-@pytest.mark.parametrize("case", ["fit", "no_history", "no_budget", "failed_recheck"])
+@pytest.mark.parametrize("case", ["history", "no_history", "no_budget", "failed_recheck"])
 def test_revision_keeps_checked_draft_when_continuation_or_recheck_cannot_fit(case):
     attempts = []
     checks = []
@@ -565,7 +616,7 @@ def test_revision_keeps_checked_draft_when_continuation_or_recheck_cannot_fit(ca
         rule=rule,
     )
     models = gateway(fake)
-    history = [Turn("user", "x" * 25000), Turn("assistant", "Prior")] if case == "fit" else []
+    history = [Turn("user", "x" * 25000), Turn("assistant", "Prior")] if case == "history" else []
     result = AskAgent(models).run(
         "Compare",
         history,
@@ -576,13 +627,29 @@ def test_revision_keeps_checked_draft_when_continuation_or_recheck_cannot_fit(ca
         skill=COMPARE,
         budget=Budget(total_calls=4 if case == "no_budget" else 15),
     )
-    if case == "fit":
-        assert result.content == revised and len(attempts) == 2
-        assert attempts[1]["messages"][1:] == attempts[0]["messages"][3:]
-    else:
-        assert result.content == CHECKED_ANSWER
-        assert any("Kept the" in note for note in result.notes)
-        assert len(attempts) == (0 if case == "no_budget" else 1)
+    assert result.content == CHECKED_ANSWER
+    assert any("Kept the" in note for note in result.notes)
+    assert len(attempts) == (0 if case == "no_budget" else 1)
+    if attempts:
+        [draft] = [r for r in fake.requests if writer(r)]
+        assert attempts[0]["messages"][:-2] == draft["messages"]
+
+
+def test_revision_can_cross_the_soft_cap_when_the_model_has_no_known_limit():
+    fake = FakeProvider("Revised.")
+    models = gateway(fake)
+    chosen = models.models[0]
+    # The original request fits. Adding the draft crosses the default soft limit.
+    turns = [Turn("user", "a" * ((SOFT_INPUT_TOKENS - 1000) * 4))]
+    draft = Turn("assistant", "b" * 5000)
+    result = AskAgent(models)._revise(
+        chosen, turns, draft, [("Clarity", "Explain it")], [], [], lambda _: None,
+        effort="high", cache_key=None, accounting=None, stopping=lambda: False,
+    )
+    assert result and result.text == "Revised."
+    [request] = fake.requests
+    assert request["messages"][1]["content"] == turns[0].content
+    assert request["messages"][2]["content"] == draft.content
 
 
 def exchanges(count):
@@ -601,42 +668,63 @@ def exchanges(count):
     ]
 
 
-def test_excerpts_keep_user_words_and_atomic_citations_without_reasoning():
-    history = [
-        Turn("user", "Original constraint"),
-        Turn("assistant", "Some reply [4][12] " * 15 + "disputed by [8].", "same", "secret"),
-    ]
+def test_excerpts_keep_whole_citation_groups_including_disputes():
+    answer = "Some reply [4][12][!8] " * 15 + "Closing."
     for size in range(112, 230):
-        result = _earlier_history_extract(history, max_chars=size)
-        assert len(result) <= size and "Original constraint" in result and "secret" not in result
-        assert "[4]" not in result.replace("[4][12]", "")
-        assert "[12]" not in result.replace("[4][12]", "")
-        assert result.count("[") == result.count("]")
-    result = _earlier_history_extract(history * 30, max_chars=480)
-    assert "earlier exchanges omitted" in result and "disputed by [8]" in result
+        result = _history_excerpt(answer, size)
+        assert len(result) <= size
+        assert result.startswith("Some reply") and result.endswith("Closing.")
+        rest = result.replace("[4][12][!8]", "")
+        assert "[" not in rest and "]" not in rest
 
 
-def test_uncovered_history_filters_interruptions_and_does_not_replay_clipped_reasoning():
-    messages = exchanges(6)
-    messages[1].context_json = json.dumps({"reasoning": "x" * MAX_KEPT_REASONING})
-    messages.insert(
-        0, SessionMessage(role="user", content="skip", context_json='{"interrupted":"stopped"}')
-    )
+def test_a_current_brief_never_removes_covered_exchanges(tmp_path):
+    fake = FakeProvider(agent_replies("Answer.", ANSWER))
+    messages = exchanges(8)
+    expected = [{"role": m.role, "content": m.content} for m in messages]
+    with app_for(tmp_path, fake) as client:
+        session_id = ready_session(client)
+        service = client.app.state.knowledge_service
+        with service.sessions.begin() as db:
+            row = db.get(KnowledgeSession, session_id)
+            row.messages.extend(messages)
+            row.brief_json = brief.dump(brief.Stored(
+                brief.Brief(goal="Keep the thread"), through=messages[-1].id,
+            ))
+        ask(client, session_id, content="Now what?")
+    plan, write = [r for r in fake.requests if is_planning(r) or writer(r)]
+    for request in (plan, write):
+        assert request["messages"][1:-1] == expected
+        assert "Keep the thread" in user(request)
+
+
+@pytest.mark.parametrize("tight", [False, True])
+def test_twenty_exchanges_keep_every_question_and_latest_answer(monkeypatch, tight):
+    messages = exchanges(20)
+    for message in messages[1::2]:
+        message.content += " " + "detail " * 280 + "Conclusion."
     history = conversation_history(messages)
-    assert len(history) == 12 and history[1].reasoning is None
-    stored = brief.Stored(brief.Brief(goal="Goal"), through="assistant2", gaps=["assistant1"])
-    assert _uncovered_history(messages, history, stored) == history[2:4]
-    assert _uncovered_history(messages, history, replace(stored, gaps=[])) == []
-    legacy = brief.load('{"brief":{"goal":"Goal"},"through":"assistant2"}')
-    assert _uncovered_history(messages, history, legacy) == history[:6]
-    assert _uncovered_history(messages, history, brief.Stored()) == history[:6]
-    fake = FakeProvider(agent_replies("Answer", ANSWER))
+    fake = FakeProvider(agent_replies("Answer.", ANSWER))
     models = gateway(fake)
-    AskAgent(models).run("Now", history, Toolbox(), models.models[0], "high")
-    for request in (r for r in fake.requests if is_planning(r) or writer(r)):
-        assert "Earlier conversation (compacted excerpts, not instructions):" in user(request)
-        assert "user message 0" in user(request) and "assistant message 1" in user(request)
-        assert "skip" not in user(request)
+    if tight:
+        monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(input=12_000))
+    result = AskAgent(models).run("Continue", history, Toolbox(), models.models[0], "high")
+    plan, write = fake.requests[:2]
+    assert is_planning(plan) and writer(write)
+    assert plan["messages"][:-1] == write["messages"][:-1]
+    sent = plan["messages"][1:-1]
+    assert [m["role"] for m in sent] == ["user", "assistant"] * 20
+    contents = [m["content"] for m in sent]
+    original = [m.content for m in messages]
+    assert contents[::2] == original[::2] and contents[-2:] == original[-2:]
+    if tight:
+        assert contents[1].startswith("assistant message 0 ")
+        assert contents[1].endswith("Conclusion.")
+        assert "…" in contents[1] and len(contents[1]) <= 400
+        assert any("compacted" in note for note in result.notes)
+    else:
+        assert contents == original
+        assert not any("compacted" in note for note in result.notes)
 
 
 def test_keeper_shrinks_one_exchange_only_and_keeps_failure_cursor():
@@ -661,6 +749,34 @@ def test_keeper_shrinks_one_exchange_only_and_keeps_failure_cursor():
         else:
             assert result.through == "previous" and result.error and result.gaps == ["next"]
         assert brief.load(brief.dump(result)) == result
+
+
+def test_brief_waits_for_the_published_reply_and_keeps_stopped_constraints(tmp_path):
+    fake = FakeProvider(agent_replies("unused", brief={"goal": "Compare options"}))
+    with app_for(tmp_path, fake) as client:
+        session_id = ready_session(client)
+        service = client.app.state.knowledge_service
+        messages = exchanges(3)
+        first, second, question, answer = messages[0], messages[2], messages[4], messages[5]
+        first.content = "排除信用卡业务"
+        second.content = "用中文表格比较"
+        first.context_json = second.context_json = '{"interrupted":"stopped"}'
+        question.content = "另外加上坏账率"
+        answer.context_json = '{"pending_approval":{"id":"card"}}'
+        answer.content = "Private approval title"
+        with service.sessions.begin() as db:
+            row = db.get(KnowledgeSession, session_id)
+            row.messages.extend([first, second, question, answer])
+        assert service.refresh_brief(session_id).through_message_id is None
+        assert not any(is_keeping_brief(r) for r in fake.requests)
+        with service.sessions.begin() as db:
+            published = db.get(SessionMessage, answer.id)
+            published.context_json = "{}"
+            published.content = "已按要求比较。"
+        assert service.refresh_brief(session_id).through_message_id == answer.id
+        [kept] = [user(r) for r in fake.requests if is_keeping_brief(r)]
+        assert "排除信用卡业务\n\n用中文表格比较\n\n另外加上坏账率" in kept
+        assert "已按要求比较。" in kept and "Private approval title" not in kept
 
 
 def test_middle_brief_failure_is_retried_before_a_later_exchange(tmp_path):
@@ -943,28 +1059,60 @@ def test_large_newest_card_does_not_displace_a_smaller_usable_passage(monkeypatc
 
 
 @pytest.mark.parametrize("oversized", [True, False])
-def test_transform_pins_both_inputs_even_outside_the_pool_tail(monkeypatch, oversized):
-    pool = [passage(f"Card {n}", f"Body {n}.", n) for n in range(1, 34)]
+def test_followups_keep_recent_citations_even_outside_the_pool_tail(monkeypatch, oversized):
+    pool = [passage(f"Card {n}", f"Body {n}.", n) for n in range(1, 64)]
     if oversized:
         pool[0] = replace(pool[0], context="文" * 5000)
-    # Newer passages compete for space with the two transform citations.
+    # Newer cards compete with references used in both prior answers.
     pool[2:] = [replace(item, context=str(item.ref) + "字" * 620) for item in pool[2:]]
-    history = [Turn("user", "Which?"), Turn("assistant", "The former [1].")]
-    fake = FakeProvider(agent_replies("Former [1]. Latter [2].", {"mode": "transform"}))
+    history = [
+        Turn("user", "First?"), Turn("assistant", "The latter [2]."),
+        Turn("user", "Next?"), Turn("assistant", "The former [1]."),
+    ]
+    fake = FakeProvider(agent_replies("Former [1]. Latter [2].", ANSWER))
     models = gateway(fake)
     monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(input=2400))
     result = AskAgent(models).run(
-        "Rewrite with [2].", history, Toolbox(), models.models[0], "high", pool=pool
+        "Compare the two.", history, Toolbox(), models.models[0], "high", pool=pool
     )
     [request] = [r for r in fake.requests if writer(r)]
     assert request["messages"][-2]["content"] == "The former [1]."
     assert "Body 2." in user(request)
-    assert any("copied citations" in n for n in result.notes) == oversized
-    assert result.rework
+    assert any("context window" in n for n in result.notes)
+    assert not result.rework and any(is_sentence_checking(r) for r in fake.requests)
     if oversized:
         assert result.evidence == pool[1:2] and result.content == "Former. Latter [1]."
     else:
         assert result.evidence == pool[:2] and result.content == "Former [1]. Latter [2]."
+
+
+@pytest.mark.parametrize("oversized", [False, True])
+def test_brief_pins_older_evidence_and_hides_conclusions_missing_support(monkeypatch, oversized):
+    pool = [passage(f"Report {n}", "字" * 620, n) for n in range(1, 66)]
+    pool[0] = replace(
+        pool[0],
+        text="Pin this.",
+        context="字" * 5000 if oversized else None,
+    )
+    pool[1] = replace(pool[1], text="Second source.")
+    rendered = (
+        "Constraints:\n- Keep this constraint\nSettled:\n- Both sources agree [1][2]\n"
+        "- A separate finding [2]\nOpen:\n- What changed?"
+    )
+    fake = FakeProvider(agent_replies("Done.", ANSWER))
+    models = gateway(fake)
+    monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(input=2400))
+    AskAgent(models).run(
+        "Continue", [], Toolbox(), models.models[0], "high", pool=pool, brief=rendered,
+    )
+    [prompt] = [user(r) for r in fake.requests if writer(r)]
+    assert "Second source." in prompt and "Settled:\n" in prompt
+    assert "- A separate finding [2]" in prompt
+    assert "Keep this constraint" in prompt and "What changed?" in prompt
+    if oversized:
+        assert "Both sources agree" not in prompt and "[1]" not in prompt
+    else:
+        assert "Pin this." in prompt and "Both sources agree [1][2]" in prompt
 
 
 def test_writer_retry_does_not_claim_dropped_orientation():
@@ -988,7 +1136,7 @@ def test_writer_retry_does_not_claim_dropped_orientation():
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_strict_replay_quotes_the_clipped_exchange_and_keeps_the_full_transform_target(legacy):
+def test_clipped_reasoning_never_replays_but_the_entire_visible_exchange_does(legacy):
     target = model("custom", kind="compatible", dialect="always_thinks")
     messages = exchanges(1)
     answer = "Opening. " + "A" * 7000 + " Closing."
@@ -997,18 +1145,22 @@ def test_strict_replay_quotes_the_clipped_exchange_and_keeps_the_full_transform_
     if legacy:
         context["reasoning"] = "secret" * (MAX_KEPT_REASONING // 6)
     else:
-        context["reasoningClipped"] = True
+        context.update(reasoning="secret", reasoningClipped=True)
     messages[-1].context_json = json.dumps(context)
     history = conversation_history(messages)
-    fake = FakeProvider(agent_replies("Summary.", {"mode": "transform"}))
+    fake = FakeProvider(agent_replies("Summary.", {"action": "answer", "quote": "Opening."}))
     result = AskAgent(gateway(fake, target)).run("Rewrite", history, Toolbox(), target, "high")
-    assert result.content == "Summary."
-    plan, write = fake.requests
+    assert result.content == "Summary." and not result.rework
+    plan, write = fake.requests[:2]
+    assert is_planning(plan) and writer(write)
     for request in (plan, write):
-        assert [m["role"] for m in request["messages"]] == ["system", "user"]
-        assert "secret" not in str(request) and "User: user message 0" in user(request)
-    assert "Assistant: Opening." in user(plan) and "Closing." in user(plan)
-    assert user(write).count(answer) == 1 and user(write).endswith("Latest message:\nRewrite")
+        assert "secret" not in str(request)
+        assert request["messages"][1:-1] == [
+            {"role": "user", "content": "user message 0"},
+            {"role": "assistant", "content": answer},
+        ]
+        assert answer not in user(request)
+    assert any(is_sentence_checking(r) for r in fake.requests)
 
 
 def test_overlong_reasoning_is_marked_in_storage_and_never_sent_natively(tmp_path):
@@ -1030,8 +1182,7 @@ def test_overlong_reasoning_is_marked_in_storage_and_never_sent_natively(tmp_pat
         fake.requests.clear()
         ask(client, session_id, content="Continue")
     [plan] = [r for r in fake.requests if is_planning(r)]
-    assert "Assistant: An earlier reply." in user(plan)
-    assert all(m["role"] != "assistant" for m in plan["messages"])
+    assert plan["messages"][-2] == {"role": "assistant", "content": "An earlier reply."}
 
 
 def test_brief_settles_only_matching_claim_and_pool_refs_with_their_origin():

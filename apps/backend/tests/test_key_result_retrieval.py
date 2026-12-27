@@ -63,8 +63,9 @@ def test_ask_points_to_an_original_passage_once(tmp_path: Path, monkeypatch, ord
 
         def write(request):
             prompt = request["messages"][-1]["content"]
-            notes, pool = prompt.split("\nThe pool:\n", 1)
-            assert ORIENTATION in notes and f"- {RESULT} See [1]." in notes
+            _, rest = prompt.split("The pool:\n", 1)
+            pool, after = rest.split("\n</evidence>", 1)
+            assert ORIENTATION in after and f"- {RESULT} See [1]." in after
             assert pool.count("(library · ") == 1
             assert PASSAGE in pool and RESULT not in pool
             assert "[2]" not in pool

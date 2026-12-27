@@ -74,12 +74,43 @@ function SidebarChrome() {
   const sidebar = useSidebarLayout(false);
   return <div className={`atlas-app-shell has-adaptive-sidebar ${sidebar.collapsed ? "is-sidebar-collapsed" : "is-sidebar-expanded"}`}>
     <AtlasTitlebar path={[{ label: "Home" }]} theme="light" sidebarCollapsed={sidebar.collapsed} onSidebar={sidebar.toggle} onHome={vi.fn()} onSearch={vi.fn()} onCapture={vi.fn()} onTheme={vi.fn()} />
-    <AtlasRail active="home" inboxCount={0} bases={[makeBase({ title: "Test library" })]} onNavigate={vi.fn()} onOpenBase={vi.fn()} onSidebarAuto={sidebar.reset} sidebarAutomatic={sidebar.automatic} />
+    <AtlasRail active="home" inboxCount={0} feedsUnread={2} bases={[makeBase({ title: "Test library" })]} onNavigate={vi.fn()} onOpenBase={vi.fn()} onSidebarAuto={sidebar.reset} sidebarAutomatic={sidebar.automatic} />
   </div>;
 }
 
 describe("sidebar layout", () => {
   const resetName = "Reset to automatic";
+
+  it("opens Feeds as the fourth destination and keeps its unread signal separate from Inbox", async () => {
+    const onNavigate = vi.fn();
+    const { rerender } = render(<AtlasRail active="home" inboxCount={3} onNavigate={onNavigate} />);
+    const nav = within(screen.getByRole("navigation", { name: "Main" }));
+    const feeds = nav.getByRole("button", { name: "Feeds" });
+    expect(nav.getAllByRole("button").map((button) => button.getAttribute("aria-label")))
+      .toEqual(["Home", "Libraries", "Inbox", "Feeds"]);
+    expect(feeds).not.toHaveAttribute("aria-describedby");
+    await userEvent.click(feeds);
+    expect(onNavigate).toHaveBeenCalledWith("feeds");
+
+    rerender(<AtlasRail active="feeds" inboxCount={3} feedsUnread={158} onNavigate={onNavigate} />);
+    expect(feeds).toHaveAttribute("aria-current", "page");
+    expect(feeds).toHaveAccessibleDescription("New items in Feeds");
+    const dot = feeds.lastElementChild;
+    const description = within(feeds).getByText("New items in Feeds");
+    expect(description).toHaveClass("gx-sr-only");
+    expect(feeds).toHaveAttribute("aria-describedby", description.id);
+    expect(within(feeds).queryByRole("img")).toBeNull();
+    expect(feeds.querySelector(".gx-nav-icon .gx-nav-dot")).toBeNull();
+    expect(dot).toHaveClass("gx-nav-dot");
+    expect(dot).not.toHaveAttribute("style");
+    expect(feeds.querySelector(".gx-nav-count")).toBeNull();
+    expect(feeds).not.toHaveTextContent("158");
+    expect(nav.getByRole("button", { name: "Inbox" })).toHaveAccessibleDescription("3");
+
+    rerender(<AtlasRail active="feeds" inboxCount={3} feedsUnread={0} onNavigate={onNavigate} />);
+    expect(feeds).not.toHaveAttribute("aria-describedby");
+    expect(dot).not.toBeInTheDocument();
+  });
 
   it("keeps the exact Inbox count accessible when the rail abbreviates it", () => {
     const { rerender } = render(<AtlasRail active="home" inboxCount={1234} onNavigate={vi.fn()} />);
@@ -97,11 +128,16 @@ describe("sidebar layout", () => {
     const user = userEvent.setup();
     render(<SidebarChrome />);
     expect(screen.queryByRole("button", { name: resetName })).not.toBeInTheDocument();
+    const feeds = screen.getByRole("button", { name: "Feeds" });
+    expect(feeds).toHaveAccessibleDescription("New items in Feeds");
+    expect(feeds.lastElementChild).toHaveClass("gx-nav-dot");
 
     await user.click(screen.getByRole("button", { name: "Expand Gunther sidebar" }));
     expect(screen.getByRole("button", { name: "Collapse Gunther sidebar" })).toHaveAttribute("aria-expanded", "true");
     const rail = screen.getByRole("complementary", { name: "Primary navigation" });
     expect(rail.closest(".has-adaptive-sidebar")).toHaveClass("is-sidebar-expanded");
+    expect(feeds).toHaveAccessibleDescription("New items in Feeds");
+    expect(feeds.lastElementChild).toHaveClass("gx-nav-dot");
     expect(within(rail).getByRole("button", { name: "Test library" })).toBeVisible();
 
     await user.click(screen.getByRole("button", { name: resetName }));

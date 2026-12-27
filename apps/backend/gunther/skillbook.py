@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import tomllib
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -56,11 +56,11 @@ def _is_ask(root: Path) -> bool:
     return manifest.get("kind") == "ask"
 
 
-ASK_SECTIONS = ("frame", "plan", "write", "check")
+ASK_SECTIONS = ("frame", "plan", "code", "write", "check")
 COMMAND = re.compile(r"^[a-z][a-z0-9-]{1,23}$")
 CHECKLIST_MAX = 10
 BULLET = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*\S)\s*$")
-BUDGET_KEYS = ("searches", "reads", "calls", "check_sentences", "leads")
+BUDGET_KEYS = ("searches", "reads", "calls", "check_sentences", "leads", "runs", "run_seconds")
 
 
 @dataclass(frozen=True)
@@ -74,8 +74,12 @@ class AskSkill:
     # "standard", "deep", ...; the first is the default. Empty: Ask's own default Budget.
     budgets: Mapping[str, Budget]
     preamble: str  # SKILL.md text before the first "## " section
-    sections: Mapping[str, str]  # "frame", "plan", "write" -> text
+    sections: Mapping[str, str]
     checklist: tuple[str, ...]  # the bullets of "## check"
+    # Requests guide planning. Only the tool registry grants capabilities.
+    reach: tuple[str, ...] = ()
+    tools: tuple[str, ...] = ()
+    source: str = "builtin"
 
     def method(self, step: str) -> str:
         """What a step reads of the skill: the preamble, then its section."""
@@ -121,7 +125,7 @@ def load_ask_skill(root: Path) -> AskSkill:
     try:
         manifest = tomllib.loads((root / "skill.toml").read_text(encoding="utf-8"))
         text = (root / "SKILL.md").read_text(encoding="utf-8")
-    except (OSError, tomllib.TOMLDecodeError) as error:
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as error:
         raise SkillError(f"{root.name}: {error}") from error
     where = f"{root.name}/skill.toml"
     for key in ("name", "command", "title", "description"):
@@ -129,7 +133,7 @@ def load_ask_skill(root: Path) -> AskSkill:
             raise SkillError(f"{where}: “{key}” is missing")
     if manifest.get("kind") != "ask":
         raise SkillError(f"{where}: kind must be ask")
-    if not isinstance(manifest.get("version"), int):
+    if type(manifest.get("version")) is not int:
         raise SkillError(f"{where}: “version” must be a whole number")
     if not COMMAND.match(manifest["command"]):
         raise SkillError(
@@ -139,6 +143,18 @@ def load_ask_skill(root: Path) -> AskSkill:
     frame = manifest.get("frame", False)
     if not isinstance(frame, bool):
         raise SkillError(f"{where}: “frame” must be true or false")
+    for key in ("reach", "tools"):
+        items = manifest.get(key, [])
+        if not isinstance(items, list) or not all(
+            isinstance(item, str) and item.strip() for item in items
+        ):
+            raise SkillError(f"{where}: {key} must be a list of non-empty names")
+    if manifest.get("reach"):
+        from gunther.tools.registry import Reach
+
+        for name in manifest["reach"]:
+            if name not in Reach:
+                raise SkillError(f"{where}: unknown reach {name!r}")
     tables = manifest.get("budgets", {})
     if not isinstance(tables, dict):
         raise SkillError(f"{where}: budgets must be tables")
@@ -178,8 +194,10 @@ def load_ask_skill(root: Path) -> AskSkill:
         frame=frame,
         budgets=budgets,
         preamble=preamble,
-        sections={key: bodies[key] for key in ("frame", "plan", "write") if key in bodies},
+        sections={key: body for key, body in bodies.items() if key != "check"},
         checklist=checklist,
+        reach=tuple(manifest.get("reach", ())),
+        tools=tuple(manifest.get("tools", ())),
     )
 
 
@@ -205,3 +223,40 @@ def ask_skills() -> dict[str, AskSkill]:
     """The skills Ask can follow, by command."""
 
     return load_ask_skills(SKILLS_DIR)
+
+
+def load_workspace_skills(
+    library_root: Path | None,
+) -> tuple[dict[str, AskSkill], list[dict[str, str]]]:
+    """Read each workspace skill independently, keeping built-in commands reserved."""
+
+    found: dict[str, AskSkill] = {}
+    errors: list[dict[str, str]] = []
+    if library_root is None:
+        return found, errors
+    directory = library_root / "Skills"
+    try:
+        if directory.is_symlink():
+            raise SkillError("Skills must be a directory inside the library")
+        folders = sorted(directory.iterdir())
+    except FileNotFoundError:
+        return found, errors
+    except (OSError, SkillError) as error:
+        return found, [{"name": directory.name, "error": str(error)}]
+    for path in folders:
+        try:
+            if path.is_symlink():
+                raise SkillError("Skill folders cannot be symbolic links")
+            if not path.is_dir():
+                continue
+            for name in ("skill.toml", "SKILL.md"):
+                file = path / name
+                if file.is_symlink() or not file.is_file():
+                    raise SkillError(f"{name} must be a regular file in this folder")
+            skill = load_ask_skill(path)
+            if skill.command in ask_skills() or skill.command in found:
+                raise SkillError(f"The command /{skill.command} is already used")
+            found[skill.command] = replace(skill, source="workspace")
+        except (OSError, SkillError) as error:
+            errors.append({"name": path.name, "error": str(error)})
+    return found, errors

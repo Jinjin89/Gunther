@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import os
@@ -7,10 +8,12 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
 import pytest
+from fastapi import Request
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
@@ -25,7 +28,9 @@ from gunther.desktop_server import (
     _secure_data_tree,
     _write_launch_token,
 )
-from gunther.main import create_app
+from gunther.device_auth import DeviceAuthError
+from gunther.main import create_app, require_sidecar_principal
+from gunther.models import Asset
 
 TOKEN = "test-token-with-at-least-256-bits-of-placeholder-entropy-000000000000"
 ALLOWED_ORIGIN = "http://tauri.localhost"
@@ -367,7 +372,10 @@ def test_configured_token_requires_constant_boundary_on_http(tmp_path: Path) -> 
         assert response.json()["status"] == "ok"
         assert "token" not in response.text.lower()
 
-        assert client.get(f"/api/health?token={TOKEN}").status_code == 200
+        assert client.get(f"/api/health?token={TOKEN}").status_code == 401
+        assert client.get(
+            f"/api/health?token={TOKEN}", headers={"X-Gunther-Token": TOKEN},
+        ).status_code == 401
 
 
 def test_tokenless_service_rejects_an_unexpected_token(tmp_path: Path) -> None:
@@ -428,6 +436,7 @@ def test_origin_is_enforced_before_a_browser_can_write(tmp_path: Path) -> None:
     [
         ("/api/recordings/live", {"Origin": ALLOWED_ORIGIN}),
         ("/api/recordings/live?token=wrong", {"Origin": ALLOWED_ORIGIN}),
+        (f"/api/recordings/live?token={TOKEN}", {"Origin": ALLOWED_ORIGIN}),
         (f"/api/recordings/live?token={TOKEN}", {"Origin": EVIL_ORIGIN}),
     ],
 )
@@ -445,17 +454,27 @@ def test_websocket_rejects_missing_or_wrong_token_and_origin(
     assert rejected.value.code == 1008
 
 
-def test_websocket_accepts_query_token_and_allowed_origin(tmp_path: Path) -> None:
-    with (
-        make_client(tmp_path) as client,
-        client.websocket_connect(
-            f"/api/recordings/live?token={TOKEN}",
-            headers={"Origin": ALLOWED_ORIGIN},
-        ) as websocket,
-    ):
-        event = websocket.receive_json()
-        assert event["type"] == "service.error"
-        assert event["code"] == "not_configured"
+def test_websocket_ticket_is_scoped_to_live_and_single_use(tmp_path: Path) -> None:
+    with make_client(tmp_path) as client:
+        path = "/api/recordings/live"
+        headers = {"Origin": ALLOWED_ORIGIN}
+        ticket = _ticket(client, path)
+        assert client.get(f"{path}?ticket={ticket}").status_code == 401
+        url = f"{path}?ticket={ticket}"
+        with pytest.raises(WebSocketDisconnect) as rejected, client.websocket_connect(
+            url, headers={"Origin": EVIL_ORIGIN},
+        ):
+            pass
+        assert rejected.value.code == 1008
+        with client.websocket_connect(url, headers=headers) as websocket:
+            event = websocket.receive_json()
+            assert event["type"] == "service.error"
+            assert event["code"] == "not_configured"
+        with pytest.raises(WebSocketDisconnect) as replay, client.websocket_connect(url):
+            pass
+        assert replay.value.code == 1008
+        with client.websocket_connect(path, headers={"X-Gunther-Token": TOKEN}) as websocket:
+            assert websocket.receive_json()["code"] == "not_configured"
 
 
 def test_tokenless_websocket_rejects_an_unexpected_token(tmp_path: Path) -> None:
@@ -574,3 +593,197 @@ def test_a_launched_service_names_its_process_and_stops_when_the_app_closes(
     finally:
         if helper.poll() is None:
             helper.kill()
+
+
+def _ticket(client: TestClient, path: str, headers: dict[str, str] | None = None) -> str:
+    response = client.post(
+        "/api/auth/media-ticket", headers=headers or {"X-Gunther-Token": TOKEN},
+        json={"path": path},
+    )
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["expiresAt"] and TOKEN not in response.text
+    return response.json()["ticket"]
+
+
+def _asset_path(client: TestClient, relative: str = "original.txt") -> str:
+    root = client.app.state.settings.assets_dir
+    stored = root / relative
+    stored.parent.mkdir(parents=True, exist_ok=True)
+    data = b"verified file"
+    stored.write_bytes(data)
+    asset_id = "ast_" + "a" * 32
+    with client.app.state.knowledge_service.sessions.begin() as session:
+        session.add(Asset(
+            id=asset_id, content_hash=hashlib.sha256(data).hexdigest(),
+            relative_path=relative, size_bytes=len(data), media_type="text/plain",
+            original_name=stored.name,
+        ))
+    return f"/api/assets/{asset_id}"
+
+
+def test_media_tickets_are_exact_get_only_and_expire(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    now = 1000
+    monkeypatch.setattr("gunther.system_api.time", SimpleNamespace(monotonic=lambda: now))
+    with make_client(tmp_path) as client:
+        path = _asset_path(client)
+        headers = {"X-Gunther-Token": TOKEN}
+        assert client.get(path, headers=headers).content == b"verified file"
+        assert client.get(f"{path}?token={TOKEN}").status_code == 401
+        assert client.post("/api/auth/media-ticket", json={"path": path}).status_code == 401
+        ticket = _ticket(client, path)
+        url = f"{path}?ticket={ticket}"
+        assert client.get(url).content == b"verified file"
+        assert client.get(url, headers={"Range": "bytes=0-2"}).content == b"ver"
+        assert client.post(url).status_code == 401
+        assert client.get(f"{path}b?ticket={ticket}").status_code == 401
+        assert client.get(f"/api/health?ticket={ticket}").status_code == 401
+        assert client.get(url, headers=headers).status_code == 401
+        assert client.get(f"{url}&ticket={ticket}").status_code == 401
+        assert client.get(f"{url}&token={TOKEN}").status_code == 401
+        now += 59
+        assert client.get(url).status_code == 200
+        now += 1
+        assert client.get(url).status_code == 401
+
+
+def test_live_ticket_binds_all_recording_parameters_before_consumption(tmp_path: Path) -> None:
+    with make_client(tmp_path) as client:
+        path = "/api/recordings/live"
+        query = "purpose=dictation&context=two%20words&recording_id=rec_a&stream=true"
+        ticket = _ticket(client, f"{path}?{query}")
+        headers = {"Origin": ALLOWED_ORIGIN}
+        for changed in (
+            query.replace("dictation", "recording"),
+            query.replace("two", "three"),
+            query.replace("rec_a", "rec_b"),
+            query + "&purpose=recording",
+            query + "&offset_ms=1",
+            "",
+        ):
+            with pytest.raises(WebSocketDisconnect) as rejected, client.websocket_connect(
+                f"{path}?ticket={ticket}&{changed}", headers=headers,
+            ):
+                pass
+            assert rejected.value.code == 1008
+        reordered = "stream=true&recording_id=rec_a&context=two+words&purpose=dictation"
+        with client.websocket_connect(f"{path}?{reordered}&ticket={ticket}", headers=headers) as ws:
+            assert ws.receive_json()["code"] == "not_configured"
+
+
+def test_media_ticket_allowlist_and_credential_boundary(tmp_path: Path) -> None:
+    endpoint = "/api/auth/media-ticket"
+    with make_client(tmp_path) as client:
+        for path in (
+            "/api/health", "/api/assets/", "/api/assets/../health",
+            "/api/recordings/one/metadata", "/api/tools/runs/one",
+            "/api/recordings/live?context=a&context=b", "/api/tools/runs/one/files/..",
+            "/api/recordings/live?ticket=other", "/api/recordings/live?token=other",
+            "/api/knowledge-bases/k/artifacts/a/renders/r", "https://example.org/api/assets/a",
+        ):
+            assert client.post(
+                endpoint, headers={"X-Gunther-Token": TOKEN}, json={"path": path},
+            ).status_code == 422
+        workspace_id = client.app.state.device_auth.workspace().workspace_id
+        run = "/api/tools/runs/run/files/data.csv"
+        render = "/api/knowledge-bases/k/artifacts/a/renders/snapshot/page.png"
+        headers = {"X-Gunther-Token": TOKEN}
+        assert client.post(endpoint, headers=headers, json={"path": run}).status_code == 400
+        assert client.post(
+            endpoint, headers=headers, json={"path": f"{render}?workspace_id=wrong"},
+        ).status_code == 422
+        headers["X-Gunther-Workspace-Id"] = workspace_id
+        for path, query in (
+            ("/api/recordings/r", ""), (run, ""), (render, f"?workspace_id={workspace_id}"),
+        ):
+            ticket = _ticket(client, path + query, headers)
+            suffix = f"{query}&ticket={ticket}" if query else f"?ticket={ticket}"
+            assert client.get(f"{path}2{suffix}").status_code == 401
+            assert client.get(f"{path}{suffix}&workspace_id=wrong").status_code == 401
+            if query:
+                assert client.get(f"{path}?ticket={ticket}").status_code == 401
+                assert client.get(f"{path}?workspace_id=wrong&ticket={ticket}").status_code == 401
+            with pytest.raises(WebSocketDisconnect) as wrong_path, client.websocket_connect(
+                f"/api/recordings/live?ticket={ticket}",
+            ):
+                pass
+            assert wrong_path.value.code == 1008
+    with make_client(tmp_path, auth_token=None) as client:
+        assert client.post(endpoint, json={"path": "/api/assets/a"}).status_code == 401
+
+
+def test_run_file_outside_assets_is_never_downloadable(tmp_path: Path) -> None:
+    with make_client(tmp_path) as client:
+        path = _asset_path(client, "../.gunther/runs/run/work/file.txt")
+        assert client.get(path, headers={"X-Gunther-Token": TOKEN}).status_code == 404
+        assert client.get(f"{path}?ticket={_ticket(client, path)}").status_code == 404
+
+
+def test_media_ticket_cannot_cross_workspaces(tmp_path: Path, monkeypatch) -> None:
+    with make_client(tmp_path) as client:
+        auth = client.app.state.device_auth
+        path = _asset_path(client)
+        ticket = _ticket(client, path)
+        other = replace(auth.workspace(), workspace_id="another-workspace")
+        monkeypatch.setattr(auth, "workspace", lambda: other)
+        assert client.get(f"{path}?ticket={ticket}").status_code == 401
+
+
+@pytest.mark.parametrize("token", [TOKEN, None])
+def test_local_access_requires_one_verified_workspace(tmp_path: Path, monkeypatch, token) -> None:
+    with make_client(tmp_path, auth_token=token) as client:
+        @client.app.get("/api/guarded")
+        def guarded(request: Request):
+            return require_sidecar_principal(request).kind
+
+        auth = client.app.state.device_auth
+        credential = [("X-Gunther-Token", token)] if token else []
+        workspace = [("X-Gunther-Workspace-Id", auth.workspace().workspace_id)]
+        path = "/api/guarded"
+        assert client.get(path, headers=credential).status_code == 400
+        assert client.get(path, headers=credential + workspace * 2).status_code == 400
+        assert client.get(
+            path, headers=credential + [("X-Gunther-Workspace-Id", "stale")],
+        ).status_code == 409
+        assert client.get(path, headers=credential + workspace).json() == (
+            "sidecar" if token else "development"
+        )
+
+        def unavailable():
+            raise DeviceAuthError("Workspace identity is missing")
+
+        monkeypatch.setattr(auth, "workspace", unavailable)
+        assert client.get(path, headers=credential).status_code == 503
+        assert client.get(path, headers=credential + workspace).status_code == 503
+        client.app.state.allow_sidecar_auth = False
+        assert client.get(path, headers=credential + workspace).status_code == 401
+
+
+def test_workspace_guard_and_revocable_device_media_tickets(tmp_path: Path) -> None:
+    with make_client(tmp_path) as client:
+        @client.app.get("/api/local-only")
+        def local_only(request: Request):
+            return require_sidecar_principal(request).kind
+
+        auth = client.app.state.device_auth
+        workspace = {"X-Gunther-Workspace-Id": auth.workspace().workspace_id}
+        headers = {"X-Gunther-Token": TOKEN}
+        assert client.get("/api/local-only", headers=headers).status_code == 400
+        assert client.get("/api/local-only", headers=headers | workspace).json() == "sidecar"
+        assert client.get(
+            "/api/local-only", headers=headers | {"X-Gunther-Workspace-Id": "stale"},
+        ).status_code == 409
+        flow = auth.create_pairing_session(("api:access",), ttl_seconds=60)
+        device = auth.exchange_pairing_code(flow.pairing_id, flow.pairing_code, "Tablet", "ios")
+        bearer = {"Authorization": f"Bearer {device.access_token}"}
+        assert client.get("/api/local-only", headers=bearer | workspace).status_code == 403
+        assert client.post(
+            "/api/auth/media-ticket", headers=bearer, json={"path": "/api/recordings/live"},
+        ).status_code == 403
+        path = _asset_path(client)
+        url = f"{path}?ticket={_ticket(client, path, bearer)}"
+        assert client.get(url).status_code == 200
+        auth.revoke_device(device.device.id)
+        assert client.get(url).status_code == 401

@@ -594,8 +594,8 @@ def test_upgrade_and_bare_metadata_sync_are_incremental_and_atomic(migrate):
                 NotebookNote(id="two", title="Another", content="Unindexed content"),
             ])
         if migrate:
-            last = run_migrations(engine, Base.metadata)[-1]
-            assert (last.version, last.name) == (35, "home_search_index")
+            history = run_migrations(engine, Base.metadata)
+            assert (35, "home_search_index") in [(r.version, r.name) for r in history]
         with sessions.begin() as session:
             assert sync_dirty(session, max_entities=1) == 1
             assert session.scalar(text("SELECT count(*) FROM home_search_dirty")) == 1

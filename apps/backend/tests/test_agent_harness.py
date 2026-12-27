@@ -37,10 +37,19 @@ from test_agent import (
 )
 
 from gunther import trace
-from gunther.agent import AskAgent, Limits, _plan_prompt, _write_prompt
+from gunther.agent import (
+    CORE_SYSTEM,
+    PLAN_STAGE,
+    WRITE_STAGE,
+    AskAgent,
+    Limits,
+    _plan_prompt,
+    _write_prompt,
+)
 from gunther.ask_research import Budget, Graded, Selected
-from gunther.ask_turns import conversation_pool
+from gunther.ask_turns import _pool_state, _requested_refs, conversation_history, conversation_pool
 from gunther.claim_checks import check_evidence_hash
+from gunther.context import STOPPED_MARKER
 from gunther.database import Base
 from gunther.evidence import CONTEXT_CHARS, KeyResultMatch, Step, Toolbox, ToolFailure
 from gunther.evidence_reader import OUTLINE_CHARS, read_snapshot, read_targeted, source_outline
@@ -57,7 +66,12 @@ from gunther.models import (
     SourceRevision,
     utc_now,
 )
-from gunther.schemas import ConversationCitationOut
+from gunther.schemas import (
+    ConversationCitationOut,
+    CreateKnowledgeSessionInput,
+    CreateSessionMessageInput,
+)
+from gunther.tools.registry import ToolContext
 
 ANSWER = {"action": "answer"}
 
@@ -795,15 +809,205 @@ def test_stable_prompts_put_evidence_before_changing_requests():
         left="Budget left: 0",
         brief="Keep it short",
     )
-    assert plan.index("Library description") < plan.index("Actions offered:") < plan.index("[2]")
-    assert plan.index("[2]") < plan.index("[12]") < plan.index("Already tried:")
-    assert plan.index("Already tried:") < plan.index("Budget left:")
-    assert plan.partition("Latest message:")[0] == again.partition("Latest message:")[0]
+    assert plan.index("[2]") < plan.index("[12]") < plan.index("Keep it short")
+    assert plan.index("Library description") < plan.index(PLAN_STAGE)
+    assert plan.index(PLAN_STAGE) < plan.index("Actions offered:")
+    assert plan.index("Already tried:") < plan.index("Budget left:") < plan.index("First question")
+    assert plan.partition("Already tried:")[0] == again.partition("Already tried:")[0]
     steps = [Step("search_library", "Search notes")]
     prompt = _write_prompt("First question", tools, pool, steps, orientation=["Checked finding"])
     other = _write_prompt(
         "Another question", tools, pool[::-1], [], orientation=["Checked finding"]
     )
-    assert prompt.index("Checked finding") < prompt.index("[2]") < prompt.index("[12]")
-    assert prompt.index("[12]") < prompt.index("Search notes") < prompt.index("First question")
+    assert prompt.index("[2]") < prompt.index("[12]") < prompt.index("Checked finding")
+    assert prompt.index("Checked finding") < prompt.index(WRITE_STAGE)
+    assert prompt.index(WRITE_STAGE) < prompt.index("Search notes")
+    assert prompt.endswith("Latest message:\nFirst question")
     assert prompt.partition("What I did:")[0] == other.partition("Latest message:")[0]
+
+
+@pytest.mark.parametrize("key", ["pending_approval", "pendingApproval"])
+def test_paused_evidence_is_private_and_only_the_resume_restores_its_reserved_ref(key):
+    private = ConversationCitationOut(
+        id="private", kind="run", run_id="run-1", ref=42, source_id="", source_title="Script",
+        quote="Private stdout", locator="Run", status="provisional", confidence=0.0,
+    )
+    paused = SessionMessage(
+        role="assistant", content="Review this action",
+        context_json=json.dumps({key: {"id": "card"}, "reasoning": "Private analysis"}),
+        citations_json=json.dumps([private.model_dump()]),
+    )
+    messages = [SessionMessage(role="user", content="Calculate", context_json="{}"), paused]
+    assert conversation_history(messages) == [
+        Turn("user", "Calculate"), Turn("assistant", STOPPED_MARKER),
+    ]
+    assert conversation_pool(messages) == []
+    public, numbered = _pool_state(messages)
+    assert public == [] and numbered == 42
+    fake = FakeProvider(agent_replies("New evidence [43]."))
+    result = run(
+        fake, Toolbox((lib(lambda _: [passage("Public", "New evidence.")]),)),
+        history=conversation_history(messages), pool=public, numbered=numbered,
+    )
+    assert result.evidence[0].ref == 43
+    assert "Private" not in str(fake.requests) and paused.content not in str(fake.requests)
+    restored, _ = _pool_state(messages, resumed=paused)
+    [item] = restored
+    assert (item.ref, item.run_id, item.text) == (42, "run-1", private.quote)
+
+
+def test_display_number_selects_the_last_published_source_before_the_pool_cap():
+    messages = [
+        SessionMessage(role="user", content="Compare", context_json="{}"),
+        SessionMessage(
+            role="assistant", content="First [1]. Second [2].",
+            citations_json='[{"ref":37},{"ref":1}]', context_json="{}",
+        ),
+        SessionMessage(role="user", content="Try a tool", context_json="{}"),
+        SessionMessage(
+            role="assistant", content="Approve this", citations_json='[{"ref":1}]',
+            context_json='{"pending_approval":{"id":"card"}}',
+        ),
+    ]
+    question = "Explain [1]."
+    mapping = _requested_refs(question, messages)
+    assert mapping == {1: 37}
+    fake = FakeProvider(agent_replies("Explanation [37].", ANSWER))
+    models = gateway(fake)
+    source = passage("First", "This was displayed first.", 37)
+    result = AskAgent(models, limits=Limits(pool=1)).run(
+        question, conversation_history(messages), Toolbox(), models.models[0], "high",
+        pool=[passage("Second", "Unrelated.", 1), source], requested_refs=set(mapping.values()),
+    )
+    assert result.evidence == [source]
+    [prompt] = writer_prompts(fake)
+    assert source.text in prompt and "Unrelated." not in prompt
+    assert prompt.endswith(question)
+
+
+def test_tools_collect_feeds_and_stopped_turn_links_with_web_off(tmp_path, monkeypatch):
+    monkeypatch.setattr("gunther.ask_turns._require_runner", lambda _: None)
+    fake = FakeProvider(agent_replies("See https://example.org/assistant", ANSWER))
+    with app_for(tmp_path, fake) as client:
+        service = client.app.state.knowledge_service
+        session_id = service.create_knowledge_session("@home", CreateKnowledgeSessionInput()).id
+        service.create_session_turn(
+            session_id, CreateSessionMessageInput(content="Read https://example.org/prior."),
+        )
+        for reason in ("stopped", "failed"):
+            service.record_interrupted_question(
+                session_id, CreateSessionMessageInput(content=f"https://example.org/{reason}"),
+                reason,
+            )
+        tools = ToolContext(work_root=tmp_path / "work")
+        service.create_session_turn(
+            session_id,
+            CreateSessionMessageInput(
+                content="Compare these articles\n- https://example.org/current",
+                web=False, use_tools=True,
+            ),
+            tool_context=tools,
+        )
+    assert not tools.use_web
+    assert tools.given_urls == {
+        "https://example.org/current", "https://example.org/prior", "https://example.org/stopped",
+    }
+
+
+def test_stopped_comparison_keeps_the_whole_discussion_and_checks_each_table_row():
+    discussion = [
+        ("数字银行和传统银行怎么比较？", "先比较渠道和风控 [1]。"),
+        ("获客渠道呢？", "数字银行主要在线上获客 [1]。"),
+        ("传统银行呢？", "线下网点也能获客 [1]。"),
+        ("再说说成本", "成本结构取决于网点和系统 [1]。"),
+        ("风控有什么区别？", "要区分数据和审核流程 [1]。"),
+        ("还有哪些客户？", "小微企业也需要授信 [1]。"),
+        ("为什么平台也参与？", "平台连接交易场景 [1]。"),
+        ("展开第三点", "第三点讲平台获客 [1]。"),
+    ]
+    messages = []
+    for question, answer in discussion:
+        messages.extend([
+            SessionMessage(role="user", content=question, context_json="{}"),
+            SessionMessage(
+                role="assistant", content=answer, context_json="{}", citations_json='[{"ref":1}]',
+            ),
+        ])
+    stopped = "把之前的点放到表格里，我的意思是……"
+    messages.append(SessionMessage(
+        role="user", content=stopped, context_json='{"interrupted":"stopped"}',
+    ))
+    latest = "用表格比较数字银行和传统银行的区别"
+    focus = "比较两类银行的获客渠道与授信审核"
+    header = "| 维度 | 数字银行 | 传统银行 |"
+    rows = ["| 获客 | 线上 [1] | 网点 [1] |", "| 授信 | 线上审核 [2] | 面谈审核 [2] |"]
+    table = "\n".join([header, "| --- | --- | --- |", *rows])
+    plan = acts(search("search_library", "银行授信"), search("read_source", "1"))
+    fake = FakeProvider(agent_replies(
+        table, {**plan, "focus": focus, "quote": discussion[-1][1]}, ANSWER,
+        checked={"sentences": [
+            {"n": 1, "verdict": "nonfactual"},
+            {"n": 2, "verdict": "supported"},
+            {"n": 3, "verdict": "supported"},
+        ]},
+    ))
+    tools = Toolbox(
+        (lib(lambda _: [passage("授信", "数字银行线上审核，传统银行可面谈审核。")]),),
+        reader=lambda _: "数字银行在线上获客，传统银行也通过网点获客。",
+    )
+    result = run(
+        fake, tools, latest, history=conversation_history(messages),
+        pool=[passage("渠道", "两类银行的获客渠道不同。", 1)], brief="讨论平台获客",
+    )
+    assert result.content == table and result.checked and not result.rework
+    assert [s.tool for s in result.steps] == ["search_library", "read_source"]
+    plans = [r for r in fake.requests if is_planning(r)]
+    [write] = [r for r in fake.requests if WRITE_STAGE in r["messages"][-1]["content"]]
+    assert len(plans) == 2
+    expected = [{"role": m.role, "content": m.content} for m in messages]
+    expected.append({"role": "assistant", "content": STOPPED_MARKER})
+    for request in [*plans, write]:
+        assert request["messages"][0] == {"role": "system", "content": CORE_SYSTEM}
+        assert request["messages"][1:-1] == expected
+        assert f"Latest message:\n{latest}" in request["messages"][-1]["content"]
+    assert "Not settled by the sources:" not in str(fake.requests)
+    [grade] = [r for r in fake.requests if is_grading_notes(r)]
+    assert focus in grade["messages"][-1]["content"]
+    [check] = [r for r in fake.requests if is_sentence_checking(r)]
+    for row in rows:
+        assert f"{row} (Table header {header})" in check["messages"][-1]["content"]
+    checked_rows = [r for r in result.coverage["claims"] if "tableRow" in r]
+    assert [r["refs"] for r in checked_rows] == [[1], [2]]
+    assert all(r["verdict"] == "supported" for r in checked_rows)
+
+
+def test_plan_and_write_wire_prefix_only_appends_completed_exchanges():
+    fake = FakeProvider(agent_replies(
+        "Confirmed [1].", search("search_library", "trial"), ANSWER,
+        checked={"sentences": [{"n": 1, "verdict": "supported"}]},
+    ))
+    target = model("custom", kind="compatible", dialect="reasoning_effort")
+    agent = AskAgent(gateway(fake, target))
+    toolbox = Toolbox((lib(lambda _: [passage("Trial", "Confirmed.")]),))
+    history = []
+    pool = []
+    expected = [{"role": "system", "content": CORE_SYSTEM}]
+    for number, question in enumerate(("Find the result.", "Explain it.", "Compare both.")):
+        offset = len(fake.requests)
+        result = agent.run(
+            question, history, toolbox, target, "high", pool=pool,
+            brief=f"Focus {number}", cache_key="stable-session",
+        )
+        calls = [r for r in fake.requests[offset:] if r["messages"][0]["content"] == CORE_SYSTEM]
+        assert len(calls) == (3 if number == 0 else 2)
+        assert all(is_planning(r) for r in calls[:-1])
+        assert WRITE_STAGE in calls[-1]["messages"][-1]["content"]
+        for request in calls:
+            assert request["prompt_cache_key"] == "stable-session"
+            assert json.dumps(request["messages"][:-1]).encode() == json.dumps(expected).encode()
+        expected.extend([
+            {"role": "user", "content": question},
+            {"role": "assistant", "content": result.content},
+        ])
+        history.extend([Turn("user", question), Turn("assistant", result.content, target.ref)])
+        pool = result.evidence

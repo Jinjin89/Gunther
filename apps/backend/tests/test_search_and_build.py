@@ -151,12 +151,12 @@ def test_home_filing_resolves_web_citations_and_hits_by_url_doi_and_arxiv(tmp_pa
         final = "https://example.org/reading"
         doi = "10.12345/research"
         arxiv = "2405.01234"
-        arxiv_url = f"https://example.net/pdf/{arxiv}v4.pdf"
+        arxiv_url = f"https://arxiv.org/pdf/{arxiv}v4.pdf"
         other_doi = "10.12345/other-paper"
         web = [
             web_hit("Cited page", f"{final}#figure"),
             web_hit("Original URL", "HTTPS://EXAMPLE.ORG:443/landing#top"),
-            web_hit("DOI URL", "https://example.net/doi/10.12345%2FRESEARCH"),
+            web_hit("DOI URL", "https://doi.org/10.12345%2FRESEARCH"),
             web_hit("arXiv URL", arxiv_url),
             web_hit("Ordinary URL", f"https://example.net/stories/{arxiv}"),
         ]

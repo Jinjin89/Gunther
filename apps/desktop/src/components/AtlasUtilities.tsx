@@ -71,6 +71,7 @@ import { useModalFocusTrap } from "../shortcuts/useModalFocusTrap";
 import { LibraryFolderSettings } from "./LibraryFolderSettings";
 import { SemanticSearchSetting } from "./SemanticSearchSetting";
 import { ServiceSettings } from "./ServiceSettings";
+import { ToolsSettings } from "./ToolsSettings";
 import { SETTINGS_PANES, SettingsNav, useSettingsAttention, useSettingsPane } from "./SettingsLayout";
 import { DeveloperSettings } from "../developer/DeveloperSettings";
 import { TypographySettings } from "./TypographySettings";
@@ -1270,6 +1271,8 @@ export function SettingsPageV2({ theme, onTheme, onNotify }: { theme: ThemePrefe
       </section>
       <ServiceSettings onNotify={onNotify} only={["web_search"]} heading={{ title: "On the web", description: "Used by Ask only when you turn Web on in the composer. The key stays on this computer." }} />
     </>}
+
+    {pane === "tools" && <ToolsSettings onNotify={onNotify} />}
 
     {pane === "library" && <>
       <LibraryFolderSettings onNotify={onNotify} onCopy={(label, value) => void copyValue(label, value)} />
