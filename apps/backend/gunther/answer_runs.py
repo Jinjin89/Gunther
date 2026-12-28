@@ -114,16 +114,18 @@ class AnswerRun:
             watcher.loop.call_soon_threadsafe(watcher.queue.put_nowait, (name, data))
 
     def _replay(self) -> list[tuple[str, dict[str, Any]]]:
-        """What happened so far, with the text joined into one piece."""
+        """Join adjacent chunks of a single draft without moving any control events."""
 
         out: list[tuple[str, dict[str, Any]]] = []
         for name, data in self.events:
-            # Text joins only within one section (an output's sections are written in turn).
             if (
                 name == "text"
                 and out
                 and out[-1][0] == "text"
-                and out[-1][1].get("section") == data.get("section")
+                and all(
+                    out[-1][1].get(key) == data.get(key)
+                    for key in ("section", "draftId", "phase")
+                )
             ):
                 out[-1] = ("text", {**data, "text": out[-1][1]["text"] + data["text"]})
             else:

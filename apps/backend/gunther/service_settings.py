@@ -19,12 +19,13 @@ import json
 import logging
 import os
 import re
+import secrets
 import socket
 import tempfile
 import threading
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
-from dataclasses import dataclass, field
+from contextlib import ExitStack, suppress
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -32,13 +33,24 @@ from urllib.parse import urlsplit
 
 import httpx
 import idna
+from openai import OpenAI
 from pydantic import TypeAdapter, ValidationError
 
 from gunther import speech_registry
 from gunther.config import Settings
+from gunther.llm import (
+    ModelError,
+    ModelGateway,
+    ModelInfo,
+    StepRequest,
+    ToolSpecWire,
+    WireItem,
+)
 from gunther.mobile_gateway_pki import normalize_public_https_origin
+from gunther.model_profiles import Effort, ResolvedWireApi, messages_endpoint, messages_headers
 from gunther.model_registry import LEGACY_KEYS, RegistryError, clean_provider, clean_roles
 from gunther.online_search import check_key as check_tavily_key
+from gunther.provider_settings import provider_fingerprint
 from gunther.schemas import FeedPreferencesOut
 from gunther.web_capture import WebCaptureValidationError, _public_address, is_blocked_ipv6
 
@@ -197,14 +209,19 @@ def normalize_feed_bridge_url(raw: str) -> str:
 
 
 async def list_models(
-    base_url: str, api_key: str | None, service_name: str, *, key_optional: bool = False
+    base_url: str, api_key: str | None, service_name: str, *, key_optional: bool = False,
+    wire_api: ResolvedWireApi = "chat",
 ) -> tuple[CheckResult, list[str]]:
-    """Ask an OpenAI-style API for its models: proves the address and the key."""
+    """Check the address and key using the configured provider's model directory."""
 
     if not api_key and not key_optional:
         return CheckResult(False, "Add an API key first."), []
-    url = f"{base_url.rstrip('/')}/models"
-    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    if wire_api == "messages":
+        url = messages_endpoint(base_url, "models")
+        headers = messages_headers(api_key)
+    else:
+        url = f"{base_url.rstrip('/')}/models"
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     try:
         async with httpx.AsyncClient(timeout=CHECK_TIMEOUT_SECONDS) as client:
             response = await client.get(url, headers=headers)
@@ -227,6 +244,46 @@ async def list_models(
     except (ValueError, TypeError, KeyError, AttributeError):
         listed = []
     return CheckResult(True, "Connected, and the key works."), sorted(set(listed))
+
+
+def probe_provider_tools(model: ModelInfo, *, effort: Effort = "high") -> dict[str, Any]:
+    """Verify call identity and replay without sending any library or conversation data."""
+    tool = ToolSpecWire(
+        "read_nonce", "Return a random verification token.",
+        {"type": "object", "properties": {}, "additionalProperties": False},
+    )
+    wire = model.resolved_capabilities.wire_api
+    request = StepRequest(
+        "Call read_nonce once with no arguments. After its result, reply only with the token.",
+        (WireItem("user", "Start the tool verification."),), tools=(tool,),
+        parallel_tool_calls=False, wire_api=wire,
+        effort=effort if wire == "messages" else None,
+    )
+    result = {"ok": False, "modelId": model.model_id, "wireApi": request.wire_api}
+    try:
+        with ExitStack() as stack:
+            transport = stack.enter_context(httpx.Client(timeout=CHECK_TIMEOUT_SECONDS))
+            client: httpx.Client | OpenAI = transport
+            if request.wire_api != "messages":
+                client = stack.enter_context(OpenAI(
+                    base_url=model.base_url, api_key=model.api_key or "not-needed",
+                    timeout=CHECK_TIMEOUT_SECONDS, max_retries=0, http_client=transport,
+                ))
+            gateway = ModelGateway([model], client_factory=lambda _: client)
+            first = gateway.step(model, request)
+            if len(first.calls) != 1:
+                return result
+            call = first.calls[0]
+            if call.name != tool.name or call.arguments:
+                return result
+            nonce = secrets.token_hex(16)
+            output = WireItem("tool_result", nonce, call_id=call.call_id, tool_name=tool.name)
+            follow_up = replace(request, items=(*request.items, first.item, output))
+            final = gateway.step(model, follow_up)
+            result["ok"] = not final.calls and final.text.strip() == nonce
+    except (ModelError, httpx.HTTPError):
+        return result
+    return result
 
 
 async def _check_web_search(settings: Settings) -> CheckResult:
@@ -519,6 +576,8 @@ class ServiceSettingsStore:
         self.path = path
         self._lock = threading.Lock()
         self._values: dict[str, Any] = {}
+        # Test can precede creation, when there is no stable provider ID yet.
+        self._pending_model_checks: dict[str, dict[str, Any]] = {}
         self._checks: dict[str, dict[str, Any]] = {}
         # None until someone saves them: the environment's model is used meanwhile.
         self._providers: list[dict[str, Any]] | None = None
@@ -706,7 +765,19 @@ class ServiceSettingsStore:
         """Saved providers and roles, or None for each not saved yet."""
 
         with self._lock:
-            return copy.deepcopy(self._providers), copy.deepcopy(self._roles)
+            providers = copy.deepcopy(self._providers)
+            for provider in providers or ():
+                check = self._checks.get(f"provider:{provider['id']}", {})
+                probe = check.get("toolProbe")
+                if (
+                    isinstance(probe, dict) and (probe.get("ok") or probe.get("models"))
+                    and probe.get("wireApi") in ("chat", "responses", "messages")
+                    and check.get("fingerprint") == provider_fingerprint(
+                        provider, provider.get("apiKey"),
+                    )
+                ):
+                    provider["_toolProbe"] = copy.deepcopy(probe)
+            return providers, copy.deepcopy(self._roles)
 
     def _save_provider_settings(
         self, candidates: dict[str, Any], legacy_keys: tuple[str, ...] = ()
@@ -719,7 +790,19 @@ class ServiceSettingsStore:
                 changes["_values"] = {
                     key: value for key, value in self._values.items() if key not in legacy_keys
                 }
+            pending = []
+            if changes.get("_providers") and self._pending_model_checks:
+                checks = self._checks.copy()
+                for provider in changes["_providers"]:
+                    fingerprint = provider_fingerprint(provider, provider.get("apiKey"))
+                    if saved := self._pending_model_checks.get(fingerprint):
+                        checks[f"provider:{provider['id']}"] = saved
+                        pending.append(fingerprint)
+                if pending:
+                    changes["_checks"] = checks
             listeners = self._commit_settings(changes)
+            for fingerprint in pending:
+                self._pending_model_checks.pop(fingerprint, None)
         for listener in listeners:
             listener()
 
@@ -730,6 +813,11 @@ class ServiceSettingsStore:
     ) -> None:
         """Save providers and/or roles, already checked (see model_registry)."""
 
+        if providers is not None:
+            # Runtime capability evidence lives solely in the fingerprinted check.
+            providers = [
+                {k: v for k, v in provider.items() if k != "_toolProbe"} for provider in providers
+            ]
         self._save_provider_settings(
             {"_providers": providers, "_roles": roles}, LEGACY_KEYS if providers is not None else ()
         )
@@ -850,6 +938,13 @@ class ServiceSettingsStore:
             listener()
         return candidate.copy()
 
+    def remember_model_probe(self, result: dict[str, Any]) -> None:
+        """Bind an unsaved draft's check to its exact settings until Save."""
+        with self._lock:
+            self._pending_model_checks[result["fingerprint"]] = {
+                **copy.deepcopy(result), "checkedAt": _now(),
+            }
+
     def record_provider_check(
         self,
         namespace: Literal["provider", "speech", "tts"],
@@ -857,12 +952,26 @@ class ServiceSettingsStore:
         entry: dict[str, Any],
     ) -> None:
         with self._lock:
-            self._checks[f"{namespace}:{provider_id}"] = {**entry, "checkedAt": _now()}
+            key = f"{namespace}:{provider_id}"
+            previous = self._checks.get(key, {})
+            if (
+                namespace == "provider" and "toolProbe" not in entry
+                and previous.get("fingerprint") == entry.get("fingerprint")
+                and "toolProbe" in previous
+            ):
+                entry = {**entry, "toolProbe": previous["toolProbe"]}
+            self._checks[key] = {**entry, "checkedAt": _now()}
+            refresh = (
+                namespace == "provider" and previous.get("toolProbe") != entry.get("toolProbe")
+            )
+            listeners = list(self._model_listeners) if refresh else []
             try:
                 self._write()
             except OSError:
                 check = "voice sample" if namespace == "tts" else "connection test"
                 logger.warning("The result of a %s could not be saved", check, exc_info=True)
+        for listener in listeners:
+            listener()
 
     def provider_check(
         self, namespace: Literal["provider", "speech", "tts"], provider_id: str, fingerprint: str
@@ -872,7 +981,10 @@ class ServiceSettingsStore:
         with self._lock:
             entry = self._checks.get(f"{namespace}:{provider_id}")
             if entry and entry.get("fingerprint") == fingerprint:
-                return {key: entry[key] for key in ("ok", "message", "warning", "checkedAt")}
+                result = {key: entry[key] for key in ("ok", "message", "warning", "checkedAt")}
+                if namespace == "provider" and isinstance(entry.get("toolProbe"), dict):
+                    result["toolProbe"] = copy.deepcopy(entry["toolProbe"])
+                return result
         return None
 
     def subscribe(

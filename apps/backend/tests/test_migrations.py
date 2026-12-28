@@ -110,8 +110,68 @@ def test_empty_database_is_created_and_versioned(tmp_path: Path) -> None:
             (39, "feeds_v2_structured_and_bridge"),
             (40, "feed_entry_absence_tracking"),
             (41, "feeds_pro"),
+            (42, "ask_v4_transcript"),
+            (43, "source_text_snapshots"),
         ]
         assert get_schema_version(engine) == LATEST_SCHEMA_VERSION
+    finally:
+        engine.dispose()
+
+
+def test_v42_widens_existing_approval_cards_and_repairs_transcript_indexes(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path)
+    try:
+        approvals = Base.metadata.tables["tool_approvals"]
+        with engine.begin() as connection:
+            # Install the prior CHECK before the baseline adopts the database.
+            ddl = str(CreateTable(approvals).compile(connection))
+            connection.exec_driver_sql(ddl.replace("'web_search',", ""))
+            connection.execute(approvals.insert().values(
+                id="existing", kind="web_url", title="Open", summary="Reviewed URL",
+                payload_json="{}", payload_digest="a" * 64,
+            ))
+        run_migrations(engine, Base.metadata, MIGRATIONS[:41])
+        with engine.begin() as connection:
+            connection.exec_driver_sql("DROP TABLE ask_transcript_entries")
+        run_migrations(engine, Base.metadata)
+        with engine.begin() as connection:
+            assert connection.scalar(select(approvals.c.payload_digest)) == "a" * 64
+            connection.execute(approvals.insert().values(
+                id="search", kind="web_search", title="Search", summary="Reviewed queries",
+                payload_json="{}", payload_digest="b" * 64,
+            ))
+            connection.exec_driver_sql("DROP INDEX ix_ask_transcript_session_turn")
+            MIGRATIONS[41].upgrade(connection, Base.metadata)
+            assert connection.scalar(select(approvals.c.id).where(approvals.c.id == "search"))
+        indexes = inspect(engine).get_indexes("ask_transcript_entries")
+        assert "ix_ask_transcript_session_turn" in {index["name"] for index in indexes}
+    finally:
+        engine.dispose()
+
+
+def test_v43_adds_note_snapshots_to_existing_sources(tmp_path: Path) -> None:
+    engine = make_engine(tmp_path)
+    try:
+        run_migrations(engine, Base.metadata, MIGRATIONS[:42])
+        with engine.begin() as connection:
+            connection.exec_driver_sql("DROP TABLE source_text_snapshots")
+            connection.execute(Source.__table__.insert().values(
+                id="note", title="Existing note", kind="note", content="Original", content_hash="a",
+            ))
+
+        run_migrations(engine, Base.metadata)
+        with engine.begin() as connection:
+            MIGRATIONS[42].upgrade(connection, Base.metadata)
+            assert connection.scalar(select(Source.content)) == "Original"
+        schema = inspect(engine)
+        assert any(
+            index["column_names"] == ["source_id", "created_at"]
+            for index in schema.get_indexes("source_text_snapshots")
+        )
+        assert any(
+            key["constrained_columns"] == ["source_id"] and key["options"]["ondelete"] == "CASCADE"
+            for key in schema.get_foreign_keys("source_text_snapshots")
+        )
     finally:
         engine.dispose()
 
@@ -652,6 +712,7 @@ def test_v10_upgrade_backfills_evidence_without_rewriting_original(tmp_path: Pat
         "artifact_assets",
         "artifact_audio",  # v34
         *ARTIFACT_CONVERSATION_TABLES,  # v27
+        "source_text_snapshots",  # v43
     }
     legacy = MetaData()
     for table in Base.metadata.sorted_tables:

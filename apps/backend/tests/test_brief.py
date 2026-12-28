@@ -4,10 +4,12 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
-from fake_models import FakeProvider, agent_replies, gateway, is_keeping_brief, is_planning
+import pytest
+from fake_models import FakeProvider, agent_replies, gateway, is_keeping_brief, model
 from test_agent import SIDECAR, app_for, ready_session
 
 from evals.sse import ask_turn
+from gunther.ask_turns import AskTurns
 from gunther.brief import (
     Brief,
     BriefKeeper,
@@ -210,33 +212,47 @@ def brief_of(client, session_id: str) -> dict:
     return client.get(f"/api/sessions/{session_id}", headers=SIDECAR).json()["brief"]
 
 
-def test_a_brief_behind_by_one_answer_is_caught_up_before_the_next_question(
-    tmp_path: Path,
+@pytest.fixture(autouse=True)
+def queued_briefs(monkeypatch) -> list[str]:
+    """Drain scheduled exchanges explicitly so refresh and edit tests control the cursor."""
+    pending = []
+    monkeypatch.setattr(AskTurns, "_schedule_brief", lambda self, sid: pending.append(sid))
+    return pending
+
+
+def test_each_answer_schedules_an_analysis_refresh_in_conversation_order(
+    tmp_path: Path, queued_briefs: list[str],
 ) -> None:
     fake = FakeProvider(
         agent_replies(
             "CD3D marks T cells [1].",
-            {"action": "search_library", "query": "CD3D"},
             {"action": "answer"},
             brief={"goal": "Learn markers", "open": ["Which tissue?"]},
         )
     )
     with app_for(tmp_path, fake) as client:
+        service = client.app.state.knowledge_service
+        writer, analysis = model(), model("deepseek-pro")
+        roles = {"ask": (writer.ref, "high"), "analysis": (analysis.ref, "low")}
+        service.models = gateway(fake, writer, analysis, roles=roles)
         session_id = ready_session(client)
-        first = ask(client, session_id)
-        assert brief_of(client, session_id)["goal"] == ""  # the page has not asked yet
+        ask(client, session_id)
+        assert queued_briefs == [session_id]
+        second = ask(client, session_id, "And in the lung?")
+        assert queued_briefs == [session_id, session_id]
         assert requests_of(fake, is_keeping_brief) == []
-        ask(client, session_id, "And in the lung?")
+        assert all(request["model"] == writer.model_id for request in fake.requests)
+
+        saved = service.refresh_brief(session_id)
+        assert saved.through_message_id == second["assistantMessage"]["id"]
+        assert service.refresh_brief(session_id) == saved
         keepers = requests_of(fake, is_keeping_brief)
-        assert len(keepers) == 1
-        last_planning = max(i for i, r in enumerate(fake.requests) if is_planning(r))
-        assert fake.requests.index(keepers[0]) < last_planning
-        # It read the first exchange, with the answer's sources in the conversation's numbers.
-        prompt = str(keepers[0]["messages"][-1]["content"])
-        assert "Latest message:\nCD3D?" in prompt and "CD3D marks T cells [1]." in prompt
-        saved = brief_of(client, session_id)
-    assert saved["goal"] == "Learn markers" and saved["open"] == ["Which tissue?"]
-    assert saved["throughMessageId"] == first["assistantMessage"]["id"]
+        assert [request["model"] for request in keepers] == [analysis.model_id] * 2
+        first, followup = [request["messages"][-1]["content"] for request in keepers]
+        assert "Latest message:\nCD3D?" in first and "CD3D marks T cells [1]." in first
+        assert "Current brief:\nGoal: Learn markers" in followup
+        assert "Latest message:\nAnd in the lung?" in followup
+        assert saved.goal == "Learn markers" and saved.open == ["Which tissue?"]
 
 
 def test_refresh_folds_in_the_last_answer_once_and_a_failure_can_be_retried(
@@ -278,7 +294,7 @@ def test_refresh_folds_in_the_last_answer_once_and_a_failure_can_be_retried(
         assert client.post("/api/sessions/nope/brief/refresh", headers=SIDECAR).status_code == 404
 
 
-def test_the_brief_reaches_the_planner_and_writer(tmp_path: Path) -> None:
+def test_only_the_followup_receives_the_refreshed_brief(tmp_path: Path) -> None:
     fake = FakeProvider(
         agent_replies(
             "CD3D marks T cells [1].",
@@ -290,19 +306,17 @@ def test_the_brief_reaches_the_planner_and_writer(tmp_path: Path) -> None:
     with app_for(tmp_path, fake) as client:
         session_id = ready_session(client)
         ask(client, session_id)
-        client.post(f"/api/sessions/{session_id}/brief/refresh", headers=SIDECAR)
+        first = next(r for r in fake.requests if r.get("tools"))
+        client.app.state.knowledge_service.refresh_brief(session_id)
         fake.requests.clear()
         ask(client, session_id, "And the lung?")
-    planning = requests_of(fake, is_planning)[0]["messages"][-1]["content"]
-    brief = "Goal: Brief the mayor\nConstraints:\n- Under one page"
-    writing = [
-        r["messages"][-1]["content"]
-        for r in fake.requests
-        if not r.get("response_format") and "And the lung?" in r["messages"][-1]["content"]
-    ]
-    assert writing
-    for prompt in (planning, writing[0]):
-        assert prompt.index("The pool:") < prompt.index(brief) < prompt.index("And the lung?")
+    followup = next(r for r in fake.requests if r.get("tools"))
+    messages = followup["messages"]
+    assert messages[:len(first["messages"])] == first["messages"]
+    assert messages[-1]["role"] == "user"
+    settings = json.loads(messages[-1]["content"].split("\n", 1)[1].split("\n\n", 1)[0])
+    assert settings["brief"] == "Goal: Brief the mayor\nConstraints:\n- Under one page"
+    assert messages[-1]["content"].endswith("Current request:\nAnd the lung?")
 
 
 def test_brief_patch_schema_declares_optional_message_id(tmp_path: Path) -> None:

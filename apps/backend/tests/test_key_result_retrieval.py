@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 
 import pytest
-from fake_models import FakeProvider, agent_replies, studio_task
+from fake_models import FakeProvider, agent_replies, library_search_result, studio_task
 from test_artifact_agent import turn
 from test_key_results import checks, create_session, list_results, old_answer, setup
 from test_outputs import (
@@ -60,20 +60,26 @@ def test_ask_points_to_an_original_passage_once(tmp_path: Path, monkeypatch, ord
             return found
 
         monkeypatch.setattr(worker.index, "retrieve", search)
+        # Exercise retrieval even when the complete note would fit in the opening turn.
+        monkeypatch.setattr(
+            client.app.state.knowledge_service, "preload_scope_evidence", lambda *a, **kw: ([], ""),
+        )
 
         def write(request):
-            prompt = request["messages"][-1]["content"]
-            _, rest = prompt.split("The pool:\n", 1)
-            pool, after = rest.split("\n</evidence>", 1)
-            assert ORIENTATION in after and f"- {RESULT} See [1]." in after
-            assert pool.count("(library · ") == 1
-            assert PASSAGE in pool and RESULT not in pool
-            assert "[2]" not in pool
+            observation = library_search_result(request)
+            [passage] = observation["results"]
+            assert passage["kind"] == "library" and passage["ref"] == 1
+            assert passage["anchor"]["block_id"] == original["blockId"]
+            assert passage["anchor"]["source_revision_id"] == original["revisionId"]
+            assert PASSAGE in passage["text"] and RESULT not in json.dumps(passage)
+            assert observation["leads"] == [f"- {RESULT} See [1]."]
             return ANSWER
 
         def check(request):
-            prompt = request["messages"][-1]["content"]
-            assert PASSAGE in prompt and RESULT not in prompt
+            # V1 replays the evidence and its orientation, then appends a private inventory.
+            [passage] = library_search_result(request)["results"]
+            assert PASSAGE in passage["text"] and RESULT not in json.dumps(passage)
+            assert RESULT not in request["messages"][-1]["content"]
             return checks("supported")
 
         fake.replies[:] = [agent_replies(
@@ -118,7 +124,8 @@ def test_ask_requires_a_complete_origin_in_its_source_and_section_scope(tmp_path
 
         def write(request):
             prompt = request["messages"][-1]["content"]
-            assert ORIENTATION not in prompt and RESULT not in prompt and PASSAGE not in prompt
+            assert not library_search_result(request).get("leads")
+            assert RESULT not in prompt and PASSAGE not in prompt
             return "No matching passage."
 
         fake.replies[:] = [agent_replies(

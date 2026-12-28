@@ -172,6 +172,27 @@ class Source(Base):
     )
 
 
+class SourceTextSnapshot(Base):
+    """The exact text and provenance replaced by a single library edit."""
+
+    __tablename__ = "source_text_snapshots"
+    __table_args__ = (Index("ix_source_text_snapshots_source_created", "source_id", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    source_id: Mapped[str] = mapped_column(ForeignKey("sources.id", ondelete="CASCADE"))
+    revision_id: Mapped[str | None] = mapped_column(ForeignKey("revisions.id", ondelete="SET NULL"))
+    previous_title: Mapped[str] = mapped_column(String(160))
+    previous_content: Mapped[str] = mapped_column(Text)
+    previous_content_hash: Mapped[str] = mapped_column(String(64))
+    previous_head_revision_id: Mapped[str | None] = mapped_column(
+        ForeignKey("source_revisions.id", ondelete="SET NULL")
+    )
+    new_head_revision_id: Mapped[str | None] = mapped_column(
+        ForeignKey("source_revisions.id", ondelete="SET NULL")
+    )
+    created_at: Mapped[datetime] = mapped_column(default=utc_now)
+
+
 class WebSnapshot(Base):
     """Immutable provenance for a web response captured as a Source and Asset."""
 
@@ -758,6 +779,33 @@ class KnowledgeSession(Base):
     )
 
 
+class AskTranscriptEntry(Base):
+    """Private, append-only provider replay scoped to a conversation epoch."""
+
+    __tablename__ = "ask_transcript_entries"
+    __table_args__ = (
+        Index("ux_ask_transcript_epoch_seq", "session_id", "epoch_id", "seq", unique=True),
+        Index("ix_ask_transcript_session_turn", "session_id", "turn_message_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    session_id: Mapped[str] = mapped_column(
+        ForeignKey("knowledge_sessions.id", ondelete="CASCADE"), index=True
+    )
+    branch_head_id: Mapped[str | None] = mapped_column(String(64))
+    epoch_id: Mapped[str] = mapped_column(String(64))
+    seq: Mapped[int] = mapped_column(Integer)
+    turn_message_id: Mapped[str | None] = mapped_column(String(64))
+    event_type: Mapped[str] = mapped_column(String(24))
+    wire_api: Mapped[str] = mapped_column(String(24))
+    profile_digest: Mapped[str] = mapped_column(String(64))
+    payload_json: Mapped[str] = mapped_column(Text)
+    call_ids_json: Mapped[str] = mapped_column(Text, default="[]", server_default="[]")
+    deps_json: Mapped[str] = mapped_column(Text, default="{}", server_default="{}")
+    integrity_digest: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(default=utc_now)
+
+
 class SessionMessage(Base):
     __tablename__ = "session_messages"
 
@@ -1251,7 +1299,7 @@ class ToolApproval(Base):
     __table_args__ = (
         CheckConstraint(
             "kind IN ('packages','packages_lookup','save_library','export_folder','web_url',"
-            "'command','mcp_call','organize')"
+            "'web_search','command','mcp_call','organize')"
         ),
         CheckConstraint("status IN ('pending','approved','rejected','expired','consumed')"),
         Index("ix_tool_approvals_status_session", "status", "session_id"),

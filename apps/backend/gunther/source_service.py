@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Iterator
+import sqlite3
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from threading import Lock
 from typing import Literal
 
 from sqlalchemy import and_, delete, or_, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, selectinload
 
 from gunther.actions_store import (
@@ -19,6 +20,7 @@ from gunther.actions_store import (
     is_derived_source,
     parse_source_origin,
 )
+from gunther.content import includes_quote
 from gunther.database import session_scope
 from gunther.extraction import (
     CandidateAssertion,
@@ -26,7 +28,7 @@ from gunther.extraction import (
     analysis_job_key,
     normalize_predicate,
 )
-from gunther.knowledge_index import enqueue, enqueue_asset_parse
+from gunther.knowledge_index import current_reading, enqueue, enqueue_asset_parse
 from gunther.llm import AnalysisNeedsModel
 from gunther.models import (
     Assertion,
@@ -40,7 +42,9 @@ from gunther.models import (
     ProcessingJob,
     Revision,
     Source,
+    SourceDigest,
     SourceIndexHead,
+    SourceTextSnapshot,
     WebSnapshot,
     utc_now,
 )
@@ -65,10 +69,31 @@ from gunther.schemas import (
     SourceSummaryOut,
     UpdateAssertionStatusInput,
     UpdateNotebookNoteInput,
+    UpdateSourceContentInput,
     WebSnapshotOut,
 )
 from gunther.service_records import HOME_SCOPE, _id, _timestamp
 from gunther.source_identity import source_fingerprint
+
+
+class SourceEditConflict(ValueError):
+    """An edit that cannot be applied to the current library state."""
+
+
+_STALE_NOTE = "This note changed elsewhere. Reload before saving your edits."
+_DUPLICATE_NOTE = "Another source already has this exact title and content."
+
+
+def can_edit_source_content(session: Session, source: Source) -> bool:
+    """Only a live text capture with no attached provenance can change in place."""
+    return (
+        source.trashed_at is None
+        and source.kind == "note"
+        and source.asset_id is None
+        and source.origin_json is None
+        and source_recording_reference(source.content) is None
+        and session.scalar(select(WebSnapshot.id).where(WebSnapshot.source_id == source.id)) is None
+    )
 
 
 def _normalized_label(value: str) -> str:
@@ -439,13 +464,7 @@ class SourceService:
                     if session.get(SourceIndexHead, source.id) is None:
                         self.index.add_source(session, source)
                     if content:
-                        # Commit the readable index and analysis job with the source.
-                        job = enqueue(
-                            session, source.id, "extract_assertions",
-                            analysis_job_key(source.id, source.content_hash),
-                        )
-                        if self.extractor is None:
-                            job.state, job.error = "needs_model", str(AnalysisNeedsModel())
+                        self._enqueue_analysis(session, source)
                 session.flush()
                 return ImportResultOut(
                     source=self._source_summary(session, source),
@@ -465,6 +484,14 @@ class SourceService:
                     existing,
                     payload.knowledge_base_id,
                 )
+
+    def _enqueue_analysis(self, session: Session, source: Source) -> None:
+        job = enqueue(
+            session, source.id, "extract_assertions",
+            analysis_job_key(source.id, source.content_hash), requeue_if_terminal=True,
+        )
+        if self.extractor is None and job.state != "running":
+            job.state, job.error = "needs_model", str(AnalysisNeedsModel())
 
     def store_source_extraction(
         self, session: Session, source: Source, extraction: ExtractionPayload
@@ -506,20 +533,64 @@ class SourceService:
                 )
             )
 
-    def replace_source_analysis(
-        self, session: Session, source: Source, extraction: ExtractionPayload,
-    ) -> None:
-        """Replace stale model drafts while retaining reviewed and matching claims."""
+    def _analysis_candidates(
+        self, session: Session, source: Source,
+    ) -> Sequence[tuple[Assertion, bool]]:
+        """Reviewed claims take precedence over replaceable model drafts."""
         from_analysis = select(Revision.id).where(
             Revision.target_id == Assertion.id,
             Revision.target_type == "assertion",
             Revision.action == "created",
             Revision.actor == "extractor:model",
         ).exists()
-        unreviewed = and_(from_analysis, Assertion.status == "provisional").label("unreviewed")
-        previous = session.execute(self._assertion_query().add_columns(unreviewed).where(
+        reviewed = select(Revision.id).where(
+            Revision.target_id == Assertion.id,
+            Revision.target_type == "assertion",
+            Revision.actor == "user",
+        ).exists()
+        unreviewed = and_(
+            from_analysis, ~reviewed, Assertion.status == "provisional",
+        ).label("unreviewed")
+        return session.execute(self._assertion_query().add_columns(unreviewed).where(
             Assertion.source_id == source.id,
-        ).order_by(unreviewed, Assertion.created_at, Assertion.id)).all()
+        ).order_by(unreviewed, Assertion.created_at, Assertion.id)).tuples().all()
+
+    @staticmethod
+    def _discard_drafts(session: Session, replaced: list[Assertion]) -> None:
+        if not replaced:
+            return
+        fragments = {link.fragment_id for row in replaced for link in row.evidence_links}
+        session.execute(delete(Assertion).where(Assertion.id.in_([row.id for row in replaced])))
+        session.execute(delete(Fragment).where(
+            Fragment.id.in_(fragments), ~Fragment.evidence_links.any(),
+        ))
+
+    def _retire_removed_quotes(self, session: Session, source: Source) -> None:
+        """Retire unsupported drafts in the edit transaction, even with Analysis offline."""
+        body = " ".join(source.content.split())
+        drafts = []
+        for claim, unreviewed in self._analysis_candidates(session, source):
+            if any(
+                link.fragment.source_id == source.id and includes_quote(body, link.fragment.content)
+                for link in claim.evidence_links
+            ):
+                continue
+            if unreviewed:
+                drafts.append(claim)
+            elif claim.status != "disputed":
+                claim.status = "disputed"
+                session.add(Revision(
+                    id=_id("rev"), target_type="assertion", target_id=claim.id,
+                    action="marked_disputed", actor="system",
+                    reason="Supporting passage changed or removed in note edit",
+                ))
+        self._discard_drafts(session, drafts)
+
+    def replace_source_analysis(
+        self, session: Session, source: Source, extraction: ExtractionPayload,
+    ) -> None:
+        """Replace stale model drafts while retaining reviewed and matching claims."""
+        previous = self._analysis_candidates(session, source)
         available = {
             _assertion_key(claim.subject_label, claim.predicate, claim.object_label,
                            claim.evidence_quote): claim
@@ -536,12 +607,7 @@ class SourceService:
                 del available[key]
             if can_replace and not matching:
                 replaced.append(assertion)
-        if replaced:
-            fragments = {link.fragment_id for row in replaced for link in row.evidence_links}
-            session.execute(delete(Assertion).where(Assertion.id.in_([row.id for row in replaced])))
-            session.execute(delete(Fragment).where(
-                Fragment.id.in_(fragments), ~Fragment.evidence_links.any(),
-            ))
+        self._discard_drafts(session, replaced)
 
         self.store_source_extraction(
             session, source, extraction.model_copy(update={"assertions": list(available.values())}),
@@ -770,28 +836,115 @@ class SourceService:
                 import_result=imported,
             )
 
-    def rename_source(self, source_id: str, title: str) -> SourceSummaryOut:
-        """A name the user chose; later model or paper titles leave it alone."""
+    @staticmethod
+    def _source_for_update(session: Session, source_id: str) -> Source:
+        # Reserve the write before comparing the editor's version, even for a no-op.
+        connection = session.connection()
+        if connection.dialect.name == "sqlite":
+            try:
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+            except OperationalError as error:
+                if getattr(error.orig, "sqlite_errorcode", None) not in {
+                    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+                }:
+                    raise
+                raise SourceEditConflict("The library is busy. Try saving again.") from error
+        source = session.get(Source, source_id, with_for_update=True)
+        if source is None or source.trashed_at is not None:
+            raise LookupError(f"Source {source_id} was not found")
+        return source
 
+    @staticmethod
+    def _record_source_change(session: Session, source: Source, action: str) -> Revision:
+        revision = Revision(
+            id=_id("rev"), target_type="source", target_id=source.id, action=action, actor="user",
+        )
+        session.add(revision)
+        session.flush()
+        return revision
+
+    def _rename_source(self, session: Session, source: Source, title: str) -> None:
+        """Keep the capture identity and all evidence pins for a title change."""
+        title = title.strip()[:160]
+        if title != source.title:
+            source.title = title
+            summary = session.scalar(
+                select(SourceDigest).join(SourceIndexHead, current_reading(SourceDigest))
+                .where(SourceDigest.source_id == source.id)
+            )
+            if summary and summary.markdown.startswith("# "):
+                _, newline, body = summary.markdown.partition("\n")
+                heading = " ".join(title.splitlines())
+                summary.markdown = f"# {heading}{newline}{body}"
+                summary.updated_at = utc_now()
+            self._record_source_change(session, source, "renamed")
+
+    def rename_source(
+        self, source_id: str, title: str, expected_title: str | None = None,
+    ) -> SourceSummaryOut:
         with session_scope(self.sessions) as session:
-            source = session.get(Source, source_id)
-            if source is None or source.trashed_at is not None:
-                raise LookupError(f"Source {source_id} was not found")
-            title = title.strip()[:160]
-            if title != source.title:
-                source.title = title
-                session.add(
-                    Revision(
-                        id=_id("rev"),
-                        target_type="source",
-                        target_id=source.id,
-                        action="renamed",
-                        actor="user",
-                        reason=None,
-                    )
-                )
-                session.flush()
+            source = self._source_for_update(session, source_id)
+            if expected_title is not None and source.title != expected_title:
+                raise SourceEditConflict(_STALE_NOTE)
+            self._rename_source(session, source, title)
             return self._source_summary(session, source)
+
+    def update_source_content(
+        self, source_id: str, payload: UpdateSourceContentInput,
+    ) -> SourceDetailOut:
+        with session_scope(self.sessions) as session:
+            source = self._source_for_update(session, source_id)
+            if not can_edit_source_content(session, source):
+                raise SourceEditConflict("Only plain-text library notes can be edited.")
+            if (
+                source.content_hash != payload.expected_content_hash
+                or source.title != payload.expected_title
+            ):
+                raise SourceEditConflict(_STALE_NOTE)
+            if source_recording_reference(payload.content) is not None:
+                raise ValueError("A library note cannot link to a local recording.")
+
+            title = payload.title if payload.title is not None else source.title
+            if not title.strip():
+                raise ValueError("A name cannot be blank")
+            if payload.content != source.content:
+                self._replace_source_text(session, source, title, payload.content)
+            elif title != source.title:
+                self._rename_source(session, source, title)
+            return self._source_detail(session, source)
+
+    def _replace_source_text(
+        self, session: Session, source: Source, title: str, content: str,
+    ) -> None:
+        fingerprint = source_fingerprint(title, source.kind, content)
+        duplicate = session.scalar(select(Source.id).where(
+            Source.content_hash == fingerprint, Source.id != source.id,
+        ))
+        if duplicate is not None:
+            raise SourceEditConflict(_DUPLICATE_NOTE)
+
+        head = session.get(SourceIndexHead, source.id)
+        snapshot = SourceTextSnapshot(
+            id=_id("snap"), source_id=source.id,
+            previous_title=source.title, previous_content=source.content,
+            previous_content_hash=source.content_hash,
+            previous_head_revision_id=head.revision_id if head else None,
+        )
+        source.title, source.content, source.content_hash = title, content, fingerprint
+        try:
+            session.flush()
+        except IntegrityError as error:
+            # Only this source is dirty here. Its fingerprint is the unique field changing.
+            if getattr(error.orig, "sqlite_errorcode", None) != sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+                raise
+            raise SourceEditConflict(_DUPLICATE_NOTE) from error
+
+        self._retire_removed_quotes(session, source)
+        snapshot.new_head_revision_id = self.index.add_source(session, source).id
+        self._enqueue_analysis(session, source)
+        snapshot.revision_id = self._record_source_change(session, source, "edited").id
+        session.add(snapshot)
+        session.flush()
 
     @staticmethod
     def _source_analysis_job(session: Session, source: Source) -> ProcessingJob | None:
@@ -826,48 +979,55 @@ class SourceService:
             source = session.get(Source, source_id)
             if source is None:
                 raise LookupError(f"Source {source_id} was not found")
-            summary = self._source_summary(session, source)
-            assertions = session.scalars(
-                self._assertion_query().where(Assertion.source_id == source_id)
-            ).all()
-            snapshot = session.scalar(select(WebSnapshot).where(WebSnapshot.source_id == source_id))
-            analysis = self._source_analysis_job(session, source)
-            knowledge_bases = session.execute(
-                select(KnowledgeBaseRecord.id, KnowledgeBaseRecord.title)
-                .join(
-                    KnowledgeBaseSource,
-                    KnowledgeBaseSource.knowledge_base_id == KnowledgeBaseRecord.id,
-                )
-                .where(
-                    KnowledgeBaseSource.source_id == source_id,
-                    KnowledgeBaseRecord.trashed_at.is_(None),
-                )
-                .order_by(KnowledgeBaseSource.created_at.asc())
-            ).all()
-            return SourceDetailOut(
-                **summary.model_dump(),
-                content=source.content,
-                analysis=self._source_analysis_out(analysis) if analysis else None,
-                trashed_at=_timestamp(source.trashed_at) if source.trashed_at else None,
-                knowledge_bases=[
-                    InboxKnowledgeBaseRefOut(id=base_id, title=title)
-                    for base_id, title in knowledge_bases
-                ],
-                assertions=[self._assertion_out(assertion) for assertion in assertions],
-                web_snapshot=(
-                    WebSnapshotOut(
-                        original_url=snapshot.original_url,
-                        final_url=snapshot.final_url,
-                        captured_at=_timestamp(snapshot.captured_at),
-                        status=snapshot.status,
-                        content_type=snapshot.content_type,
-                        content_hash=snapshot.content_hash,
-                        asset_id=snapshot.asset_id,
-                    )
-                    if snapshot
-                    else None
-                ),
+            return self._source_detail(session, source)
+
+    def _source_detail(self, session: Session, source: Source) -> SourceDetailOut:
+        source_id = source.id
+        summary = self._source_summary(session, source)
+        assertions = session.scalars(
+            self._assertion_query().where(Assertion.source_id == source_id)
+        ).all()
+        editable = can_edit_source_content(session, source)
+        snapshot = None if editable else source.web_snapshot
+        analysis = self._source_analysis_job(session, source)
+        knowledge_bases = session.execute(
+            select(KnowledgeBaseRecord.id, KnowledgeBaseRecord.title)
+            .join(
+                KnowledgeBaseSource,
+                KnowledgeBaseSource.knowledge_base_id == KnowledgeBaseRecord.id,
             )
+            .where(
+                KnowledgeBaseSource.source_id == source_id,
+                KnowledgeBaseRecord.trashed_at.is_(None),
+            )
+            .order_by(KnowledgeBaseSource.created_at.asc())
+        ).all()
+        return SourceDetailOut(
+            **summary.model_dump(),
+            content=source.content,
+            content_hash=source.content_hash,
+            can_edit_content=editable,
+            analysis=self._source_analysis_out(analysis) if analysis else None,
+            trashed_at=_timestamp(source.trashed_at) if source.trashed_at else None,
+            knowledge_bases=[
+                InboxKnowledgeBaseRefOut(id=base_id, title=title)
+                for base_id, title in knowledge_bases
+            ],
+            assertions=[self._assertion_out(assertion) for assertion in assertions],
+            web_snapshot=(
+                WebSnapshotOut(
+                    original_url=snapshot.original_url,
+                    final_url=snapshot.final_url,
+                    captured_at=_timestamp(snapshot.captured_at),
+                    status=snapshot.status,
+                    content_type=snapshot.content_type,
+                    content_hash=snapshot.content_hash,
+                    asset_id=snapshot.asset_id,
+                )
+                if snapshot
+                else None
+            ),
+        )
 
     def list_assertions(self, status: str | None = None, limit: int = 100) -> list[AssertionOut]:
         with session_scope(self.sessions) as session:

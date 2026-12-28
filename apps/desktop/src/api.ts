@@ -1,6 +1,7 @@
 import type {
   AskSkill,
   AgentStep,
+  AnswerEvent as AskEvent,
   ConversationContext,
   ResearchUsed,
   Artifact,
@@ -68,6 +69,7 @@ import type {
   UpdateKnowledgeBaseInput,
   UpdateKnowledgeSessionInput,
   UpdateNotebookNoteInput,
+  UpdateSourceContentInput,
   WebCaptureInput,
   WebCaptureResult,
   KnowledgeTopic,
@@ -130,8 +132,8 @@ import type {
 
 /** What the agent reports while answering (see the service's message stream). */
 export type AnswerEvent =
-  | { type: "step"; state: "running" | "done"; tool: AgentStep["tool"]; label: string; query?: string; found?: number; error?: string | null; used?: ResearchUsed }
-  | { type: "text"; text: string }
+  | Exclude<AskEvent, { type: "step" }>
+  | (Extract<AskEvent, { type: "step" }> & { used?: ResearchUsed })
   /** Deep research: what it set out to find, before it searches. */
   | { type: "research_plan"; coreQuestion: string; subQuestions: Array<{ id: string; text: string }>; doneWhen: string; budget: string; limits: { searches: number; reads: number } }
   /** Following an answer again after leaving: the question it answers. */
@@ -631,6 +633,10 @@ function apiError(payload: unknown, status: number, fallback: string) {
   );
 }
 
+interface WorkspaceOptions {
+  workspaceId?: string;
+}
+
 interface RequestOptions {
   expectedWorkspaceId?: string | undefined;
   logErrors?: boolean;
@@ -781,8 +787,8 @@ export const knowledgeApi = {
   ),
   topicSuggestions: (baseId: string) => request<TopicSuggestions>(`/knowledge-bases/${encodeURIComponent(baseId)}/topic-suggestions`),
   sourcePaper: (id: string) => request<SourcePaper>(`/sources/${encodeURIComponent(id)}/paper`),
-  sourceDigest: (id: string) => request<SourceDigestState>(`/sources/${encodeURIComponent(id)}/digest`),
-  writeSourceDigest: (id: string) => request<SourceDigestState>(`/sources/${encodeURIComponent(id)}/digest`, { method: "POST" }),
+  sourceDigest: (id: string, options?: WorkspaceOptions) => request<SourceDigestState>(`/sources/${encodeURIComponent(id)}/digest`, undefined, options?.workspaceId),
+  writeSourceDigest: (id: string, options?: WorkspaceOptions) => request<SourceDigestState>(`/sources/${encodeURIComponent(id)}/digest`, { method: "POST" }, options?.workspaceId),
   captureWeb: (payload: WebCaptureInput, expectedWorkspaceId?: string) =>
     request<WebCaptureResult>("/captures/web", {
       method: "POST",
@@ -800,12 +806,12 @@ export const knowledgeApi = {
     if (filters.itemType) params.set("itemType", filters.itemType);
     return request<InboxItem[]>(`/inbox${params.size ? `?${params.toString()}` : ""}`);
   },
-  notes: (status?: NotebookNote["status"], query?: string) => {
+  notes: (status?: NotebookNote["status"], query?: string, options?: WorkspaceOptions) => {
     const params = new URLSearchParams();
     if (status) params.set("status", status);
     if (query?.trim()) params.set("q", query.trim());
     const suffix = params.size ? `?${params.toString()}` : "";
-    return request<NotebookNote[]>(`/notes${suffix}`);
+    return request<NotebookNote[]>(`/notes${suffix}`, undefined, options?.workspaceId);
   },
   createNote: (payload: CreateNotebookNoteInput = {}, expectedWorkspaceId?: string) =>
     request<NotebookNote>("/notes", {
@@ -835,9 +841,20 @@ export const knowledgeApi = {
   overview: () => request<Overview>("/overview"),
   graph: () => request<KnowledgeGraph>("/graph"),
   sources: (knowledgeBaseId?: string) => request<SourceSummary[]>(knowledgeBaseId ? `/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/sources` : "/sources"),
-  source: (id: string) => request<SourceDetail>(`/sources/${encodeURIComponent(id)}`),
-  retrySourceAnalysis: (id: string) => request<SourceAnalysis>(`/sources/${encodeURIComponent(id)}/analysis/retry`, { method: "POST" }),
-  renameSource: (id: string, title: string) => request<SourceSummary>(`/sources/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ title }) }),
+  source: (id: string, expectedWorkspaceId?: string) =>
+    request<SourceDetail>(`/sources/${encodeURIComponent(id)}`, undefined, expectedWorkspaceId),
+  updateSourceContent: (sourceId: string, payload: UpdateSourceContentInput, options?: WorkspaceOptions) =>
+    request<SourceDetail>(`/sources/${encodeURIComponent(sourceId)}/content`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }, options?.workspaceId),
+  retrySourceAnalysis: (id: string, options?: WorkspaceOptions) =>
+    request<SourceAnalysis>(`/sources/${encodeURIComponent(id)}/analysis/retry`, { method: "POST" }, options?.workspaceId),
+  renameSource: (id: string, title: string, options?: WorkspaceOptions & { expectedTitle?: string }) =>
+    request<SourceSummary>(`/sources/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title, expectedTitle: options?.expectedTitle }),
+    }, options?.workspaceId),
   assertions: (status?: Assertion["status"]) =>
     request<Assertion[]>(`/assertions${status ? `?status=${status}` : ""}`),
   importSource: (payload: CreateSourceInput, expectedWorkspaceId?: string, options?: { deferAnalysis?: boolean }) =>
@@ -845,11 +862,11 @@ export const knowledgeApi = {
       method: "POST",
       body: JSON.stringify(payload),
     }, expectedWorkspaceId),
-  fileSource: (id: string, knowledgeBaseId: string) =>
+  fileSource: (id: string, knowledgeBaseId: string, options?: WorkspaceOptions) =>
     request<FileSourceResult>(`/sources/${encodeURIComponent(id)}/file`, {
       method: "POST",
       body: JSON.stringify({ knowledgeBaseId }),
-    }),
+    }, options?.workspaceId),
   storage: () => request<StorageStatus>("/storage"),
   retrievalStatus: () => request<RetrievalStatus>("/retrieval/status"),
   revealLibraryFolder: () => request<{ opened: boolean }>("/storage/reveal", { method: "POST" }),
@@ -958,28 +975,31 @@ export const knowledgeApi = {
     }),
   /** An output entry carries the saved address to reopen after restore. */
   trash: () => request<TrashItem[]>("/trash"),
-  trashSource: (id: string) => request<TrashItem>(`/sources/${encodeURIComponent(id)}/trash`, { method: "POST" }),
-  trashNote: (id: string) => request<TrashItem>(`/notes/${encodeURIComponent(id)}/trash`, { method: "POST" }),
-  trashLibrary: (id: string) => request<TrashItem>(`/knowledge-bases/${encodeURIComponent(id)}/trash`, { method: "POST" }),
+  trashSource: (id: string, options?: WorkspaceOptions) =>
+    request<TrashItem>(`/sources/${encodeURIComponent(id)}/trash`, { method: "POST" }, options?.workspaceId),
+  trashNote: (id: string, options?: WorkspaceOptions) =>
+    request<TrashItem>(`/notes/${encodeURIComponent(id)}/trash`, { method: "POST" }, options?.workspaceId),
+  trashLibrary: (id: string, options?: WorkspaceOptions) =>
+    request<TrashItem>(`/knowledge-bases/${encodeURIComponent(id)}/trash`, { method: "POST" }, options?.workspaceId),
   trashOutput: (baseId: string, artifactId: string, workspaceId: string) =>
     request<TrashItem>(`${outputsPath(baseId)}/artifacts/${encodeURIComponent(artifactId)}/trash`, { method: "POST" }, workspaceId),
   trashOutputConversation: (baseId: string, conversationId: string, workspaceId: string) =>
     request<TrashItem>(`${artifactConversationPath(baseId, conversationId)}/trash`, { method: "POST" }, workspaceId),
-  restoreFromTrash: (kind: TrashItemKind, id: string) =>
-    request<TrashItem>(`/trash/${kind}/${encodeURIComponent(id)}/restore`, { method: "POST" }),
+  restoreFromTrash: (kind: TrashItemKind, id: string, options?: WorkspaceOptions) =>
+    request<TrashItem>(`/trash/${kind}/${encodeURIComponent(id)}/restore`, { method: "POST" }, options?.workspaceId),
   deleteForever: (kind: TrashItemKind, id: string) =>
     request<TrashItem>(`/trash/${kind}/${encodeURIComponent(id)}`, { method: "DELETE" }),
   emptyTrash: () => request<{ deleted: number }>("/trash", { method: "DELETE" }),
-  updateAssertionStatus: (id: string, payload: UpdateAssertionStatusInput) =>
+  updateAssertionStatus: (id: string, payload: UpdateAssertionStatusInput, options?: WorkspaceOptions) =>
     request<Assertion>(`/assertions/${id}/status`, {
       method: "PATCH",
       body: JSON.stringify(payload),
-    }),
-  updateSourceAssertionStatuses: (id: string, payload: UpdateAssertionStatusInput) =>
+    }, options?.workspaceId),
+  updateSourceAssertionStatuses: (id: string, payload: UpdateAssertionStatusInput, options?: WorkspaceOptions) =>
     request<Assertion[]>(`/sources/${encodeURIComponent(id)}/assertions/status`, {
       method: "PATCH",
       body: JSON.stringify(payload),
-    }),
+    }, options?.workspaceId),
   sessions: (knowledgeBaseId: string, includeArchived = false) =>
     request<KnowledgeSessionSummary[]>(
       `/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/sessions${includeArchived ? "?includeArchived=true" : ""}`,

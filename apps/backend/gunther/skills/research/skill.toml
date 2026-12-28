@@ -1,18 +1,17 @@
-# An Ask skill: settings for Ask's one loop, chosen with "/research". The instructions are in
-# SKILL.md. "frame = true" makes Ask split the question into sub-questions (or ask the user
-# one or two things) before it searches. Each budget caps the searches and reads of one
-# question; the first is the default. Gunther's own rules (citations, language, marking what
-# is not from the sources) come first and win.
+# Ask reads SKILL.md as one method. The first budget is the default.
+# Steps inherit the gathering-call limit. Tool calls combine searches, reads and leads.
 
 name = "research"
 kind = "ask"
 version = 1
 command = "research"
 title = "Deep research"
-description = "Research a question in depth: split it into sub-questions, gather and read sources (selected material first), compare the evidence, fill gaps, and answer with every claim checked."
+description = "Probe the selected library, investigate gaps and disagreements, and check the evidence for each claim."
 frame = true
 
 [budgets.standard]
+steps = 30
+tool_calls = 18
 searches = 8
 reads = 4
 calls = 30
@@ -21,6 +20,8 @@ leads = 6
 sub_questions = [3, 5]
 
 [budgets.deep]
+steps = 50
+tool_calls = 30
 searches = 16
 reads = 8
 calls = 50

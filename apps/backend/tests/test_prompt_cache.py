@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from fake_models import FakeProvider, gateway, is_orchestrating, model
+from fake_models import FakeProvider, agent_replies, gateway, is_orchestrating, model
 from pydantic import BaseModel
 from test_artifact_agent import a_gate, planning_agent
 from test_studio_pipeline import (
@@ -23,8 +23,8 @@ from test_studio_pipeline import (
 )
 from test_studio_science import pixels, science_pool, science_router
 
-from gunther import ask_research, citations, llm, usage
-from gunther.agent import CORE_SYSTEM, AskAgent, _history_excerpt
+from gunther import citations, llm, usage
+from gunther.agent import AskAgent, _history_excerpt
 from gunther.artifact_workspace import PartRec
 from gunther.context import (
     COMPACTED_MARKER,
@@ -34,7 +34,7 @@ from gunther.context import (
     budget_for_limits,
     fit_transcript,
 )
-from gunther.evidence import Evidence, Tool
+from gunther.evidence import Evidence, Tool, Toolbox
 from gunther.llm import (
     ContextLengthError,
     ModelError,
@@ -44,7 +44,6 @@ from gunther.llm import (
 )
 from gunther.outputs import Draft, Notes, Spec
 from gunther.run_budget import BudgetedGateway, RunBudget
-from gunther.skillbook import ask_skills
 from gunther.studio import design as D
 from gunther.studio import format as fmt
 from gunther.studio import material
@@ -575,40 +574,70 @@ def test_stopped_followups_protect_the_last_answer_and_markers_survive_refitting
     assert refitted.turns[4:] == extended[4:]
 
 
-def test_research_frame_keeps_the_common_prefix_and_puts_the_schema_after_the_question():
-    fake = FakeProvider("{}")
-    models = gateway(fake)
-    skill = ask_skills()["research"]
-    history = [Turn("user", "Original question"), Turn("assistant", "Earlier answer")]
-    brief, question = "Goal: Compare costs", "What about maintenance?"
-    AskAgent(models).frame(models.models[0], question, history, brief, skill, skill.budget())
-    messages = fake.requests[0]["messages"]
-    assert messages[:-1] == [
-        {"role": "system", "content": CORE_SYSTEM},
-        *({"role": turn.role, "content": turn.content} for turn in history),
+def test_ask_v4_reuses_the_writer_prefix_across_reads_audit_and_followup():
+    # Ten distinct, multi-paragraph previews dominate the variable cost of each request.
+    passages = [
+        Evidence("library", f"Survey {i}", f"Window {i}: " + "Observations of the trial. " * 18)
+        for i in range(10)
     ]
-    assert messages[-1]["role"] == "user"
-    tail = messages[-1]["content"]
-    method = tail.index(skill.method("frame"))
-    assert tail.index(brief) < tail.index("You are the framing step") < method
-    assert method < tail.index(f"Latest message:\n{question}") < tail.index('"title": "Frame"')
-
-
-@pytest.mark.parametrize("research", [False, True])
-def test_relevance_grading_keeps_the_followup_and_its_resolved_focus(research):
-    work = ask_research.Notes()
-    if research:
-        work.sub_questions.append(ask_research.SubQuestion("q1", "Which costs differ?"))
-    fake = FakeProvider('{"keep":[]}')
+    expanded = "Full read: the measured change in the first survey was 12 percent."
+    library = Tool("search_library", "Library", lambda _: passages, "your library", grade=False)
+    tools = Toolbox((library,), reader=lambda _: expanded)
+    fake = FakeProvider(agent_replies(
+        "The reported change was 12 percent [1].",
+        {"action": "search_library", "query": "survey change"},
+        {"action": "read_source", "ref": 1},
+        {"action": "answer"},
+    ))
     models = gateway(fake)
-    item = Evidence("library", "Cost study", "Both methods were evaluated.")
-    tool = Tool("search_library", "library", lambda _: [item], "your library", grade=True)
-    question, focus = "比较它们的成本", "比较铁路与公路运输的成本"
-    AskAgent(models).grade_round(
-        models.models[0], question, [(tool, "成本", [item])], work, focus=focus,
+    agent = AskAgent(models)
+    info = models.models[0]
+    one = agent.run("How much changed?", [], tools, info, "high", cache_key="stable")
+    assert one.checked
+    two = agent.run(
+        "Repeat the measured change.", [], tools, info, "high", cache_key="stable",
+        transcript_records=one.new_transcript_records, epoch_id=one.epoch_id, pool=one.evidence,
     )
-    prompt = fake.requests[0]["messages"][-1]["content"]
-    assert prompt.index(question) < prompt.index(focus) < prompt.index("Results:\n")
+    assert two.checked
+    opened, searched, write, audit, followup, followup_audit = fake.requests
+    assert all(request["tools"] == opened["tools"] for request in fake.requests)
+    assert any(tool["function"]["name"] == "report_checks" for tool in opened["tools"])
+
+    def encoded(messages):
+        return json.dumps(messages, ensure_ascii=False, separators=(",", ":")).encode()
+
+    def prefix(before, after, minimum=1.0):
+        old, new = before["messages"], after["messages"]
+        # Compare complete messages in transmitted field order, without sorting keys away.
+        common = 0
+        for left, right in zip(old, new, strict=False):
+            if left["role"] != right["role"]:
+                break
+            if encoded(left) != encoded(right):
+                break
+            common += 1
+        fraction = len(encoded(old[:common])) / len(encoded(old))
+        assert fraction >= minimum
+        if minimum == 1:
+            assert common == len(old)
+        assert before["messages"][0] == after["messages"][0]
+
+    prefix(opened, searched)
+    prefix(searched, write)
+    prefix(write, audit, 0.85)
+    prefix(write, followup, 0.80)
+    prefix(followup, followup_audit, 0.85)
+    previews = searched["messages"][-1]
+    assert previews["role"] == "tool"
+    assert all(f"Window {i}:" in previews["content"] for i in range(10))
+    assert expanded not in previews["content"]
+    assert expanded in write["messages"][-1]["content"]
+    assert write["messages"][-3] == previews
+    assert audit["messages"][-2]["role"] == "assistant"
+    assert '"draftHash"' in audit["messages"][-1]["content"]
+    assert '"draftHash"' not in encoded(followup["messages"]).decode()
+    assert followup["messages"][-2]["role"] == "assistant"
+    assert followup["messages"][-2]["content"] == audit["messages"][-2]["content"]
 
 
 def test_restyle_workers_and_json_use_the_job_active_at_request_time():

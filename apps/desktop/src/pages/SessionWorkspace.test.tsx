@@ -8,6 +8,7 @@ import { WEB_PREFERENCE_KEY, WEB_SEARCH_HINT } from "../models/askModel";
 import { persistentStorage } from "../persistentStorage";
 import { makeBase, makeSource } from "../test/fixtures";
 import { toolsApi } from "../toolsApi";
+import { EvidencePane } from "./EvidencePane";
 import { HomePage } from "./HomePage";
 import { KnowledgeBaseWorkspace } from "./KnowledgeBaseWorkspace";
 import { Composer, ConversationMessage, SessionWorkspace } from "./SessionWorkspace";
@@ -87,6 +88,36 @@ const sessionWithAnswer = (knowledgeBaseId: string): KnowledgeSession => ({
   messageCount: 1, createdAt: answer.createdAt, updatedAt: answer.createdAt,
   brief: { goal: "", constraints: [], settled: [], open: [], edited: [], error: null },
   messages: [answer],
+});
+
+it("marks numbered evidence by pool ref and uses the display position for older citations", () => {
+  const citation = answer.citations[0]!;
+  const selected: SessionMessage = {
+    ...answer, citations: [
+      { ...citation, ref: 9 },
+      { ...citation, id: "computed", ref: 1, kind: "run", runId: "run" },
+      { ...citation, id: "legacy", ref: null },
+    ],
+    context: { ...answer.context, coverage: {
+      status: "complete", considered: 3, checked: 3, unchecked: 0,
+      claims: [
+        { id: "passage", n: 1, text: "Disputed finding", refs: [9], verdict: "disputed", reason: "" },
+        { id: "total", n: 2, text: "Computed sum", refs: [1], verdict: "supported", computed: true, reason: "" },
+        { id: "old", n: 3, text: "Older finding", refs: [3], verdict: "partly", reason: "" },
+      ],
+    } },
+  };
+  render(<EvidencePane session={sessionWithAnswer("library")} selected={selected} chatVisible
+    sources={[]} selectedSourceIds={[]} allSelected webEnabled={false} detail={null}
+    onFocusSources={vi.fn()} onSourceCount={vi.fn()} onOpen={vi.fn()} onStep={vi.fn()}
+    onBack={vi.fn()} onOpenSource={vi.fn()} />);
+  const cited = within(screen.getByRole("region", { name: "Cited sources" }));
+  const [passage, run, legacy] = cited.getAllByRole("article");
+  expect(passage).toHaveTextContent("[1]");
+  expect(passage).toHaveTextContent("Disputed");
+  expect(run).toHaveTextContent("[2]");
+  expect(run).toHaveTextContent("1 matching claim");
+  expect(legacy).toHaveTextContent("Partly supported");
 });
 
 function WorkspaceHarness({ base, inspect = false }: { base: ReturnType<typeof makeBase>; inspect?: boolean }) {
@@ -270,6 +301,125 @@ describe("Library Chat actions", () => {
     }
   });
 
+  it("explains the rebuilt context and sends a repair for the flagged answer in the current scope", async () => {
+    const user = userEvent.setup();
+    const flagged: SessionMessage = {
+      ...answer, context: {
+        ...answer.context, rebuiltNotice: "Context rebuilt without the removed attachment.",
+        checklistFailures: [{ item: "Compare both groups", why: "One group was omitted." }],
+        coverage: {
+          status: "complete", considered: 4, checked: 4, unchecked: 0,
+          claims: ["not", "partly", "unsourced", "supported"].map((verdict, n) => ({
+            id: String(n), n, text: "Claim " + n, refs: [], verdict, reason: "",
+          })),
+        },
+      },
+    };
+    const saved = { ...first, messages: [original, flagged], messageCount: 2 };
+    vi.mocked(knowledgeApi.session).mockResolvedValue(saved);
+    vi.spyOn(knowledgeApi, "refreshBrief").mockResolvedValue(first.brief!);
+    const result = deferred<ConversationTurn>();
+    const send = vi.spyOn(knowledgeApi, "sendMessageStream").mockReturnValue(result.promise);
+    renderWorkspace(base);
+    const fix = await screen.findByRole("button", { name: "Fix them" });
+    expect(screen.getByText("Context rebuilt without the removed attachment.")).toBeVisible();
+    expect(screen.getByText("3 claims unsupported")).toBeVisible();
+    await user.click(screen.getByText("1 checklist item unmet"));
+    expect(screen.getByText("Compare both groups")).toBeVisible();
+    expect(screen.getByText("One group was omitted.")).toBeVisible();
+    await user.click(fix);
+    expect(send).toHaveBeenCalledExactlyOnceWith(first.id, expect.objectContaining({
+      content: "Verify and fix", fixMessageId: flagged.id, selectedSourceIds: [], useTools: false,
+    }), expect.any(Function), expect.any(AbortSignal));
+    expect(screen.queryByRole("button", { name: "Fix them" })).toBeNull();
+    await act(async () => result.resolve({
+      session: saved, userMessage: { ...original, id: "repair" },
+      assistantMessage: { ...answer, id: "repaired", content: "Rechecked both groups." },
+    }));
+    expect(await screen.findByText("Rechecked both groups.")).toBeVisible();
+  });
+
+  it("resumes a web-only search with just the checked, edited queries", async () => {
+    const search: ToolApprovalOut = {
+      ...approval, kind: "web_search", title: "Review searches",
+      payload: { provider: "Search", options: { depth: "basic" }, queries: ["first query", "second query"] },
+    };
+    const paused = withCard(search);
+    vi.mocked(knowledgeApi.session).mockResolvedValue(paused);
+    vi.mocked(toolsApi.listApprovals).mockResolvedValue([search]);
+    vi.spyOn(knowledgeApi, "refreshBrief").mockResolvedValue(first.brief!);
+    const decide = vi.spyOn(toolsApi, "decideApproval").mockResolvedValue({
+      ...search, status: "approved", payloadDigest: "edited-digest",
+      payload: { ...search.payload, queries: ["public data"] },
+    });
+    const resume = vi.spyOn(toolsApi, "resumeApprovalStream").mockResolvedValue({
+      session: paused, userMessage: original, assistantMessage: { ...answer, content: "Search finished." },
+    });
+    renderWorkspace(base);
+    const user = userEvent.setup();
+    const query = await screen.findByRole("textbox", { name: "Query 1" });
+    expect(screen.getByRole("button", { name: "Tools" })).toHaveAttribute("aria-pressed", "false");
+    await user.clear(query);
+    await user.type(query, "  public data  ");
+    await user.click(screen.getByRole("checkbox", { name: "Include query 2" }));
+    await user.click(screen.getByRole("button", { name: "Search & continue" }));
+    expect(await screen.findByText("Search finished.")).toBeVisible();
+    expect(decide).toHaveBeenCalledExactlyOnceWith(search.id, "approve", search.payloadDigest, ["public data"]);
+    expect(resume).toHaveBeenCalledExactlyOnceWith(first.id, search.id, expect.any(Function), expect.any(AbortSignal));
+    expect(screen.queryByText("Awaiting approval")).toBeNull();
+  });
+
+  it.each(["approved", "rejected"] as const)("continues an already %s turn after reopening", async (status) => {
+    const saved = withCard({ ...approval, kind: "web_search", status,
+      payload: { queries: ["reviewed"] }, payloadDigest: "reviewed-digest" });
+    vi.mocked(knowledgeApi.session).mockResolvedValue(saved);
+    vi.mocked(toolsApi.listApprovals).mockResolvedValue([]);
+    vi.spyOn(knowledgeApi, "refreshBrief").mockResolvedValue(first.brief!);
+    const decide = vi.spyOn(toolsApi, "decideApproval");
+    const resume = vi.spyOn(toolsApi, "resumeApprovalStream").mockResolvedValue({
+      session: saved, userMessage: original, assistantMessage: { ...answer, content: "Review complete." },
+    });
+    renderWorkspace(base);
+    const next = await screen.findByRole("button", { name: "Continue" });
+    expect(resume).not.toHaveBeenCalled();
+    await userEvent.click(next);
+    expect(await screen.findByText("Review complete.")).toBeVisible();
+    expect(decide).not.toHaveBeenCalled();
+    expect(resume).toHaveBeenCalledExactlyOnceWith(first.id, approval.id, expect.any(Function), expect.any(AbortSignal));
+    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+  });
+
+  it("keeps reviewed edits available after validation fails and checks the receipt before resuming", async () => {
+    const search: ToolApprovalOut = {
+      ...approval, kind: "web_search", payload: {
+        provider: "Public search", options: { depth: "basic" }, queries: ["original"],
+      },
+    };
+    vi.mocked(knowledgeApi.session).mockResolvedValue(withCard(search));
+    vi.mocked(toolsApi.listApprovals).mockResolvedValue([search]);
+    const decide = vi.spyOn(toolsApi, "decideApproval")
+      .mockRejectedValueOnce(new Error("The search query needs editing."))
+      .mockResolvedValueOnce({
+        ...search, status: "approved", payloadDigest: "changed",
+        payload: { ...search.payload, queries: ["edited again"], options: { depth: "advanced" } },
+      });
+    const resume = vi.spyOn(toolsApi, "resumeApprovalStream");
+    renderWorkspace(base);
+    const user = userEvent.setup();
+    const input = await screen.findByRole("textbox", { name: "Query 1" });
+    const send = screen.getByRole("button", { name: "Search & continue" });
+    await user.clear(input);
+    await user.type(input, "edited");
+    await user.click(send);
+    await waitFor(() => expect(send).toBeEnabled());
+    expect(input).toHaveValue("edited");
+    await user.type(input, " again");
+    await user.click(send);
+    await waitFor(() => expect(send).toBeEnabled());
+    expect(decide).toHaveBeenLastCalledWith(search.id, "approve", search.payloadDigest, ["edited again"]);
+    expect(resume).not.toHaveBeenCalled();
+  });
+
   it("approves once and streams the continuation into the existing message pair", async () => {
     const paused = withCard(approval);
     vi.mocked(knowledgeApi.session).mockResolvedValue(paused);
@@ -335,6 +485,7 @@ describe("Library Chat actions", () => {
     expect(await screen.findByText(status === "rejected" ? "Rejected" : "Saved to library")).toBeVisible();
     expect(Boolean(screen.queryByRole("button", { name: "Undo" }))).toBe(status !== "rejected");
     expect(screen.queryByRole("button", { name: "Apply" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
   });
 
   it("does not offer a copied or already decided approval when reopening a chat", async () => {

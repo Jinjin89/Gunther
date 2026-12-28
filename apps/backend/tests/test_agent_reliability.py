@@ -22,7 +22,7 @@ from gunther.brief import Brief, SettledItem, _enforce
 from gunther.checks import coverage_of
 from gunther.claim_checks import check_claims, check_evidence_hash
 from gunther.evidence import Evidence, Tool, Toolbox
-from gunther.llm import ContextLengthError, ModelError, ModelGateway
+from gunther.llm import ContextLengthError, ModelError, ModelGateway, StepRequest, WireItem
 from gunther.output_checks import check_part
 from gunther.run_budget import BudgetedGateway, RunBudget
 
@@ -881,76 +881,61 @@ def test_source_budget_splits_batches_and_never_silently_drops_a_claim():
     assert "context budget" in check._coverage["claims"][0]["reason"]
 
 
-def test_normalized_current_quote_admits_no_search_in_gathering_or_post_answer_lookup():
-    searches = []
-    fake = FakeProvider(
-        agent_replies(
-            "Shortened supplied text.",
-            {"action": "answer", "quote": "“SUPPLIED paragraph”"},
-        )
-    )
+@pytest.mark.parametrize("question", [
+    "Shorten this paragraph:\nA long supplied\n   paragraph.",
+    "Compare “the trial results” and ‘the’ in this statement.",
+    "Compare 「数字银行」 with “one two”.",
+    "Check the statement: Measured twice.",
+])
+def test_quoting_the_question_cannot_bypass_the_private_audit(question):
+    draft = "Measured twice [?]."
+    fake = FakeProvider(agent_replies(
+        draft, {"action": "answer"},
+        checked={"sentences": [{"n": 1, "support": [], "verdict": "unsourced"}]},
+    ))
     chosen = gateway(fake)
-    tool = Tool("search_library", "Library", lambda query: searches.append(query) or [], "library")
-    result = AskAgent(chosen).run(
-        "Shorten this text:\nA long supplied\n   paragraph.", [], Toolbox((tool,)),
-        chosen.models[0], "off",
-    )
-    assert searches == [] and result.budget_usage["used"]["searches"] == 0
-    assert result.rework and result.coverage["status"] == "skipped"
+    result = AskAgent(chosen).run(question, [], Toolbox(), chosen.models[0], "off")
+    generation, audit = fake.requests
+    assert audit["tools"] == generation["tools"]
+    assert audit["messages"][:-2] == generation["messages"]
+    assert audit["messages"][-2]["content"] == result.content == draft
+    assert '"draftHash"' in audit["messages"][-1]["content"]
+    assert result.checked and result.coverage["status"] == "complete"
+    assert result.coverage["claims"][0]["verdict"] == "unsourced"
+    assert result.budget_usage["used"]["searches"] == 0
 
 
-@pytest.mark.parametrize("quote", ["the", "the trial results"])
-def test_a_matching_quote_never_cancels_a_requested_search_or_claim_checks(quote):
+def test_quoted_passage_does_not_cancel_an_explicit_search_or_authorize_a_false_quote():
     searches = []
     fake = FakeProvider(agent_replies(
         "Measured twice [1].",
-        {"action": "search_library", "query": "trial", "quote": quote},
-        {"action": "answer"}, checked=accept_batch,
+        {"action": "search_library", "query": "trial"},
+        {"action": "answer"},
+        checked={"sentences": [{
+            "n": 1, "support": [{"ref": 1, "kind": "quote", "quote": "Measured twice."}],
+            "verdict": "supported",
+        }]},
     ))
     chosen = gateway(fake)
 
     def find(query):
         searches.append(query)
-        return [Evidence("library", "Trial", "Measured twice.")]
+        return [Evidence("library", "Trial", "Measured once.")]
 
     tool = Tool("search_library", "Library", find, "library")
     result = AskAgent(chosen).run(
-        "Compare the trial results", [], Toolbox((tool,)), chosen.models[0], "off",
+        "Check the statement: “Measured twice.”", [], Toolbox((tool,)), chosen.models[0], "off",
     )
-    assert searches == ["trial"] and not result.rework
-    assert result.checked and any(is_sentence_checking(r) for r in fake.requests)
-
-
-@pytest.mark.parametrize("quote", ["the", "「数字银行」", "…", "“one two”"])
-def test_an_answer_action_with_a_short_quoted_entity_still_gets_checked(quote):
-    fake = FakeProvider(agent_replies(
-        "It differs.", {"action": "answer", "quote": quote}, checked=accept_batch,
-    ))
-    chosen = gateway(fake)
-    result = AskAgent(chosen).run(
-        f"Compare {quote}", [], Toolbox(), chosen.models[0], "off",
-    )
-    assert not result.rework and any(is_sentence_checking(r) for r in fake.requests)
-
-
-def test_matching_quote_after_gathering_cannot_skip_claim_checks():
-    fake = FakeProvider(agent_replies(
-        "Measured twice [1].",
-        {"action": "search_library", "query": "measurement"},
-        {"action": "answer", "quote": "Measured twice"},
-        checked=accept_batch,
-    ))
-    chosen = gateway(fake)
-    tool = Tool(
-        "search_library", "Library",
-        lambda _: [Evidence("library", "Trial", "Measured twice.")], "library",
-    )
-    result = AskAgent(chosen).run(
-        "Check the statement: Measured twice.", [], Toolbox((tool,)), chosen.models[0], "off",
-    )
-    assert not result.rework and result.checked
-    assert result.coverage["checked"] == 1
-    assert any(is_sentence_checking(r) for r in fake.requests)
+    opened, answer, audit = fake.requests
+    assert searches == ["trial"]
+    assert answer["messages"][-1]["role"] == "tool"
+    assert "Measured once." in answer["messages"][-1]["content"]
+    assert audit["messages"][:-2] == answer["messages"]
+    assert opened["tools"] == answer["tools"] == audit["tools"]
+    assert audit["messages"][-2]["content"] == "Measured twice [1]."
+    assert result.checked and result.coverage["checked"] == 1
+    assert result.content == "Measured twice [?]."
+    assert result.coverage["claims"][0]["verdict"] == "unsourced"
 
 
 class StructuredReply(BaseModel):
@@ -996,14 +981,28 @@ def test_stop_during_client_setup_prevents_both_charge_and_send():
 def test_twelve_workers_share_one_budget_across_phase_changes():
     workers = 12
     gate = Barrier(workers, timeout=10)
-    budget = RunBudget(searches_limit=7, reads_limit=5, gathering_limit=4, total_limit=9)
+    # Four gathering steps, three final steps, then two reserved private checks.
+    budget = RunBudget(
+        searches_limit=7, reads_limit=5, gathering_limit=4, total_limit=9,
+        steps_limit=7, tool_calls_limit=workers,
+    )
+    fake = FakeProvider("Done.")
+    models = gateway(fake)
+    sender = BudgetedGateway(models, budget)
+    request = StepRequest(system="Rules", items=(WireItem("user", "Review."),))
 
     def call():
         try:
-            budget.admit_model()
-        except ModelError:
+            sender.step(models.models[0], request)
+        except ModelError as exc:
+            assert "budget" in str(exc)
             return False
         return True
+
+    def phase(name):
+        if gate.wait() == 0:
+            budget.phase = name
+        gate.wait()
 
     def work(number):
         gate.wait()
@@ -1012,30 +1011,35 @@ def test_twelve_workers_share_one_budget_across_phase_changes():
         gate.wait()
         distinct = budget.admit_search("library", f"query {number}")
         read = budget.admit_read()
+        tool = budget.admit_tool()
         gathering = call()
         snapshot = budget.snapshot()
-        gate.wait()
-        if number == 0:
-            budget.phase = "finalize"
-        gate.wait()
-        return shared, distinct, read, gathering, call(), snapshot
+        phase("finalize")
+        final = call()
+        retry = budget.admit_tool()
+        phase("check")
+        return shared, distinct, read, tool, gathering, final, retry, call(), snapshot
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(work, range(workers)))
-    shared, distinct, reads, gathering, final, snapshots = zip(*results, strict=True)
+    columns = zip(*results, strict=True)
+    shared, distinct, reads, tools, gathering, final, retries, checks, snapshots = columns
     assert (sum(shared), sum(distinct), sum(reads)) == (1, 6, 5)
-    assert (sum(gathering), sum(final)) == (4, 5)
+    assert (sum(tools), sum(retries)) == (workers, 0)
+    assert (sum(gathering), sum(final), sum(checks)) == (4, 3, 2)
     for snapshot in snapshots:
         used = snapshot["used"]
-        assert used["modelCalls"] == used["gatheringCalls"] <= 4
-        assert used["searches"] <= 7 and used["reads"] <= 5
+        assert used["modelCalls"] == used["gatheringCalls"] == used["steps"] <= 4
+        assert used["searches"] <= 7 and used["reads"] <= 5 and used["toolCalls"] <= workers
     summary = budget.snapshot()
     assert summary["used"] == summary["limits"] == {
-        "searches": 7, "reads": 5, "modelCalls": 9, "gatheringCalls": 4,
+        "searches": 7, "reads": 5, "steps": 7, "toolCalls": workers,
+        "modelCalls": 9, "gatheringCalls": 4,
     }
-    assert sorted(summary["exhausted"]) == ["modelCalls", "reads", "searches"]
+    assert len(fake.requests) == budget.model_calls == 9
+    assert sorted(summary["exhausted"]) == ["modelCalls", "reads", "searches", "steps", "toolCalls"]
     summary["exhausted"].clear()
-    assert len(budget.exhausted) == 3 and len(budget.seen) == 7
+    assert len(budget.exhausted) == 5 and len(budget.seen) == 7
 
 
 def test_budgeted_gateway_forwards_cache_keys_and_charges_each_json_attempt():
@@ -1073,23 +1077,48 @@ def test_provider_setting_retry_counts_as_an_actual_request():
     assert budget.model_calls == len(fake.requests) == 2
 
 
-def test_post_answer_lookup_shares_the_search_budget():
+def test_searches_are_metered_during_generation_and_never_retried_after_publication():
     searches = []
-    fake = FakeProvider(
-        agent_replies(
-            "One claim [?].",
-            {"action": "search_library", "query": "claim"},
-            {"action": "answer"},
-            checked={"sentences": [{"n": 1, "verdict": "unsourced"}]},
-        )
-    )
+    fake = FakeProvider(agent_replies(
+        "The trial lasted ten days [?].",
+        {"action": "search_library", "query": "duration"},
+        {"action": "answer"},
+        checked={"sentences": [{"n": 1, "verdict": "unsourced", "support": []}]},
+    ))
     chosen = gateway(fake)
-    tool = Tool("search_library", "Library", lambda query: searches.append(query) or [], "library")
+    tool = Tool("search_library", "Library", lambda q: searches.append(q) or [], "library")
     result = AskAgent(chosen).run(
-        "Verify one claim", [], Toolbox((tool,)), chosen.models[0], "off", budget=Budget(searches=1)
+        "Check the duration", [], Toolbox((tool,)), chosen.models[0], "off",
+        budget=Budget(searches=2),
     )
-    assert len(searches) == result.budget_usage["used"]["searches"] == 1
+    used = result.budget_usage["used"]
+    assert result.content == "The trial lasted ten days [?]."
+    assert result.checked and searches == ["duration"]
+    assert used["searches"] == used["toolCalls"] == 1
+    assert (used["steps"], used["modelCalls"]) == (2, 3)
+    assert "searches" not in result.budget_usage["exhausted"]
+    assert len(fake.requests) == 3
+
+
+def test_an_extra_requested_search_cannot_spend_the_reserved_final_and_audit_calls():
+    searches = []
+    fake = FakeProvider(agent_replies(
+        "The trial lasted ten days [?].",
+        {"action": "search_library", "query": "duration"},
+        {"action": "search_library", "query": "length"},
+        {"action": "answer"},
+    ))
+    chosen = gateway(fake)
+    tool = Tool("search_library", "Library", lambda q: searches.append(q) or [], "library")
+    result = AskAgent(chosen).run(
+        "Verify the duration", [], Toolbox((tool,)), chosen.models[0], "off",
+        budget=Budget(searches=1),
+    )
+    assert searches == ["duration"] and result.checked
+    assert result.budget_usage["used"]["searches"] == 1
+    assert result.budget_usage["used"]["toolCalls"] == 2
     assert "searches" in result.budget_usage["exhausted"]
+    assert len(fake.requests) == 4
 
 
 def test_identity_uses_full_quotes_or_revision_blocks_and_counts_copies_once():

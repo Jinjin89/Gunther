@@ -1,3 +1,77 @@
+/* Shared by the Home and Library answer timelines. */
+.gx-answer-plan, .gx-rebuilt-note, .gx-answer-gaps, .gx-ask-failures {
+  color: var(--gx-muted);
+  font-size: var(--gx-text-xs);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.gx-rebuilt-note { margin-block: 8px; }
+.gx-answer-plan {
+  display: grid;
+  gap: 4px;
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+}
+.gx-answer-plan li {
+  display: grid;
+  grid-template-columns: 9ch minmax(0, 1fr);
+  gap: 8px;
+  align-items: baseline;
+}
+.gx-plan-state { font-weight: 500; }
+.gx-plan-state:is([data-state="contested"], [data-state="gap"]) { color: var(--gx-ink); }
+.gx-plan-ref {
+  display: inline-block;
+  margin-inline-start: 4px;
+  padding-inline: 4px;
+  border-radius: var(--gx-radius-sm);
+  background: var(--gx-active);
+  color: var(--gx-ink);
+  font-size: var(--gx-text-2xs);
+  font-variant-numeric: tabular-nums;
+}
+.message-steps li:has(> .gx-step-note, > .gx-step-draft) { flex-wrap: wrap; row-gap: 2px; }
+.gx-step-note, .gx-step-draft {
+  box-sizing: border-box;
+  flex-basis: 100%;
+  min-width: 0;
+  padding-inline-start: 18px;
+  color: var(--gx-muted);
+  overflow-wrap: anywhere;
+}
+.gx-step-draft summary {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  list-style: none;
+  cursor: pointer;
+}
+.gx-step-draft summary::-webkit-details-marker { display: none; }
+.message-steps .gx-step-preview { white-space: normal; }
+.gx-step-draft[open] svg { transform: rotate(90deg); }
+.gx-step-draft[open] .gx-step-preview, .gx-step-draft:not([open]) .gx-step-expanded { display: none; }
+.gx-step-draft > div { white-space: pre-wrap; }
+.gx-step-draft summary:focus-visible, .gx-ask-failures summary:focus-visible {
+  outline: 2px solid var(--gx-focus);
+  outline-offset: 2px;
+}
+.gx-claim-check small { font-size: var(--gx-text-xs); }
+.gx-answer-gaps {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: 10px;
+  padding-block: 6px;
+  border-block: 1px solid var(--gx-line);
+}
+.gx-answer-gaps > div { flex: 1 1 auto; min-width: 0; }
+.gx-ask-failures summary { cursor: pointer; }
+.gx-ask-failures ul { margin: 4px 0; padding-inline-start: 18px; }
+.gx-ask-failures strong { color: var(--gx-ink); font-weight: 500; }
+.gx-ask-failures li p { margin: 0 0 4px; }
+
 .library-workspace {
   container-type: inline-size;
   display: grid;

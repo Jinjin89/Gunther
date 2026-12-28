@@ -153,6 +153,151 @@ describe("Deliverable cards", () => {
 });
 
 describe("Inline approvals", () => {
+  it("sends only checked edits to the reviewed search provider and keeps credentials private", async () => {
+    const user = userEvent.setup();
+    const actions = handlers();
+    const approval = decision("web_search", {
+      provider: "Tavily", queries: ["first draft", "private term", "last query"],
+      options: { topic: "news", depth: "advanced", include_domains: ["example.org"], apiKey: "secret" },
+      token: "private token",
+    }, "Review public searches");
+    render(<ApprovalCard approval={approval} {...actions} />);
+    const card = within(screen.getByRole("region", { name: approval.title }));
+    expect(card.getByText("Tavily")).toBeVisible();
+    expect(card.getByText("news")).toBeVisible();
+    const depth = card.getByText("advanced");
+    expect(depth).toBeVisible();
+    expect(depth.parentElement).toHaveTextContent("Depth");
+    expect(card.getByText("example.org")).toBeVisible();
+    expect(card.queryByText(/secret|private token/)).toBeNull();
+    for (const checkbox of card.getAllByRole("checkbox")) expect(checkbox).toBeChecked();
+    await user.click(card.getByRole("checkbox", { name: "Include query 2" }));
+    const first = card.getByRole("textbox", { name: "Query 1" });
+    await user.clear(first);
+    await user.type(first, "  revised terms  ");
+    expect(actions.onApprove).not.toHaveBeenCalled();
+    await user.click(card.getByRole("button", { name: "Search & continue" }));
+    expect(actions.onApprove).toHaveBeenCalledExactlyOnceWith(approval, ["revised terms", "last query"]);
+    expect(approval.payload.queries).toEqual(["first draft", "private term", "last query"]);
+  });
+
+  it("keeps pasted queries on one line and blocks duplicates among checked rows", async () => {
+    const user = userEvent.setup();
+    const actions = handlers();
+    const approval = decision("web_search", { queries: ["urban\r\nrainfall", "coastal rainfall"] });
+    render(<ApprovalCard approval={approval} {...actions} />);
+    const send = screen.getByRole("button", { name: "Search & continue" });
+    expect(screen.getByRole("textbox", { name: "Query 1" })).toHaveValue("urban rainfall");
+    const second = screen.getByRole("textbox", { name: "Query 2" });
+    await user.clear(second);
+    await user.paste("  URBAN\r\nrainfall  ");
+    expect(second).toHaveValue("  URBAN rainfall  ");
+    expect(screen.getByText(/duplicate queries/i)).toBeVisible();
+    expect(send).toBeDisabled();
+    await user.keyboard("{Enter}");
+    expect(actions.onApprove).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("checkbox", { name: "Include query 1" }));
+    expect(screen.queryByText(/duplicate queries/i)).toBeNull();
+    await user.click(send);
+    expect(actions.onApprove).toHaveBeenCalledExactlyOnceWith(approval, ["URBAN rainfall"]);
+  });
+
+  it("separates pasted lines at form feeds and Unicode paragraph boundaries", async () => {
+    const user = userEvent.setup();
+    const actions = handlers();
+    const approval = decision("web_search", { queries: ["first\fsecond"] });
+    render(<ApprovalCard approval={approval} {...actions} />);
+    const input = screen.getByRole("textbox", { name: "Query 1" });
+    expect(input).toHaveValue("first second");
+    await user.clear(input);
+    await user.paste("soil\fmoisture\u2029maps");
+    expect(input).toHaveValue("soil moisture maps");
+    await user.keyboard("{Enter}");
+    expect(actions.onApprove).toHaveBeenCalledExactlyOnceWith(approval, ["soil moisture maps"]);
+  });
+
+  it("checks only enabled edits against searches already sent this turn", async () => {
+    const user = userEvent.setup();
+    const actions = handlers();
+    const approval = decision("web_search", {
+      queries: ["rainfall", "coastal erosion"], alreadySearched: ["  Soil   Moisture "],
+    });
+    render(<ApprovalCard approval={approval} {...actions} />);
+    const input = screen.getByRole("textbox", { name: "Query 1" });
+    const include = screen.getByRole("checkbox", { name: "Include query 1" });
+    const send = screen.getByRole("button", { name: "Search & continue" });
+    await user.clear(input);
+    await user.type(input, " SOIL  moisture ");
+    expect(screen.getByText(/query 1 was already searched this turn/i)).toBeVisible();
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    expect(send).toBeDisabled();
+    await user.keyboard("{Enter}");
+    expect(actions.onApprove).not.toHaveBeenCalled();
+    await user.click(include);
+    expect(screen.queryByText(/already searched/i)).toBeNull();
+    expect(send).toBeEnabled();
+    await user.click(include);
+    expect(send).toBeDisabled();
+    await user.type(input, "trends");
+    expect(screen.queryByText(/already searched/i)).toBeNull();
+    await user.click(send);
+    expect(actions.onApprove).toHaveBeenCalledExactlyOnceWith(approval, ["SOIL  moisture trends", "coastal erosion"]);
+  });
+
+  it.each(["approved", "rejected"] as const)("continues a paused %s turn without a second decision", async (status) => {
+    const actions = handlers();
+    const continueTurn = vi.fn();
+    const approval = { ...decision("web_search", { queries: ["edited query"] }), status, continueTurn };
+    const { rerender } = render(<ApprovalCard approval={approval} {...actions} busy />);
+    expect(screen.getByRole("button", { name: "Continue" })).toBeDisabled();
+    rerender(<ApprovalCard approval={approval} {...actions} />);
+    await userEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(continueTurn).toHaveBeenCalledOnce();
+    expect(actions.onApprove).not.toHaveBeenCalled();
+    expect(actions.onReject).not.toHaveBeenCalled();
+  });
+
+  it("requires a selected nonblank query, submits with Enter and lets the user skip", async () => {
+    const user = userEvent.setup();
+    const actions = handlers();
+    const approval = decision("web_search", { queries: ["one", "two"] });
+    render(<ApprovalCard approval={approval} {...actions} />);
+    const send = screen.getByRole("button", { name: "Search & continue" });
+    const includeFirst = screen.getByRole("checkbox", { name: "Include query 1" });
+    await user.click(includeFirst);
+    await user.click(screen.getByRole("checkbox", { name: "Include query 2" }));
+    expect(send).toBeDisabled();
+    const first = screen.getByRole("textbox", { name: "Query 1" });
+    await user.clear(first);
+    await user.type(first, "  ");
+    await user.click(includeFirst);
+    expect(send).toBeDisabled();
+    await user.click(first);
+    await user.keyboard("{Enter}");
+    expect(actions.onApprove).not.toHaveBeenCalled();
+    await user.type(first, "new wording{Enter}");
+    expect(actions.onApprove).toHaveBeenCalledExactlyOnceWith(approval, ["new wording"]);
+    await user.click(screen.getByRole("button", { name: "Skip" }));
+    expect(actions.onReject).toHaveBeenCalledExactlyOnceWith(approval);
+  });
+
+  it("keeps edits while busy and resets them for a changed search proposal", async () => {
+    const user = userEvent.setup();
+    const actions = handlers();
+    const approval = decision("web_search", { queries: ["original"] });
+    const { rerender } = render(<ApprovalCard approval={approval} {...actions} />);
+    await user.type(screen.getByRole("textbox"), " edited");
+    rerender(<ApprovalCard approval={approval} busy {...actions} />);
+    expect(screen.getByRole("textbox")).toHaveValue("original edited");
+    expect(screen.getByRole("textbox")).toBeDisabled();
+    expect(screen.getByRole("checkbox")).toBeDisabled();
+    for (const button of screen.getAllByRole("button")) expect(button).toBeDisabled();
+    const changed = { ...approval, payloadDigest: "new-digest", payload: { queries: ["replacement"] } };
+    rerender(<ApprovalCard approval={changed} {...actions} />);
+    expect(screen.getByRole("textbox")).toHaveValue("replacement");
+    expect(screen.getByRole("checkbox")).toBeChecked();
+  });
+
   it("reviews the requested package, exact resolved versions, wheel count, size and index", async () => {
     const actions = handlers();
     const approval = decision("packages", {

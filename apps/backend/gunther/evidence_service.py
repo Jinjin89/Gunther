@@ -4,19 +4,36 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Collection
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Collection, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Any
 from urllib.parse import urlsplit
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from gunther import key_results
+from gunther.answer_runs import Stopped, check_stop
+from gunther.ask_transcript import TranscriptDeps
+from gunther.content import includes_quote
+from gunther.document_structure import evidence_eligible
 from gunther.evidence import Evidence, KeyResultMatch, ReadResult, Tool, ToolFailure
-from gunther.evidence_reader import nearby_figures, read_passage, read_targeted, source_outline
+from gunther.evidence_reader import (
+    OutlineResult,
+    ResolvedFigure,
+    nearby_figures,
+    read_figure,
+    read_passage,
+    read_snapshot,
+    read_targeted,
+    source_outline,
+)
+from gunther.knowledge_index import current_reading, live_block_ids
 from gunther.models import (
     Assertion,
+    BlockElementMap,
     ContentBlock,
+    DocumentElement,
     KnowledgeBaseRecord,
     KnowledgeBaseSource,
     Source,
@@ -26,6 +43,7 @@ from gunther.models import (
 )
 from gunther.schemas import ConversationCitationOut
 from gunther.service_records import _id
+from gunther.tools.registry import ToolContext
 
 # Libraries at least this large also get paper-level answers (abstracts).
 PAPER_OVERVIEW_MIN_SOURCES = 12
@@ -36,6 +54,11 @@ PAPER_OVERVIEWS = 4
 
 # How much of a web page Ask reads when it reads further.
 READ_PAGE_CHARS = 8000
+
+# A search card is a short window. Targeted reads keep the complete passage.
+SEARCH_WINDOW_CHARS = 600
+# Keep the scope catalog within one page of context even for a large library.
+SCOPE_MAP_CHARS = READ_PAGE_CHARS
 
 
 @dataclass(frozen=True)
@@ -48,16 +71,35 @@ class _LibraryScope:
     block_scope: list[str] | None
     topic_evidence: dict
     live: Callable[[Session], tuple[list[str], list[str] | None]] | None = None
+    pins: dict[str, tuple[str | None, str | None]] = field(default_factory=dict)
+    web_context: ToolContext | None = None
 
-    def read_scope(self, session: Session) -> tuple[Collection[str], Collection[str] | None]:
+    def read_scope(self, session: Session) -> tuple[list[str], list[str] | None]:
         """A read may only narrow the selection the turn started with."""
-        if self.live is None:
+        if self.live is None and not self.pins:
             return self.source_ids, self.block_scope
-        sources, blocks = self.live(session)
+        sources, blocks = self.live(session) if self.live else (self.source_ids, self.block_scope)
+        live_set = set(sources)
+        permitted = [key for key in self.source_ids if key in live_set]
+        if self.pins and permitted:
+            # An eligibility check at turn open cannot bless a changed reading later in the turn.
+            matched = {
+                key for key, revision, digest in session.execute(
+                    select(Source.id, SourceIndexHead.revision_id, Source.content_hash)
+                    .outerjoin(SourceIndexHead, SourceIndexHead.source_id == Source.id)
+                    .where(Source.id.in_(permitted), Source.trashed_at.is_(None))
+                )
+                if self.pins.get(key) == (revision, digest)
+            }
+            permitted = [key for key in permitted if key in matched]
         allowed = self.block_scope
         if blocks is not None:
-            allowed = blocks if allowed is None else list(set(allowed).intersection(blocks))
-        return set(self.source_ids).intersection(sources), allowed
+            if allowed is None:
+                allowed = list(blocks)
+            else:
+                block_set = set(blocks)
+                allowed = [key for key in allowed if key in block_set]
+        return permitted, allowed
 
 
 def _around(text: str, snippet: str, limit: int = READ_PAGE_CHARS) -> str:
@@ -72,6 +114,87 @@ def _around(text: str, snippet: str, limit: int = READ_PAGE_CHARS) -> str:
 
 
 class EvidenceService:
+    def preload_scope_evidence(
+        self, session: Session, source_ids: Sequence[str], block_ids: Sequence[str] | None,
+        *, max_chars: int = 80_000,
+    ) -> tuple[list[Evidence], tuple[str, TranscriptDeps] | None]:
+        """Offer a whole reading or a catalog. Never advertise a partial preload as complete."""
+        if not source_ids or block_ids == []:
+            return [], None
+        eligible = (
+            select(Source.id, Source.title, Source.kind, SourcePaper.year)
+            .select_from(Source)
+            .join(SourceIndexHead, SourceIndexHead.source_id == Source.id)
+            .join(SourceRevision, SourceRevision.id == SourceIndexHead.revision_id)
+            .join(ContentBlock, ContentBlock.revision_id == SourceRevision.id)
+            .outerjoin(SourcePaper, current_reading(SourcePaper))
+            .where(
+                Source.id.in_(source_ids), Source.trashed_at.is_(None),
+                SourceRevision.source_id == Source.id, SourceRevision.state == "ready",
+                func.length(func.trim(ContentBlock.content)) > 0,
+                evidence_eligible(
+                    ContentBlock.kind, ContentBlock.payload_json, include_headings=True,
+                ),
+            )
+        )
+        if block_ids is not None:
+            eligible = eligible.where(ContentBlock.id.in_(block_ids))
+        catalog = session.execute(
+            eligible.add_columns(SourceRevision.id, func.sum(func.length(ContentBlock.content)))
+            .group_by(Source.id, Source.title, Source.kind, SourcePaper.year, SourceRevision.id)
+            .order_by(Source.id)
+        ).all()
+        if not catalog:
+            return [], None
+        # Bound the map independently of library size, even for oversized readings.
+        labels = []
+        room = SCOPE_MAP_CHARS
+        revisions = {}
+        for source_id, title, kind, year, revision_id, _ in catalog:
+            label = f"{title} ({kind}{', ' + str(year) if year else ''})"
+            room -= len(label) + 2
+            if room < 0:
+                break
+            labels.append(label)
+            revisions[source_id] = revision_id
+        titles = ", ".join(labels)
+        extra = len(catalog) - len(labels)
+        if extra > 0:
+            titles += f" and {extra} more"
+        # Even a catalog-only opening exposes titles from these specific revisions.
+        summary = f"{len(catalog)} readable sources: {titles}", TranscriptDeps(
+            source_ids=frozenset(revisions), revisions=revisions, private_seen=True, uncited=True,
+        )
+        if sum(item[-1] for item in catalog) > max_chars:
+            return [], summary
+        passages = eligible.add_columns(ContentBlock).order_by(
+            Source.id, ContentBlock.revision_id, ContentBlock.ordinal,
+        )
+        items = []
+        remaining = max_chars
+        for source_id, title, _, _, block in session.execute(passages):
+            reading = read_snapshot([block], limit=remaining + 1)
+            remaining -= len(reading.text)
+            if (
+                remaining < 0 or not reading.spans
+                or reading.spans[-1]["end"] < len(block.content)
+            ):
+                return [], summary
+            citation = ConversationCitationOut(
+                id=_id("cit"), source_id=source_id, source_title=title,
+                quote=block.content, locator=block.locator, status="provisional", confidence=0,
+                source_revision_id=block.revision_id, block_id=block.id,
+                anchor=json.loads(block.anchor_json), support_text=reading.text,
+                support_spans=reading.spans,
+            )
+            citation.figures = nearby_figures(session, citation, allowed_block_ids=block_ids)
+            items.append(Evidence(
+                kind="library", title=title, text=reading.text, context=reading.text,
+                locator=block.locator, status=citation.status, payload=(citation, None),
+                table_rows=reading.table_rows,
+            ))
+        return items, summary
+
     @staticmethod
     def _query_terms(question: str) -> set[str]:
         stopwords = {
@@ -157,37 +280,11 @@ class EvidenceService:
             return None, "web search is not set up (Settings → Web search)"
         if not wanted:
             return None, "the Web toggle is off for this message"
-        provider = self.web_search
 
         def search_web(query: str) -> list[Evidence]:
-            result = provider.search(query)
-            if result.mode == "failed":
-                raise ToolFailure(result.message or "Web search failed.")
-            found = []
-            for source in result.sources:
-                host = urlsplit(source.url).netloc.removeprefix("www.")
-                text = source.snippet or source.title
-                citation = ConversationCitationOut(
-                    id=_id("cit"),
-                    kind="web",
-                    url=source.url,
-                    source_id="",
-                    source_title=source.title,
-                    quote=text,
-                    locator=host,
-                    status="provisional",
-                    confidence=0.0,
-                )
-                found.append(
-                    Evidence(
-                        kind="web",
-                        title=source.title,
-                        text=text,
-                        locator=host,
-                        url=source.url,
-                        payload=(citation, None),
-                    )
-                )
+            (_, found, error), = self.web_search_batch([query])
+            if error:
+                raise ToolFailure(error)
             return found
 
         return Tool(
@@ -196,6 +293,39 @@ class EvidenceService:
             search_web,
             "the web",
         ), None
+
+    def web_search_batch(
+        self, queries: Sequence[str],
+    ) -> list[tuple[str, list[Evidence], str | None]]:
+        """Keep the reviewed order and return a result for each attempted query."""
+        batch: list[tuple[str, list[Evidence], str | None]] = []
+        for query in queries:
+            check_stop()
+            try:
+                result = self.web_search.search(query)
+                if result.mode in {"failed", "not_configured"}:
+                    raise ToolFailure(result.message or "Web search failed.")
+                found = []
+                for source in result.sources:
+                    host = urlsplit(source.url).netloc.removeprefix("www.")
+                    text = source.snippet or source.title
+                    citation = ConversationCitationOut(
+                        id=_id("cit"), kind="web", url=source.url, source_id="",
+                        source_title=source.title, quote=text, locator=host,
+                        status="provisional", confidence=0.0,
+                    )
+                    found.append(Evidence(
+                        kind="web", title=source.title, text=text, locator=host, url=source.url,
+                        payload=(citation, None),
+                    ))
+                batch.append((query, found, None))
+            except Stopped:
+                raise
+            except Exception as error:
+                # A provider exception can include credentials or the full request body.
+                detail = str(error) if isinstance(error, ToolFailure) else "Web search failed."
+                batch.append((query, [], detail))
+        return batch
 
     def _home_source_ids(
         self,
@@ -251,7 +381,10 @@ class EvidenceService:
                 for block, revision in session.execute(
                     select(ContentBlock, SourceRevision)
                     .join(SourceRevision, SourceRevision.id == ContentBlock.revision_id)
-                    .where(ContentBlock.id.in_(block_scope))
+                    .where(
+                        ContentBlock.id.in_(block_scope),
+                        ContentBlock.id.in_(live_block_ids()),
+                    )
                     .order_by(ContentBlock.id)
                 )
             }
@@ -266,17 +399,30 @@ class EvidenceService:
             """The library's passages and claims for one search, numbered by the agent."""
 
             with self.sessions() as session:
+                sources, blocks = scope.read_scope(session)
+                if not sources or blocks == []:
+                    return []
                 found: list[Evidence] = []
                 ranked_assertions = self._rank_assertions(scope.assertions, query)
                 citations: list[ConversationCitationOut] = []
+                notes: dict[str, str] = {}
                 for assertion in ranked_assertions:
+                    if assertion.source_id not in sources:
+                        continue
+                    source = assertion.source
+                    if source.kind == "note" and not source.asset_id and source.id not in notes:
+                        notes[source.id] = " ".join(source.content.split())
                     evidence = next(
                         (
                             item
                             for item in assertion.evidence_links
                             if item.fragment.source_id == assertion.source_id
                             and (
-                                scope.block_scope is None
+                                source.id not in notes
+                                or includes_quote(notes[source.id], item.fragment.content)
+                            )
+                            and (
+                                blocks is None
                                 or (assertion.source_id, item.fragment.content)
                                 in scope.topic_evidence
                             )
@@ -285,10 +431,12 @@ class EvidenceService:
                     )
                     if evidence is None:
                         continue
-                    if scope.block_scope is not None:
+                    if blocks is not None:
                         evidence_block = scope.topic_evidence[
                             (assertion.source_id, evidence.fragment.content)
                         ]
+                        if evidence_block.id not in blocks:
+                            continue
                     else:
                         evidence_block = session.scalar(
                             select(ContentBlock)
@@ -322,9 +470,9 @@ class EvidenceService:
                 seen_quotes = {(c.source_id, c.quote) for c in citations}
                 for hit in self.index.retrieve(
                     session,
-                    scope.source_ids,
+                    sources,
                     query,
-                    block_ids=scope.block_scope,
+                    block_ids=blocks,
                 ):
                     if (hit.source.id, hit.block.content) in seen_quotes:
                         continue
@@ -347,12 +495,12 @@ class EvidenceService:
                 # In a large library a broad question needs the papers, not only the few
                 # passages that match best: add the abstracts of the closest papers.
                 if (
-                    scope.block_scope is None
-                    and len(scope.source_ids) >= PAPER_OVERVIEW_MIN_SOURCES
+                    blocks is None
+                    and len(sources) >= PAPER_OVERVIEW_MIN_SOURCES
                 ):
                     for paper, block in self.index.nearest_papers(
                         session,
-                        scope.source_ids,
+                        sources,
                         query,
                         limit=PAPER_OVERVIEWS,
                         exclude={c.source_id for c in citations},
@@ -373,22 +521,42 @@ class EvidenceService:
                             )
                         )
 
+                by_id = {
+                    block.id: block for block in session.scalars(
+                        select(ContentBlock).where(
+                            ContentBlock.id.in_([c.block_id for c in citations if c.block_id])
+                        )
+                    )
+                }
+                papers = {
+                    (row.source_id, row.revision_id): row for row in session.scalars(
+                        select(SourcePaper).join(SourceIndexHead, current_reading(SourcePaper))
+                        .where(SourcePaper.source_id.in_({c.source_id for c in citations}))
+                    )
+                }
                 for citation in citations:
-                    paper = session.get(SourcePaper, citation.source_id)
+                    if blocks is not None and citation.block_id not in blocks:
+                        continue
+                    paper = papers.get((citation.source_id, citation.source_revision_id))
                     if paper and (paper.doi or paper.arxiv_id):
                         citation.work_identifier = (
                             f"doi:{paper.doi.casefold()}"
                             if paper.doi else f"arxiv:{paper.arxiv_id}"
                         )
-                    citation.figures = nearby_figures(session, citation)
+                    citation.figures = nearby_figures(session, citation, allowed_block_ids=blocks)
+                    block = by_id.get(citation.block_id)
+                    locator = citation.locator
+                    if block is not None:
+                        path = " / ".join(json.loads(block.heading_path_json or "[]"))
+                        locator = " · ".join(filter(None, (path, block.kind, locator)))
                     found.append(
                         Evidence(
                             kind="library",
                             title=citation.source_title,
-                            text=citation.quote,
-                            locator=citation.locator,
-                            status=citation.status,
+                            text=citation.quote[:SEARCH_WINDOW_CHARS],
+                            locator=locator,
                             confidence=citation.confidence,
+                            status=citation.status,
                             payload=(citation, None),
                         )
                     )
@@ -397,14 +565,16 @@ class EvidenceService:
         def find_key_results(query: str) -> list[KeyResultMatch]:
             assert base_id is not None
             with self.sessions() as session:
+                sources, blocks = scope.read_scope(session)
                 return key_results.retrieve(
-                    session, base_id, scope.source_ids, query,
-                    block_ids=scope.block_scope, embedder=self.index.embedder,
+                    session, base_id, sorted(sources), query,
+                    block_ids=blocks, embedder=self.index.embedder,
                 )
 
         return Tool(
             "search_library",
-            f"the user's library ({about}), {len(scope.source_ids)} sources",
+            f"the user's library ({about}), {len(scope.source_ids)} sources. "
+            "Use outline(ref) for sections and read_source(ref) for the original passage.",
             search_library,
             "your library",
             grade=True,
@@ -430,8 +600,8 @@ class EvidenceService:
 
         return replace(tool, run=search)
 
-    def _ask_inspector(self, scope: _LibraryScope) -> Callable[[Evidence], str]:
-        def inspect(item: Evidence) -> str:
+    def _ask_inspector(self, scope: _LibraryScope) -> Callable[[Evidence], OutlineResult]:
+        def inspect(item: Evidence) -> OutlineResult:
             with self.sessions() as session:
                 sources, blocks = scope.read_scope(session)
                 return source_outline(session, item, source_ids=sources, block_ids=blocks)
@@ -446,13 +616,42 @@ class EvidenceService:
 
         return read
 
+    def _ask_figure_reader(self, scope: _LibraryScope):
+        def look(ref: str | dict[str, Any] | Evidence) -> ResolvedFigure:
+            with self.sessions() as session:
+                sources, blocks = scope.read_scope(session)
+                if blocks is not None:
+                    # Topic access covers only figures linked to one of its allowed blocks.
+                    if isinstance(ref, Evidence):
+                        figures = getattr(ref.citation, "figures", ())
+                        ref = figures[0] if len(figures) == 1 else ""
+                    if hasattr(ref, "model_dump"):
+                        ref = ref.model_dump(by_alias=True)
+                    element_id = ref.get("elementId") if isinstance(ref, dict) else ref
+                    visible = session.scalar(
+                        select(BlockElementMap.block_id)
+                        .join(ContentBlock, ContentBlock.id == BlockElementMap.block_id)
+                        .join(DocumentElement, DocumentElement.id == BlockElementMap.element_id)
+                        .where(
+                            BlockElementMap.element_id == element_id,
+                            ContentBlock.revision_id == DocumentElement.revision_id,
+                            ContentBlock.id.in_(blocks),
+                        ).limit(1)
+                    )
+                    if not visible:
+                        raise ToolFailure("That figure is outside the selected passages.")
+                assets = getattr(self, "asset_reader", None)
+                root = getattr(self, "assets_dir", None) or getattr(
+                    getattr(assets, "__self__", None), "assets_dir", None,
+                )
+                return read_figure(session, ref, sources, scope.pins, assets_dir=root)
+
+        return look
+
     def _ask_reader(
         self, web_on: bool, scope: _LibraryScope | None = None,
     ) -> Callable[[Evidence], str | ReadResult]:
-        """Reading more of a source in Ask's pool (read_source): the section around a library
-        passage, or the whole web page. Only a source already in the pool is read, and a web
-        page only with the Web switch on, through the same rules as capturing a page; the
-        address is the one the search result gave, never one the model wrote."""
+        """Direct reads are limited to library passages and URLs supplied by the user."""
 
         def read(item: Evidence) -> str | ReadResult:
             if item.kind == "library":
@@ -465,6 +664,9 @@ class EvidenceService:
             if item.kind == "web" and item.url:
                 if not web_on:
                     raise ToolFailure("The web is off for this message")
+                ctx = scope.web_context if scope else None
+                if not ctx or not ctx.may_fetch_directly(item.url):
+                    raise ToolFailure("Use web_fetch to request approval for this URL.")
                 if self.page_reader is None:
                     raise ToolFailure("This source cannot be read further")
                 from gunther.web_capture import WebCaptureError

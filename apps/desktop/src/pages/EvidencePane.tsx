@@ -5,7 +5,7 @@ import { isRunCitation, isWebCitation, runCitationLabel } from "../components/ev
 import { WebFindActions } from "../components/evidence/WebFindActions";
 import { kindCounts } from "../contents/contentsTree";
 import { AnswerTrace } from "../developer/AnswerTrace";
-import { ResearchPlan, noSourcesNeeded, savedResearchPlan, verificationNotice } from "./AnswerBody";
+import { ChecklistFailures, ResearchPlan, noSourcesNeeded, savedResearchPlan, verificationNotice } from "./AnswerBody";
 import { BriefPanel, type BriefCitation } from "./ConversationBrief";
 import { claimVerdict, citationMeta, CoverageMeter, evidenceClaims, EvidenceDisclosure, SourceKindMark, StepTimeline } from "./EvidencePrimitives";
 import { CitedHeader, SearchEvidence } from "./EvidenceSearch";
@@ -24,9 +24,18 @@ export interface TraceTarget { kind: "trace"; contextKey: string; sessionId: str
 
 const identity = (citation: ConversationCitation) => citation.ref != null ? `ref:${citation.ref}` : `id:${citation.id}`;
 
+/** The audit can mark computed support even when the receipt is outside the visible citations. */
+export function answerCheckClaims(message: SessionMessage) {
+  return evidenceClaims(message).map((claim) =>
+    claim.verdict === "supported" && "computed" in claim && claim.computed === true
+      ? { ...claim, verdict: "matches_output" } : claim,
+  );
+}
+
 function answerCoverage(message: SessionMessage) {
   const { coverage, checked } = message.context;
-  const claims = evidenceClaims(message);
+  const claims = answerCheckClaims(message);
+  const matchesByRef = new Map<number, number>();
   let matches = 0;
   const counts = { verified: 0, warning: 0, danger: 0, neutral: 0 };
   const flags = new Map<string, number>();
@@ -34,7 +43,12 @@ function answerCoverage(message: SessionMessage) {
   for (const claim of claims) {
     const verdict = claimVerdict(claim.verdict);
     counts[verdict.tone] += 1;
-    if (claim.verdict === "matches_output") matches += 1;
+    if (claim.verdict === "matches_output") {
+      matches += 1;
+      for (const ref of new Set(claim.refs)) {
+        matchesByRef.set(ref, (matchesByRef.get(ref) ?? 0) + 1);
+      }
+    }
     if ("tally" in verdict) {
       flags.set(verdict.tally, (flags.get(verdict.tally) ?? 0) + 1);
       if (verdict.markCitation) for (const ref of claim.refs) {
@@ -57,7 +71,7 @@ function answerCoverage(message: SessionMessage) {
     const matched = matches === 1 ? "1 claim matches output" : `${matches} claims match output`;
     summary = total ? `${summary} · ${matched}` : matched;
   }
-  return { summary, segments, claims, marks };
+  return { summary, segments, claims, marks, matchesByRef };
 }
 
 export function EvidencePane({ session, selected, chatVisible, sources, selectedSourceIds, allSelected, webEnabled, onFocusSources, detail,
@@ -202,7 +216,9 @@ export function EvidencePane({ session, selected, chatVisible, sources, selected
     const meta = citationMeta(item, sources);
     const run = isRunCitation(item);
     // Cards show the answer's numbering. The Checker records references to the conversation pool.
-    const mark = numbered ? coverage.marks.get(item.ref ?? index + 1) : undefined;
+    const ref = item.ref ?? index + 1;
+    const mark = numbered ? coverage.marks.get(ref) : undefined;
+    const matches = numbered && run ? coverage.matchesByRef.get(ref) : undefined;
     const key = `${identity(item)}:${index}`;
     const quote = item.supportText || item.quote;
     const content = <>
@@ -213,6 +229,7 @@ export function EvidencePane({ session, selected, chatVisible, sources, selected
         <span className="evidence-citation-meta">
           {run ? <span className="evidence-pill" style={{ maxWidth: "100%", whiteSpace: "normal", overflowWrap: "anywhere" }}>{runCitationLabel(item)}</span>
             : <span className="evidence-meta">{[meta.kindLabel, meta.locator].filter(Boolean).join(" · ")}</span>}
+          {matches && <span className="evidence-pill">{matches} matching {matches === 1 ? "claim" : "claims"}</span>}
           {mark && <span className={`evidence-pill is-${mark.tone}`}>{mark.label}</span>}
         </span>
         {quote && <span className="evidence-card-quote">{quote}</span>}
@@ -231,6 +248,7 @@ export function EvidencePane({ session, selected, chatVisible, sources, selected
         {traceEnabled && onOpenTrace && <button type="button" className="gx-link" aria-label="View trace" onClick={onOpenTrace}>Trace ↗</button>}
       </header>
       <CoverageMeter summary={coverage.summary} segments={coverage.segments} claims={coverage.claims} />
+      <ChecklistFailures context={context} />
       {process && <EvidenceDisclosure title="Process" subtitle={processSummary}>
         <StepTimeline steps={steps} />
         <ResearchPlan context={context} />

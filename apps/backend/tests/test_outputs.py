@@ -22,6 +22,7 @@ from fake_models import (
     is_grading,
     is_outlining,
     is_support_checking,
+    library_search_result,
     orchestrator_replies,
     studio_task,
 )
@@ -1055,17 +1056,24 @@ def test_an_empty_library_is_not_built_from(tmp_path: Path) -> None:
     assert fake.requests == []
 
 
+def marker_model(gene: str, cells: str) -> FakeProvider:
+    """Cite the matching note under its actual pool number, regardless of preload order."""
+    def answer(request):
+        [marker] = [
+            hit for hit in library_search_result(request)["results"] if gene in hit["text"]
+        ]
+        return f"{gene} marks {cells} cells [{marker['ref']}]."
+
+    return FakeProvider(agent_replies(
+        answer, {"action": "search_library", "query": gene}, {"action": "answer"},
+    ))
+
+
 @pytest.mark.parametrize("entry", ["build", "conversation"])
 def test_saved_knowledge_seeds_the_pool_so_its_passages_can_be_cited_without_a_search(
     tmp_path: Path, entry: str,
 ) -> None:
-    fake = FakeProvider(
-        agent_replies(
-            "CD3D marks T cells [1].",
-            {"action": "search_library", "query": "CD3D"},
-            {"action": "answer"},
-        )
-    )
+    fake = marker_model("CD3D", "T")
     with app_for(tmp_path, fake) as client:
         base_id, _ = library(client)
         session_id = client.post(
@@ -1137,13 +1145,7 @@ def test_saved_knowledge_seeds_the_pool_so_its_passages_can_be_cited_without_a_s
 def test_a_saved_answers_passage_from_a_source_that_has_left_the_library_is_not_used(
     tmp_path: Path,
 ) -> None:
-    fake = FakeProvider(
-        agent_replies(
-            "CD3D marks T cells [1].",
-            {"action": "search_library", "query": "CD3D"},
-            {"action": "answer"},
-        )
-    )
+    fake = marker_model("CD3D", "T")
     with app_for(tmp_path, fake) as client:
         base_id, ids = library(client)
         session_id = client.post(
@@ -1175,13 +1177,7 @@ def test_a_saved_answers_passage_from_a_source_that_has_left_the_library_is_not_
 
 
 def test_a_discussion_seeds_the_pool_too(tmp_path: Path) -> None:
-    fake = FakeProvider(
-        agent_replies(
-            "CD3D marks T cells [1].",
-            {"action": "search_library", "query": "CD3D"},
-            {"action": "answer"},
-        )
-    )
+    fake = marker_model("CD3D", "T")
     with app_for(tmp_path, fake) as client:
         base_id, _ = library(client)
         session_id = client.post(
@@ -1201,11 +1197,7 @@ def test_a_discussion_seeds_the_pool_too(tmp_path: Path) -> None:
 
 
 def test_delete_forever_drops_cached_passage_before_grouped_read(tmp_path: Path) -> None:
-    fake = FakeProvider(agent_replies(
-        "CD19 marks B cells [1].",
-        {"action": "search_library", "query": "CD19"},
-        {"action": "answer"},
-    ))
+    fake = marker_model("CD19", "B")
     with app_for(tmp_path, fake) as client:
         base_id, ids = library(client)
         source_id = ids["Markers"]
@@ -1663,13 +1655,7 @@ def test_check_route_preserves_model_error_detail(tmp_path: Path, monkeypatch) -
 def test_a_version_from_the_old_builder_cannot_be_changed_but_can_be_rebuilt(
     tmp_path: Path,
 ) -> None:
-    fake = FakeProvider(
-        agent_replies(
-            "CD3D marks T cells [1].",
-            {"action": "search_library", "query": "CD3D"},
-            {"action": "answer"},
-        )
-    )
+    fake = marker_model("CD3D", "T")
     with app_for(tmp_path, fake) as client:
         base_id, _ = library(client)
         session_id = client.post(

@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import sysconfig
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,17 +15,28 @@ from uuid import uuid4
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from gunther.actions_store import canonical_digest, parse_source_origin
+from gunther.ask_transcript import TranscriptDeps
 from gunther.database import session_scope
 from gunther.evidence import Evidence
-from gunther.models import Asset, Source, TopicNode
+from gunther.models import Asset, ContentBlock, Source, SourceIndexHead, SourceRevision, TopicNode
 from gunther.schemas import ReproduceResultOut
-from gunther.tools.deliverables import compare_outputs, inspect_outputs, output_card, read_output
+from gunther.tools.deliverables import (
+    MAX_OUTPUTS,
+    MAX_TOTAL,
+    compare_outputs,
+    inspect_outputs,
+    output_card,
+    read_output,
+)
 from gunther.tools.folders_tool import snapshot_folders
 from gunther.tools.registry import ToolContext, ToolResult
 from gunther.tools.staging import (
     MAX_ORIGINAL,
+    _live_inputs,
     copy_inputs,
     put,
     safe_name,
@@ -102,7 +115,190 @@ def _approved_plan(ctx, packages, lock_hash=None):
     return None
 
 
-def snapshot_inputs(ctx, run_id):
+_VISIBLE_INPUTS: ContextVar[TranscriptDeps | None] = ContextVar(
+    "ask_tool_inputs", default=None,
+)
+
+
+@contextmanager
+def producing_turn(visible: TranscriptDeps) -> Iterator[None]:
+    """Bind the model's eligible inputs to server staging, outside model-supplied args."""
+    token = _VISIBLE_INPUTS.set(visible)
+    try:
+        yield
+    finally:
+        _VISIBLE_INPUTS.reset(token)
+
+
+def _producer_deps() -> dict | None:
+    visible = _VISIBLE_INPUTS.get()
+    if visible and (visible.source_ids or visible.block_ids):
+        return visible.as_payload()
+    return None
+
+
+def _library_pins(
+    ctx: ToolContext, db: Session, keys: set[str], *, prompt: TranscriptDeps | None = None,
+) -> dict:
+    """Scope, live membership, revision and content must all agree before a handoff."""
+    staged = keys
+    prompt = prompt or TranscriptDeps()
+    keys = staged.union(prompt.source_ids)
+    if not keys:
+        if prompt.block_ids:
+            raise ValueError("The script's source passages have no eligible reading.")
+        return {
+            "source_ids": [], "revision_ids": {}, "content_hashes": {}, "block_ids": [],
+        }
+    allowed = ctx.allowed_source_ids
+    if allowed is not None and not staged.issubset(allowed):
+        raise ValueError("An artifact's library input is outside the selected sources.")
+    if allowed is None and ctx.pinned_revisions is None and not keys.issubset(ctx.source_ids):
+        raise ValueError("Select the library readings behind this artifact.")
+    if allowed is not None and (passage_only := keys.difference(allowed)):
+        # Passage scopes expose pinned fragments without granting whole-document staging.
+        visible = _VISIBLE_INPUTS.get()
+        if (
+            allowed or not visible or not passage_only <= visible.source_ids
+            or not prompt.block_ids <= visible.block_ids
+        ):
+            raise ValueError("The artifact depends on passages outside the current selection.")
+    _live_inputs(db, keys, ctx.knowledge_base_id, ctx.allowed_knowledge_base_ids)
+    pins = {
+        source: (revision, digest)
+        for source, revision, digest in db.execute(
+            select(Source.id, SourceIndexHead.revision_id, Source.content_hash)
+            .join(SourceIndexHead, SourceIndexHead.source_id == Source.id)
+            .join(SourceRevision, SourceRevision.id == SourceIndexHead.revision_id)
+            .where(
+                Source.id.in_(keys), Source.trashed_at.is_(None),
+                SourceRevision.source_id == Source.id,
+            )
+        )
+    }
+    if pins.keys() != keys or (ctx.pinned_revisions is not None and any(
+        ctx.pinned_revisions.get(source) != pin for source, pin in pins.items()
+        if source in staged or source in ctx.pinned_revisions
+    )):
+        raise ValueError("An artifact's source or pinned revision is no longer eligible.")
+    revisions = {source: pin[0] for source, pin in pins.items()}
+    hashes = {source: pin[1] for source, pin in pins.items()}
+    if any(revisions.get(key) != revision for key, revision in prompt.revisions.items()):
+        raise ValueError("A reading behind the script has been replaced.")
+    # A staged document grants the guest every block. For model-only inputs retain the
+    # exact exposed passages, including figures and indirectly observed outputs.
+    blocks = set(db.scalars(select(ContentBlock.id).where(
+        ContentBlock.revision_id.in_([revisions[key] for key in staged]),
+    ))) if staged else set()
+    if prompt.block_ids:
+        matched = set(db.scalars(select(ContentBlock.id).where(
+            ContentBlock.id.in_(prompt.block_ids),
+            ContentBlock.revision_id.in_(revisions.values()),
+        )))
+        if matched != prompt.block_ids:
+            raise ValueError("A passage behind the script is no longer eligible.")
+        blocks.update(matched)
+    result = {
+        "source_ids": sorted(keys), "revision_ids": revisions, "content_hashes": hashes,
+        "block_ids": sorted(blocks),
+    }
+    if keys != staged:
+        result["staged_source_ids"] = sorted(staged)
+    return result
+
+
+def _validated_deps(ctx: ToolContext, db: Session, deps: object) -> dict:
+    if (
+        not isinstance(deps, dict) or not isinstance(deps.get("source_ids"), list)
+        or not all(isinstance(key, str) and key for key in deps["source_ids"])
+    ):
+        raise ValueError("This artifact has no traceable input dependencies. Recreate it first.")
+    keys = set(deps["source_ids"])
+    staged = set(deps.get("staged_source_ids", keys))
+    prompt = TranscriptDeps(
+        source_ids=frozenset(keys - staged), revisions=deps.get("revision_ids", {}),
+        block_ids=frozenset(deps.get("block_ids", ())),
+    )
+    expected = _library_pins(ctx, db, staged, prompt=prompt)
+    if deps != expected:
+        raise ValueError("The original artifact inputs changed or are no longer eligible.")
+    return expected
+
+
+def _input_deps(
+    ctx: ToolContext, manifest: Sequence[dict], *, producer: dict | None = None,
+) -> dict:
+    """Pin the producing turn, staged files and each parent artifact's full closure."""
+    keys: set[str] = set()
+    prompt = TranscriptDeps.from_payload(producer) if producer else TranscriptDeps()
+    with session_scope(ctx.sessions) as db:
+        for item in manifest:
+            # Older saved runs stored the turn pins in a synthetic manifest row.
+            if captured := item.get("producer"):
+                prompt = prompt.merge(TranscriptDeps.from_payload(captured))
+            if source := item.get("source_id"):
+                keys.add(source)
+            if "artifact_id" in item:
+                parent = _validated_deps(ctx, db, item.get("input_deps"))
+                keys.update(parent.get("staged_source_ids", parent["source_ids"]))
+                prompt = prompt.merge(TranscriptDeps(
+                    source_ids=frozenset(parent["source_ids"]), revisions=parent["revision_ids"],
+                    block_ids=frozenset(parent["block_ids"]),
+                ))
+        deps = _library_pins(ctx, db, keys, prompt=prompt)
+        for item in manifest:
+            if (source := item.get("source_id")) and (
+                deps["revision_ids"][source] != item["revision_id"]
+                or deps["content_hashes"][source] != item["content_hash"]
+            ):
+                raise ValueError("A staged input no longer matches its pinned revision.")
+    return deps
+
+
+def _stage_artifacts(
+    ctx: ToolContext, frozen: Path, artifact_ids: list[str] | None,
+) -> list[dict]:
+    """Pin the reviewed bytes in this run alone, before a possible package pause."""
+    if artifact_ids is None or artifact_ids == []:
+        return []
+    if not isinstance(artifact_ids, list) or len(artifact_ids) > MAX_OUTPUTS:
+        raise ValueError(f"Select at most {MAX_OUTPUTS} inspected outputs")
+    inputs = []
+    names: set[str] = set()
+    remaining = MAX_TOTAL
+    with session_scope(ctx.sessions) as db:
+        for artifact_id in artifact_ids:
+            if not isinstance(artifact_id, str) or artifact_id.count(":") != 1:
+                raise ValueError("Expected an artifact ID in run_id:filename form")
+            owner, name = map(safe_name, artifact_id.split(":"))
+            if name.casefold() in names:
+                raise ValueError("Choose artifacts with distinct file names")
+            names.add(name.casefold())
+            run = ctx.require_run(db, owner)
+            card = output_card(run, name)
+            if (
+                run.tool_name != "run_python" or run.origin_kind != "python"
+                or card.get("artifact_id") != artifact_id
+            ):
+                raise ValueError("The selected file has no verified artifact ID")
+            receipt = json.loads(run.receipt_json or "{}")
+            if receipt.get("run_id") != owner or receipt.get("status") != "completed":
+                raise ValueError("The original artifact has no matching completed receipt.")
+            deps = _validated_deps(ctx, db, receipt.get("input_deps"))
+            data = read_output(run, ctx.runs_dir, name)
+            remaining -= len(data)
+            if remaining < 0 or len(data) != card["sizeBytes"]:
+                raise ValueError("The artifact size changed or exceeds the combined output limit")
+            path = "artifacts/" + name
+            digest = put(frozen / path, data)
+            inputs.append({
+                "artifact_id": artifact_id, "run_id": owner, "name": name,
+                "path": path, "sha256": digest, "bytes": len(data), "input_deps": deps,
+            })
+    return inputs
+
+
+def snapshot_inputs(ctx, run_id, *, artifact_ids: list[str] | None = None):
     inputs = ctx.work_root / "inputs"
     if not (inputs / "index.json").exists():
         with session_scope(ctx.sessions) as session:
@@ -118,6 +314,8 @@ def snapshot_inputs(ctx, run_id):
     snapshot_folders(ctx)
     frozen = ctx.runs_dir / run_id / "inputs"
     pins = copy_inputs(inputs, frozen)
+    if any(path.startswith("artifacts/") for path in pins):
+        raise ValueError("Artifact inputs must come from inspected runs")
     manifest = json.loads(verified_bytes(frozen / "index.json", expected=pins["index.json"]))
     for item in manifest:
         if any(pins.get(path) != sha for path, sha in item["files"].items()):
@@ -125,6 +323,9 @@ def snapshot_inputs(ctx, run_id):
     for path, digest in pins.items():
         if path.startswith(("web/", "folders/")):
             manifest.append({"path": path, "content_hash": digest})
+    for item in _stage_artifacts(ctx, frozen, artifact_ids):
+        pins[item["path"]] = item["sha256"]
+        manifest.append(item)
     return manifest, pins
 
 
@@ -184,6 +385,24 @@ def result_from_run(run):
     if run.status != "completed":
         return ToolResult(receipt=receipt, error=run.stderr_excerpt or f"Run {run.status}")
     files = json.loads(run.output_manifest_json)
+    artifacts = {item["artifact_id"]: item for item in receipt.get("artifacts", [])}
+    for card in files:
+        if artifact := artifacts.get(card.get("artifact_id")):
+            # Keep existing image fingerprints and workbook notices on desktop file cards.
+            previous = card.get("preview") or {}
+            artifact = {k: v for k, v in artifact.items() if k != "bytes"}
+            if artifact["preview"] is None:
+                artifact = {k: v for k, v in artifact.items() if k != "preview"}
+            elif "formula_count" in previous:
+                artifact = {
+                    **artifact,
+                    "preview": {
+                        **artifact["preview"],
+                        "formula_count": previous["formula_count"],
+                        "formula_notice": previous.get("formula_notice"),
+                    },
+                }
+            card.update(artifact)
     summary = run.stdout_excerpt
     if files:
         summary += "\n" + "\n".join(f"{file['name']} ({file['sizeBytes']} bytes)" for file in files)
@@ -216,6 +435,10 @@ def result_from_run(run):
     )
 
 
+# Bound the persisted observation even when the guest emits an unbounded stream.
+STDOUT_EXCERPT_CHARS = 16_000
+
+
 def finish_run(ctx, run_id, work, outcome, **extra):
     ok = (
         outcome.ok
@@ -229,28 +452,55 @@ def finish_run(ctx, run_id, work, outcome, **extra):
         if ok
         else []
     )
+    artifacts = []
+    verified_cells = []
+    for card in files:
+        # Only the inspected sample data can prove a value. File metadata is display-only.
+        preview = card.pop("artifactPreview", None)
+        if preview:
+            verified_cells.extend(preview.get("sampleRows", []))
+        artifact_id = f"{run_id}:{card['name']}"
+        card["artifact_id"] = card["artifactId"] = artifact_id
+        artifacts.append({
+            "artifact_id": artifact_id, "name": card["name"], "sha256": card["sha256"],
+            "bytes": card["sizeBytes"], "preview": preview,
+        })
     status = "completed" if ok else "stopped" if outcome.killed else "failed"
     stderr = outcome.stderr[-4000:]
     if not ok:
         stderr = outcome.error or stderr or outcome.containment_detail or "Execution blocked"
+    if "input_deps" not in extra:
+        run = _load_run(ctx, run_id)
+        args = json.loads(run.args_json or "{}")
+        manifest = json.loads(run.input_manifest_json or "[]")
+        # Approved commands bind their producing turn when the signed action resumes.
+        extra["input_deps"] = _input_deps(
+            ctx, manifest, producer=args.get("producer_deps") or _producer_deps(),
+        )
+    excerpt = outcome.stdout[:STDOUT_EXCERPT_CHARS]
+    digest = getattr(outcome, "stdout_sha256", "") or _sha(outcome.stdout)
     receipt = {
         "run_id": run_id,
         "status": status,
         "wall_ms": outcome.wall_ms,
-        "stdout_sha256": getattr(outcome, "stdout_sha256", "") or _sha(outcome.stdout),
+        "stdout_excerpt": excerpt,
+        "stdout_truncated": len(outcome.stdout) > len(excerpt) or digest != _sha(excerpt),
+        "stdout_sha256": digest,
         "tool_version": ctx.manager().tool_version_info(),
         "stderr_excerpt": stderr,
         "exit_code": outcome.exit_code,
         "containment": outcome.containment_mode,
         "canary_ok": outcome.canary_ok,
         "timed_out": outcome.timed_out,
+        "artifacts": artifacts,
         **extra,
+        "verified_output_cells": verified_cells,
     }
     ctx.update_run(
         run_id,
         status=status,
         wall_ms=outcome.wall_ms,
-        stdout_excerpt=outcome.stdout[:16000],
+        stdout_excerpt=excerpt,
         stderr_excerpt=stderr,
         output_manifest=files,
         receipt=receipt,
@@ -261,6 +511,8 @@ def finish_run(ctx, run_id, work, outcome, **extra):
 def _execute(ctx, run, plan):
     args = json.loads(run.args_json)
     pins = args["input_hashes"]
+    manifest = json.loads(run.input_manifest_json)
+    deps = _input_deps(ctx, manifest, producer=args.get("producer_deps"))
     if not run.code_text or _sha(run.code_text) != run.code_hash:
         raise ValueError("The saved script changed")
     manager = ctx.manager()
@@ -276,7 +528,9 @@ def _execute(ctx, run, plan):
     )
     if run.lock_hash and lock != run.lock_hash:
         raise ValueError("The resolved lock differs from the recipe")
-    ctx.update_run(run.id, status="running", lock_hash=lock)
+    ctx.update_run(
+        run.id, status="running", lock_hash=lock,
+    )
     venv = manager.ensure_lock_venv(plan, stop_event=ctx.stop_event) if plan else starter
     with guest_directory(ctx, run.id, pins) as (work, inputs):
         script = work / "job.py"
@@ -298,7 +552,7 @@ def _execute(ctx, run, plan):
         reads = _read_log(work, pins)
         warnings = [
             w
-            for item in json.loads(run.input_manifest_json)
+            for item in manifest
             for w in item.get("extraction_warnings", ())
         ]
         return finish_run(
@@ -307,7 +561,8 @@ def _execute(ctx, run, plan):
             work,
             outcome,
             tool_name=run.tool_name,
-            inputs_read=reads,
+            inputs_read=reads, input_deps=deps,
+            input_artifacts=[item for item in manifest if "artifact_id" in item],
             inputs_read_reported_by_script=True,
             ungrounded_script=bool(set(pins) - {"index.json"}) and not reads,
             extraction_warnings=warnings,
@@ -376,13 +631,16 @@ def continue_packages(ctx, run_id, kind, payload):
         return fail_run(ctx, run_id, exc)
 
 
-def run_python_step(ctx, code, *, packages=(), goal="", timeout_seconds=30):
+def run_python_step(
+    ctx, code, *, packages=(), goal="", timeout_seconds=30, artifact_ids: list[str] | None = None,
+):
     requested = _extras(packages)
     if not 1 <= timeout_seconds <= 90 or not code.strip():
         raise ValueError("Supply a script and a timeout of 1 to 90 seconds")
     run_id = ctx.begin_run("run_python", "python", code_text=code, code_hash=_sha(code))
     try:
-        manifest, pins = snapshot_inputs(ctx, run_id)
+        manifest, pins = snapshot_inputs(ctx, run_id, artifact_ids=artifact_ids)
+        producer = _producer_deps()
         ctx.update_run(
             run_id,
             input_manifest=manifest,
@@ -391,12 +649,15 @@ def run_python_step(ctx, code, *, packages=(), goal="", timeout_seconds=30):
                 "timeout_seconds": timeout_seconds,
                 "packages": requested,
                 "input_hashes": pins,
+                "artifact_ids": artifact_ids or [],
+                "producer_deps": producer,
             },
         )
         run = _load_run(ctx, run_id)
         plan = _approved_plan(ctx, requested)
         if requested and plan is None:
-            return _package_card(ctx, run, lookup=ctx.tainted_by_external or bool(manifest))
+            lookup = ctx.tainted_by_external or bool(manifest or producer)
+            return _package_card(ctx, run, lookup=lookup)
         return _execute(ctx, run, plan)
     except Exception as exc:
         return fail_run(ctx, run_id, exc)
@@ -441,8 +702,11 @@ def _replay(ctx, old, *, refresh=False):
     try:
         source = ctx.runs_dir / old.id / "inputs"
         manifest = json.loads(old.input_manifest_json)
+        if manifest and "producer" in manifest[-1]:
+            # Move the legacy trailing metadata into the saved recipe on reproduction.
+            args["producer_deps"] = manifest.pop()["producer"]
+        ctx.source_ids = [item["source_id"] for item in manifest if "source_id" in item]
         if refresh:
-            ctx.source_ids = [item["source_id"] for item in manifest if "source_id" in item]
             if not ctx.source_ids:
                 raise ValueError("There are no Library revisions to refresh")
             for name, sha in args["input_hashes"].items():
@@ -460,8 +724,16 @@ def _replay(ctx, old, *, refresh=False):
                     asset_service=ctx.asset_service,
                     include_originals=any("original" in item for item in manifest),
                 )
-            manifest, args["input_hashes"] = snapshot_inputs(ctx, run_id)
+            manifest, args["input_hashes"] = snapshot_inputs(
+                ctx, run_id, artifact_ids=args.get("artifact_ids"),
+            )
         else:
+            # Desktop reproduction starts from the recipe's saved selection. Revalidate
+            # its full closure before copying even an indirect artifact into the new run.
+            original = json.loads(old.receipt_json or "{}").get("input_deps")
+            if original:
+                ctx.source_ids = original["source_ids"]
+            _input_deps(ctx, manifest, producer=args.get("producer_deps"))
             copy_inputs(source, ctx.runs_dir / run_id / "inputs", expected=args["input_hashes"])
         ctx.update_run(run_id, input_manifest=manifest, args=args)
         result = _execute(ctx, _load_run(ctx, run_id), plan)
@@ -564,8 +836,8 @@ def _origin(run, card, batch_id):
                     "contentHash": row["content_hash"],
                 }
             )
-        else:
-            pins.append(row)
+        elif "producer" not in row:
+            pins.append({key: value for key, value in row.items() if key != "input_deps"})
     return {
         "kind": "tool_run",
         "runId": run.id,

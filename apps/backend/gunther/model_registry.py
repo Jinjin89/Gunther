@@ -26,7 +26,14 @@ from urllib.parse import urlsplit
 
 from gunther.config import Settings
 from gunther.llm import ModelGateway, ModelInfo
-from gunther.model_profiles import DIALECTS, EFFORTS, Effort, profile_for
+from gunther.model_profiles import (
+    DIALECTS,
+    EFFORTS,
+    Effort,
+    ResolvedWireApi,
+    capabilities_for,
+    profile_for,
+)
 
 
 @dataclass(frozen=True)
@@ -161,6 +168,9 @@ def clean_provider(raw: dict[str, Any], existing_ids: set[str] = frozenset()) ->
     if kind not in PRESETS:
         raise RegistryError("Choose a kind of provider.")
     preset = PRESETS[kind]
+    api = raw.get("api", "auto")
+    if api not in ("auto", "chat", "responses", "messages"):
+        raise RegistryError("Choose a supported API protocol.")
     provider_id = str(raw.get("id") or "").strip() or new_provider_id(kind, existing_ids)
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", provider_id):
         raise RegistryError("A provider's id must be short, lowercase letters and digits.")
@@ -176,6 +186,7 @@ def clean_provider(raw: dict[str, Any], existing_ids: set[str] = frozenset()) ->
         "name": name,
         "kind": kind,
         "baseUrl": _url(raw.get("baseUrl") or preset.base_url, "Base URL"),
+        "api": api,
         "apiKey": clean_key(raw.get("apiKey")),
         "models": models,
     }
@@ -222,6 +233,7 @@ def providers_from_environment(settings: Settings) -> list[dict[str, Any]]:
             "name": preset.name,
             "kind": kind,
             "baseUrl": settings.llm_base_url.rstrip("/"),
+            "api": "auto",
             "apiKey": settings.llm_api_key,
             "models": [clean_model(model) for model in models],
         }
@@ -284,6 +296,20 @@ def provider_key(provider: dict[str, Any], settings: Settings) -> tuple[str | No
     return None, "none"
 
 
+def verified_api(probe: dict[str, Any], model_id: str) -> ResolvedWireApi | None:
+    """Only a successful round trip for this model can change its replay protocol."""
+    models = probe.get("models")
+    # Older checks verified just one model, named on the record itself.
+    tested = models.get(model_id) if isinstance(models, dict) else probe
+    if (
+        isinstance(tested, dict) and tested.get("ok") is True
+        and tested.get("modelId") == model_id and tested.get("wireApi") == probe.get("wireApi")
+        and tested.get("wireApi") in ("chat", "responses", "messages")
+    ):
+        return tested["wireApi"]
+    return None
+
+
 def model_infos(registry: Registry, settings: Settings) -> list[tuple[ModelInfo, str | None]]:
     """Every chosen model, with why it cannot be used yet (None when it can)."""
 
@@ -295,10 +321,13 @@ def model_infos(registry: Registry, settings: Settings) -> list[tuple[ModelInfo,
             if key or PRESETS[provider["kind"]].key_optional
             else f"{provider['name']} needs an API key."
         )
+        api = provider.get("api", "auto")
+        probe = provider.get("_toolProbe") or {}
         for model in provider["models"]:
             profile = profile_for(
                 provider["kind"], model["id"], dialect=model["dialect"], vision=model["vision"]
             )
+            verified = verified_api(probe, model["id"])
             info = ModelInfo(
                 provider_id=provider["id"],
                 provider_name=provider["name"],
@@ -308,6 +337,11 @@ def model_infos(registry: Registry, settings: Settings) -> list[tuple[ModelInfo,
                 base_url=provider["baseUrl"],
                 api_key=key,
                 profile=profile,
+                api=api,
+                capabilities=capabilities_for(
+                    provider["kind"], model["id"], provider["baseUrl"], api,
+                    dialect=profile.dialect.id, probed=verified,
+                ) if verified else None,
             )
             infos.append((info, problem))
     return infos

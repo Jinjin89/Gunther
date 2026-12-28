@@ -345,8 +345,9 @@ def test_topic_subtree_limits_ask_and_historical_citations_remain_addressable(tm
             },
         ).json()
         assert old["blocks"][0]["content"] == block["content"]
+        # Live topic search excludes passages removed by a newer head revision.
         pinned = ask(client, biology, "RNA quality control", root["id"])
-        assert pinned["citations"][0]["blockId"] == block["id"]
+        assert pinned["citations"] == []
         assert client.get(f"/api/sources/{src}").json()["content"].startswith("# Quality")
 
 
@@ -391,11 +392,13 @@ def test_topic_assertions_choose_scoped_evidence_and_its_pinned_revision(tmp_pat
             session.add(
                 EvidenceLink(id="evd_extra", assertion_id=assertion.id, fragment_id=fragment.id)
             )
-            index.publish(session, session.get(Source, src), parse_content("Newly parsed content."))
         citations = ask(client, biology, "exercise memory", topic["id"])["citations"]
         assert citations
         assert all(c["sourceId"] == src and c["blockId"] == block["id"] for c in citations)
         assert any(c["assertionId"] == assertion_id for c in citations)
+        with session_scope(index.sessions) as session:
+            index.publish(session, session.get(Source, src), parse_content("Newly parsed content."))
+        assert ask(client, biology, "exercise memory", topic["id"])["citations"] == []
 
 
 def test_embedding_backfill_after_enabling_model_pins_revision(tmp_path):

@@ -394,6 +394,8 @@ export interface FileSourceResult {
 
 export interface SourceDetail extends SourceSummary {
   content: string;
+  contentHash?: string;
+  canEditContent?: boolean;
   assertions: Assertion[];
   analysis?: SourceAnalysis | null;
   webSnapshot: WebSnapshot | null;
@@ -401,6 +403,13 @@ export interface SourceDetail extends SourceSummary {
   knowledgeBases?: InboxKnowledgeBaseRef[];
   /** When the source was moved to Trash; absent or null while it is in use. */
   trashedAt?: string | null;
+}
+
+export interface UpdateSourceContentInput {
+  title?: string;
+  content: string;
+  expectedContentHash: string;
+  expectedTitle: string;
 }
 
 export interface SourceAnalysis {
@@ -477,7 +486,12 @@ export interface ProviderStatus {
   check: (ServiceCheck & { checkedAt: string }) | null;
 }
 
+export type WireApi = "auto" | "chat" | "responses" | "messages";
+export type ResolvedWireApi = Exclude<WireApi, "auto">;
+
 export interface ModelProvider {
+  api?: WireApi;
+  wireApi?: ResolvedWireApi;
   id: string;
   name: string;
   kind: ProviderKind;
@@ -523,6 +537,10 @@ export interface ModelsOverview {
 }
 
 export interface ProviderInput {
+  /** Test with a synthetic tool round trip. */
+  probeTools?: boolean;
+  api?: WireApi;
+  wireApi?: ResolvedWireApi;
   kind?: ProviderKind;
   name?: string;
   baseUrl?: string;
@@ -531,7 +549,20 @@ export interface ProviderInput {
   models?: (string | { id: string; label?: string; vision?: boolean | null; dialect?: string | null })[];
 }
 
+export interface ProviderProbe {
+  ok?: boolean;
+  modelId?: string;
+  wireApi?: ResolvedWireApi;
+  probedApi?: ResolvedWireApi | null;
+  nativeTools?: boolean;
+}
+
 export interface ProviderTestResult extends ServiceCheck {
+  wireApi?: ResolvedWireApi;
+  probedApi?: ResolvedWireApi | null;
+  nativeTools?: boolean;
+  probe?: ProviderProbe | null;
+  toolProbe?: ProviderProbe | null;
   /** The models the provider offers. */
   available: string[];
   overview?: ModelsOverview;
@@ -1026,7 +1057,25 @@ export interface UsedKeyResult {
   refs: number[];
 }
 
+export interface AskPlanItemOut {
+  id: string;
+  text: string;
+  state: "open" | "supported" | "contested" | "gap";
+  refs: number[];
+}
+
+export interface ChecklistFailureOut {
+  item: string;
+  why: string;
+}
+
 export interface ConversationContext {
+  /** The saved answer is visible in history but excluded from the active source scope. */
+  excludedFromContext?: boolean;
+  checklistFailures?: ChecklistFailureOut[] | null;
+  planItems?: AskPlanItemOut[] | null;
+  rebuiltNotice?: string | null;
+  verificationStatus?: "complete" | "partial" | "unchecked" | "skipped" | null;
   toolsEnabled?: boolean;
   toolRuns?: Array<Record<string, unknown>>;
   deliverables?: Array<Record<string, unknown>>;
@@ -1068,7 +1117,7 @@ export interface ConversationContext {
     checked: number;
     unchecked: number;
     answerHash?: string;
-    claims: Array<{ id: string; n: number; text: string; refs: number[]; verdict: string; reason: string }>;
+    claims: Array<{ id: string; n: number; text: string; refs: number[]; verdict: string; reason: string; computed?: boolean }>;
   } | null;
   budgetUsage?: {
     used: { searches: number; reads: number; modelCalls: number; gatheringCalls: number };
@@ -1114,12 +1163,23 @@ export interface AskSkill {
 }
 
 export interface AgentStep {
+  callId?: string;
+  note?: string | null;
   tool: string;
   label: string;
   query: string;
   found: number;
   error: string | null;
 }
+
+export type AnswerEvent =
+  | { type: "text"; text: string; draftId?: string; seq?: number;
+      phase?: "commentary" | "final_answer" | "unknown" }
+  | { type: "draft_to_step"; draftId: string; stepId: string; callId?: string; text?: string }
+  | { type: "plan_update"; items: AskPlanItemOut[] }
+  | { type: "checking"; state: "running" | "done" }
+  | ({ type: "step"; state: "running" | "done"; stepId?: string; tool: string; label: string }
+      & Partial<AgentStep>);
 
 export type KeyResultOriginKind = "answer" | "output" | "saved_answer";
 
@@ -1249,6 +1309,7 @@ export const EFFORTS = ["off", "low", "medium", "high", "max"] as const;
 export type Effort = (typeof EFFORTS)[number];
 
 export const createSessionMessageSchema = z.object({
+  fixMessageId: z.string().nullable().optional(),
   useTools: z.boolean().optional(),
   attachedFolderIds: z.array(z.string()).optional(),
   enabledMcpServerIds: z.array(z.string()).optional(),
@@ -2778,6 +2839,7 @@ export interface ToolRuntimeStatusOut {
 }
 
 export interface ToolDeliverableOut {
+  artifactId?: string | null;
   runId: string;
   name: string;
   mediaType: string;
@@ -2810,12 +2872,16 @@ export interface ToolRunOut {
   finishedAt: string | null;
 }
 
+export type ToolApprovalKind =
+  | "packages" | "packages_lookup" | "save_library" | "export_folder"
+  | "web_url" | "web_search" | "command" | "mcp_call" | "organize";
+
 export interface ToolApprovalOut {
   id: string;
   sessionId: string | null;
   knowledgeBaseId: string | null;
   runId: string | null;
-  kind: "packages" | "packages_lookup" | "save_library" | "export_folder" | "web_url" | "command" | "mcp_call" | "organize";
+  kind: ToolApprovalKind;
   status: "pending" | "approved" | "rejected" | "expired" | "consumed";
   title: string;
   summary: string;
@@ -2827,6 +2893,7 @@ export interface ToolApprovalOut {
 }
 
 export interface ToolApprovalDecisionInput {
+  approvedQueries?: string[] | null;
   decision: "approve" | "reject";
   expectedDigest: string;
 }

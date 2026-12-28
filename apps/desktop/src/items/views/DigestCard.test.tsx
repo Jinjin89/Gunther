@@ -38,6 +38,7 @@ const ready: SourceDigestState = {
 };
 
 describe("DigestCard", () => {
+  const workspaceId = "workspace-at-open";
   beforeEach(() => {
     vi.useRealTimers();
     vi.mocked(knowledgeApi.sourceDigest).mockReset();
@@ -61,16 +62,34 @@ describe("DigestCard", () => {
     expect(screen.getByText("We will rerun it with fresh controls.")).toBeVisible();
   });
 
+  it("labels an earlier version beside the refresh action until the summary is current", async () => {
+    vi.mocked(knowledgeApi.sourceDigest).mockResolvedValueOnce({ ...ready, stale: true }).mockResolvedValue(ready);
+    vi.mocked(knowledgeApi.writeSourceDigest).mockResolvedValue({ ...ready, state: "writing", stale: true });
+    render(<DigestCard sourceId={ready.sourceId} workspaceId={workspaceId} />);
+
+    const label = await screen.findByText("Outdated");
+    const refresh = screen.getByRole("button", { name: "Write the summary again" });
+    expect(label).toBeVisible();
+    expect(label.parentElement).toContainElement(refresh);
+    await userEvent.click(refresh);
+    await waitFor(() => expect(screen.queryByText("Outdated")).toBeNull());
+    expect(knowledgeApi.writeSourceDigest).toHaveBeenCalledWith(ready.sourceId, { workspaceId });
+    expect(knowledgeApi.sourceDigest).toHaveBeenCalledTimes(2);
+    expect(knowledgeApi.sourceDigest).toHaveBeenNthCalledWith(1, ready.sourceId, { workspaceId });
+    expect(knowledgeApi.sourceDigest).toHaveBeenNthCalledWith(2, ready.sourceId, { workspaceId });
+  });
+
   it("follows a summary while it is written, then tells the page", async () => {
     vi.mocked(knowledgeApi.sourceDigest)
       .mockResolvedValueOnce({ ...ready, state: "writing", digest: null })
       .mockResolvedValue(ready);
     const onWritten = vi.fn();
-    render(<DigestCard sourceId="src_1" onWritten={onWritten} />);
+    render(<DigestCard sourceId="src_1" workspaceId={workspaceId} onWritten={onWritten} />);
 
     expect(await screen.findByText("Writing a summary…")).toBeVisible();
     await waitFor(() => expect(screen.getByRole("heading", { name: "Meeting notes" })).toBeVisible(), { timeout: 4_000 });
     expect(onWritten).toHaveBeenCalledOnce();
+    expect(knowledgeApi.sourceDigest).toHaveBeenLastCalledWith("src_1", { workspaceId });
   });
 
   it("offers to summarize when there is no summary, and stays out of the way when they are off", async () => {
@@ -79,16 +98,16 @@ describe("DigestCard", () => {
       .mockResolvedValue({ ...ready, state: "writing", digest: null });
     vi.mocked(knowledgeApi.writeSourceDigest).mockResolvedValue({ ...ready, state: "writing", digest: null });
     const user = userEvent.setup();
-    const view = render(<DigestCard sourceId="src_1" />);
+    const view = render(<DigestCard sourceId="src_1" workspaceId={workspaceId} />);
 
     await user.click(await screen.findByRole("button", { name: "Summarize" }));
-    expect(knowledgeApi.writeSourceDigest).toHaveBeenCalledWith("src_1");
+    expect(knowledgeApi.writeSourceDigest).toHaveBeenCalledWith("src_1", { workspaceId });
     expect(await screen.findByText("Writing a summary…")).toBeVisible();
     view.unmount();
 
     vi.mocked(knowledgeApi.sourceDigest).mockResolvedValue({ ...ready, state: "off", offReason: "setting", method: null, digest: null });
-    const off = render(<DigestCard sourceId="src_2" />);
-    await waitFor(() => expect(knowledgeApi.sourceDigest).toHaveBeenCalledWith("src_2"));
+    const off = render(<DigestCard sourceId="src_2" workspaceId={workspaceId} />);
+    await waitFor(() => expect(knowledgeApi.sourceDigest).toHaveBeenCalledWith("src_2", { workspaceId }));
     expect(off.container).toBeEmptyDOMElement();
   });
 
@@ -109,7 +128,7 @@ describe("DigestCard", () => {
 
     expect(await screen.findByRole("alert")).toHaveTextContent("The model could not write the summary (APIConnectionError).");
     await user.click(screen.getByRole("button", { name: "Try again" }));
-    expect(knowledgeApi.writeSourceDigest).toHaveBeenCalledWith("src_1");
+    expect(knowledgeApi.writeSourceDigest).toHaveBeenCalledWith("src_1", undefined);
     expect(await screen.findByText("Writing a summary…")).toBeVisible();
   });
 });

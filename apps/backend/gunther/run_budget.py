@@ -2,13 +2,23 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import ExitStack
 from threading import Lock
 from typing import Any
 
 from gunther.answer_runs import check_stop
 from gunther.context import ContextLimits, Cost
-from gunther.llm import REQUEST_ADMISSION, REQUEST_CHARGE, ModelError, ModelGateway, ModelInfo
+from gunther.llm import (
+    REQUEST_ADMISSION,
+    REQUEST_CHARGE,
+    ModelError,
+    ModelGateway,
+    ModelInfo,
+    StepEvent,
+    StepRequest,
+    StepResult,
+)
 
 
 class RunBudget:
@@ -27,12 +37,23 @@ class RunBudget:
         phase: str = "gather",
         seen: set[tuple[str, str]] | None = None,
         exhausted: list[str] | None = None,
+        *,
+        steps_limit: int | None = None,
+        tool_calls_limit: int | None = None,
+        steps: int = 0,
+        tool_calls: int = 0,
     ) -> None:
         self._lock = Lock()
         self.searches_limit = searches_limit
         self.reads_limit = reads_limit
         self.gathering_limit = gathering_limit
         self.total_limit = total_limit
+        self.steps_limit = steps_limit if steps_limit is not None else total_limit
+        self.tool_calls_limit = (
+            tool_calls_limit if tool_calls_limit is not None else searches_limit + reads_limit
+        )
+        self._steps = steps
+        self._tool_calls = tool_calls
         self._searches = searches
         self._reads = reads
         self._model_calls = model_calls
@@ -86,6 +107,25 @@ class RunBudget:
         if resource not in self._exhausted:
             self._exhausted.append(resource)
 
+    @property
+    def steps(self) -> int:
+        with self._lock:
+            return self._steps
+
+    @property
+    def tool_calls(self) -> int:
+        with self._lock:
+            return self._tool_calls
+
+    def admit_tool(self) -> bool:
+        """Charge every attempted dispatch, including invalid or unauthorized calls."""
+        with self._lock:
+            if self._tool_calls >= self.tool_calls_limit:
+                self._mark_exhausted("toolCalls")
+                return False
+            self._tool_calls += 1
+            return True
+
     def admit_search(self, tool: str, query: str) -> bool:
         marker = (tool, " ".join(query.casefold().split()))
         with self._lock:
@@ -125,12 +165,16 @@ class RunBudget:
                 "used": {
                     "searches": self._searches,
                     "reads": self._reads,
+                    "steps": self._steps,
+                    "toolCalls": self._tool_calls,
                     "modelCalls": self._model_calls,
                     "gatheringCalls": self._gathering_calls,
                 },
                 "limits": {
                     "searches": self.searches_limit,
                     "reads": self.reads_limit,
+                    "steps": self.steps_limit,
+                    "toolCalls": self.tool_calls_limit,
                     "modelCalls": self.total_limit,
                     "gatheringCalls": self.gathering_limit,
                 },
@@ -138,7 +182,7 @@ class RunBudget:
             }
 
 
-def _admit_models(budgets: list[RunBudget]) -> None:
+def _admit_models(budgets: list[RunBudget], *, step: bool = False) -> None:
     """Admit one model request across all nested budgets without partial charges."""
     unique: list[RunBudget] = []
     seen: set[int] = set()
@@ -150,11 +194,19 @@ def _admit_models(budgets: list[RunBudget]) -> None:
         for budget in sorted(unique, key=id):
             stack.enter_context(budget._lock)
         check_stop()
+        steps = [budget for budget in unique if step and budget._phase != "check"]
+        full = [budget for budget in steps if budget._steps >= budget.steps_limit]
+        if full:
+            for budget in full:
+                budget._mark_exhausted("steps")
+            raise ModelError("The step budget is exhausted.")
         exhausted = [budget for budget in unique if not budget._remaining_model_calls()]
         if exhausted:
             for budget in exhausted:
                 budget._mark_exhausted("modelCalls")
             raise ModelError("The run's model-call budget is exhausted.")
+        for budget in steps:
+            budget._steps += 1
         for budget in unique:
             budget._model_calls += 1
             if budget._phase == "gather":
@@ -184,7 +236,7 @@ class BudgetedGateway:
         def charge() -> None:
             if parent is not None:
                 parent()
-            _admit_models(budgets)
+            _admit_models(budgets, step=method == "step")
 
         if not isinstance(target, ModelGateway):
             # A stand-in has no lower-level send hook. Its call is the request.
@@ -199,6 +251,15 @@ class BudgetedGateway:
             return send(*args, **kwargs)
         finally:
             REQUEST_CHARGE.reset(token)
+
+    def step(
+        self, model: ModelInfo, request: StepRequest, *,
+        on_event: Callable[[StepEvent], None] | None = None,
+    ) -> StepResult:
+        return self._call("step", model, request, on_event=on_event)
+
+    def measure_step(self, model: ModelInfo, request: StepRequest) -> Cost:
+        return self.gateway.measure_step(model, request)
 
     def complete(self, *args: Any, **kwargs: Any) -> Any:
         return self._call("complete", *args, **kwargs)

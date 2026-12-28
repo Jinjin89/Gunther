@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import re
 import shutil
 import subprocess
 import sys
@@ -14,14 +13,13 @@ from threading import Event
 
 import PIL
 import pytest
-from fake_models import FakeProvider, agent_replies, gateway, is_planning
+from fake_models import FakeProvider, agent_replies
 from sqlalchemy import select
 from test_agent import (
     SIDECAR,
     Pages,
     app_for,
     lib,
-    method_check,
     page,
     passage,
     ready_session,
@@ -34,11 +32,10 @@ from test_skillbook import GOOD, GOOD_TEXT, ask_folder
 from evals.sse import read_events
 from gunther.actions_runtime import ResolvedPackagePlan, RunnerOutcome, RuntimeManager
 from gunther.actions_store import ActionsStore, canonical_digest
-from gunther.agent import AskAgent
 from gunther.answer_runs import AnswerRun, Stopped
 from gunther.ask_research import Budget
 from gunther.ask_turns import conversation_pool
-from gunther.evidence import Evidence, Tool, Toolbox, ToolFailure
+from gunther.evidence import Evidence, Tool, Toolbox
 from gunther.models import KnowledgeSession, Source, ToolApproval, ToolRun, WebSnapshot
 from gunther.outputs import Pool
 from gunther.schemas import OutputScope, WebSearchOut, WebSearchSourceOut
@@ -63,187 +60,202 @@ def serial(name, kind="run", call=forbidden):
                 serial=True, run_call=call)
 
 
-def test_malformed_planner_can_only_fall_back_to_library_search():
-    calls = []
-    tools = Toolbox((
-        serial("run_python"), serial("web.fetch", "fetch"), serial("server.lookup", "mcp"),
-        web(forbidden), lib(lambda q: calls.append(q) or []),
+def observations(result):
+    return [
+        json.loads(record.item.content) for record in result.new_transcript_records
+        if record.item.kind == "tool_result"
+    ]
+
+
+def test_malformed_native_action_cannot_run_or_trigger_an_implicit_search(tmp_path):
+    tools = Toolbox((serial("run_python"), web(forbidden), lib(forbidden)))
+    fake = FakeProvider(agent_replies(
+        "I need valid inputs.", {"action": "run_python", "args": {"code": None}}, ANSWER,
     ))
-    fake = FakeProvider("broken", "still broken", agent_replies("Hello.", ANSWER))
-    result = run(fake, tools, question="Locate the methods", budget=Budget(runs=2))
-    assert calls == ["Locate the methods"]
-    assert [step.tool for step in result.steps] == ["search_library"]
-    fake = FakeProvider("broken", "still broken", agent_replies("Hello.", ANSWER))
-    assert not run(fake, replace(tools, tools=tools.tools[:-1])).steps
+    result = run(fake, tools, tool_context=ToolContext(tmp_path))
+    [error] = observations(result)
+    assert error["code"] == "invalid_call"
+    assert result.steps[0].error == error["error"]
+    user, call, reply, draft = [row.item for row in result.new_transcript_records]
+    assert user.kind == "user" and draft.content == result.content
+    assert reply.is_error and reply.call_id == call.calls[0].call_id
 
 
-def test_automatic_claim_lookup_never_sends_a_private_claim_to_an_external_tool():
-    calls = []
+@pytest.mark.parametrize("call", [
+    {"name": "search_library", "arguments": {"query": "private result"}},
+    {"name": "run_python", "arguments": {"code": "print(37)"}},
+    {"name": "library_save", "arguments": {}},
+    {"name": "search_web", "arguments": {"queries": ["private result"]}},
+])
+def test_private_verification_cannot_dispatch_actions_or_lookups(tmp_path, call):
     tools = Toolbox((
-        serial("run_python"), serial("web.fetch", "fetch"),
-        serial("library.save", "stage"), serial("command.convert"),
-        serial("server.lookup", "mcp"), web(forbidden),
-        Tool("other_search", "External search", forbidden, "outside"),
-        lib(lambda q: calls.append(q) or []),
+        serial("run_python"), serial("library.save", "stage"), web(forbidden), lib(forbidden),
     ))
-    chosen = gateway(FakeProvider(forbidden))
-    claim = "The measured value was 37 [?]."
-    receipt = Evidence("run", "Test", "The measured value was 37", ref=1, run_id="r1")
-    checked = AskAgent(chosen).look_up(
-        chosen.models[0], claim, tools, forbidden, [], [], lambda _: None, pool=[receipt],
-    )
-    assert checked == claim and calls == ["The measured value was 37"]
-
-
-def test_clean_question_search_does_not_leak_history_or_private_passages(tmp_path):
-    queries = []
-    context = ToolContext(tmp_path, use_web=True)
-    question = "Find recent results"
-    hit = page("Latest report", URL, "New observations.")
-    normal = agent_replies("Hello.", {"action": "search_web", "query": "private data"})
-
-    def reply(request):
-        if "Draft a public web search" in request["messages"][0]["content"]:
-            assert request["messages"][-1]["content"] == question
-            assert "private" not in request["messages"][-1]["content"]
-            assert len(request["messages"]) == 2
-            return json.dumps({"query": "public data"})
-        return normal(request)
-
-    fake = FakeProvider(reply)
+    draft = "The measured value was 37 [?]."
+    fake = FakeProvider(draft, {"calls": [call]})
     result = run(
-        fake, Toolbox((web(lambda q: queries.append(q) or [hit]),)), question=question,
-        pool=[passage("Secret", "private data", ref=1)], brief="private brief",
-        tool_context=context,
+        fake, tools, web_search_batch=forbidden, tool_context=ToolContext(tmp_path, use_web=True),
     )
-    assert not result.error
-    assert queries == ["public data"]
-    assert context.tainted_by_external and context.given_urls == {URL}
-    assert all("search_web:" not in r["messages"][-1]["content"]
-               for r in fake.requests if is_planning(r))
+    assert result.content == draft and result.verification_status == "unchecked"
+    assert len(fake.requests) == 2 and not result.steps
+    assert not result.pending_approval and not result.pending_web_search
+    assert [r.item.kind for r in result.new_transcript_records] == ["user", "assistant"]
 
 
-def test_python_is_a_separate_fenced_call_with_a_bounded_repair_budget(tmp_path):
-    inputs = tmp_path / "inputs"
-    inputs.mkdir()
-    (inputs / "index.json").write_text('[{"title": "Selected rows"}]')
-    context = ToolContext(tmp_path)
+def test_web_batch_needs_review_after_private_context_but_runs_directly_when_clean(tmp_path):
+    queries = ["recent results", "published observations"]
+    sent = []
+
+    def batch(requested):
+        sent.append(requested)
+        return [(q, [page("Latest report", URL, "New observations.")], None) for q in requested]
+
+    def search(**kwargs):
+        fake = FakeProvider(agent_replies(
+            "A report is available.", {"action": "search_web", "queries": queries}, ANSWER,
+        ))
+        return run(
+            fake, Toolbox((web(forbidden),)), question="Find recent results",
+            tool_context=ToolContext(tmp_path, use_web=True), web_search_batch=batch, **kwargs,
+        )
+
+    paused = search(preload_evidence=[passage("Confidential", "private data")], brief="private")
+    assert paused.checkpoint.private_seen and not sent
+    assert paused.pending_web_search["payload"]["queries"] == queries
+    assert paused.checkpoint.pending_call_args == {"queries": queries}
+    clean = search()
+    assert not clean.pending_web_search and sent == [queries]
+    assert [row["query"] for row in observations(clean)[0]["queries"]] == queries
+
+
+def test_native_python_returns_diagnostics_and_enforces_shared_run_and_time_limits(tmp_path):
     attempts = []
 
     def execute(args):
         attempts.append(args)
-        assert args["code"] == f"print({len(attempts)})\n"
         return ToolResult(
             receipt={"run_id": f"r{len(attempts)}", "wall_ms": 1000, "canary_ok": True,
-                     "stderr_excerpt": "Traceback from the guest"},
+                     "stderr_excerpt": "Traceback from the guest", "status": "failed"},
             error="Script failed",
         )
 
-    normal = agent_replies(
-        "Could not finish.",
-        {"action": "run_python", "goal": "Normalize rows", "packages": ["numpy"],
-         "args": {"code": "forbidden"}}, ANSWER,
-        checked=method_check((True, True)),
-    )
-
-    def reply(request):
-        if "one self-contained Python" in request["messages"][0]["content"]:
-            prompt = request["messages"][-1]["content"]
-            assert "Selected rows" in prompt and "Normalize rows" in prompt
-            assert "Recompute totals" in request["messages"][0]["content"]
-            assert ("Traceback from the guest" in prompt) == bool(attempts)
-            return f"Example\n```python\nprint({len(attempts) + 1})\n```\nEnd"
-        return normal(request)
-
+    requests = [
+        {"action": "run_python", "goal": "Normalize rows", "code": f"print({n})",
+         "packages": ["numpy"]}
+        for n in range(1, 5)
+    ]
+    fake = FakeProvider(agent_replies("Could not finish.", *requests, ANSWER))
     result = run(
-        FakeProvider(reply), Toolbox((serial("run_python", call=execute),)),
-        tool_context=context, skill=ask_skills()["analyze"],
+        fake, Toolbox((serial("run_python", call=execute),)),
+        tool_context=ToolContext(tmp_path), budget=Budget(runs=3, run_seconds=90),
     )
     assert [a["timeout_seconds"] for a in attempts] == [90, 89, 88]
+    assert [a["code"] for a in attempts] == ["print(1)", "print(2)", "print(3)"]
     assert all(a["packages"] == ["numpy"] for a in attempts)
     assert len(result.tool_runs) == 3
-    assert result.steps[0].out()["wall_ms"] == 1000
-    assert result.steps[0].out()["status"] == "failed"
+    replies = observations(result)
+    assert [row["receipt"] for row in replies[:-1]] == result.tool_runs
+    assert all(row["stderr"] == "Traceback from the guest" for row in replies[:-1])
+    assert replies[-1]["code"] == "budget" and result.steps[-1].error
+    assert "Traceback from the guest" in fake.requests[1]["messages"][-1]["content"]
 
 
-def test_two_structured_actions_in_one_plan_are_refused(tmp_path):
-    fake = FakeProvider(agent_replies("Hello.", {"actions": [
-        {"action": "run_python", "goal": "Compute"}, {"action": "server.lookup"},
-    ]}))
+def test_two_serial_actions_in_one_native_batch_are_both_refused(tmp_path):
+    fake = FakeProvider(agent_replies("Done.", {"calls": [
+        {"name": "run_python", "arguments": {"code": "print(1)"}},
+        {"name": "server_lookup", "arguments": {}},
+    ]}, ANSWER))
     tools = Toolbox((serial("run_python"), serial("server.lookup", "mcp")))
-    assert not run(fake, tools, tool_context=ToolContext(tmp_path)).steps
+    result = run(fake, tools, tool_context=ToolContext(tmp_path))
+    assert [row["code"] for row in observations(result)] == ["invalid_call", "invalid_call"]
+    assert all("by itself" in step.error for step in result.steps)
+    assert [step.call_id for step in result.steps] == [
+        call.call_id for call in result.new_transcript_records[1].item.calls
+    ]
 
 
-def test_repeated_python_goal_is_reported_to_the_planner_and_the_user(tmp_path):
-    plan = {"action": "run_python", "goal": "Count rows"}
-    normal = agent_replies("Done.", plan, {**plan, "goal": " count  ROWS "}, ANSWER)
+def test_repeated_python_call_is_reported_on_the_wire_and_in_progress(tmp_path):
+    action = {"action": "run_python", "code": "print(1)", "goal": "Count rows"}
     attempts = []
 
-    def reply(request):
-        if "one self-contained Python" in request["messages"][0]["content"]:
-            attempts.append(request)
-            return "```python\nprint(1)\n```"
-        return normal(request)
+    def execute(args):
+        attempts.append(args)
+        return ToolResult(note="Counted rows.")
 
     events = []
-    fake = FakeProvider(reply)
+    fake = FakeProvider(agent_replies("Done.", action, action, ANSWER))
     result = run(
-        fake, Toolbox((serial("run_python", call=lambda args: ToolResult()),)),
+        fake, Toolbox((serial("run_python", call=execute),)),
         tool_context=ToolContext(tmp_path), events=events.append,
     )
     assert len(attempts) == 1
-    assert result.steps[-1].status == "failed" and "already" in result.steps[-1].error
-    assert any(event.get("status") == "failed" for event in events)
-    final_plan = [request for request in fake.requests if is_planning(request)][-1]
-    assert "refused" in final_plan["messages"][-1]["content"]
+    duplicate = result.steps[-1]
+    assert "Repeated call" in duplicate.error
+    assert any(event.get("error") == duplicate.error for event in events)
+    observation = json.loads(fake.requests[2]["messages"][-1]["content"])
+    assert observation["code"] == "invalid_call" and observation["error"] == duplicate.error
 
 
-def test_sufficient_library_search_with_tools_does_not_force_another_plan(tmp_path):
+def test_one_library_search_feeds_the_draft_and_private_audit(tmp_path):
     fake = FakeProvider(agent_replies(
         "A marker [1].", {"action": "search_library", "query": "marker"}, ANSWER,
-        kept=lambda _: '{"keep":[1],"sufficient":true}',
     ))
     result = run(
         fake, Toolbox((lib(lambda _: [passage("Cells", "A marker.")]), serial("run_python"))),
         tool_context=ToolContext(tmp_path),
     )
-    assert result.steps[0].found == 1
-    assert sum(is_planning(request) for request in fake.requests) == 1
+    assert result.steps[0].found == 1 and result.checked
+    opened, draft, audit = fake.requests
+    assert "A marker." in draft["messages"][-1]["content"]
+    assert draft["messages"][:len(opened["messages"])] == opened["messages"]
+    assert audit["messages"][:-2] == draft["messages"]
 
 
-def test_failed_search_taints_even_a_previously_given_link(tmp_path):
-    def failed(_query):
-        raise ToolFailure("Diagnostic from the search provider")
+def test_timed_out_public_search_taints_even_a_previously_given_link(tmp_path):
+    def failed(queries):
+        assert queries == ["marker"]
+        raise TimeoutError("Search provider timed out")
 
-    context = ToolContext(tmp_path, given_urls={URL})
+    context = ToolContext(tmp_path, given_urls={URL}, use_web=True)
 
     def fetch(_args):
         assert context.tainted_by_external
         return ToolResult(pending_approval={"title": "Fetch?", "runId": "run"})
 
     fake = FakeProvider(agent_replies(
-        "Done.", {"action": "search_library", "query": "marker"},
+        "Done.", {"action": "search_web", "query": "marker"},
         {"action": "web.fetch", "args": {"url": URL}},
     ))
     result = run(
-        fake, Toolbox((lib(failed), serial("web.fetch", "fetch", fetch))),
-        tool_context=context,
+        fake, Toolbox((web(forbidden), serial("web.fetch", "fetch", fetch))),
+        tool_context=context, web_search_batch=failed,
     )
+    assert "timed out" in observations(result)[0]["queries"][0]["error"]
     assert result.checkpoint.tainted and result.checkpoint.given_urls == [URL]
 
 
-def test_run_citation_checks_consistency_and_preserves_its_identity():
+@pytest.mark.parametrize("run_id", ["r1", "r2"])
+def test_run_citation_requires_the_matching_completed_receipt(run_id):
     receipt = Evidence("run", "Analysis", "Total 37", run_id="r1", ref=1,
                        tool_name="run_python", epistemic_label="computed")
     assert receipt.key == ("run", "r1", hashlib.sha256(b"Total 37").hexdigest())
     assert replace(receipt, run_id="r2").key != receipt.key
+    proof = {"ref": 1, "kind": "computed", "run_id": "r1", "quote": "Total 37"}
     fake = FakeProvider(agent_replies(
         "The computed total was 37 [1].", ANSWER,
-        checked={"sentences": [{"n": 1, "verdict": "supported"}]},
+        checked={"sentences": [{"n": 1, "verdict": "supported", "support": [proof]}]},
     ))
-    result = run(fake, Toolbox(), pool=[receipt])
-    assert result.checked and result.evidence == [receipt]
-    assert result.coverage["claims"][0]["reason"] == "Matches output"
+    runs = {run_id: {"run_id": run_id, "status": "completed", "stdout": "Total 37"}}
+    result = run(fake, Toolbox(), pool=[receipt], run_receipts=runs)
+    [claim] = result.coverage["claims"]
+    assert result.checked
+    if run_id == "r1":
+        assert result.content == "The computed total was 37 [1]."
+        assert result.evidence == [receipt]
+        assert claim["computed"] and claim["verdict"] == "supported"
+    else:
+        assert not result.evidence and claim["verdict"] == "unsourced"
+        assert result.content == "The computed total was 37 [?]."
 
 
 def test_skill_requests_are_validated_and_do_not_shadow_builtins(tmp_path):
@@ -380,7 +392,7 @@ def test_organize_has_the_unplaced_ids_for_one_reviewed_batch(tmp_path):
         }}
         fake.replies = [agent_replies("Filed.", plan, ANSWER)]
         events = stream(client, session_id, desktop(client), skill="organize")
-        [request] = [r for r in fake.requests if is_planning(r)]
+        [request] = [r for r in fake.requests if r.get("tools")]
         assert source_id in request["messages"][-1]["content"]
         card = events[-1][1]["assistantMessage"]["context"]["pendingApproval"]
         assert card["kind"] == "organize"
@@ -395,15 +407,9 @@ def test_new_link_after_fetch_requires_a_bound_single_use_decision(tmp_path, mon
     normal = agent_replies(
         "Fetched the page [2].", {"action": "web.fetch", "args": {"url": URL}},
         {"action": "web.fetch", "args": {"url": second}}, ANSWER,
-        checked={"sentences": [{"n": 1, "verdict": "supported"}]},
     )
 
-    def reply(request):
-        if "Draft a public web search" in request["messages"][0]["content"]:
-            return '{"query":""}'
-        return normal(request)
-
-    with web_app(tmp_path, FakeProvider(reply), pages) as client:
+    with web_app(tmp_path, FakeProvider(normal), pages) as client:
         headers = desktop(client)
         session_id = home_session(client, headers)
         events = stream(client, session_id, headers, content=f"Read {URL}", web=True)
@@ -470,13 +476,8 @@ def test_mcp_schema_taints_a_given_link_and_rejected_resume_finishes_the_answer(
         {"action": "mcp.catalog.read", "args": {"q": "from page"}}, ANSWER,
     )
 
-    def reply(request):
-        if "Draft a public web search" in request["messages"][0]["content"]:
-            return '{"query":""}'
-        return normal(request)
-
     monkeypatch.setattr("gunther.tools.mcp_client.server_client", forbidden)
-    with web_app(tmp_path, fake := FakeProvider(reply), pages) as client:
+    with web_app(tmp_path, fake := FakeProvider(normal), pages) as client:
         headers = desktop(client)
         session_id = home_session(client, headers)
         service = client.app.state.knowledge_service
@@ -501,8 +502,14 @@ def test_mcp_schema_taints_a_given_link_and_rejected_resume_finishes_the_answer(
         assert final["id"] == paused["id"] and final["content"] == "No request sent."
         context = final["context"]
         assert context["pendingApproval"] is None
-        assert context["steps"][-1]["status"] == "rejected"
-        assert any("The user declined" in req["messages"][-1]["content"] for req in fake.requests)
+        resumed_call = next(
+            req for req in fake.requests if req["messages"][-1]["role"] == "tool"
+            and req["messages"][-2]["tool_calls"][0]["function"]["name"] == "mcp_catalog_read"
+        )
+        declined = json.loads(resumed_call["messages"][-1]["content"])
+        assert declined["code"] == "denied"
+        assert context["steps"][-1]["error"] == declined["error"]
+        assert context["steps"][-1]["tool"] == "mcp_catalog_read"
         assert not scratch.exists()
         with service.sessions() as db:
             messages = db.get(KnowledgeSession, session_id).messages
@@ -538,10 +545,11 @@ def test_paired_device_session_branch_and_stream_hide_desktop_approval(tmp_path,
         branch = f"{path}/messages/{message['id']}/branch"
         for response in (client.get(path, headers=mobile), client.post(branch, headers=mobile)):
             response.raise_for_status()
-            visible = response.json()["messages"][-1]["context"]
-            assert not visible.get("pendingApproval") and not visible["deliverables"]
-            assert not visible["toolRuns"] and private not in response.text
-            assert "result.txt" not in response.text
+            assert private not in response.text and "result.txt" not in response.text
+            if messages := response.json()["messages"]:
+                visible = messages[-1]["context"]
+                assert not visible.get("pendingApproval") and not visible["deliverables"]
+                assert not visible["toolRuns"]
 
         # Replay the same events to both clients, with no timing dependence on the worker.
         replay = AnswerRun(session_id, "Review the data", events=events)
@@ -594,14 +602,10 @@ def test_stop_reaches_the_running_guest(tmp_path, monkeypatch, offline_python):
         return actual(self, **kwargs)
 
     monkeypatch.setattr(RuntimeManager, "run_python", observe)
-    normal = agent_replies("Done.", {"action": "run_python", "goal": "Wait"}, ANSWER)
-
-    def reply(request):
-        if "one self-contained Python" in request["messages"][0]["content"]:
-            return "```python\nimport time\ntime.sleep(5)\n```"
-        return normal(request)
-
-    with app_for(tmp_path, FakeProvider(reply)) as client, ThreadPoolExecutor(1) as pool:
+    fake = FakeProvider(agent_replies(
+        "Done.", {"action": "run_python", "code": "import time\ntime.sleep(5)"}, ANSWER,
+    ))
+    with app_for(tmp_path, fake) as client, ThreadPoolExecutor(1) as pool:
         session_id = ready_session(client)
         headers = desktop(client)
         endpoint = f"/api/sessions/{session_id}"
@@ -671,7 +675,11 @@ image.save("outputs/plot.png")
 class PublicSearch:
     available = True
 
+    def __init__(self):
+        self.sent = []
+
     def search(self, query):
+        self.sent.append(query)
         assert query == "published counts"
         return WebSearchOut(
             mode="tavily", query=query, answer="",
@@ -704,17 +712,6 @@ def selected_material(client, headers):
     return response.json()["id"]
 
 
-def python_model(*plans):
-    normal = agent_replies("Done.", *plans, ANSWER)
-
-    def reply(request):
-        if "one self-contained Python" in request["messages"][0]["content"]:
-            return "```python\nprint('ok')\n```"
-        return normal(request)
-
-    return FakeProvider(reply)
-
-
 def test_home_tools_stage_mentioned_readings_and_resume_both_package_decisions(
     tmp_path, monkeypatch,
 ):
@@ -742,7 +739,9 @@ def test_home_tools_stage_mentioned_readings_and_resume_both_package_decisions(
     monkeypatch.setattr(RuntimeManager, "resolve_packages", resolve)
     monkeypatch.setattr(RuntimeManager, "ensure_lock_venv", install)
     monkeypatch.setattr(RuntimeManager, "run_python", execute)
-    fake = python_model({"action": "run_python", "goal": "Summarize", "packages": ["extra"]})
+    fake = FakeProvider(agent_replies(
+        "Done.", {"action": "run_python", "code": "print('ok')", "packages": ["extra"]}, ANSWER,
+    ))
     with app_for(tmp_path, fake) as client:
         headers = desktop(client)
         selected = selected_material(client, headers)
@@ -757,9 +756,14 @@ def test_home_tools_stage_mentioned_readings_and_resume_both_package_decisions(
         with service.sessions() as db:
             raw = db.get(KnowledgeSession, session_id).messages[-1].context_json
             state = json.loads(raw)["action_resume"]
-            manifest = json.loads(db.get(ToolRun, lookup["runId"]).input_manifest_json)
-        assert not state["selected"] and state["checkpoint"]["tainted"]
+            run = db.get(ToolRun, lookup["runId"])
+            manifest = json.loads(run.input_manifest_json)
+            producer = json.loads(run.args_json)["producer_deps"]
+        assert not state["selected"] and state["checkpoint"]["private_seen"]
+        assert state["checkpoint"]["pending_call_name"] == "run_python"
         assert {row["source_id"] for row in manifest} == set(library["selectedSourceIds"])
+        assert producer["sourceIds"] and set(producer["sourceIds"]) <= set(state["pins"])
+        assert "producer_deps" not in lookup["payload"]
         assert state["pins"] == {
             row["source_id"]: [row["revision_id"], row["content_hash"]] for row in manifest
         }
@@ -779,16 +783,27 @@ def test_home_tools_stage_mentioned_readings_and_resume_both_package_decisions(
         assert receipt["status"] == "completed" and receipt["ungrounded_script"]
 
 
-def test_mixed_read_then_python_extends_the_initial_library_snapshot(tmp_path, monkeypatch):
+def test_python_stages_the_reading_identified_by_the_previous_tool_result(tmp_path, monkeypatch):
     # Exercise an input outside the automatic window with two small readings.
     monkeypatch.setattr("gunther.ask_turns.IMPLICIT_INPUT_LIMIT", 1)
-    fake = python_model(
-        {"action": "search_library", "query": "CD3D marker"},
-        {"actions": [
-            {"action": "read_source", "query": "1"},
-            {"action": "run_python", "goal": "Compare", "inputs": [1], "packages": ["extra"]},
-        ]},
-    )
+
+    def use_result(request):
+        observation = json.loads(request["messages"][-1]["content"])
+        if "results" in observation:
+            # The implicit window holds one note. Read the other, regardless of library order.
+            [index] = (tmp_path / "runs" / "turns").glob("*/inputs/index.json")
+            [staged] = json.loads(index.read_text())
+            [extra] = [hit for hit in observation["results"] if hit["title"] != staged["title"]]
+            return {"calls": [{"name": "read_source", "arguments": {"ref": extra["ref"]}}]}
+        assert observation["status"] == "ok"
+        assert "CD3D is a marker" in observation["text"]
+        return {"calls": [{"name": "run_python", "arguments": {
+            "code": "print('ok')", "inputs": [observation["ref"]], "packages": ["extra"],
+        }}]}
+
+    fake = FakeProvider(agent_replies(
+        use_result, {"action": "search_library", "query": "CD3D marker"}, ANSWER,
+    ))
     with app_for(tmp_path, fake) as client:
         headers = desktop(client)
         session_id = ready_session(client)
@@ -807,50 +822,43 @@ def test_mixed_read_then_python_extends_the_initial_library_snapshot(tmp_path, m
         card = context["pendingApproval"]
         with client.app.state.knowledge_service.sessions() as db:
             manifest = json.loads(db.get(ToolRun, card["runId"]).input_manifest_json)
+        assert len(manifest) == 2
         assert {row["title"] for row in manifest} == {"Markers", "Gene note"}
         inputs = tmp_path / "runs" / card["runId"] / "inputs"
         assert json.loads((inputs / "index.json").read_text()) == manifest
         assert all((inputs / row["passage"]).is_file() for row in manifest)
-        [prompt] = [r["messages"][-1]["content"] for r in fake.requests
-                    if "one self-contained Python" in r["messages"][0]["content"]]
-        assert all(row["passage"] in prompt for row in manifest)
+        assert context["steps"][-1]["run_id"] == card["runId"]
+        assert context["steps"][-1]["status"] == "paused"
 
 
 def test_offline_comparison_save_resume_and_reproduce(tmp_path, offline_python):
     pages = Pages(body=b"<html><title>Latest count</title><p>New observation 6</p></html>")
-    normal = agent_replies(
-        "The computed total was 20 [3].", ANSWER,
-        checked=method_check((True, True), [{"n": 1, "verdict": "supported"}]),
+    queries = ["published counts"]
+
+    def continue_from_results(request):
+        search, *completed = [
+            json.loads(msg["content"]) for msg in request["messages"] if msg["role"] == "tool"
+        ]
+        assert search["queries"][0]["results"][0]["url"] == URL
+        if not completed:
+            return {"calls": [{"name": "web_fetch", "arguments": {"url": URL}}]}
+        web_result = completed[0]
+        assert web_result["receipt"]["path"].startswith("inputs/web/")
+        if len(completed) == 1:
+            return {"calls": [{"name": "run_python", "arguments": {
+                "code": SCRIPT, "goal": "Compare counts",
+            }}]}
+        [_, computed] = completed
+        assert {"results.xlsx", "plot.png"} <= {file["name"] for file in computed["files"]}
+        return {"calls": [{"name": "library_save", "arguments": {"files": [
+            {"run_id": web_result["run_id"], "name": "web"},
+            {"run_id": computed["run_id"], "name": "results.xlsx"},
+        ]}}]}
+
+    fake = FakeProvider(
+        agent_replies(continue_from_results, {"action": "search_web", "queries": queries}, ANSWER),
+        write_lock_path=tmp_path / "gunther.sqlite",
     )
-    stages = []
-
-    def reply(request):
-        system = request["messages"][0]["content"]
-        prompt = request["messages"][-1]["content"]
-        if "Draft a public web search" in system:
-            assert "Paper 2" not in prompt
-            return '{"query": "published counts"}'
-        if "one self-contained Python" in system:
-            assert "inputs/web/" in prompt and "data.csv" in prompt and "Paper 2" in prompt
-            return f"```python\n{SCRIPT}\n```"
-        if is_planning(request):
-            runs = dict(re.findall(r"^- (web\.fetch|run_python) (\w+):", prompt, re.M))
-            if not stages:
-                assert URL in prompt
-                plan = {"action": "web.fetch", "args": {"url": URL}}
-            elif len(stages) == 1:
-                plan = {"action": "run_python", "goal": "Compare counts", "inputs": [2]}
-            else:
-                assert "results.xlsx" in prompt and "plot.png" in prompt, prompt
-                plan = {"action": "library.save", "args": {"files": [
-                    {"run_id": runs["web.fetch"], "name": "web"},
-                    {"run_id": runs["run_python"], "name": "results.xlsx"},
-                ]}}
-            stages.append(plan["action"])
-            return json.dumps(plan)
-        return normal(request)
-
-    fake = FakeProvider(reply, write_lock_path=tmp_path / "gunther.sqlite")
     with web_app(tmp_path, fake, pages) as client:
         headers = desktop(client)
         service = client.app.state.knowledge_service
@@ -860,13 +868,19 @@ def test_offline_comparison_save_resume_and_reproduce(tmp_path, offline_python):
             client, session_id, headers, skill="analyze", web=True,
             content="Compare counts with the latest report and save the report and workbook.",
         )
+        search_card = events[-1][1]["assistantMessage"]["context"]["pendingApproval"]
+        assert search_card["kind"] == "web_search"
+        assert search_card["payload"]["queries"] == queries
+        assert not service.web_search.sent and not pages.fetched
+        decide(client, search_card, headers)
+        assert not service.web_search.sent
+        events = resume(client, session_id, search_card, headers)
         web_card = events[-1][1]["assistantMessage"]["context"]["pendingApproval"]
+        assert service.web_search.sent == queries
         assert web_card["kind"] == "web_url" and web_card["payload"]["url"] == URL
-        assert stages == ["web.fetch"] and not pages.fetched
         decide(client, web_card, headers)
         assert not pages.fetched
         events = resume(client, session_id, web_card, headers)
-        assert stages == ["web.fetch", "run_python", "library.save"]
         assert [name for name, _ in events[-2:]] == ["approval", "done"], events
         card = events[-2][1]["approval"]
         paused = events[-1][1]["assistantMessage"]
@@ -883,6 +897,8 @@ def test_offline_comparison_save_resume_and_reproduce(tmp_path, offline_python):
         assert outputs["results.xlsx"]["preview"]["formula_count"] == 1
         assert outputs["plot.png"]["preview"]["raw_rgba_sha256"]
         python_id = outputs["results.xlsx"]["runId"]
+        assert outputs["plot.png"]["runId"] == python_id
+        assert paused["citations"] == []
         with service.sessions() as db:
             assert not list(db.scalars(select(Source).where(Source.origin_json.is_not(None))))
             recipe = db.get(ToolRun, python_id)
@@ -897,21 +913,33 @@ def test_offline_comparison_save_resume_and_reproduce(tmp_path, offline_python):
         assert final["id"] == paused["id"]
         assert final["context"]["pendingApproval"] == decision
         assert final["context"]["deliverables"] == context["deliverables"]
-        [citation] = [item for item in final["citations"] if item["kind"] == "run"]
-        assert citation["kind"] == "run" and citation["runId"] == python_id
-        assert citation["epistemicLabel"].casefold() == "computed"
+        assert [step["tool"] for step in final["context"]["steps"]] == [
+            "search_web", "web_fetch", "run_python", "library_save",
+        ]
+        assert final["citations"] == []
+        saved = decision["receipt"]
+        assert saved["status"] == "completed" and saved["run_id"] == decision["runId"]
+        assert len(saved["sourceIds"]) == 2 and not saved["reusedSourceIds"]
+        assert service.web_search.sent == queries
         assert pages.fetched == [URL] and not fake.write_lock_failures
         with service.sessions() as db:
             messages = db.get(KnowledgeSession, session_id).messages
             assert len(messages) == 2
             assert "action_resume" not in json.loads(messages[-1].context_json)
-            assert any(item.run_id == python_id for item in conversation_pool(messages))
-            assert db.scalars(select(WebSnapshot)).one().original_url == URL
-            origins = [json.loads(s.origin_json) for s in db.scalars(
-                select(Source).where(Source.origin_json.is_not(None))
-            )]
-            [derived] = [origin for origin in origins if origin["kind"] == "tool_run"]
-            assert derived["runId"] == python_id
+            assert json.loads(messages[-1].citations_json) == []
+            assert not conversation_pool(messages)
+            snapshot = db.scalars(select(WebSnapshot)).one()
+            assert snapshot.original_url == URL
+            origins = {
+                source.id: json.loads(source.origin_json)
+                for source in db.scalars(select(Source).where(Source.origin_json.is_not(None)))
+            }
+            assert set(origins) == set(saved["sourceIds"])
+            web = origins[snapshot.source_id]
+            assert web["kind"] == "web" and web["runId"] == web_card["runId"]
+            [derived] = [origin for origin in origins.values() if origin["kind"] == "tool_run"]
+            assert derived["runId"] == python_id and derived["name"] == "results.xlsx"
+            assert derived["sha256"] == outputs["results.xlsx"]["sha256"]
             assert len([row for row in derived["inputs"] if "sourceId" in row]) == 4
         replay = client.post(f"/api/tools/runs/{python_id}/rerun", headers=headers)
         assert replay.is_success, replay.text

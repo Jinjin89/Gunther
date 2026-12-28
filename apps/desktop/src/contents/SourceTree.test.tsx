@@ -459,7 +459,7 @@ describe("Sources tree", () => {
     const field = screen.getByLabelText("Source name");
     await user.clear(field);
     await user.type(field, "Adam, explained{Enter}");
-    expect(rename).toHaveBeenCalledWith("link", "Adam, explained");
+    expect(rename).toHaveBeenCalledWith("link", "Adam, explained", { expectedTitle: "A blog post about Adam" });
   });
 
   it("offers a way to fill an empty section", async () => {

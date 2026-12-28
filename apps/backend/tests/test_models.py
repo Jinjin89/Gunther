@@ -16,20 +16,23 @@ from pydantic import BaseModel
 
 from evals.sse import AnswerStreamError, ask_turn, read_events
 from gunther import service_settings
+from gunther.claim_checks import REPORT_CHECKS_TOOL
 from gunther.config import Settings
 from gunther.context import ContextLimits, Cost, input_budget, tokens
 from gunther.llm import (
     ContextLengthError,
     Image,
     ModelError,
+    StepRequest,
     StructuredOutputError,
     TruncatedOutputError,
     Turn,
+    WireItem,
     run_fitted,
 )
 from gunther.main import create_app
 from gunther.mobile_gateway_runtime import MobileGatewayRuntime
-from gunther.model_profiles import DIALECTS, profile_for
+from gunther.model_profiles import DIALECTS, profile_for, resolve_wire_api
 from gunther.pairing_exchange_guard import PairingExchangeGuard
 from gunther.run_budget import BudgetedGateway, RunBudget
 from gunther.service_settings import ServiceSettingsStore
@@ -100,6 +103,60 @@ def test_one_effort_scale_becomes_each_providers_own_parameters(
     assert request["stream"] is True and "temperature" not in request
     if applied and applied != effort:
         assert completion.notes and "setting; used" in completion.notes[0]
+
+
+def test_openai_profile_and_protocol_are_independent_of_relay_model_names() -> None:
+    profile = profile_for("openai", "gpt-6.2-sol")
+    assert profile.dialect.id == "reasoning_effort"
+    assert profile.vision
+    assert resolve_wire_api("openai", "https://api.openai.com/v1") == "responses"
+    assert resolve_wire_api("openai", "https://relay.example/v1") == "chat"
+
+
+@pytest.mark.parametrize("api", ["chat", "responses"])
+def test_fake_provider_streams_native_calls_usage_and_phase(api: str) -> None:
+    base = "https://api.openai.com/v1" if api == "responses" else "https://relay.example/v1"
+    chosen = replace(model("gpt-6.2-sol", kind="openai"), base_url=base)
+    raw = '{"sentences":[]}'
+    fake = FakeProvider({
+        "content": "Checking the record.",
+        "phase": "commentary",
+        "tool_calls": [{
+            "id": "review", "type": "function",
+            "function": {"name": "report_checks", "arguments": raw},
+        }],
+        "usage": (
+            {
+                "input_tokens": 120, "output_tokens": 15,
+                "input_tokens_details": {"cached_tokens": 50},
+            }
+            if api == "responses" else {
+                "prompt_tokens": 120, "completion_tokens": 15, "total_tokens": 135,
+                "prompt_tokens_details": {"cached_tokens": 50},
+            }
+        ),
+    }, "Complete.")
+    request = StepRequest("Rules", (WireItem("user", "Review"),), tools=(REPORT_CHECKS_TOOL,))
+    models = gateway(fake, chosen)
+    events = []
+    step = models.step(chosen, request, on_event=events.append)
+    assert step.wire_api == api
+    [call] = step.calls
+    assert call.call_id == "review" and call.arguments_raw == raw
+    assert call.arguments == {"sentences": []}
+    assert step.usage["input"] == 120 and step.usage["cached"] == 50
+    assert "".join(e.text for e in events if e.kind == "tool_call_delta") == raw
+    if api == "responses":
+        assert step.item.provider_items[0]["phase"] == "commentary"
+        assert any(e.kind == "commentary" and e.phase == "commentary" for e in events)
+    output = WireItem("tool_result", "Recorded", call_id=call.call_id, tool_name=call.name)
+    final = models.step(chosen, replace(request, items=(*request.items, step.item, output)))
+    assert final.text == "Complete."
+    if api == "responses":
+        assert fake.requests[-1]["input"][-1]["call_id"] == call.call_id
+        assert fake.requests[-1]["input"][-3]["phase"] == "commentary"
+    else:
+        assert fake.requests[-1]["messages"][-1]["tool_call_id"] == call.call_id
 
 
 def test_levels_are_named_for_the_model() -> None:
@@ -1547,14 +1604,28 @@ def test_a_conversation_can_switch_model_and_effort_at_any_turn(tmp_path: Path) 
             "Once more: which marker identifies T cells?", model="kimi/kimi-k2.7-code", effort="max"
         )
         assert third["context"]["model"] == "kimi/kimi-k2.7-code"
-        # Kimi got its own earlier thinking back; DeepSeek's stayed out.
-        # Reading the note asked the Analysis model too; only Ask requests count here.
-        asked = [r for r in fake.requests if "The pool:" in str(r["messages"][-1]["content"])]
-        history = asked[2]["messages"]
-        assistants = [m for m in history if m["role"] == "assistant"]
-        assert "reasoning_content" not in assistants[0]
-        assert assistants[1]["reasoning_content"] == "thoughts of kimi-k2.7-code"
-        assert assistants[0]["content"].startswith("deepseek-flash:")
+
+        # Identify generation by its native tool catalogue and exclude the audit fork.
+        def last_generation():
+            for request in reversed(fake.requests):
+                names = {t["function"]["name"] for t in request.get("tools", [])}
+                if "report_checks" not in names:
+                    continue
+                tail = request["messages"][-1]["content"]
+                if '"draftHash"' not in tail:
+                    return request
+            pytest.fail("Expected a native Ask step")
+
+        # A provider switch imports the published exchange as quoted user data. Only
+        # assistants from the new epoch may replay this provider's own thinking.
+        history = last_generation()["messages"]
+        assert any(first["content"] in str(msg["content"]) for msg in history)
+        assert all("thoughts of deepseek" not in str(msg) for msg in history)
+        [prior] = [
+            msg for msg in history if msg["role"] == "assistant" and not msg.get("tool_calls")
+        ]
+        assert prior["content"] == second["content"]
+        assert prior["reasoning_content"] == "thoughts of kimi-k2.7-code"
 
         fourth = ask(
             "Back to DeepSeek: which marker identifies T cells?",
@@ -1563,10 +1634,13 @@ def test_a_conversation_can_switch_model_and_effort_at_any_turn(tmp_path: Path) 
         )
         assert fourth["context"]["effortLabel"] == "High"
         assert "Flash has no Medium setting; used High." in fourth["context"]["notes"]
-        assert fourth["context"]["coverage"]["status"] == "partial"
-        asked = [r for r in fake.requests if "The pool:" in str(r["messages"][-1]["content"])]
-        assert asked[3]["reasoning_effort"] == "high"
-        assert all("reasoning_content" not in m for m in asked[3]["messages"])
+        assert fourth["context"]["coverage"]["status"] == "complete"
+        last = last_generation()
+        assert last["reasoning_effort"] == "high"
+        assert all(
+            "thoughts of kimi" not in (message.get("reasoning_content") or "")
+            for message in last["messages"]
+        )
 
         # Every earlier answer keeps the label of the model that wrote it.
         messages = client.get(f"/api/sessions/{session_id}", headers=SIDECAR).json()["messages"]

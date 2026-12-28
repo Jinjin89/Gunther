@@ -1,13 +1,14 @@
 import type { ToolApprovalOut } from "@gunther/contracts";
 import { Check, FolderPlus, Undo2 } from "lucide-react";
-import { useId } from "react";
+import { useId, useState } from "react";
 import { formatBytes } from "../../items/sourceContent";
+import type { SavedApproval } from "../../pages/useAnswerRun";
 import "./tools.css";
 
 interface ApprovalCardProps {
-  approval: ToolApprovalOut & { undone?: boolean };
+  approval: SavedApproval;
   busy?: boolean;
-  onApprove: (approval: ToolApprovalOut) => void;
+  onApprove: (approval: ToolApprovalOut, approvedQueries?: string[]) => void;
   onReject: (approval: ToolApprovalOut) => void;
   onUndoBatch?: (batchId: string) => void;
 }
@@ -18,6 +19,7 @@ const actions: Record<ToolApprovalOut["kind"], [string, string]> = {
   save_library: ["Apply", "Discard"],
   export_folder: ["Export", "Discard"],
   web_url: ["Fetch & continue", "Skip"],
+  web_search: ["Search & continue", "Skip"],
   command: ["Run command", "Cancel"],
   mcp_call: ["Send & continue", "Cancel"],
   organize: ["Apply changes", "Discard"],
@@ -29,6 +31,89 @@ const isRecord = (value: unknown): value is Payload =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const items = (value: unknown): Payload[] => Array.isArray(value) ? value.filter(isRecord) : [];
 const text = (value: unknown) => typeof value === "string" ? value : "";
+
+// Match the server's splitlines boundaries, including separators a text input can retain.
+const singleLine = (value: string) => value.replace(/[\r\n\v\f\u001c-\u001e\u0085\u2028\u2029]+/g, " ");
+
+const queryIdentity = (value: string) => value.trim().replace(/\s+/g, " ").toLowerCase().toUpperCase();
+
+function SearchReview({ approval, busy, onApprove, onReject }: ApprovalCardProps) {
+  const { payload } = approval;
+  const [queries, setQueries] = useState(() => {
+    const proposed = Array.isArray(payload.queries) ? payload.queries : [];
+    return proposed.filter((value): value is string => typeof value === "string")
+      .map((value) => ({ value: singleLine(value), checked: true }));
+  });
+  const hint = useId();
+  const selected = queries.filter((query) => query.checked).map((query) => query.value.trim());
+  const earlier = new Set(Array.isArray(payload.alreadySearched)
+    ? payload.alreadySearched.filter((value): value is string => typeof value === "string").map(queryIdentity)
+    : []);
+  const repeated = queries.findIndex(({ value, checked }) => checked && earlier.has(queryIdentity(value)));
+  const normalized = selected.map(queryIdentity);
+  const duplicates = new Set(normalized.filter((query, index) => normalized.indexOf(query) !== index));
+  const problem = !selected.length ? "Select at least one query to search."
+    : selected.includes("") ? "Enter a search query or uncheck the empty row."
+    : repeated >= 0 ? `Query ${repeated + 1} was already searched this turn. Edit or uncheck it.`
+    : duplicates.size ? "Duplicate queries. Edit or uncheck one of the matching rows."
+    : null;
+  const [approve, reject] = actions.web_search;
+  const options = isRecord(payload.options) ? { ...payload, ...payload.options } : payload;
+  const provider = text(payload.provider) || text(payload.destination);
+  // Limit the disclosure to public search settings. The provider config may contain credentials.
+  const details = [
+    ["Topic", options.topic], ["Domains", options.domains ?? options.include_domains ?? options.includeDomains],
+    ["Exclude", options.exclude_domains ?? options.excludeDomains], ["Language", options.language],
+    ["Region", options.region], ["Days", options.days], ["Results", options.max_results ?? options.maxResults],
+    ["Depth", options.depth ?? options.search_depth ?? options.searchDepth],
+  ] as const;
+  const update = (index: number, patch: Partial<{ checked: boolean; value: string }>) => {
+    setQueries((rows) => rows.map((row, at) => at === index ? { ...row, ...patch } : row));
+  };
+
+  return <form className="gx-tool-search" onSubmit={(event) => {
+    event.preventDefault();
+    if (!busy && !problem) onApprove(approval, selected);
+  }}>
+    <div className="gx-tool-row">
+      <span className="gx-tool-badge">{provider && <><bdi>{provider}</bdi> · </>}Public web search</span>
+      {details.map(([label, option]) => {
+        const value = Array.isArray(option) ? option.map(text).filter(Boolean).join(", ")
+          : typeof option === "number" ? String(option) : text(option);
+        return value && <span className="gx-tool-note" key={label}>{label} · <bdi>{value}</bdi></span>;
+      })}
+    </div>
+    <p id={hint} className={problem ? "gx-tool-note gx-tool-warning" : "gx-tool-note"} aria-live="polite">
+      {problem ?? "Edit or uncheck queries before sending them to the search provider."}
+    </p>
+    <div role="group" aria-label="Search queries" className="gx-tool-queries">
+      {queries.map(({ value, checked }, index) => <div className="gx-tool-query" key={index}>
+        <label>
+          <input type="checkbox" aria-label={`Include query ${index + 1}`} checked={checked} disabled={busy}
+            onChange={(event) => update(index, { checked: event.target.checked })} />
+        </label>
+        <input type="text" dir="auto" aria-label={`Query ${index + 1}`} value={value} disabled={busy}
+          autoComplete="off" spellCheck={false} aria-describedby={hint}
+          aria-invalid={checked && (!value.trim() || earlier.has(queryIdentity(value)) || duplicates.has(queryIdentity(value))) || undefined}
+          onPaste={(event) => {
+            // Single-line inputs silently concatenate pasted lines. Preserve the word boundary.
+            const pasted = event.clipboardData.getData("text/plain");
+            const clean = singleLine(pasted);
+            if (clean === pasted) return;
+            event.preventDefault();
+            const input = event.currentTarget;
+            input.setRangeText(clean, input.selectionStart ?? 0, input.selectionEnd ?? 0, "end");
+            update(index, { value: input.value });
+          }}
+          onChange={(event) => update(index, { value: singleLine(event.target.value) })} />
+      </div>)}
+    </div>
+    <div className="gx-tool-row">
+      <button type="submit" className="gx-btn gx-btn-primary" disabled={busy || Boolean(problem)}>{approve}</button>
+      <button type="button" className="gx-btn gx-btn-ghost" disabled={busy} onClick={() => onReject(approval)}>{reject}</button>
+    </div>
+  </form>;
+}
 
 function Packages({ payload, lookup }: { payload: Payload; lookup: boolean }) {
   const plan = isRecord(payload.plan) ? payload.plan : payload;
@@ -146,7 +231,8 @@ function Review({ approval: { kind, payload } }: { approval: ToolApprovalOut }) 
 
 const resolved = { approved: "Approved", consumed: "Completed", rejected: "Rejected", expired: "Expired" };
 
-export function ApprovalCard({ approval, busy, onApprove, onReject, onUndoBatch }: ApprovalCardProps) {
+export function ApprovalCard(props: ApprovalCardProps) {
+  const { approval, busy, onApprove, onReject, onUndoBatch } = props;
   const heading = useId();
   const { kind, title, summary, status, batchId } = approval;
   if (approval.undone || approval.payload.undone === true) {
@@ -159,6 +245,8 @@ export function ApprovalCard({ approval, busy, onApprove, onReject, onUndoBatch 
     return <div className="gx-tool-resolved gx-tool-row" onClick={(event) => event.stopPropagation()}>
       {applied && <Check size={14} aria-hidden="true" />}
       <span role="status">{library ? kind === "save_library" ? "Saved to library" : "Library changes applied" : resolved[status]}</span>
+      {approval.continueTurn && <button type="button" className="gx-btn gx-btn-primary gx-btn-sm"
+        disabled={busy} onClick={approval.continueTurn}>Continue</button>}
       {library && batchId && onUndoBatch && <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm"
         disabled={busy} onClick={() => onUndoBatch(batchId)}><Undo2 size={13} aria-hidden="true" />Undo</button>}
     </div>;
@@ -168,10 +256,12 @@ export function ApprovalCard({ approval, busy, onApprove, onReject, onUndoBatch 
     aria-busy={busy} onClick={(event) => event.stopPropagation()}>
     <h3 id={heading}>{title}</h3>
     {summary && summary !== title && <p>{summary}</p>}
-    <Review approval={approval} />
-    <div className="gx-tool-row">
-      <button type="button" className="gx-btn gx-btn-primary" disabled={busy} onClick={() => onApprove(approval)}>{approve}</button>
-      <button type="button" className="gx-btn gx-btn-ghost" disabled={busy} onClick={() => onReject(approval)}>{reject}</button>
-    </div>
+    {kind === "web_search" ? <SearchReview key={approval.id + ":" + approval.payloadDigest} {...props} /> : <>
+      <Review approval={approval} />
+      <div className="gx-tool-row">
+        <button type="button" className="gx-btn gx-btn-primary" disabled={busy} onClick={() => onApprove(approval)}>{approve}</button>
+        <button type="button" className="gx-btn gx-btn-ghost" disabled={busy} onClick={() => onReject(approval)}>{reject}</button>
+      </div>
+    </>}
   </section>;
 }

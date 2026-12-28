@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
-from fake_models import FakeProvider, agent_replies
+from fake_models import FakeProvider, _passages, agent_replies
 from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
@@ -269,17 +269,32 @@ max_unverified = 0
         encoding="utf-8",
     )
 
+    def write(request):
+        # The two demo notes can be preloaded in either order.
+        ref = next(
+            number for number, passages in _passages(request).items()
+            if any("The trial covered 412 buildings" in part for part in passages)
+        )
+        return f"The trial covered 412 buildings [{ref}]."
+
+    respond = agent_replies(write, {"action": "answer"})
+
     def reply(request):
+        nonlocal respond
         system = str(request["messages"][0]["content"])
         if system.startswith("Extract explicit, evidence-backed knowledge assertions."):
             return "Analysis unavailable in this fixture."
         if system.startswith("You grade one answer"):
             return json.dumps(JUDGEMENT)
-        return agent_replies(
-            "The trial covered 412 buildings [1].",
-            {"action": "search_library", "query": "trial"},
-            {"action": "answer"},
-        )(request)
+        # Each fresh session gets one search. Replayed turns, tool results and the
+        # private audit continue the same script, including on repeated exam runs.
+        if request.get("tools") and not any(
+            message["role"] == "assistant" for message in request["messages"]
+        ):
+            respond = agent_replies(
+                write, {"action": "search_library", "query": "trial"}, {"action": "answer"},
+            )
+        return respond(request)
 
     fake = FakeProvider(reply)
     messages = []
@@ -312,6 +327,8 @@ def test_runner_end_to_end_with_fake_models(tmp_path: Path) -> None:
     assert results["L1"]["failures"] == []
     # The second case asks a question first, then rework: the last answer is scored.
     assert results["R1"]["outcome"]["answer"]
+    assert results["R1"]["checks"]["searched"] is True
+    assert results["R1"]["failures"] == []
     assert raw["configurations"][0]["card"]["cases"] == 2
     assert "Cases passed" in (folder / "report.md").read_text(encoding="utf-8")
     assert "sk-test" not in (folder / "raw.json").read_text(encoding="utf-8")
@@ -346,12 +363,13 @@ def test_agent_efforts_reach_the_agent(tmp_path: Path, monkeypatch) -> None:
     from gunther.evidence import Toolbox
     from gunther.service import KnowledgeService
 
-    seen = {}
+    seen: dict[str, object] = {}
 
     class Spy(AskAgent):
         def __init__(self, *args, **kwargs):
-            seen.update({key: value for key, value in kwargs.items() if key.endswith("effort")})
             super().__init__(*args, **kwargs)
+            seen["plan_effort"] = self.plan_effort
+            seen["check_effort"] = self.check_effort
 
     monkeypatch.setattr(service_module, "AskAgent", Spy)
     fake = FakeProvider(agent_replies("Hello.", {"action": "answer"}))
@@ -359,7 +377,6 @@ def test_agent_efforts_reach_the_agent(tmp_path: Path, monkeypatch) -> None:
     knowledge = KnowledgeService(None, None)  # type: ignore[arg-type]
     knowledge.models = chosen
     knowledge._answer("hi", [], Toolbox(()), None, None)
-    # The defaults Phase 6 chose: thinking a little while planning, not while checking.
     assert seen == {"plan_effort": "low", "check_effort": "off"}
     knowledge.agent_efforts = ("off", "medium")
     knowledge._answer("hi", [], Toolbox(()), None, None)

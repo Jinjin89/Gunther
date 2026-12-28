@@ -15,6 +15,7 @@ from gunther.brief import BriefEditInput
 from gunther.schemas import (
     AskSkillOut,
     BriefOut,
+    ConversationContextOut,
     ConversationTurnOut,
     CreateKnowledgeSessionInput,
     CreateSessionMessageInput,
@@ -30,6 +31,21 @@ from gunther.system_api import _principal, require_sidecar_principal
 router = APIRouter()
 
 
+_DEVICE_STEP_FIELDS = ("id", "tool", "label", "found", "status")
+
+
+def _device_step(step: dict[str, object], published: bool) -> dict[str, object]:
+    public = {key: step[key] for key in _DEVICE_STEP_FIELDS if key in step}
+    if not published:
+        # Labels and extension tool names can contain model input or local filenames.
+        tool = step.get("tool")
+        if tool in ("search_web", "search_library"):
+            public["label"] = "Search"
+        else:
+            public.update(tool="tool", label="Tool")
+    return public
+
+
 def _device_message(message: SessionMessageOut) -> SessionMessageOut:
     """Keep the answer and published files, never desktop decisions or private receipts."""
     context = message.context
@@ -37,19 +53,27 @@ def _device_message(message: SessionMessageOut) -> SessionMessageOut:
         message.role == "assistant" and context.pending_approval is None
         and not context.interrupted and not context.ask_failure
     )
-    visible = context.model_copy(update={
+    public = context if published else ConversationContextOut(
+        interrupted=context.interrupted, excluded_from_context=context.excluded_from_context,
+    )
+    visible = public.model_copy(update={
         "pending_approval": None,
+        "key_results_used": context.key_results_used if published else [],
+        "plan_items": None,
         "tool_runs": [],
         "deliverables": [
-            file for file in context.deliverables if published and file.get("downloadUrl")
+            file for file in public.deliverables if file.get("downloadUrl")
         ],
         # Structured steps can include command diagnostics and local paths.
-        "steps": [step for step in context.steps if "status" not in step],
-        "reasoning": None if context.tools_enabled else context.reasoning,
+        "steps": [_device_step(step, published) for step in context.steps],
+        "reasoning": None if public.tools_enabled else public.reasoning,
     })
-    # A paused answer stores its working pool as citations, including private stdout.
-    citations = [item for item in message.citations if published or item.kind != "run"]
-    return message.model_copy(update={"context": visible, "citations": citations})
+    return message.model_copy(update={
+        "context": visible,
+        **({"content": "Review the request on desktop."} if context.pending_approval else {}),
+        "citations": message.citations if published else [],
+        "key_results": message.key_results if published else None,
+    })
 
 
 def _session_for(request: Request, session: KnowledgeSessionOut) -> KnowledgeSessionOut:
@@ -65,9 +89,13 @@ def _answer_stream(request: Request, run: AnswerRun, *, resumed: bool = False):
     async def visible_events():
         # A phone may attach to a desktop run. Never mutate the shared replay buffer.
         async for name, data in run.follow(resumed=resumed):
-            if name == "approval":
+            if name in {"approval", "plan_update", "draft_to_step", "checking"}:
                 continue
-            if name == "step" and "status" in data:
+            if name == "step" and any(
+                key in data for key in ("tool", "status", "callId", "call_id", "note", "stepId")
+            ):
+                continue
+            if name == "text" and data.get("phase") != "final_answer":
                 continue
             if name == "done" and data is not None:
                 turn = ConversationTurnOut.model_validate(data)
@@ -164,6 +192,15 @@ def list_ask_skills(request: Request) -> list[AskSkillOut]:
     ]
 
 
+@router.get("/sessions/{session_id}/brief", response_model=BriefOut)
+def get_session_brief(session_id: str, request: Request) -> BriefOut:
+    """Read the published brief without waiting for a model request."""
+    try:
+        return _service(request).brief(session_id)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+
+
 @router.post("/sessions/{session_id}/brief/refresh", response_model=BriefOut)
 def refresh_session_brief(session_id: str, request: Request) -> BriefOut:
     """Bring the conversation's brief up to date with its last answer."""
@@ -234,6 +271,7 @@ def _stream_turn(
     *, approval_id: str | None = None,
 ) -> StreamingResponse:
     service = _service(request)
+    paired = _principal(request).kind == "device"
     researching = (payload.skill or "").strip().lstrip("/") == "research"
     activity = request.app.state.activity
     runs = _answer_runs(request)
@@ -258,6 +296,8 @@ def _stream_turn(
     tool_stop = threading.Event()
     phase_lock = threading.Lock()
     writing = False
+    provisional = False
+    sealed = False
 
     def on_stop(run: AnswerRun) -> None:
         # Research can consume a gathering Stop. Workers inherit only permanent cancellation.
@@ -313,28 +353,50 @@ def _stream_turn(
                 run.publish("stopped", {"type": "stopped"})
 
         def hear(event: dict) -> None:
-            nonlocal writing
+            nonlocal writing, provisional, sealed
             if event["type"] == "approval":
                 # The paused turn has already committed. A late Stop must not
                 # append a second, interrupted question.
                 run.publish("approval", event)
                 return
             with phase_lock:
-                first_text = event["type"] == "text" and not writing
-                if first_text:
+                if event["type"] == "checking":
+                    if event["state"] == "running":
+                        # A Stop on the last streaming delta still belongs to writing.
+                        sealed = not abort.is_set()
+                    elif event["state"] == "done" and not abort.is_set():
+                        # A clean audit returns cancellation to the save phase.
+                        sealed = False
+                if event["type"] == "draft_to_step":
+                    if provisional and researching:
+                        # The provider resolved this draft into a call. Leave the pending
+                        # request for stopping() to consume as a gathering stop.
+                        abort.clear()
+                    writing = provisional = False
+                starting_answer = not writing and (
+                    event["type"] == "checking"
+                    or (event["type"] == "text" and event.get("phase") in {
+                        "unknown", "final_answer",
+                    })
+                )
+                if starting_answer:
                     if researching:
                         # A gathering Stop that arrived after the last poll is used up here.
                         run.stop_requested.clear()
                     writing = True
+                    provisional = event.get("phase") == "unknown"
                 if run.stop_requested.is_set() and (writing or not researching):
                     abort.set()
-            check_stop()
+            # Once the draft is complete, cancellation belongs to the private audit.
+            # The model still sees the stop token. Publication must be able to finish.
+            if not sealed:
+                check_stop()
             if tracked is not None:
                 label = event.get("label")
                 if event["type"] == "step" and event.get("state") == "running" and label:
                     tracked.update(detail=label)
-                elif first_text:
-                    tracked.update(detail="Writing")
+                elif starting_answer:
+                    tracked.update(detail="Checking" if event["type"] == "checking" else "Writing")
             if event["type"] != "saving":
                 run.publish(event["type"], event)
 
@@ -352,16 +414,19 @@ def _stream_turn(
         try:
             with stopping_on(abort):
                 check_stop()
-                options = {}
+                options: dict[str, object] = {}
+                if paired:
+                    options["is_paired_device"] = True
                 state = request.app.state
                 if researching:
                     options["stopping"] = stopping
                 if payload.skill and payload.skill not in ask_skills():
                     options["library_root"] = state.settings.library_root
-                if payload.use_tools:
+                if approval_id:
+                    options["approval_id"] = approval_id
+                if payload.use_tools or (payload.web and not paired):
                     context = action_context(request)
                     context.stop_event = tool_stop
-                    options["approval_id"] = approval_id
                     options["tool_context"] = context
                 turn = service.create_session_turn(session_id, payload, hear, **options)
                 if context:

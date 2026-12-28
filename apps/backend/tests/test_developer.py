@@ -47,19 +47,16 @@ def test_answers_keep_how_they_were_made_only_while_asked(tmp_path: Path) -> Non
     kept = found.json()
     steps = kept["steps"]
     assert kept["version"] == 1 and kept["totalMs"] >= 0
-    assert kinds(steps)[:2] == ["plan", "search"]
-    assert "write" in kinds(steps) and kinds(steps)[-1] == "cite"
-    plan = steps[0]
-    assert plan["action"] == "search_library" and plan["query"] == "CD3D"
-    [planning_call] = plan["children"]
-    assert planning_call["kind"] == "model" and "JSON" in planning_call["system"]
-    assert planning_call["messages"][-1]["role"] == "user" and planning_call["reply"]
-    search = steps[1]
-    assert search["query"] == "CD3D" and search["results"][0]["title"] == "Markers"
-    write = next(step for step in steps if step["kind"] == "write")
-    [writing] = write["children"]
-    assert writing["reply"] == "CD3D marks T cells [1]." and writing["ms"] >= 0
-    assert steps[-1]["sources"] == ["[1] Markers (pool 1)"]
+    assert kinds(steps) == ["model", "model", "model"]
+    search, draft, audit = steps
+    assert [step["toolCalls"] for step in steps] == [1, 0, 1]
+    assert all(step["wireApi"] == "chat" and step["ms"] >= 0 for step in steps)
+    assert search["tools"] == draft["tools"] == audit["tools"]
+    assert {"report_checks", "search_library"} <= set(search["tools"])
+    [lookup] = first["context"]["steps"]
+    assert (lookup["tool"], lookup["query"], lookup["found"]) == ("search_library", "CD3D", 1)
+    assert first["context"]["checked"] and first["citations"][0]["sourceTitle"] == "Markers"
+    assert first["content"] == "CD3D marks T cells [1]."
 
 
 def test_trace_text_is_clipped_and_nothing_is_kept_without_a_trace() -> None:
@@ -86,7 +83,7 @@ def test_recent_log_lines_and_background_jobs_are_shown(tmp_path: Path) -> None:
             f"/api/knowledge-bases/{base_id}/overview", headers=SIDECAR,
         ).raise_for_status().json()
         assert overview["state"] == "writing"
-        logging.getLogger("gunther.agent").info("The planning step failed: example")
+        logging.getLogger("gunther.agent").info("The model call failed during the example")
         logging.getLogger("gunther.processing").warning("Knowledge job failed (RuntimeError)")
         everything = client.get("/api/developer/logs", headers=SIDECAR).json()["lines"]
         warnings = client.get("/api/developer/logs?level=warning", headers=SIDECAR).json()["lines"]
@@ -94,7 +91,7 @@ def test_recent_log_lines_and_background_jobs_are_shown(tmp_path: Path) -> None:
         phone = client.get("/api/developer/logs")
     messages = [line["message"] for line in everything]
     # Info lines were dropped before: nothing configured logging.
-    assert "The planning step failed: example" in messages
+    assert "The model call failed during the example" in messages
     assert [line["message"] for line in warnings][0] == "Knowledge job failed (RuntimeError)"
     assert all(line["level"] in ("warning", "error") for line in warnings)
     source_job = next(job for job in jobs if job["sourceId"])

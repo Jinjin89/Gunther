@@ -172,6 +172,14 @@ def _finish_job(job: ProcessingJob, state: str = "completed", error: str | None 
     job.updated_at = utc_now()
 
 
+def _finish_skipped(job: ProcessingJob, *, current: bool) -> None:
+    """A revert could have reused our lease for a reading we skipped before publication."""
+    _finish_job(job, "queued" if current else "cancelled")
+    if current:
+        job.attempts = 0
+        job.available_at = job.updated_at
+
+
 @contextmanager
 def _keep_lease(renew: Callable[[], bool]) -> Iterator[Event]:
     finished, lease_lost = Event(), Event()
@@ -439,6 +447,14 @@ class ProcessingWorker:
                     head = session.get(SourceIndexHead, source_id)
                     asset_head = head.revision_id if head else None
                 elif kind == "digest":
+                    if not digest.is_current(session, source, job.revision_id):
+                        if stale := self._publication_job(session, job_id, token):
+                            live = session.get(Source, source_id, populate_existing=True)
+                            current = live is not None and digest.is_current(
+                                session, live, stale.revision_id,
+                            )
+                            _finish_skipped(stale, current=current)
+                        return
                     image_path = (
                         self.assets.download(asset.id)[0]
                         if asset and asset.media_type in digest.VISION_TYPES
@@ -636,15 +652,26 @@ class ProcessingWorker:
                 job = self._publication_job(session, job_id, token)
                 if job is None:
                     return
-                source = session.get(Source, source_id)
+                source = session.get(Source, source_id, populate_existing=True)
                 if kind == "parse_asset":
                     if self._publish_reading(
                         session, job, draft, asset_id=asset_id, expected_head=asset_head,
                     ) is None:
                         return
                 elif kind == "digest":
-                    digest.publish(session, source, request, result)
+                    # The head can move while the model writes. Recheck under the lease.
+                    summary = digest.publish(session, source, request, result)
+                    if result is not None and summary is None:
+                        _finish_job(job, "cancelled")
+                        return
                 elif kind == "extract_assertions":
+                    if not current_analysis:
+                        current = (
+                            source is not None and source.trashed_at is None
+                            and job.dedupe_key == analysis_job_key(source_id, source.content_hash)
+                        )
+                        _finish_skipped(job, current=current)
+                        return
                     if (
                         extraction is None or source.trashed_at is not None
                         or source.content_hash != source_hash
@@ -665,7 +692,10 @@ class ProcessingWorker:
                         recording.updated_at = utc_now()
                 elif kind == "summarize":
                     head = session.get(SourceIndexHead, source_id)
-                    if head is None or head.revision_id != revision_id:
+                    if (
+                        source.trashed_at is not None
+                        or head is None or head.revision_id != revision_id
+                    ):
                         # Read again since: the card describes the revision the reader shows.
                         _finish_job(job)
                         return

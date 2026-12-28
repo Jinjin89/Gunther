@@ -16,11 +16,12 @@ from itertools import islice
 from typing import Any, Protocol
 from uuid import uuid4
 
-from sqlalchemy import bindparam, func, select, text
+from sqlalchemy import Select, bindparam, func, select, text
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.sql.elements import ColumnElement
 
 from gunther import digest, vector_index
-from gunther.content import MIN_EMBED_CHARS, ParsedBlock, search_tokens
+from gunther.content import MIN_EMBED_CHARS, ParsedBlock, asset_reading_text, search_tokens
 from gunther.database import session_scope
 from gunther.document_store import publish_document
 from gunther.document_structure import evidence_eligible
@@ -30,6 +31,7 @@ from gunther.models import (
     ProcessingJob,
     RecordingSession,
     Source,
+    SourceDigest,
     SourceIndexHead,
     SourcePaper,
     SourceRevision,
@@ -52,6 +54,23 @@ def embeddable() -> list[Any]:
         func.length(ContentBlock.content) >= MIN_EMBED_CHARS,
         func.coalesce(func.json_extract(ContentBlock.payload_json, "$.noEmbed"), 0) == 0,
     ]
+
+
+def current_reading(row: type[SourceDigest] | type[SourcePaper]) -> ColumnElement[bool]:
+    """Join a derived row to the exact source reading that produced it."""
+    return (SourceIndexHead.source_id == row.source_id) & (
+        SourceIndexHead.revision_id == row.revision_id
+    )
+
+
+def live_block_ids() -> Select[tuple[str]]:
+    """Only the current, untrashed reading can contribute to new retrieval."""
+    return (
+        select(ContentBlock.id)
+        .join(SourceIndexHead, SourceIndexHead.revision_id == ContentBlock.revision_id)
+        .join(Source, Source.id == SourceIndexHead.source_id)
+        .where(Source.trashed_at.is_(None))
+    )
 
 
 def new_id(prefix: str) -> str:
@@ -80,9 +99,26 @@ def enqueue(
     *,
     revision_id: str | None = None,
     model_id: str | None = None,
+    requeue_if_terminal: bool = False,
 ) -> ProcessingJob:
+    if kind == "digest":
+        # Manual rewrites have their own keys. A revert must still share any active writer.
+        active = session.scalar(select(ProcessingJob).where(
+            ProcessingJob.source_id == source_id,
+            ProcessingJob.revision_id == revision_id,
+            ProcessingJob.kind == kind,
+            ProcessingJob.state.in_(("queued", "running")),
+        ))
+        if active is not None:
+            return active
     existing = session.scalar(select(ProcessingJob).where(ProcessingJob.dedupe_key == key))
     if existing:
+        if requeue_if_terminal and existing.state not in {"queued", "running"}:
+            # A previous reading can become current again after its results were replaced.
+            now = utc_now()
+            existing.state, existing.attempts, existing.error = "queued", 0, None
+            existing.lease_token, existing.lease_until = None, None
+            existing.available_at = existing.updated_at = now
         return existing
     job = ProcessingJob(
         id=new_id("job"),
@@ -202,6 +238,7 @@ class KnowledgeIndex:
             if document:
                 publish_document(session, revision.id, document, ids, blocks)
         head = session.get(SourceIndexHead, source.id)
+        moved = head is not None and head.revision_id != revision.id
         if head:
             head.revision_id = revision.id
         else:
@@ -216,7 +253,7 @@ class KnowledgeIndex:
                 model_id=self.embedder.model_id,
             )
         if blocks:
-            self.enqueue_summary(session, source.id, revision.id)
+            self.enqueue_summary(session, source.id, revision.id, requeue_if_terminal=moved)
         text_chars = sum(len(b.text) for b in blocks if evidence_eligible(b.kind, b.payload))
         if self.digest_method and digest.worth_digesting(source, text_chars, self.digest_vision):
             enqueue(
@@ -225,6 +262,7 @@ class KnowledgeIndex:
                 "digest",
                 f"digest:{revision.id}:{self.digest_method}",
                 revision_id=revision.id,
+                requeue_if_terminal=moved,
             )
         session.flush()
         return revision
@@ -237,14 +275,7 @@ class KnowledgeIndex:
         head = session.get(SourceIndexHead, source_id)
         if head is None:
             return None
-        waiting = session.scalar(
-            select(ProcessingJob).where(
-                ProcessingJob.source_id == source_id,
-                ProcessingJob.kind == "digest",
-                ProcessingJob.state.in_(("queued", "running")),
-            )
-        )
-        return waiting or enqueue(
+        return enqueue(
             session,
             source_id,
             "digest",
@@ -255,7 +286,10 @@ class KnowledgeIndex:
     def summary_key(self, revision_id: str) -> str:
         return f"summarize:{revision_id}:{self.embedder.model_id if self.embedder else 'text'}"
 
-    def enqueue_summary(self, session: Session, source_id: str, revision_id: str) -> None:
+    def enqueue_summary(
+        self, session: Session, source_id: str, revision_id: str, *,
+        requeue_if_terminal: bool = False,
+    ) -> None:
         """Read the paper's facts (and, with a model, its vector) in the background."""
 
         enqueue(
@@ -265,12 +299,17 @@ class KnowledgeIndex:
             self.summary_key(revision_id),
             revision_id=revision_id,
             model_id=self.embedder.model_id if self.embedder else None,
+            requeue_if_terminal=requeue_if_terminal,
         )
 
-    def add_source(self, session: Session, source: Source) -> None:
-        document = text_document(source.content)
-        self.publish(session, source, document.chunks(), document=document)
+    def add_source(self, session: Session, source: Source) -> SourceRevision:
+        text = asset_reading_text(source.content) if source.asset_id else source.content
+        document = text_document(text)
+        # Parser normalization can hide a Markdown-only change from revision identity.
+        document.manifest["textSha256"] = hashlib.sha256(source.content.encode()).hexdigest()
+        revision = self.publish(session, source, document.chunks(), document=document)
         self.queue_recording_duration(session, source)
+        return revision
 
     @staticmethod
     def queue_recording_duration(session: Session, source: Source) -> None:
@@ -400,16 +439,17 @@ class KnowledgeIndex:
         terms = list(dict.fromkeys(search_tokens(question)))[:32]
         if not terms:
             return []
+        if block_ids is not None:
+            block_ids = list(session.scalars(live_block_ids().where(
+                SourceIndexHead.source_id.in_(source_ids), ContentBlock.id.in_(block_ids),
+            )))
+            if not block_ids:
+                return []
         clause = " AND f.block_id IN :blocks" if block_ids is not None else ""
-        head_join = (
-            "JOIN source_index_heads h ON h.source_id=f.source_id AND h.revision_id=f.revision_id "
-            if block_ids is None
-            else ""
-        )
         statement = text(
             "SELECT f.block_id, bm25(knowledge_fts) AS rank FROM knowledge_fts AS f "
-            + head_join
-            + "WHERE knowledge_fts MATCH :query "
+            "JOIN source_index_heads h ON h.source_id=f.source_id AND h.revision_id=f.revision_id "
+            "WHERE knowledge_fts MATCH :query "
             "AND f.source_id IN :sources" + clause + " ORDER BY rank LIMIT 64"
         ).bindparams(bindparam("sources", expanding=True))
         params: dict[str, object] = {
@@ -512,6 +552,7 @@ class KnowledgeIndex:
                 .outerjoin(ContentBlock, ContentBlock.id == abstract_ids.c.value)
                 .where(
                     ContentBlock.id.is_(None)
+                    | (ContentBlock.revision_id != SourcePaper.revision_id)
                     | ~evidence_eligible(ContentBlock.kind, ContentBlock.payload_json)
                 )
                 .correlate(SourcePaper)
@@ -519,7 +560,9 @@ class KnowledgeIndex:
             )
             scope = set(source_ids).difference(exclude or ())
             scoped_ids = func.json_each(json.dumps(list(scope))).table_valued("value")
-            candidates = select(SourcePaper.source_id, SourcePaper.revision_id).where(
+            candidates = select(SourcePaper.source_id, SourcePaper.revision_id).join(
+                SourceIndexHead, current_reading(SourcePaper),
+            ).where(
                 SourcePaper.source_id.in_(select(scoped_ids.c.value)),
                 SourcePaper.abstract != "",
                 ~invalid_block,
@@ -545,7 +588,11 @@ class KnowledgeIndex:
             if similarity < floor:
                 continue
             # A summary job can replace the abstract on the same revision during ranking.
-            paper = session.get(SourcePaper, source_id, populate_existing=True)
+            paper = session.scalar(
+                select(SourcePaper).join(SourceIndexHead, current_reading(SourcePaper))
+                .where(SourcePaper.source_id == source_id)
+                .execution_options(populate_existing=True)
+            )
             if paper is None or not paper.abstract or paper.revision_id != eligible.get(source_id):
                 continue
             if paper.work_id and paper.work_id in works:
@@ -556,7 +603,8 @@ class KnowledgeIndex:
                 for block_id in block_ids
             ]
             if any(
-                block is None or not evidence_eligible(block.kind, block.payload_json)
+                block is None or block.revision_id != paper.revision_id
+                or not evidence_eligible(block.kind, block.payload_json)
                 for block in blocks
             ):
                 continue

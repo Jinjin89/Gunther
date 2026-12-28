@@ -29,6 +29,7 @@ import { CAPTURE_SWITCH_DOM_EVENT, type CaptureLaunchRequest } from "./capture/c
 import type { RecorderSnapshot } from "./components/LectureRecorder";
 import { applyTheme, readThemePreference, resolveTheme, THEME_STORAGE_KEY, watchSystemTheme, type ThemePreference } from "./design/theme";
 import { ItemPage } from "./items/ItemPage";
+import { canLeaveNote, type SourceEditState } from "./items/SourceItem";
 import { OPEN_SETTINGS_EVENT } from "./models/askModel";
 import { OPEN_HOME_SESSION_KEY } from "./pages/useHomeAsk";
 import { itemKey, sameItem, type ItemRef } from "./items/itemRef";
@@ -119,6 +120,13 @@ export default function App() {
     setOutputActivity((current) => current === target ? null : current);
   }, []);
   const editDirty = useRef(false);
+  const noteEdit = useRef<SourceEditState>({ dirty: false, saving: false });
+  const onNoteEditStateChange = useCallback((state: SourceEditState) => {
+    noteEdit.current = state;
+  }, []);
+  const confirmLeaveEditors = useCallback(() => {
+    return canLeaveNote(noteEdit.current) && discardOutputEdit(editDirty);
+  }, []);
   const chatVisible = useRef(true);
   const onChatVisible = useCallback((value: boolean) => { chatVisible.current = value; }, []);
   const sidebar = useSidebarLayout(view === "base");
@@ -244,31 +252,40 @@ export default function App() {
 
   /** Move to a top-level view; Home only restores a search when coming back from a result. */
   const navigate = useCallback((next: AtlasView) => {
-    if (!discardOutputEdit(editDirty)) return;
+    if (!confirmLeaveEditors()) return false;
     setHomeResume(false);
     setView(next);
-  }, []);
+    return true;
+  }, [confirmLeaveEditors]);
 
   const openSearch = useCallback(() => {
-    navigate("home");
+    if (!navigate("home")) return;
     setSearchFocusRequest((current) => current + 1);
   }, [navigate]);
 
-  const openItem = useCallback((ref: ItemRef, from: PageView, queue: ItemRef[] = [ref]) => {
-    if (!discardOutputEdit(editDirty)) return;
+  const showItem = useCallback((ref: ItemRef, from: PageView, queue: ItemRef[] = [ref]) => {
     setOpenItemState({ ref, from, queue: queue.some((candidate) => sameItem(candidate, ref)) ? queue : [ref, ...queue] });
     setItemTitle("");
     setLastItemKey(itemKey(ref));
     setView("item");
   }, []);
 
+  const openItem = useCallback((ref: ItemRef, from: PageView, queue?: ItemRef[]) => {
+    if (confirmLeaveEditors()) showItem(ref, from, queue);
+  }, [confirmLeaveEditors, showItem]);
+
   const originOf = useCallback((current: AtlasView): PageView => current === "item" ? openItemState?.from ?? "inbox" : current, [openItemState]);
 
-  const closeItem = useCallback(() => {
+  // ItemPage already guards its own toolbar. The titlebar sits outside that page.
+  const returnFromItem = useCallback(() => {
     const from = openItemState?.from ?? "inbox";
     setHomeResume(from === "home");
     setView(from);
   }, [openItemState]);
+
+  const closeItem = useCallback(() => {
+    if (confirmLeaveEditors()) returnFromItem();
+  }, [confirmLeaveEditors, returnFromItem]);
 
   const stepItem = useCallback((delta: number) => {
     setOpenItemState((current) => {
@@ -302,23 +319,23 @@ export default function App() {
 
   const resolveItem = useCallback((message: string) => {
     notify(message);
-    advanceItem();
-  }, [advanceItem, notify]);
+    if (confirmLeaveEditors()) advanceItem();
+  }, [advanceItem, confirmLeaveEditors, notify]);
 
   const reopenRestoredOutput = useCallback((entry: TrashItem) => {
     if (entry.kind !== "output") return;
     const target = entry.open ?? trashedOutputs.current.get(entry.id);
     trashedOutputs.current.delete(entry.id);
-    if (target && outputTargetKey(target) && discardOutputEdit(editDirty)) {
+    if (target && outputTargetKey(target) && confirmLeaveEditors()) {
       setActiveBaseId(target.libraryId);
       setView("base");
       setOutputActivity({ ...target });
     }
-  }, []);
+  }, [confirmLeaveEditors]);
 
-  const undoTrash = useCallback(async (entry: TrashItem) => {
+  const undoTrash = useCallback(async (entry: TrashItem, boundWorkspaceId?: string) => {
     try {
-      const restored = await restoreFromTrash(entry);
+      const restored = await restoreFromTrash(entry, boundWorkspaceId ? { workspaceId: boundWorkspaceId } : undefined);
       if (entry.kind === "library") await refreshKnowledgeBases();
       reopenRestoredOutput({ ...restored, open: restored.open ?? entry.open ?? null });
       notify(`Restored “${entry.title}”.`);
@@ -328,10 +345,10 @@ export default function App() {
   }, [notify, refreshKnowledgeBases, reopenRestoredOutput]);
 
   // Something went to Trash: offer Undo, and stop showing a library that went.
-  const trashed = useCallback((entry: TrashItem, reopen?: OutputActivityOpen) => {
+  const trashed = useCallback((entry: TrashItem, reopen?: OutputActivityOpen, boundWorkspaceId?: string) => {
     if (workspaceId !== verifiedWorkspaceId.current) return;
     if (reopen) trashedOutputs.current.set(entry.id, reopen);
-    notify(trashedMessage(entry), { label: "Undo", run: () => void undoTrash(entry) });
+    notify(trashedMessage(entry), { label: "Undo", run: () => void undoTrash(entry, boundWorkspaceId) });
     if (entry.kind !== "library") return;
     setBases((current) => current.filter((base) => base.id !== entry.id));
     void refreshKnowledgeBases().catch(() => undefined);
@@ -346,23 +363,27 @@ export default function App() {
   }, [toast]);
 
   const openQuickNote = useCallback(async () => {
+    if (!confirmLeaveEditors()) return;
+    const confirmed = noteEdit.current;
     try {
       const created = await knowledgeApi.createNote();
       window.dispatchEvent(new CustomEvent("gunther:inbox-updated"));
-      openItem({ type: "note", id: created.id }, originOf(view));
+      // Keep a draft started while the request was pending behind the same guard.
+      if (noteEdit.current !== confirmed && !confirmLeaveEditors()) return;
+      showItem({ type: "note", id: created.id }, originOf(view));
     } catch (reason) {
       notify(reason instanceof Error ? `Note not created: ${reason.message}` : "A new note could not be created.");
     }
-  }, [notify, openItem, originOf, view]);
+  }, [confirmLeaveEditors, notify, showItem, originOf, view]);
 
   const openBase = useCallback((id: string) => {
     if (view === "base" && activeBaseId === id) return true;
-    if (!discardOutputEdit(editDirty)) return false;
+    if (!confirmLeaveEditors()) return false;
     chatVisible.current = true;
     setActiveBaseId(id);
     setView("base");
     return true;
-  }, [activeBaseId, view]);
+  }, [activeBaseId, confirmLeaveEditors, view]);
 
   function openLibraryDraft(base: KnowledgeBase | null) {
     if (!workspaceId || workspaceId !== verifiedWorkspaceId.current) {
@@ -442,7 +463,7 @@ export default function App() {
     if (target.view === "item") {
       openItem({ type: "source", id: target.id }, originOf(view));
     } else if (target.view === "library") {
-      if (target.tab === "ask" && !discardOutputEdit(editDirty)) return;
+      if (target.tab === "ask" && view === "base" && activeBaseId === target.libraryId && !confirmLeaveEditors()) return;
       if (!openBase(target.libraryId)) return;
       if (target.tab === "outputs") {
         setOutputActivity(outputTargetKey(target) ? { ...target } : null);
@@ -454,11 +475,11 @@ export default function App() {
         window.dispatchEvent(new CustomEvent("gunther:open-session", { detail: { libraryId: target.libraryId, sessionId: target.sessionId } }));
       }
     } else {
+      if (!navigate("home")) return;
       persistentStorage.setItem(OPEN_HOME_SESSION_KEY, target.sessionId);
-      navigate("home");
       window.dispatchEvent(new CustomEvent(OPEN_HOME_SESSION_KEY, { detail: { sessionId: target.sessionId } }));
     }
-  }, [navigate, openBase, openItem, originOf, view]);
+  }, [activeBaseId, confirmLeaveEditors, navigate, openBase, openItem, originOf, view]);
 
   /** Whether the page on screen already shows what an Activity row would open. */
   const isActivityHere = useCallback((target: ActivityOpen) => {
@@ -758,16 +779,17 @@ export default function App() {
             bases={bases}
             backLabel={itemBackLabel}
             position={itemIndex >= 0 ? { index: itemIndex, total: openItemState.queue.length } : null}
-            onBack={closeItem}
+            onEditStateChange={onNoteEditStateChange}
+            onBack={returnFromItem}
             onPrevious={itemIndex > 0 ? () => stepItem(-1) : null}
             onNext={itemIndex >= 0 && itemIndex < openItemState.queue.length - 1 ? () => stepItem(1) : null}
             onResolved={resolveItem}
             onOpenBase={(id) => openBase(id)}
-            onOpenNotebook={(id) => { setFocusNoteId(id); navigate("notebook"); }}
+            onOpenNotebook={(id) => { if (navigate("notebook")) setFocusNoteId(id); }}
             onCreateBase={() => openLibraryDraft(null)}
             onNotify={notify}
             onTitle={setItemTitle}
-            onTrashed={(entry) => { trashed(entry); advanceItem(); }}
+            onTrashed={(entry, boundWorkspaceId) => { trashed(entry, undefined, boundWorkspaceId); advanceItem(); }}
           /></AtlasPage>}
           {view === "trash" && <AtlasPage><TrashPage onNotify={notify} onRestored={(entry) => {
             if (entry.kind === "library") void refreshKnowledgeBases().catch(() => undefined);
@@ -803,7 +825,7 @@ export default function App() {
           if (!libraryDraft?.base || libraryDraft.workspaceId !== verifiedWorkspaceId.current) return;
           const { id } = libraryDraft.base;
           setLibraryDraft(null);
-          void moveToTrash({ kind: "library", id }).then(trashed).catch((reason: unknown) => {
+          void moveToTrash({ kind: "library", id, workspaceId: libraryDraft.workspaceId }).then(trashed).catch((reason: unknown) => {
             notify(reason instanceof Error ? reason.message : "This library could not be moved to Trash.");
           });
         }} />

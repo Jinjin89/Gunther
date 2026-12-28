@@ -114,7 +114,10 @@ def _answer_claims(session: Session, message: SessionMessage, text: str) -> list
         # and citation list use reading order, which is how older citation refs worked.
         by_pool = {citation.ref or n: citation for n, citation in enumerate(citations, 1)}
         return _claims(
-            (row for row in coverage.get("claims", []) if row.get("verdict") == "supported"),
+            (
+                row for row in coverage.get("claims", [])
+                if row.get("verdict") == "supported" and not row.get("computed")
+            ),
             by_pool, derived_source_ids,
         )
     return _claims(
@@ -270,12 +273,12 @@ def read_passages(
     # Only the current text reading can be tied to the source's stored content hash.
     # Earlier file readings can still be tied to the immutable original asset.
     pieces = {
-        cite.id: _pieces(session, cite) for cite in citations.values()
-        if (original := sources.get(cite.source_id)) is not None and (
-            original.asset_id is not None
-            or cite.source_revision_id is None
-            or cite.source_revision_id == original.head_revision_id
-        )
+        cite.id: [
+            (block, quote) for block, quote in _pieces(session, cite)
+            if original.asset_id is not None or block.revision_id == original.head_revision_id
+        ]
+        for cite in citations.values()
+        if (original := sources.get(cite.source_id)) is not None
     }
     region_ids: dict[str, list[str]] = defaultdict(list)
     for block_id, element_id in session.execute(

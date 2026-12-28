@@ -149,7 +149,15 @@ const CodeMirrorMarkdown = forwardRef<MarkdownEditorHandle, MarkdownEditorProps>
       EditorView.domEventHandlers({ keydown: (event) => { if (event.defaultPrevented) event.stopPropagation(); return false; } }),
     ];
     if (placeholder) extensions.push(placeholderExtension(placeholder));
-    if (maxLength) extensions.push(EditorState.changeFilter.of((transaction) => transaction.newDoc.length <= maxLength));
+    if (maxLength !== undefined) {
+      extensions.push(EditorState.changeFilter.of((transaction) => {
+        // CodeMirror offsets count UTF-16 units. Only scan for surrogate pairs when
+        // the upper bound is over the API limit, and let older long drafts shrink.
+        if (!transaction.docChanged || transaction.newDoc.length <= maxLength) return true;
+        const length = Array.from(transaction.newDoc.toString()).length;
+        return length <= maxLength || length < Array.from(transaction.startState.doc.toString()).length;
+      }));
+    }
     const created = new EditorView({ parent: host.current, state: EditorState.create({ doc: value, extensions }) });
     view.current = created;
     if (autoFocus) {

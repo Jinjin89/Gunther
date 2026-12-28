@@ -37,8 +37,10 @@ from gunther.models import (
     Asset,
     ContentBlock,
     RecordingSession,
+    Revision,
     Source,
     SourceDigest,
+    SourceIndexHead,
     utc_now,
 )
 from gunther.recording_metadata import source_recording_id
@@ -517,6 +519,18 @@ def placeholder_title(title: str, file_name: str | None) -> bool:
     return not title or bool(PLACEHOLDER_TITLE.match(title))
 
 
+def is_current(session: Session, source: Source, revision_id: str | None) -> bool:
+    """Only the live reading may supply a summary for the source."""
+    if source.trashed_at is not None or revision_id is None:
+        return False
+    head = session.scalar(
+        select(SourceIndexHead.revision_id)
+        .join(Source, Source.id == SourceIndexHead.source_id)
+        .where(Source.id == source.id, Source.trashed_at.is_(None))
+    )
+    return head == revision_id
+
+
 def publish(
     session: Session, source: Source, request: DigestRequest, result: DigestResult | None
 ) -> SourceDigest | None:
@@ -526,9 +540,19 @@ def publish(
     IMG_2041.jpg) takes the title the model wrote; a name someone chose stays.
     """
 
-    if result is None:
+    if (
+        result is None or source.id != request.source_id
+        or not is_current(session, source, request.revision_id)
+    ):
         return None
-    if result.title and placeholder_title(source.title, request.file_name):
+    if (
+        result.title and source.title == request.title
+        and placeholder_title(source.title, request.file_name)
+        and session.scalar(select(Revision.id).where(
+            Revision.target_type == "source", Revision.target_id == source.id,
+            Revision.action.in_(("renamed", "edited")),
+        ).limit(1)) is None
+    ):
         source.title = result.title[:160]
     passages = {passage.number: passage for passage in request.passages}
     row = session.get(SourceDigest, source.id)

@@ -106,6 +106,7 @@ class UpdateNotebookNoteInput(ApiModel):
 
 class RenameSourceInput(ApiModel):
     title: str = Field(min_length=1, max_length=160)
+    expected_title: str | None = Field(default=None, min_length=1, max_length=160)
 
     @field_validator("title")
     @classmethod
@@ -113,6 +114,18 @@ class RenameSourceInput(ApiModel):
         if not value.strip():
             raise ValueError("A name cannot be blank")
         return value.strip()
+
+
+class UpdateSourceContentInput(ApiModel):
+    title: str | None = Field(default=None, min_length=1, max_length=160)
+    content: str = Field(min_length=3, max_length=1_000_000)
+    expected_content_hash: str = Field(min_length=1, max_length=128)
+    expected_title: str = Field(alias="expectedTitle", min_length=0, max_length=160)
+
+    @field_validator("title", "content", mode="before")
+    @classmethod
+    def trim_capture(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
 
 
 class FileNotebookNoteInput(ApiModel):
@@ -245,6 +258,8 @@ class SourceAnalysisOut(ApiModel):
 
 class SourceDetailOut(SourceSummaryOut):
     content: str
+    content_hash: str
+    can_edit_content: bool = False
     assertions: list[AssertionOut] = Field(default_factory=list)
     analysis: SourceAnalysisOut | None = None
     web_snapshot: WebSnapshotOut | None = None
@@ -609,6 +624,7 @@ class CreateKnowledgeSessionInput(ApiModel):
 
 
 class UpdateKnowledgeSessionInput(ApiModel):
+    knowledge_base_ids: list[str] | None = Field(default=None, max_length=20)
     title: str | None = Field(default=None, min_length=1, max_length=160)
     focus_chapter_id: str | None = Field(default=None, max_length=160)
     selected_source_ids: list[str] | None = Field(default=None, max_length=200)
@@ -666,7 +682,69 @@ class UsedKeyResultOut(ApiModel):
     refs: list[int]
 
 
+class AskPlanItemOut(ApiModel):
+    id: str
+    text: str
+    state: Literal["open", "supported", "contested", "gap"]
+    refs: list[int]
+
+
+class ChecklistFailureOut(ApiModel):
+    item: str
+    why: str
+
+
+class AgentStep(ApiModel):
+    tool: str
+    label: str
+    query: str = ""
+    found: int = 0
+    error: str | None = None
+    call_id: str | None = None
+    note: str | None = None
+
+
+class AskTextEvent(ApiModel):
+    type: Literal["text"]
+    text: str
+    draft_id: str | None = None
+    seq: int | None = None
+    phase: Literal["commentary", "final_answer", "unknown"] | None = None
+
+
+class AskStepEvent(AgentStep):
+    type: Literal["step"]
+    state: Literal["running", "done"]
+    step_id: str | None = None
+
+
+class DraftToStepEvent(ApiModel):
+    type: Literal["draft_to_step"]
+    draft_id: str
+    step_id: str
+    call_id: str | None = None
+    text: str | None = None
+
+
+class PlanUpdateEvent(ApiModel):
+    type: Literal["plan_update"]
+    items: list[AskPlanItemOut]
+
+
+class CheckingEvent(ApiModel):
+    type: Literal["checking"]
+    state: Literal["running", "done"]
+
+
+AnswerEvent = AskTextEvent | AskStepEvent | DraftToStepEvent | PlanUpdateEvent | CheckingEvent
+
+
 class ConversationContextOut(ApiModel):
+    checklist_failures: list[ChecklistFailureOut] | None = None
+    plan_items: list[AskPlanItemOut] | None = None
+    rebuilt_notice: str | None = None
+    excluded_from_context: bool = Field(default=False, alias="excludedFromContext")
+    verification_status: Literal["complete", "partial", "unchecked", "skipped"] | None = None
     tools_enabled: bool = False
     tool_runs: list[dict[str, object]] = Field(default_factory=list)
     deliverables: list[dict[str, object]] = Field(default_factory=list)
@@ -773,6 +851,7 @@ class KnowledgeSessionSummaryOut(ApiModel):
     summary: str
     focus_chapter_id: str | None
     selected_source_ids: list[str]
+    knowledge_base_ids: list[str] | None = None
     pinned: bool
     archived: bool
     parent_session_id: str | None = None
@@ -802,6 +881,7 @@ class KnowledgeSessionOut(KnowledgeSessionSummaryOut):
 
 
 class CreateSessionMessageInput(ApiModel):
+    fix_message_id: str | None = None
     use_tools: bool = False
     attached_folder_ids: list[str] = Field(default_factory=list)
     enabled_mcp_server_ids: list[str] = Field(default_factory=list)
@@ -2668,6 +2748,7 @@ class ToolRuntimeStatusOut(ApiModel):
 
 
 class ToolDeliverableOut(ApiModel):
+    artifact_id: str | None = None
     run_id: str
     name: str
     media_type: str
@@ -2700,15 +2781,18 @@ class ToolRunOut(ApiModel):
     finished_at: datetime | None = None
 
 
+ToolApprovalKind = Literal[
+    "packages", "packages_lookup", "save_library", "export_folder", "web_url", "web_search",
+    "command", "mcp_call", "organize",
+]
+
+
 class ToolApprovalOut(ApiModel):
     id: str
     session_id: str | None = None
     knowledge_base_id: str | None = None
     run_id: str | None = None
-    kind: Literal[
-        "packages", "packages_lookup", "save_library", "export_folder", "web_url", "command",
-        "mcp_call", "organize",
-    ]
+    kind: ToolApprovalKind
     status: Literal["pending", "approved", "rejected", "expired", "consumed"]
     title: str
     summary: str
@@ -2721,6 +2805,7 @@ class ToolApprovalOut(ApiModel):
 
 class ToolApprovalDecisionInput(ApiModel):
     decision: Literal["approve", "reject"]
+    approved_queries: list[str] | None = None
     expected_digest: str = Field(min_length=64, max_length=64)
 
 

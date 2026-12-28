@@ -1200,6 +1200,39 @@ def _upgrade_feeds_pro(connection: Connection, metadata: MetaData) -> None:
     _check_feed_references(connection, (*_FEED_TABLES, translations.name))
 
 
+def _m42_ask_v4_transcript(connection: Connection, metadata: MetaData) -> None:
+    if (entries := metadata.tables.get("ask_transcript_entries")) is not None:
+        entries.create(bind=connection, checkfirst=True)
+        for index in entries.indexes:
+            index.create(bind=connection, checkfirst=True)
+
+    approvals = metadata.tables.get("tool_approvals")
+    if approvals is None or connection.dialect.name != "sqlite":
+        return
+    # SQLite cannot widen the approval kind CHECK in place. Preserve pending
+    # cards and their digests so existing decisions still bind to the same payload.
+    ddl = connection.exec_driver_sql(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name='tool_approvals'"
+    ).scalar_one_or_none()
+    if not ddl or "'web_search'" in ddl:
+        return
+    legacy = _set_aside_as_legacy(connection, approvals.name)
+    approvals.create(bind=connection)
+    quote = connection.dialect.identifier_preparer.quote
+    columns = ", ".join(quote(column.name) for column in approvals.columns)
+    connection.exec_driver_sql(
+        f"INSERT INTO tool_approvals ({columns}) SELECT {columns} FROM {quote(legacy)}"
+    )
+    connection.exec_driver_sql(f"DROP TABLE {quote(legacy)}")
+
+
+def _create_source_text_snapshots(connection: Connection, metadata: MetaData) -> None:
+    if (snapshots := metadata.tables.get("source_text_snapshots")) is not None:
+        snapshots.create(bind=connection, checkfirst=True)
+        for index in snapshots.indexes:
+            index.create(bind=connection, checkfirst=True)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "baseline_current_schema", _create_current_schema),
     Migration(2, "durable_recording_lifecycle", _create_recording_lifecycle_tables),
@@ -1242,6 +1275,8 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(39, "feeds_v2_structured_and_bridge", _upgrade_feeds_v2, rebuilds_parent=True),
     Migration(40, "feed_entry_absence_tracking", _add_feed_entry_absence_tracking),
     Migration(41, "feeds_pro", _upgrade_feeds_pro, rebuilds_parent=True),
+    Migration(42, "ask_v4_transcript", _m42_ask_v4_transcript),
+    Migration(43, "source_text_snapshots", _create_source_text_snapshots),
 )
 
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1].version

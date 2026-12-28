@@ -35,6 +35,7 @@ class Evidence:
     run_id: str | None = None
     tool_name: str | None = None
     epistemic_label: str | None = None
+    table_rows: list[dict[str, Any]] = field(default_factory=list, hash=False)
 
     @property
     def citation(self) -> Any:
@@ -116,6 +117,7 @@ class ReadResult:
     spans: list[dict[str, object]] = field(default_factory=list)
     # A targeted read may start at a different block from the original card.
     locator: str = ""
+    table_rows: list[dict[str, Any]] = field(default_factory=list)
 
     def pieces(self) -> list[tuple[dict[str, object], str]]:
         """Recover complete block slices from a read_snapshot, including internal blank lines."""
@@ -127,8 +129,13 @@ class ReadResult:
             start, end = span.get("start"), span.get("end")
             if not isinstance(start, int) or not isinstance(end, int) or not 0 <= start <= end:
                 return []
-            part = self.text[offset : offset + end - start]
-            if len(part) != end - start:
+            # Markdown tables add server-owned separators and row labels. The
+            # citation's start/end still refer to the original source block.
+            length = span.get("renderedLength", end - start)
+            if not isinstance(length, int) or not 0 <= length <= len(self.text):
+                return []
+            part = self.text[offset : offset + length]
+            if len(part) != length:
                 return []
             parts.append((span, part))
             offset += len(part) + 2
@@ -171,6 +178,7 @@ class Toolbox:
     # Library navigation is scoped to the same numbered evidence as the default read.
     inspector: Callable[[Evidence], str] | None = None
     targeted_reader: Callable[[Evidence, str], str | ReadResult] | None = None
+    figure_reader: Callable[[str | int], tuple[Any | None, str, str]] | None = None
 
     def get(self, name: str) -> Tool | None:
         return next((tool for tool in self.tools if tool.name == name), None)
@@ -188,6 +196,8 @@ class Step:
     run_id: str | None = None
     status: str | None = None
     wall_ms: int | None = None
+    call_id: str | None = None
+    note: str | None = None
 
     def out(self) -> dict[str, Any]:
         return {
@@ -197,7 +207,8 @@ class Step:
             "found": self.found,
             "error": self.error,
             **{key: value for key, value in (
-                ("run_id", self.run_id), ("status", self.status), ("wall_ms", self.wall_ms)
+                ("run_id", self.run_id), ("status", self.status), ("wall_ms", self.wall_ms),
+                ("call_id", self.call_id), ("note", self.note),
             ) if value is not None},
         }
 

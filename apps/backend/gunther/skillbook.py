@@ -56,11 +56,30 @@ def _is_ask(root: Path) -> bool:
     return manifest.get("kind") == "ask"
 
 
-ASK_SECTIONS = ("frame", "plan", "code", "write", "check")
+ASK_SECTIONS = ("method", "frame", "plan", "code", "write", "check")
 COMMAND = re.compile(r"^[a-z][a-z0-9-]{1,23}$")
 CHECKLIST_MAX = 10
 BULLET = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*\S)\s*$")
-BUDGET_KEYS = ("searches", "reads", "calls", "check_sentences", "leads", "runs", "run_seconds")
+BUDGET_KEYS = (
+    "steps", "tool_calls", "runs", "run_seconds", "check_sentences",
+    "searches", "reads", "calls", "leads", "sub_questions",
+)
+
+
+@dataclass(frozen=True)
+class SkillBudget(Budget):
+    """Expose one loop budget while the legacy readers still request individual limits."""
+
+    steps: int | None = None
+    tool_calls: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.steps is None:
+            object.__setattr__(self, "steps", self.calls)
+        if self.tool_calls is None:
+            # Each legacy search, read, follow-up lookup and run consumes one tool call.
+            total = self.searches + self.reads + self.leads + self.runs
+            object.__setattr__(self, "tool_calls", total)
 
 
 @dataclass(frozen=True)
@@ -72,7 +91,7 @@ class AskSkill:
     description: str  # for the menu and auto-match
     frame: bool
     # "standard", "deep", ...; the first is the default. Empty: Ask's own default Budget.
-    budgets: Mapping[str, Budget]
+    budgets: Mapping[str, SkillBudget]
     preamble: str  # SKILL.md text before the first "## " section
     sections: Mapping[str, str]
     checklist: tuple[str, ...]  # the bullets of "## check"
@@ -81,28 +100,33 @@ class AskSkill:
     tools: tuple[str, ...] = ()
     source: str = "builtin"
 
+    def unified_method(self) -> str:
+        """The entire method in author order. The checklist is supplied separately."""
+        return "\n\n".join(
+            part for part in (self.preamble, *self.sections.values()) if part
+        )
+
     def method(self, step: str) -> str:
         """What a step reads of the skill: the preamble, then its section."""
 
         return "\n".join(part for part in (self.preamble, self.sections.get(step, "")) if part)
 
-    def budget(self, name: str | None = None) -> Budget:
+    def budget(self, name: str | None = None) -> SkillBudget:
         """The named budget, else the first one, else Ask's default."""
 
         if name and name in self.budgets:
             return self.budgets[name]
-        return next(iter(self.budgets.values()), Budget())
+        return next(iter(self.budgets.values()), SkillBudget())
 
 
-def _budget(table: Any, where: str) -> Budget:
+def _budget(table: Any, where: str) -> SkillBudget:
     if not isinstance(table, dict):
         raise SkillError(f"{where} must be a table")
-    allowed = (*BUDGET_KEYS, "sub_questions")
-    if unknown := [key for key in table if key not in allowed]:
+    if unknown := [key for key in table if key not in BUDGET_KEYS]:
         raise SkillError(f"{where}: unknown settings {', '.join(unknown)}")
     values: dict[str, Any] = {}
     for key in BUDGET_KEYS:
-        if key in table:
+        if key in table and key != "sub_questions":
             if not isinstance(table[key], int) or isinstance(table[key], bool) or table[key] < 0:
                 raise SkillError(f"{where}: {key} must be a whole number, 0 or more")
             values[key] = table[key]
@@ -116,7 +140,9 @@ def _budget(table: Any, where: str) -> Budget:
         ):
             raise SkillError(f"{where}: sub_questions must be [low, high], from 1 to 12")
         values["sub_questions"] = (pair[0], pair[1])
-    return Budget(**values)
+    if "steps" in values:
+        values.setdefault("calls", values["steps"])
+    return SkillBudget(**values)
 
 
 def load_ask_skill(root: Path) -> AskSkill:

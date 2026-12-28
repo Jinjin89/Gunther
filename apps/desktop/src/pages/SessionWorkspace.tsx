@@ -28,7 +28,7 @@ import {
   X,
 } from "lucide-react";
 import { useAutosize } from "../services/useAutosize";
-import { AnswerTools } from "../components/search/HomeAsk";
+import { AnswerTools, hasPendingApproval } from "../components/search/HomeAsk";
 import { ToolsToggle, selectSkillTools, toolsDisclosure, useAskTools } from "../components/search/SearchComposer";
 import { SkillChip, useAskSkills, useSkillMenu, type SkillBudget } from "../components/search/skills";
 import { withoutTrigger } from "../components/search/TriggerMenu";
@@ -42,7 +42,7 @@ import { ServiceUnavailableError, knowledgeApi } from "../api";
 import { lastAnswerChoice, MODELS_CHANGED_EVENT, readAnswerStyle, usableChoice, useDeviceChoice, useModelMenu, useWebSearch, WEB_SEARCH_HINT, type AskChoice } from "../models/askModel";
 import { SpeakerButton } from "../speech/SpeakerButton";
 import { readAloud } from "../speech/readAloud";
-import { AgentSteps, AnswerBody, LiveAnswer, ResearchPlan, citationNumbers, noSourcesNeeded, usedSkill } from "./AnswerBody";
+import { AnswerBody, AnswerGaps, AnswerHistory, LiveAnswer, citationNumbers, noSourcesNeeded, usedSkill } from "./AnswerBody";
 import { useAnswerRun, type ApprovalActions } from "./useAnswerRun";
 import { KeyResultsStatus } from "../keyResults/KeyResultsStatus";
 import { ModelPicker } from "../models/ModelPicker";
@@ -108,7 +108,7 @@ function AnswerModel({ context }: { context: ConversationContext }) {
   </span>;
 }
 
-export function ConversationMessage({ message, libraryId, visible, actions, onNotify, retryDisabled, onRetry, onEdit, onCite,
+export function ConversationMessage({ message, libraryId, visible, actions, onNotify, retryDisabled, onRetry, onEdit, onCite, onFix,
   selected, latest = false, branching, onSelect, onSources, onCopy, onBranch, onTrace }: {
   message: SessionMessage;
   actions?: ApprovalActions;
@@ -117,6 +117,7 @@ export function ConversationMessage({ message, libraryId, visible, actions, onNo
   visible?: boolean;
   retryDisabled: boolean;
   onRetry: () => void;
+  onFix?: ((question: string, options: AskRetryOptions) => void) | undefined;
   onEdit: () => void;
   onCite: (citation: ConversationCitation, index: number) => void;
   selected: boolean;
@@ -139,11 +140,11 @@ export function ConversationMessage({ message, libraryId, visible, actions, onNo
         <span>{isAssistant ? "Gunther" : "You"}</span>
         <time dateTime={message.createdAt}>{new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(new Date(message.createdAt))}</time>
       </div>
-      {isAssistant && <ResearchPlan context={message.context} />}
-      {isAssistant && <AgentSteps steps={message.context.steps ?? []} />}
+      {isAssistant && <AnswerHistory context={message.context} />}
       <div className="message-body">{isAssistant ? <CitationDetails.Provider value={message.citations}>
         <AnswerBody content={message.content} numbers={citationNumbers(message.citations)} onCitation={(index) => { onSelect(); const citation = message.citations[index]; if (citation) onCite(citation, index); }} supportNotes={message.context.supportNotes} coverage={message.context.coverage} />
       </CitationDetails.Provider> : <MessageContent content={message.content} />}</div>
+      {isAssistant && onFix && <AnswerGaps message={message} onAsk={onFix} />}
       {isAssistant && onNotify && <AnswerTools message={message} actions={actions} onNotify={onNotify}
         onInspect={(index) => { onSelect(); onCite(message.citations[index]!, index); }} />}
       {message.context.interrupted && <InterruptedNote message={message} disabled={retryDisabled} onRetry={onRetry} onEdit={onEdit} />}
@@ -455,6 +456,7 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
   const restoreSession = chats.restoreSession;
 
   const canAsk = ready && !activeSession?.archived && !sending && !deciding && !sourceScopeEmpty;
+  const canFix = canAsk && !hasPendingApproval(activeSession?.messages ?? [], actions);
   const send = async (again?: string, retry?: AskRetryOptions) => {
     const question = (again ?? draft).trim();
     if (!question || !canAsk || !activeSession) return;
@@ -464,7 +466,13 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
     setError(null);
     const session = activeSession;
     const chosen = askChoice.model && modelMenu?.models.length ? { model: askChoice.model, effort: askChoice.effort } : {};
-    const options = retry ?? { style: readAnswerStyle(), ...(webSearch.enabled ? { web: true } : {}), ...(skillUsed ? { skill: skillUsed } : {}), ...(budgeted ? { budget } : {}) };
+    const options = retry && !retry.fixMessageId ? retry : {
+      style: readAnswerStyle(),
+      ...(webSearch.enabled ? { web: true } : {}),
+      ...(skillUsed ? { skill: skillUsed } : {}),
+      ...(budgeted ? { budget } : {}),
+      ...(retry?.fixMessageId ? { fixMessageId: retry.fixMessageId } : {}),
+    };
     // Retries inherit this chat's current grants, including any revocations since the interruption.
     await sendAnswer(session.id, {
       content: question, ...chosen, ...options, selectedSourceIds: sourceIds, focusChapterId: null,
@@ -629,6 +637,7 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
             message={message} libraryId={base.id} visible={visible} actions={actions} onNotify={onNotify}
             retryDisabled={!ready || sending || deciding || sourceScopeEmpty || Boolean(activeSession?.archived)}
             onRetry={() => void send(message.content, message.context.askFailure?.options)}
+            onFix={canFix ? send : undefined}
             onEdit={() => setDraft(message.content)} onCite={(_citation, index) => onInspectCitation(message, index)} selected={selectedMessageId === message.id} latest={message.id === latestAnswerId}
             branching={branchingMessageId === message.id} onSelect={() => setSelectedMessageId(message.id)}
             onSources={() => onInspectSources(message)}

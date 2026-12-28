@@ -1,4 +1,6 @@
-"""Ask compaction keeps intact evidence, whole exchanges and exact pool identities."""
+"""Ask v4 context fitting, evidence identities, budgets and published conversation memory."""
+
+from __future__ import annotations
 
 import hashlib
 import json
@@ -14,39 +16,38 @@ from fake_models import (
     agent_replies,
     api_error,
     gateway,
-    is_framing,
     is_keeping_brief,
-    is_looking_up,
-    is_planning,
-    is_revising,
-    is_sentence_checking,
     model,
 )
-from test_agent import (
-    CHECKED_ANSWER,
-    COMPARE,
-    RESEARCH,
-    app_for,
-    ask,
-    lib,
-    method_check,
-    passage,
-    ready_session,
-    search,
-    web,
-)
+from sqlalchemy import select
+from test_agent import SIDECAR, app_for, lib, passage, ready_session
 
-from gunther import brief, trace
-from gunther.agent import CORE_SYSTEM, PLAN_STAGE, WRITE_STAGE, AskAgent, Plan, _history_excerpt
-from gunther.ask_research import Budget, Frame, Notes
+from evals.sse import ask_turn
+from gunther import brief
+from gunther.agent import AskAgent
+from gunther.ask_research import Budget
+from gunther.ask_transcript import (
+    StoredTranscriptRecord,
+    TranscriptDeps,
+    evaluate_eligibility,
+)
 from gunther.ask_turns import MAX_KEPT_REASONING, conversation_history
 from gunther.claim_checks import check_evidence_hash
-from gunther.context import SOFT_INPUT_TOKENS, STOPPED_MARKER, ContextLimits, Cost
-from gunther.evidence import KeyResultMatch, Toolbox
-from gunther.llm import ContextLengthError, ModelError, Turn
-from gunther.models import KnowledgeSession, SessionMessage, utc_now
+from gunther.context import STOPPED_MARKER, ContextLimits, Cost
+from gunther.evidence import Tool, Toolbox
+from gunther.llm import ContextLengthError, ModelError, Turn, WireItem
+from gunther.models import (
+    ContentBlock,
+    KnowledgeBaseSource,
+    KnowledgeSession,
+    SessionMessage,
+    SourceIndexHead,
+    utc_now,
+)
 from gunther.output_checks import check_part, check_projected_parts
 from gunther.run_budget import BudgetedGateway, RunBudget
+from gunther.skillbook import SkillBudget, ask_skills
+from gunther.tools.registry import ToolContext, ToolResult
 
 ANSWER = {"action": "answer"}
 
@@ -59,220 +60,580 @@ def user(request):
     return request["messages"][-1]["content"]
 
 
-def writer(request):
-    return request["messages"][0]["content"] == CORE_SYSTEM and WRITE_STAGE in user(request)
+def ask(client, session_id, content="Continue"):
+    return ask_turn(client, session_id, {"content": content}, headers=SIDECAR)
 
 
-def cards():
+def run(fake, *, history=(), tools=None, **options):
+    models = gateway(fake)
+    return AskAgent(models).run(
+        "Compare.", history, tools or Toolbox(), models.models[0], "high", **options,
+    )
+
+
+def snapshot(message):
+    assert message["role"] == "user"
+    warning, quoted = message["content"].split("\n", 1)
+    assert "history" in warning and "evidence" in warning
+    return json.loads(quoted)
+
+
+def record_history(history):
+    return tuple(
+        StoredTranscriptRecord(
+            WireItem(turn.role, turn.content, reasoning=turn.reasoning),
+            deps=TranscriptDeps(), seq=seq, epoch_id="prior",
+        )
+        for seq, turn in enumerate(history, 1)
+    )
+
+
+def exchanges(count):
+    now = utc_now()
     return [
-        replace(passage(f"Paper {ref}", f"Card {ref}", ref), context=f"Body {ref}. " + "z" * 4200)
-        for ref in [1, 2, 3, 4, 5, 6, 7, 23]
+        SessionMessage(
+            id=f"{role}{n}",
+            role=role,
+            content=f"{role} message {n}",
+            created_at=now + timedelta(seconds=2 * n + (role == "assistant")),
+            citations_json="[]",
+            context_json="{}",
+        )
+        for n in range(count)
+        for role in ("user", "assistant")
     ]
 
 
-@pytest.mark.parametrize("known", [True, False])
-def test_under_budget_planning_and_writing_have_identical_wire_requests(monkeypatch, known):
-    question, history = "New question", [Turn("user", "Q"), Turn("assistant", "A")]
-    tools, pool = Toolbox(notes=("Library note",)), [passage("Report", "Passage", 7)]
-    chosen = model("custom", kind="compatible", dialect="reasoning_effort")
-    fake = FakeProvider(agent_replies("A [7].", ANSWER))
-    models = gateway(fake, chosen)
+@pytest.mark.parametrize("known", [False, True])
+def test_prefix_is_replayed_exactly_while_there_is_room(monkeypatch, known):
+    fake = FakeProvider(agent_replies("A new answer.", ANSWER))
+    target = model()
+    models = gateway(fake, target)
     if known:
         monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(input=100_000))
-    AskAgent(models).run(
-        question,
-        history,
-        tools,
-        chosen,
-        "high",
-        pool=pool,
-        cache_key="session",
-        brief="Goal: Summarize",
-    )
-    plan, write = fake.requests[:2]
-    assert is_planning(plan) and writer(write)
-    assert plan["messages"][:-1] == write["messages"][:-1] == [
-        {"role": "system", "content": CORE_SYSTEM},
-        {"role": "user", "content": "Q"},
-        {"role": "assistant", "content": "A"},
-    ]
-    assert plan["reasoning_effort"] == "low" and write["reasoning_effort"] == "high"
-    assert plan["prompt_cache_key"] == write["prompt_cache_key"] == "session"
-    task, schema = user(plan).split("JSON schema:\n")
-    assert json.loads(schema) == Plan.model_json_schema()
-    assert "JSON schema:" not in CORE_SYSTEM
-    for request, stage in ((plan, PLAN_STAGE), (write, WRITE_STAGE)):
-        prompt = user(request)
-        assert prompt.index("[7]") < prompt.index("Goal: Summarize") < prompt.index(stage)
-        assert prompt.index(stage) < prompt.index("Latest message:\nNew question")
-        assert "Library note" in prompt
-    assert task.index("Already tried:") < task.index("Budget left:") < task.index("New question")
-    assert user(write).endswith("Latest message:\nNew question")
-
-
-def test_four_expanded_passages_share_the_full_writer_and_checker_snapshot():
-    pool = cards()[:4]
-    fake = FakeProvider(
-        agent_replies(
-            "Combined [1][2][3][4].",
-            ANSWER,
-            checked={"sentences": [{"n": 1, "verdict": "supported"}]},
-        )
-    )
-    models = gateway(fake)
-    result = AskAgent(models).run("Compare", [], Toolbox(), models.models[0], "high", pool=pool)
-    [write] = [user(r) for r in fake.requests if writer(r)]
-    [check] = [user(r) for r in fake.requests if is_sentence_checking(r)]
-    for item in pool:
-        line = f"[{item.ref}] (library · {item.title} · line 1) {item.context}"
-        assert line in write.splitlines() and line in check.splitlines()
-    [claim] = result.coverage["claims"]
-    assert claim["evidenceHash"] == check_evidence_hash([1, 2, 3, 4], {i.ref: i for i in pool})
-
-
-@pytest.mark.parametrize("persistent", [True, False])
-def test_planner_overflow_reduces_glances_without_an_unsolicited_search(persistent):
-    searches = []
-    plans = []
-
-    def rule(request):
-        if is_planning(request):
-            plans.append(user(request))
-            if persistent or len(plans) == 1:
-                raise overflow()
-
-    fake = FakeProvider(agent_replies("Latest [23].", ANSWER), rule=rule)
-    models = gateway(fake)
+    history = conversation_history(exchanges(20))
+    records = record_history(history)
     result = AskAgent(models).run(
-        "The question",
-        [],
-        Toolbox((lib(lambda q: searches.append(q) or []),)),
-        models.models[0],
-        "high",
-        pool=cards(),
+        "Next question", history, Toolbox(notes=("Library note",)), target, "high",
+        transcript_records=records, brief="Keep it short", epoch_id="prior",
     )
-    assert not searches
-    assert len(plans) >= 2 and len(plans[1]) < len(plans[0])
-    assert all("The question" in p and "Budget left" in p for p in plans)
-    assert any("Planning reached" in note for note in result.notes) == persistent
-    assert result.evidence[0].ref == 23
+    generation, audit = fake.requests
+    assert not result.rebuilt_notice and result.epoch_id == "prior"
+    assert [row.item.kind for row in result.new_transcript_records] == ["user", "assistant"]
+    assert generation["messages"][1:-1] == [
+        {"role": turn.role, "content": turn.content} for turn in history
+    ]
+    settings = json.loads(user(generation).splitlines()[1])
+    assert settings["brief"] == "Keep it short"
+    assert settings["scopeNotes"] == ["Library note"]
+    assert user(generation).endswith("Next question")
+    assert generation["messages"] == audit["messages"][:-2]
+    assert generation["tools"] == audit["tools"]
 
 
-def test_irreducible_plan_never_triggers_the_generic_search_fallback():
-    fake = FakeProvider(overflow())
+@pytest.mark.parametrize("keep", [0, 5, 20])
+def test_pressure_quotes_a_deterministic_suffix_of_complete_turns_and_keeps_refs(
+    monkeypatch, keep,
+):
+    history = [
+        turn for i in range(20) for turn in (
+            Turn("user", f"Question {i}"),
+            Turn("assistant", f"Answer {i} [1][37][!2].", reasoning=f"private chain {i}"),
+        )
+    ]
+    pool = [passage("Earlier", "Older fact.", 1), passage("Recent", "Newer fact.", 37)]
+    records = record_history(history)
+    expected = [
+        {"question": user.content, "answer": answer.content}
+        for user, answer in zip(history[::2], history[1::2], strict=True)
+    ][20 - keep:]
+    fake = FakeProvider(agent_replies("Finished.", ANSWER))
     models = gateway(fake)
-    with pytest.raises(ContextLengthError):
+    monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(input=32_000))
+    measure = models.measure_step
+
+    def room_for_suffix(target, request):
+        cost = measure(target, request)
+        first = request.items[0]
+        if first == records[0].item:
+            return replace(cost, input=32_000)
+        if len(json.loads(first.content.split("\n", 1)[1])["publishedTurns"]) > keep:
+            return replace(cost, input=32_000)
+        return cost
+
+    monkeypatch.setattr(models, "measure_step", room_for_suffix)
+    for _ in range(2):
+        result = AskAgent(models).run(
+            "Current question", history, Toolbox(), models.models[0], "high", pool=pool,
+            brief="Retain dispute markers", transcript_records=records, epoch_id="prior",
+        )
+        assert result.epoch_id != "prior" and result.rebuilt_notice
+        first, current, final = result.new_transcript_records
+        assert first.event_type == "compaction" and first.item.kind == current.item.kind == "user"
+        assert final.item.kind == "assistant"
+        assert first.deps.refs == {1, 37}
+        assert all(row.epoch_id == result.epoch_id for row in result.new_transcript_records)
+    opened, _, replay, _ = fake.requests
+    assert opened["messages"] == replay["messages"]
+    assert [m["role"] for m in opened["messages"]] == ["system", "user", "user"]
+    quoted = snapshot(opened["messages"][1])
+    assert quoted["brief"] == "Retain dispute markers"
+    assert quoted["publishedTurns"] == expected
+    assert quoted["survivingRefs"] == [1, 37]
+    assert [entry.split()[0] for entry in quoted["ledger"]] == ["[1]", "[37]"]
+    assert quoted["highWater"] == pool[-1].ref
+    for card, row in zip(pool, quoted["observations"], strict=True):
+        assert row["ref"] == card.ref and row["deps"]["refs"] == [card.ref]
+        assert row["snapshot"] == list(card.key)
+        assert row["text"] == card.text and row["locator"] == card.locator
+    assert "private chain" not in str(fake.requests)
+    assert user(opened).endswith("Current question")
+    assert all(card.text not in user(opened) for card in pool)
+
+
+def test_compaction_after_search_keeps_the_open_group_and_observation_verbatim(monkeypatch):
+    history = [Turn("user", "Earlier question"), Turn("assistant", "Earlier answer [8].")]
+    cards = [passage("First", "Stored fact.", 8)]
+    found = passage("Last", "New detail.")
+    fake = FakeProvider(agent_replies(
+        "New detail [9].", {"action": "search_library", "query": "detail"}, ANSWER,
+    ))
+    models = gateway(fake)
+    monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(input=32_000))
+    measure = models.measure_step
+
+    def room_for_one_tool_group(target, request):
+        cost = measure(target, request)
+        if request.items[0].content == history[0].content and any(
+            item.kind == "tool_result" for item in request.items
+        ):
+            return replace(cost, input=32_000)
+        return cost
+
+    monkeypatch.setattr(models, "measure_step", room_for_one_tool_group)
+    result = AskAgent(models).run(
+        "Look again.", history, Toolbox((lib(lambda _: [found]),)), models.models[0], "high",
+        transcript_records=record_history(history), epoch_id="prior", pool=cards,
+        brief="Check the latest evidence.",
+    )
+    initial, final, audit = fake.requests
+    assert initial["messages"][1:3] == [
+        {"role": t.role, "content": t.content} for t in history
+    ]
+    _, summary, question, action, observation = final["messages"]
+    assert snapshot(summary)["publishedTurns"] == [
+        {"question": history[0].content, "answer": history[1].content},
+    ]
+    assert question == initial["messages"][-1]
+    [call] = action["tool_calls"]
+    assert observation["role"] == "tool" and observation["tool_call_id"] == call["id"]
+    [item] = json.loads(observation["content"])["results"]
+    assert item["text"] == found.text and item["ref"] == 9
+    assert audit["messages"][:-2] == final["messages"]
+    assert result.new_transcript_records[0].event_type == "compaction"
+    assert [r.item.kind for r in result.new_transcript_records[1:]] == [
+        "user", "assistant", "tool_result", "assistant",
+    ]
+    assert result.evidence[0].ref == 9
+    assert result.checked and result.content == "New detail [1]."
+
+
+def test_legacy_rebuild_only_quotes_published_pairs_and_keeps_the_current_brief():
+    history = [
+        Turn("user", "Keep the constraints."),
+        Turn("assistant", "Agreed [12].", reasoning="Private rationale."),
+        Turn("user", "Interrupted draft"),
+        Turn("assistant", STOPPED_MARKER),
+        Turn("user", "Unanswered question"),
+    ]
+    fake = FakeProvider(agent_replies("Ready.", ANSWER))
+    result = run(fake, history=history, brief="Use the approved units.")
+    quoted, current = fake.requests[0]["messages"][1:]
+    data = snapshot(quoted)
+    assert data["brief"] == "Use the approved units."
+    assert data["publishedTurns"] == [
+        {"question": history[0].content, "answer": history[1].content},
+    ]
+    assert current["role"] == "user" and current["content"].endswith("Compare.")
+    assert all(text not in str(fake.requests) for text in (
+        "Private rationale.", "Interrupted draft", STOPPED_MARKER, "Unanswered question",
+    ))
+    assert result.new_transcript_records[0].event_type == "compaction"
+
+
+def test_scope_cut_precedes_compaction_and_removes_every_dependent_later_turn():
+    history = conversation_history(exchanges(3))
+    records = list(record_history(history))
+    records[3] = replace(records[3], deps=TranscriptDeps(
+        source_ids=frozenset({"removed"}), revisions={"removed": "old"},
+        block_ids=frozenset({"excluded"}), refs=frozenset({6}), uncited=True,
+    ))
+    cut = evaluate_eligibility(
+        records, allowed_source_ids=set(), pinned_revisions={}, allowed_block_ids=set(),
+        current_profile_digest="", current_wire_api="",
+    )
+    assert cut.action == "cut" and cut.surviving_records == records[:2]
+    assert cut.removed_source_ids == {"removed"}
+    fake = FakeProvider(agent_replies("Continue.", ANSWER))
+    result = run(fake, history=history[:2], transcript_records=cut.surviving_records)
+    assert result.epoch_id == "prior" and not result.rebuilt_notice
+    sent = str(fake.requests)
+    assert all(turn.content in sent for turn in history[:2])
+    assert all(turn.content not in sent for turn in history[2:])
+
+
+@pytest.mark.parametrize(("extra", "included"), [(3500, True), (3501, False)])
+def test_preload_cost_is_relative_to_headroom_after_reserve(monkeypatch, extra, included):
+    fake = FakeProvider(agent_replies("Ready.", ANSWER))
+    models = gateway(fake)
+    monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(input=16_000))
+
+    # 14,000 usable after the provider margin, less encoded base and output reserve.
+    def measure(_, request):
+        selected = any("<selected_sources>" in item.content for item in request.items)
+        return Cost(input=3000 + (extra if selected else 0), reserve=1000)
+
+    monkeypatch.setattr(models, "measure_step", measure)
+    card = passage("Note", "Visible exactly once.")
+    result = AskAgent(models).run(
+        "Ready?", [], Toolbox(), models.models[0], "high", preload_evidence=[card, card],
+        scope_summary="One eligible note.",
+    )
+    opening = user(fake.requests[0])
+    assert opening.count(card.text) == int(included)
+    assert ("<selected_sources>" in opening) is included
+    assert "One eligible note." in opening and opening.endswith("Ready?")
+    assert result.new_transcript_records[0].deps.refs == ({1} if included else set())
+
+
+def test_a_required_turn_too_large_for_the_window_fails_before_any_dispatch(monkeypatch):
+    fake = FakeProvider()
+    models = gateway(fake)
+    monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(input=1))
+    with pytest.raises(ModelError, match="larger context window"):
         AskAgent(models).run(
-            "x" * 5000,
-            [],
-            Toolbox((lib(lambda q: pytest.fail(q)),)),
-            models.models[0],
-            "high",
+            "Read this", [], Toolbox((lib(pytest.fail),)), models.models[0], "high",
+            scope_summary="Required eligibility and evidence map.",
+        )
+    assert fake.requests == []
+
+
+def test_a_large_open_result_is_never_replaced_by_an_empty_search(monkeypatch):
+    fake = FakeProvider(agent_replies(
+        "This answer must never be requested.",
+        {"action": "search_library", "query": "data"}, ANSWER,
+    ))
+    models = gateway(fake)
+    marker = "The complete result must survive."
+    monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(input=32_000))
+    measure = models.measure_step
+
+    def cost(target, request):
+        measured = measure(target, request)
+        if any(marker in item.content for item in request.items):
+            return replace(measured, input=32_000)
+        return measured
+
+    monkeypatch.setattr(models, "measure_step", cost)
+    with pytest.raises(ModelError, match="current turn is too large"):
+        AskAgent(models).run(
+            "Explain", [], Toolbox((lib(lambda _: [passage("Report", marker)]),)),
+            models.models[0], "high",
         )
     assert len(fake.requests) == 1
 
 
-def test_reactive_writer_learns_limit_keeps_transcript_and_freezes_evidence():
-    target = model("custom", kind="compatible", dialect="always_thinks")
-    history = [
-        Turn("user", "Earlier goal"),
-        Turn("assistant", "Earlier answer", target.ref, "R" * 9000),
-    ]
-    pool = cards()
-    sent = []
-
-    def reject_first_writer(request):
-        if writer(request):
-            sent.append(request)
-            if len(sent) == 1:
-                raise api_error(openai.BadRequestError, 400, "maximum input tokens is 5,000")
-
-    fake = FakeProvider(
-        agent_replies(
-            "Seen [23]. Absent [1].",
-            ANSWER,
-            checked={"sentences": [{"n": 1, "verdict": "supported"}]},
-        ),
-        rule=reject_first_writer,
-    )
-    models = gateway(fake, target)
-    agent = AskAgent(models)
-    recording = trace.Trace()
-    with trace.tracing(recording):
-        result = agent.run("Compare", history, Toolbox(), target, "high", pool=pool)
-    assert len(sent) == 2 and models.context_limits(target).input == 5000
-    assert sent[0]["messages"][2]["reasoning_content"] == history[1].reasoning
-    assert sent[1]["messages"][:-1] == sent[0]["messages"][:-1]
-    assert pool[-1].context in user(sent[1]) and "Body 1." not in user(sent[1])
-    assert result.content == "Seen [1]. Absent."
-    assert result.evidence == [pool[-1]]
-    first, second = result.coverage["claims"]
-    assert first["refs"] == [23]
-    assert first["evidenceHash"] == check_evidence_hash([23], {23: pool[-1]})
-    assert second["verdict"] == "unchecked" and "unavailable" in second["reason"]
-    [check] = [r for r in fake.requests if is_sentence_checking(r)]
-    assert pool[-1].context in user(check) and "Body 1." not in user(check)
-    assert sum("context window" in note for note in result.notes) == 1
-    assert "compaction" in str(recording.out())
-    assert pool[0].text == "Card 1" and pool[0].context.startswith("Body 1.")
-    agent.run("Compare", history, Toolbox(), target, "high", pool=pool)
-    assert len(sent) == 3 and sent[1]["messages"] == sent[2]["messages"]
+def test_rediscovery_preserves_an_old_ref_and_the_reserved_high_water_mark():
+    pool = [passage(f"Paper {ref}", f"Fact {ref}.", ref) for ref in range(1, 65)]
+    old = replace(pool[0], ref=None)
+    new = passage("New", "New.")
+    fake = FakeProvider(agent_replies(
+        "Old [1]. New [81].", {"action": "search_library", "query": "old and new"}, ANSWER,
+    ))
+    result = run(fake, tools=Toolbox((lib(lambda _: [old, new]),)), pool=pool, numbered=80)
+    hits = json.loads(fake.requests[1]["messages"][-1]["content"])["results"]
+    assert [hit["ref"] for hit in hits] == [1, 81]
+    assert [(entry.ref, entry.key) for entry in result.evidence] == [(1, old.key), (81, new.key)]
+    assert result.content == "Old [1]. New [2]."
+    assert old.ref is None and new.ref is None
 
 
-def test_preflight_keeps_newly_gathered_evidence_and_omits_whole_older_cards(monkeypatch):
-    pool = cards()
-    new = passage("New report", "Current detail.")
-    fake = FakeProvider(agent_replies("Current [24].", search("search_library", "details"), ANSWER))
-    models = gateway(fake)
-    monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(input=3400))
-    result = AskAgent(models).run(
-        "Compare", [], Toolbox((lib(lambda _: [new]),)), models.models[0], "high", pool=pool
-    )
-    [prompt] = [user(r) for r in fake.requests if writer(r)]
-    assert "What I did:" not in prompt and "omitted" in prompt
-    assert "Body 1." not in prompt
-    assert prompt.index("[23]") < prompt.index("[24]")
-    assert pool[-1].context in prompt and result.evidence[0].ref == 24
+@pytest.mark.parametrize("rows", [1, 2])
+def test_an_audit_context_rejection_cannot_rewrite_or_retry_visible_text(rows):
+    draft = " ".join(f"Finding {i} [1]." for i in range(rows))
+    fake = FakeProvider(draft, overflow())
+    events = []
+    result = run(fake, events=events.append, preload_evidence=[passage("Study", "Findings.")])
+    generation, audit = fake.requests
+    assert generation["messages"] == audit["messages"][:-2]
+    assert audit["messages"][-2]["content"] == draft
+    assert "".join(e["text"] for e in events if e["type"] == "text") == draft
+    assert result.content == draft and not result.checked
+    assert result.verification_status == "unchecked"
+    assert result.coverage["unchecked"] == rows
+    assert result.budget_usage["used"]["modelCalls"] == 2
 
 
-def test_omissions_do_not_appear_as_an_empty_search(monkeypatch):
-    pool = [replace(passage("Title", "Short", 9), context="文" * 5900)]
-    fake = FakeProvider(agent_replies("No evidence.", ANSWER))
-    models = gateway(fake)
-    monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(input=2400))
-    AskAgent(models).run("Read", [], Toolbox(), models.models[0], "low", pool=pool)
-    [prompt] = [user(r) for r in fake.requests if writer(r)]
-    assert "no passages fit" in prompt and "nothing relevant" not in prompt
-    assert "Short" not in prompt and "文" not in prompt
-
-
-def test_no_retry_after_first_stream_chunk():
+def test_overflow_after_the_first_chunk_never_restarts_generation():
     class Interrupted(FakeProvider):
         def create(self, **request):
-            chunks = super().create(**request)
-            if writer(request):
-                yield next(chunks)
-                raise api_error(openai.BadRequestError, 400, "maximum input tokens is 2,500")
-            yield from chunks
+            yield next(super().create(**request))
+            raise api_error(openai.BadRequestError, 400, "maximum input tokens is 2,500")
 
-    fake = Interrupted(agent_replies("Visible text.", ANSWER))
-    models = gateway(fake)
+    fake = Interrupted("Visible text.")
     events = []
-    result = AskAgent(models).run(
-        "Read", [], Toolbox(), models.models[0], "high", pool=cards(), events=events.append
+    with pytest.raises(ModelError):
+        run(fake, events=events.append)
+    assert len(fake.requests) == 1
+    assert [e["text"] for e in events if e["type"] == "text"] == ["Visible"]
+    assert not any(e["type"] == "checking" for e in events)
+
+
+def test_incomplete_stream_never_becomes_a_published_answer_or_a_private_audit():
+    fake = FakeProvider({"content": "Partial answer", "finish": "length"})
+    events = []
+    with pytest.raises(ModelError):
+        run(fake, events=events.append)
+    assert len(fake.requests) == 1
+    assert "".join(e["text"] for e in events if e["type"] == "text") == "Partial answer"
+    assert not any(e["type"] == "checking" for e in events)
+
+
+def test_research_ask_user_stops_after_the_clarification_and_preserves_the_method():
+    question = "Which cohort should be compared?"
+    options = ["Adults", "Children"]
+    skill = ask_skills()["research"]
+    fake = FakeProvider(agent_replies(
+        "Unexpected follow-up",
+        {"action": "ask_user", "args": {"question": question, "options": options}},
+        ANSWER,
+    ))
+    events = []
+    result = run(fake, skill=skill, events=events.append)
+    [generation] = fake.requests
+    settings = json.loads(user(generation).splitlines()[1])
+    assert settings["skill"]["method"] == skill.unified_method()
+    assert settings["skill"]["check"] == list(skill.checklist)
+    assert "ask_user" in settings["available"]
+    assert result.content == "\n".join([question, "- Adults", "- Children"])
+    assert result.research["state"] == "asking"
+    assert result.budget_usage["used"]["modelCalls"] == 1
+    assert result.verification_status == "skipped" and not result.evidence
+    question_turn, assistant, reply = (row.item for row in result.new_transcript_records)
+    assert (question_turn.kind, assistant.kind, reply.kind) == ("user", "assistant", "tool_result")
+    [call] = assistant.calls
+    assert call.name == reply.tool_name == "ask_user"
+    assert call.call_id == reply.call_id and not reply.is_error
+    assert json.loads(reply.content)["question"] == result.content
+    assert not any(e["type"] == "checking" for e in events)
+    assert "".join(e["text"] for e in events if e["type"] == "text") == result.content
+
+
+def test_research_stop_closes_the_last_search_and_answers_from_that_evidence():
+    stop, called = Event(), []
+
+    def lookup(query):
+        called.append(query)
+        return [passage("Result", "The count rose.")]
+
+    def record(event):
+        if event["type"] == "step" and event["state"] == "done":
+            stop.set()
+
+    fake = FakeProvider(agent_replies(
+        "The count rose [1].", {"action": "search_library", "query": "count"}, ANSWER,
+    ))
+    result = run(
+        fake, tools=Toolbox((lib(lookup),)), skill=ask_skills()["research"],
+        events=record, stopping=stop.is_set,
     )
-    assert result.error
-    assert [event["text"] for event in events if event["type"] == "text"] == ["Visible"]
-    assert sum(writer(r) for r in fake.requests) == 1
+    assert result.research["state"] == "stopped_early"
+    assert result.research["used"] == {"searches": 1, "reads": 0}
+    assert called == ["count"] and result.evidence[0].ref == 1
+    first, closing, audit = fake.requests
+    call, hit, instruction = closing["messages"][len(first["messages"]):]
+    assert hit["tool_call_id"] == call["tool_calls"][0]["id"]
+    assert json.loads(hit["content"])["results"][0]["ref"] == 1
+    assert instruction["role"] == "user" and "Use no tools" in instruction["content"]
+    assert audit["messages"][:-2] == closing["messages"]
+    assert result.checked
 
 
-def test_truncated_writer_keeps_text_and_reports_its_limit():
-    fake = FakeProvider(agent_replies({"content": "Partial answer", "finish": "length"}, ANSWER))
-    chosen = gateway(fake)
-    result = AskAgent(chosen).run("Why?", [], Toolbox(), chosen.models[0], "high")
-    assert result.content == "Partial answer"
-    assert any("output limit" in note for note in result.notes)
+def test_gathering_limit_preserves_one_final_step_and_one_audit():
+    fake = FakeProvider(agent_replies(
+        "The count rose [1].", {"action": "search_library", "query": "count"}, ANSWER,
+    ))
+    budget = SkillBudget(steps=2, total_calls=3, tool_calls=3)
+    result = run(
+        fake, budget=budget, tools=Toolbox((lib(lambda _: [passage("Count", "The count rose.")]),)),
+    )
+    used = result.budget_usage["used"]
+    assert used["steps"] == 2 and used["modelCalls"] == len(fake.requests) == 3
+    assert used["toolCalls"] == used["searches"] == 1
+    assert result.checked
+    instruction = fake.requests[1]["messages"][-1]
+    assert instruction["role"] == "user" and "Use no tools" in instruction["content"]
 
+
+@pytest.mark.parametrize(("steps", "calls"), [(1, 3), (5, 2)])
+def test_finalization_refuses_to_dispatch_new_work_even_if_the_model_requests_it(steps, calls):
+    attempts = []
+    fake = FakeProvider(agent_replies(
+        "Unreachable.", {"action": "search_library", "query": "blocked"}, ANSWER,
+    ))
+    with pytest.raises(ModelError, match="requested tools"):
+        run(
+            fake, tools=Toolbox((lib(attempts.append),)),
+            budget=SkillBudget(steps=steps, total_calls=calls),
+        )
+    [only] = fake.requests
+    assert "Use no tools" in user(only) and not attempts
+
+
+def test_exhausted_tool_search_and_read_limits_produce_paired_errors_and_leave_room_to_check():
+    queries, reads = [], []
+
+    def search(query):
+        queries.append(query)
+        return [passage("Sample", "One finding.")]
+
+    def open_card(item):
+        reads.append(item.ref)
+        return "One finding with full details."
+
+    calls = [
+        ("search_library", {"query": "allowed"}),
+        ("search_library", {"query": "over budget"}),
+        ("read_source", {"ref": 5}),
+        ("read_source", {"ref": 6}),
+        ("outline", {"ref": 5}),
+    ]
+    fake = FakeProvider(agent_replies(
+        "One finding [5].",
+        {"calls": [{"name": name, "arguments": args} for name, args in calls]},
+        ANSWER,
+    ))
+    result = run(
+        fake, budget=SkillBudget(searches=1, reads=1, tool_calls=4, steps=3),
+        tools=Toolbox((lib(search),), reader=open_card),
+        pool=[passage("Saved", "One finding.", 5), passage("Other", "Other.", 6)],
+    )
+    assert queries == ["allowed"] and reads == [5]
+    assert result.checked and result.content == "One finding [1]."
+    assert [step.found for step in result.steps] == [1, 0, 1, 0, 0]
+    assert [bool(step.error) for step in result.steps] == [False, True, False, True, True]
+    assert result.budget_usage["exhausted"] == ["searches", "reads", "toolCalls"]
+    used = result.budget_usage["used"]
+    assert used["toolCalls"] == 4 and used["reads"] == used["searches"] == 1
+    assert used["modelCalls"] == len(fake.requests) == 3
+    opened, generated, audit = fake.requests
+    action, *tail = generated["messages"][len(opened["messages"]):]
+    assert "Use no tools" in tail.pop()["content"]
+    assert [row["tool_call_id"] for row in tail] == [call["id"] for call in action["tool_calls"]]
+    assert [json.loads(row["content"])["status"] for row in tail] == [
+        "ok", "error", "ok", "error", "error",
+    ]
+    assert audit["messages"][:-2] == generated["messages"]
+
+
+@pytest.mark.parametrize(("runs", "reason"), [(2, "time"), (1, "run")])
+def test_python_runs_debit_actual_wall_time_and_refuse_to_exceed_either_cap(tmp_path, runs, reason):
+    # No process starts. The runner returns the same shape as a completed, timed receipt.
+    dispatched = []
+
+    def execute(args):
+        dispatched.append(args["timeout_seconds"])
+        return ToolResult(receipt={
+            "run_id": "first", "status": "completed", "wall_ms": 1250,
+            "stdout_excerpt": "5",
+        })
+
+    tool = Tool(
+        "run_python", "Compute.", pytest.fail, "sandbox", kind="run", run_call=execute,
+        input_schema={"properties": {"timeout_seconds": {"maximum": 60}}},
+    )
+    fake = FakeProvider(agent_replies(
+        "The second run could not start.",
+        {"action": "run_python", "code": "print(5)"},
+        {"action": "run_python", "code": "print(6)"},
+        ANSWER,
+    ))
+    result = run(
+        fake, tools=Toolbox((tool,)), budget=Budget(runs=runs, run_seconds=2),
+        tool_context=ToolContext(work_root=tmp_path / "work"),
+    )
+    assert dispatched == [2]
+    assert len(result.tool_runs) == 1 and result.tool_runs[0]["wall_ms"] == 1250
+    assert [step.tool for step in result.steps] == ["run_python", "run_python"]
+    assert not result.steps[0].error and reason in result.steps[1].error
+    assert result.budget_usage["used"]["toolCalls"] == 2
+    error = json.loads(fake.requests[2]["messages"][-1]["content"])
+    assert error["code"] == "budget" and error["status"] == "error"
+
+
+def test_stopping_on_the_running_step_closes_the_entire_batch_before_web_dispatch():
+    signal = Event()
+    steps = []
+
+    def record(event):
+        if event["type"] == "step":
+            steps.append(event)
+            if event["state"] == "running":
+                signal.set()
+
+    fake = FakeProvider(agent_replies(
+        "No data yet.",
+        {"action": "search_web", "queries": ["first", "second"]}, ANSWER,
+    ))
+    result = run(
+        fake, web_search_batch=pytest.fail, skill=ask_skills()["research"],
+        events=record, stopping=signal.is_set,
+    )
+    started, closed = steps
+    assert started["state"] == "running" and closed["state"] == "done"
+    assert started["callId"] == closed["callId"] and closed["error"]
+    assert result.research["state"] == "stopped_early"
+    assert result.budget_usage["used"]["searches"] == 0
+    [declined] = [m for m in fake.requests[1]["messages"] if m["role"] == "tool"]
+    assert declined["tool_call_id"] == started["callId"]
+    assert json.loads(declined["content"])["status"] == "error"
+
+
+def test_cancel_before_research_dispatch_never_allocates_a_tool_or_leaks_a_request():
+    queries = []
+    fake = FakeProvider(agent_replies("There are no results yet.", ANSWER))
+    result = run(
+        fake, tools=Toolbox((lib(queries.append),)), stopping=lambda: True,
+        skill=ask_skills()["research"],
+    )
+    assert not queries and not result.steps
+    assert result.research["state"] == "stopped_early"
+    assert result.research["used"] == {"searches": 0, "reads": 0}
+    assert result.budget_usage["used"]["toolCalls"] == 0
+    assert result.content == "There are no results yet."
+    assert "Use no tools" in user(fake.requests[0])
+
+
+def test_stop_during_generation_pairs_the_declined_search_without_invoking_the_tool():
+    stop = Event()
+    queries = []
+    fake = FakeProvider(agent_replies(
+        "I have no observations.", {"action": "search_library", "query": "sample"}, ANSWER,
+    ))
+    fake.rule = lambda _: stop.set()
+    result = run(
+        fake, tools=Toolbox((lib(queries.append),)), stopping=stop.is_set,
+        skill=ask_skills()["research"],
+    )
+    assert not queries and result.research["state"] == "stopped_early"
+    [attempt] = result.steps
+    assert attempt.error and not attempt.found
+    [error] = [m for m in fake.requests[1]["messages"] if m["role"] == "tool"]
+    assert json.loads(error["content"])["status"] == "error"
+    assert result.content == "I have no observations."
+
+
+# Studio and Key Results still use ClaimChecks' independent record batching API.
 
 def test_checks_isolate_checklist_then_split_identical_sentences_by_position():
     prompts = []
@@ -416,563 +777,6 @@ def test_checker_never_retries_repair_overflow_or_spends_missing_calls():
         assert len(fake.requests) == limit.model_calls == 1
 
 
-def test_research_frame_uses_the_same_fitted_transcript(monkeypatch):
-    fake = FakeProvider(agent_replies(
-        "Done.", ANSWER,
-        framed={"sub_questions": [{"text": "Which result?", "query": "result"}]},
-    ))
-    chosen = model("custom", kind="compatible", dialect="always_thinks")
-    models = gateway(fake, chosen)
-    monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(input=8000))
-    history = [
-        Turn("user", "Original purpose"),
-        Turn("assistant", "Prior result", chosen.ref, "hidden" * 6000),
-        Turn("user", "New constraint"),
-        Turn("assistant", "Latest answer", chosen.ref, "intact"),
-    ]
-    result = AskAgent(models).run(
-        "Research this.", history, Toolbox(), chosen, "high", skill=RESEARCH
-    )
-    assert result.content == "Done."
-    frame, plan, write = [r for r in fake.requests if is_framing(r) or is_planning(r) or writer(r)]
-    assert frame["messages"][:-1] == plan["messages"][:-1] == write["messages"][:-1]
-    assert frame["messages"][0] == {"role": "system", "content": CORE_SYSTEM}
-    assert "reasoning_content" not in frame["messages"][2]
-    assert frame["messages"][4]["reasoning_content"] == "intact"
-    assert [m["content"] for m in frame["messages"][1:-1]] == [turn.content for turn in history]
-    task, schema = user(frame).split("JSON schema:\n")
-    assert task.index("You are the framing step") < task.index("Latest message:\nResearch this.")
-    assert json.loads(schema) == Frame.model_json_schema()
-
-
-def test_small_evidence_pool_leaves_more_than_half_the_window_for_conversation(monkeypatch):
-    fake = FakeProvider(agent_replies("Done.", ANSWER))
-    models = gateway(fake)
-    monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(input=20_000))
-    history = [
-        turn for n in range(10)
-        for turn in (Turn("user", str(n)), Turn("assistant", "detail " * 700))
-    ]
-    # Roughly 12k of a 17.5k usable window. The evidence and both stage tails fit.
-    result = AskAgent(models).run(
-        "Summarize", history, Toolbox(), models.models[0], "high",
-        pool=[passage("Report", "A short conclusion.", 1)],
-    )
-    plan, write = fake.requests[:2]
-    assert plan["messages"][:-1] == write["messages"][:-1]
-    assert [m["content"] for m in plan["messages"][1:-1]] == [turn.content for turn in history]
-    assert not any("compacted" in note for note in result.notes)
-
-
-@pytest.mark.parametrize("stage", [is_framing, is_planning, writer])
-def test_smaller_learned_window_refits_the_shared_history_before_emission(stage):
-    attempts = []
-
-    def reject_first(request):
-        if stage(request):
-            attempts.append(request)
-            if len(attempts) == 1:
-                raise api_error(openai.BadRequestError, 400, "maximum input tokens is 8,000")
-
-    fake = FakeProvider(agent_replies(
-        "Done.", ANSWER, framed={"sub_questions": [{"text": "Results?", "query": "result"}]},
-    ), rule=reject_first)
-    chosen = model("custom", kind="compatible", dialect="reasoning_effort")
-    models = gateway(fake, chosen)
-    history = [
-        turn for n in range(9)
-        for turn in (Turn("user", f"Question {n}"), Turn("assistant", f"Answer {n} " + "a" * 4800))
-    ]
-    history += [Turn("user", "Correction"), Turn("assistant", STOPPED_MARKER)]
-    result = AskAgent(models).run(
-        "Continue", history, Toolbox(), chosen, "high",
-        skill=RESEARCH if stage is is_framing else None,
-    )
-    original, retry = attempts
-    assert models.context_limits(chosen).input == 8000
-    assert original["messages"][2]["content"] == history[1].content
-    assert len(retry["messages"][2]["content"]) <= 400
-    assert retry["messages"][-5:-1] == original["messages"][-5:-1]
-    assert retry["messages"][1:-1:2] == original["messages"][1:-1:2]
-    accepted = [r for r in fake.requests if writer(r)][-1]
-    assert accepted["messages"][:-1] == retry["messages"][:-1]
-    assert result.content == "Done." and any("compacted" in note for note in result.notes)
-
-
-def test_grade_partition_restores_local_ordinals_in_input_order(monkeypatch):
-    batches = []
-
-    def grade(request):
-        rows = user(request).split("Results:\n")[1].splitlines()
-        indices = [int(row.split("] ")[1].split(":")[0]) for row in rows]
-        assert rows[0].startswith("[1] ")
-        batches.append(indices)
-        return json.dumps({"keep": [1], "sufficient": True})
-
-    fake = FakeProvider(grade)
-    models = gateway(fake)
-    monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(input=1400))
-    items = [passage(str(i), "字" * 300) for i in range(8)]
-    kept, sufficient = AskAgent(models).grade_round(
-        models.models[0],
-        "Question",
-        [(lib(lambda _: []), "query", items)],
-        Notes(),
-    )
-    assert sufficient and len(batches) > 1
-    assert [n for batch in batches for n in batch] == list(range(len(items)))
-    assert list(kept.items()) == [(id(items[batch[0]]), ("", "")) for batch in batches]
-
-
-def test_overflow_grading_preserves_original_indices_and_stops_early_only_when_complete():
-    calls = []
-
-    def grade(request):
-        calls.append(user(request))
-        if len(calls) == 1:
-            raise overflow()
-        if len(calls) == 3:
-            raise ModelError("unavailable")
-        return json.dumps({"keep": [1], "sufficient": True})
-
-    fake = FakeProvider(grade)
-    models = gateway(fake)
-    items = [passage(str(i), "文" * 290) for i in range(10)]
-    notes = []
-    kept, sufficient = AskAgent(models).grade_round(
-        models.models[0],
-        "Question",
-        [(lib(lambda _: []), "query", items)],
-        Notes(),
-        notes=notes,
-    )
-    assert len(calls) == 3 and len(calls[1]) < len(calls[0])
-    assert "[1] 0:" in calls[1] and "[1] 0:" not in calls[2]
-    assert list(kept) == [id(items[0])] and not sufficient and notes
-
-
-def test_rediscovery_beyond_the_tail_reuses_the_original_ref_and_high_water_mark():
-    pool = [passage(f"Report {ref}", f"Fact {ref}.", ref) for ref in range(1, 64)]
-    fake = FakeProvider(
-        agent_replies("Old [1]. New [81].", search("search_library", "old and new"), ANSWER)
-    )
-    models = gateway(fake)
-    tools = Toolbox((lib(lambda _: [replace(pool[0], ref=None), passage("New", "New.")]),))
-    result = AskAgent(models).run(
-        "Compare", [], tools, models.models[0], "high", pool=pool, numbered=80
-    )
-    assert [item.ref for item in result.evidence] == [1, 81]
-    assert result.evidence[0] is pool[0]
-    [plan, second] = [user(r) for r in fake.requests if is_planning(r)]
-    assert "[1] library" not in plan and "[1] library" in second
-
-
-def test_lookup_grants_only_the_judged_marker_and_uses_the_canonical_snapshot(monkeypatch):
-    pool = cards()
-    pool[0] = replace(pool[0], context="Exact supporting statement. " + "e" * 4000)
-    fake = FakeProvider(
-        agent_replies(
-            "Hidden [1]. Separate claim [?].",
-            ANSWER,
-            checked={"sentences": [{"n": 1, "verdict": "unsourced"}]},
-            lookups={"claims": [{"claim": 1, "supports": [1]}]},
-        )
-    )
-    models = gateway(fake)
-    monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(input=3400))
-    tools = Toolbox((lib(lambda _: [replace(pool[0], context="Changed", ref=None)]),))
-    result = AskAgent(models).run("Explain", [], tools, models.models[0], "high", pool=pool)
-    [lookup] = [user(r) for r in fake.requests if is_looking_up(r)]
-    assert pool[0].context in lookup and "Changed" not in lookup
-    assert result.content == "Hidden. Separate claim [1]."
-    assert result.evidence == [pool[0]]
-
-
-@pytest.mark.parametrize("case", ["history", "no_history", "no_budget", "failed_recheck"])
-def test_revision_keeps_checked_draft_when_continuation_or_recheck_cannot_fit(case):
-    attempts = []
-    checks = []
-
-    def rule(request):
-        if is_revising(request):
-            attempts.append(request)
-            if len(attempts) == 1 and case != "failed_recheck":
-                raise overflow()
-        if is_sentence_checking(request):
-            checks.append(request)
-            if case == "failed_recheck" and len(checks) > 1:
-                raise overflow()
-
-    revised = CHECKED_ANSWER + " Revised [1]."
-    fake = FakeProvider(
-        agent_replies(
-            CHECKED_ANSWER,
-            ANSWER,
-            checked=method_check(
-                (True, False, True), [{"n": n, "verdict": "supported"} for n in range(1, 4)]
-            ),
-            revised=revised,
-        ),
-        rule=rule,
-    )
-    models = gateway(fake)
-    history = [Turn("user", "x" * 25000), Turn("assistant", "Prior")] if case == "history" else []
-    result = AskAgent(models).run(
-        "Compare",
-        history,
-        Toolbox(),
-        models.models[0],
-        "high",
-        pool=[passage("Title", "Details", 1)],
-        skill=COMPARE,
-        budget=Budget(total_calls=4 if case == "no_budget" else 15),
-    )
-    assert result.content == CHECKED_ANSWER
-    assert any("Kept the" in note for note in result.notes)
-    assert len(attempts) == (0 if case == "no_budget" else 1)
-    if attempts:
-        [draft] = [r for r in fake.requests if writer(r)]
-        assert attempts[0]["messages"][:-2] == draft["messages"]
-
-
-def test_revision_can_cross_the_soft_cap_when_the_model_has_no_known_limit():
-    fake = FakeProvider("Revised.")
-    models = gateway(fake)
-    chosen = models.models[0]
-    # The original request fits. Adding the draft crosses the default soft limit.
-    turns = [Turn("user", "a" * ((SOFT_INPUT_TOKENS - 1000) * 4))]
-    draft = Turn("assistant", "b" * 5000)
-    result = AskAgent(models)._revise(
-        chosen, turns, draft, [("Clarity", "Explain it")], [], [], lambda _: None,
-        effort="high", cache_key=None, accounting=None, stopping=lambda: False,
-    )
-    assert result and result.text == "Revised."
-    [request] = fake.requests
-    assert request["messages"][1]["content"] == turns[0].content
-    assert request["messages"][2]["content"] == draft.content
-
-
-def exchanges(count):
-    now = utc_now()
-    return [
-        SessionMessage(
-            id=f"{role}{n}",
-            role=role,
-            content=f"{role} message {n}",
-            created_at=now + timedelta(seconds=2 * n + (role == "assistant")),
-            citations_json="[]",
-            context_json="{}",
-        )
-        for n in range(count)
-        for role in ("user", "assistant")
-    ]
-
-
-def test_excerpts_keep_whole_citation_groups_including_disputes():
-    answer = "Some reply [4][12][!8] " * 15 + "Closing."
-    for size in range(112, 230):
-        result = _history_excerpt(answer, size)
-        assert len(result) <= size
-        assert result.startswith("Some reply") and result.endswith("Closing.")
-        rest = result.replace("[4][12][!8]", "")
-        assert "[" not in rest and "]" not in rest
-
-
-def test_a_current_brief_never_removes_covered_exchanges(tmp_path):
-    fake = FakeProvider(agent_replies("Answer.", ANSWER))
-    messages = exchanges(8)
-    expected = [{"role": m.role, "content": m.content} for m in messages]
-    with app_for(tmp_path, fake) as client:
-        session_id = ready_session(client)
-        service = client.app.state.knowledge_service
-        with service.sessions.begin() as db:
-            row = db.get(KnowledgeSession, session_id)
-            row.messages.extend(messages)
-            row.brief_json = brief.dump(brief.Stored(
-                brief.Brief(goal="Keep the thread"), through=messages[-1].id,
-            ))
-        ask(client, session_id, content="Now what?")
-    plan, write = [r for r in fake.requests if is_planning(r) or writer(r)]
-    for request in (plan, write):
-        assert request["messages"][1:-1] == expected
-        assert "Keep the thread" in user(request)
-
-
-@pytest.mark.parametrize("tight", [False, True])
-def test_twenty_exchanges_keep_every_question_and_latest_answer(monkeypatch, tight):
-    messages = exchanges(20)
-    for message in messages[1::2]:
-        message.content += " " + "detail " * 280 + "Conclusion."
-    history = conversation_history(messages)
-    fake = FakeProvider(agent_replies("Answer.", ANSWER))
-    models = gateway(fake)
-    if tight:
-        monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(input=12_000))
-    result = AskAgent(models).run("Continue", history, Toolbox(), models.models[0], "high")
-    plan, write = fake.requests[:2]
-    assert is_planning(plan) and writer(write)
-    assert plan["messages"][:-1] == write["messages"][:-1]
-    sent = plan["messages"][1:-1]
-    assert [m["role"] for m in sent] == ["user", "assistant"] * 20
-    contents = [m["content"] for m in sent]
-    original = [m.content for m in messages]
-    assert contents[::2] == original[::2] and contents[-2:] == original[-2:]
-    if tight:
-        assert contents[1].startswith("assistant message 0 ")
-        assert contents[1].endswith("Conclusion.")
-        assert "…" in contents[1] and len(contents[1]) <= 400
-        assert any("compacted" in note for note in result.notes)
-    else:
-        assert contents == original
-        assert not any("compacted" in note for note in result.notes)
-
-
-def test_keeper_shrinks_one_exchange_only_and_keeps_failure_cursor():
-    previous = brief.Stored(brief.Brief(goal="Keep this"), edited=["goal"], through="previous")
-    for succeed in (True, False):
-        fake = FakeProvider(overflow(), "{}" if succeed else overflow())
-        models = gateway(fake)
-        result = brief.BriefKeeper(models).update(
-            models.models[0],
-            previous,
-            "Q" * 1500,
-            "A" * 6500,
-            set(),
-            supported_claims=["C" * 5000],
-            answered_id="next",
-        )
-        assert len(fake.requests) == 2
-        assert len(user(fake.requests[1])) < len(user(fake.requests[0]))
-        assert result.brief == previous.brief and result.edited == ["goal"]
-        if succeed:
-            assert result.through == "next" and result.partial == ["next"] and not result.error
-        else:
-            assert result.through == "previous" and result.error and result.gaps == ["next"]
-        assert brief.load(brief.dump(result)) == result
-
-
-def test_brief_waits_for_the_published_reply_and_keeps_stopped_constraints(tmp_path):
-    fake = FakeProvider(agent_replies("unused", brief={"goal": "Compare options"}))
-    with app_for(tmp_path, fake) as client:
-        session_id = ready_session(client)
-        service = client.app.state.knowledge_service
-        messages = exchanges(3)
-        first, second, question, answer = messages[0], messages[2], messages[4], messages[5]
-        first.content = "排除信用卡业务"
-        second.content = "用中文表格比较"
-        first.context_json = second.context_json = '{"interrupted":"stopped"}'
-        question.content = "另外加上坏账率"
-        answer.context_json = '{"pending_approval":{"id":"card"}}'
-        answer.content = "Private approval title"
-        with service.sessions.begin() as db:
-            row = db.get(KnowledgeSession, session_id)
-            row.messages.extend([first, second, question, answer])
-        assert service.refresh_brief(session_id).through_message_id is None
-        assert not any(is_keeping_brief(r) for r in fake.requests)
-        with service.sessions.begin() as db:
-            published = db.get(SessionMessage, answer.id)
-            published.context_json = "{}"
-            published.content = "已按要求比较。"
-        assert service.refresh_brief(session_id).through_message_id == answer.id
-        [kept] = [user(r) for r in fake.requests if is_keeping_brief(r)]
-        assert "排除信用卡业务\n\n用中文表格比较\n\n另外加上坏账率" in kept
-        assert "已按要求比较。" in kept and "Private approval title" not in kept
-
-
-def test_middle_brief_failure_is_retried_before_a_later_exchange(tmp_path):
-    calls = []
-
-    def keeper(request):
-        assert is_keeping_brief(request)
-        calls.append(user(request))
-        if len(calls) == 1:
-            raise ModelError("transient failure")
-        return json.dumps({"goal": "Continue"})
-
-    fake = FakeProvider(keeper)
-    with app_for(tmp_path, fake) as client:
-        session_id = ready_session(client)
-        service = client.app.state.knowledge_service
-        with service.sessions.begin() as db:
-            row = db.get(KnowledgeSession, session_id)
-            row.messages.extend(exchanges(3))
-            row.brief_json = brief.dump(
-                brief.Stored(brief.Brief(goal="Goal"), through="assistant0")
-            )
-        assert service.refresh_brief(session_id).error
-        with service.sessions() as db:
-            stored = brief.load(db.get(KnowledgeSession, session_id).brief_json)
-        assert stored.through == "assistant0" and stored.gaps == ["assistant1"]
-        # A delayed maintenance call cannot overwrite a concurrent coverage edit.
-        stale = replace(stored, gaps=[])
-        service._save_brief(session_id, replace(stale, through="assistant2"), expect=stale)
-        assert service.brief(session_id).through_message_id == "assistant0"
-        service._catch_up_brief(session_id)
-        assert service.brief(session_id).through_message_id == "assistant1"
-        assert service.refresh_brief(session_id).through_message_id == "assistant2"
-        assert "user message 1" in calls[0] and "user message 1" in calls[1]
-        assert "user message 2" in calls[2]
-
-
-@pytest.mark.parametrize("mismatch", [False, True])
-def test_lookup_interns_all_leads_and_only_certifies_the_judged_snapshot(mismatch):
-    source = passage("Shared source", "Shared card")
-    snapshots = iter(["First passage.", "Incompatible passage."])
-    tools = Toolbox((lib(lambda _: [replace(source, context=next(snapshots))]),))
-    fake = FakeProvider(
-        json.dumps(
-            {
-                "claims": [
-                    {"claim": 1, "supports": [1]},
-                    {"claim": 2, "supports": [1]},
-                ]
-            }
-        )
-    )
-    models = gateway(fake)
-    original = "The region was dry [?]. Pollution was low [?]."
-    coverage = {"claims": [{"verdict": "unsourced"}, {"verdict": "unsourced"}]}
-    adopted = []
-
-    def adopt(item):
-        adopted.append(item)
-        return replace(item, ref=7, context="Changed" if mismatch else item.context)
-
-    text = AskAgent(models).look_up(
-        models.models[0],
-        original,
-        tools,
-        adopt,
-        [],
-        [],
-        lambda _: None,
-        coverage=coverage,
-        known={},
-    )
-    [request] = fake.requests
-    assert user(request).count("First passage.") == 2
-    assert "Incompatible passage." not in user(request)
-    assert len(adopted) == 2 and adopted[0] is adopted[1]
-    if mismatch:
-        assert text == original
-        assert coverage["claims"] == [{"verdict": "unsourced"}] * 2
-    else:
-        assert text == original.replace("[?]", "[7]")
-        for claim in coverage["claims"]:
-            assert claim["verdict"] == "supported" and claim["refs"] == [7]
-            assert claim["evidenceHash"] == check_evidence_hash([7], {7: adopted[0]})
-
-
-def test_lookup_does_not_search_the_web_after_the_last_local_judgment():
-    fake = FakeProvider('{"claims":[]}')
-    models = gateway(fake)
-    budget = RunBudget(2, 0, 1, 1)
-    tools = Toolbox((lib(lambda _: [passage("Local", "Unrelated")]), web(pytest.fail)))
-    text = "The region was dry [?]."
-    result = AskAgent(BudgetedGateway(models, budget)).look_up(
-        models.models[0],
-        text,
-        tools,
-        pytest.fail,
-        [],
-        [],
-        lambda _: None,
-        admit_search=budget.admit_search,
-    )
-    assert result == text and budget.model_calls == budget.searches == 1
-
-
-def test_planning_spends_the_last_grading_slot_without_launching_a_search():
-    fake = FakeProvider(agent_replies("Answer.", search("search_library", "query")))
-    models = gateway(fake)
-    result = AskAgent(models).run(
-        "Help", [], Toolbox((lib(pytest.fail),)), models.models[0], "high", budget=Budget(calls=1)
-    )
-    assert result.content == "Answer."
-    assert result.budget_usage["used"]["searches"] == 0
-    assert any(writer(r) for r in fake.requests)
-
-
-@pytest.mark.parametrize("failed_first", [False, True])
-def test_split_research_exhaustion_keeps_only_graded_rows_and_reserves_writing(failed_first):
-    attempts = []
-
-    def grade(request):
-        attempts.append(user(request))
-        if len(attempts) == 1:
-            raise overflow()
-        return json.dumps({"keep": [{"n": 1, "serves": "q1", "says": "First."}]})
-
-    frame = {"sub_questions": [{"text": "Which result?", "query": "result"}]}
-    fake = FakeProvider(agent_replies("Done.", ANSWER, framed=frame, kept=grade))
-    models = gateway(fake)
-    items = [passage(f"Title {i}", "文" * 290) for i in range(10)]
-    calls = 2 if failed_first else 3
-    result = AskAgent(models).run(
-        "Explain",
-        [],
-        Toolbox((lib(lambda _: items), web(pytest.fail))),
-        models.models[0],
-        "high",
-        skill=RESEARCH,
-        budget=Budget(calls=calls),
-    )
-    assert result.content == "Done." and result.error is None
-    assert len(attempts) == calls - 1 and result.budget_usage["used"]["gatheringCalls"] == calls
-    assert result.budget_usage["used"]["searches"] == 1
-    assert any("could not be graded" in note for note in result.notes)
-    [prompt] = [user(r) for r in fake.requests if writer(r)]
-    assert ("Title 0" in prompt) == (not failed_first)
-    assert "Title 1" not in prompt
-    if not failed_first:
-        assert len(attempts[-1]) < len(attempts[0])
-        assert [item.title for item in result.work.findings] == ["Title 0"]
-
-
-@pytest.mark.parametrize("revision", ["A rewrite [99].", "A rewrite [1]."])
-def test_unchecked_rewrite_retains_draft_verdict_reasoning_and_support_note(revision):
-    def check(request):
-        if "A rewrite" in user(request):
-            return {"sentences": []}
-        return {
-            "sentences": [{"n": 1, "verdict": "partly", "missing": "Only half."}],
-            "checklist": [
-                {"item": 1, "passed": True},
-                {"item": 2, "passed": False, "why": "Gap"},
-                {"item": 2, "passed": True},
-                {"item": 3, "passed": True},
-                {"item": 0, "passed": True},
-                {"item": 4, "passed": False},
-            ],
-        }
-
-    fake = FakeProvider(
-        agent_replies(
-            {"content": "A draft [1].", "reasoning": "Draft reasoning"},
-            ANSWER,
-            checked=check,
-            revised={"content": revision, "reasoning": "Revision reasoning"},
-        )
-    )
-    target = model("custom", kind="compatible", dialect="always_thinks")
-    result = AskAgent(gateway(fake, target)).run(
-        "Explain",
-        [],
-        Toolbox(),
-        target,
-        "high",
-        pool=[passage("Title", "Body", 1)],
-        skill=COMPARE,
-    )
-    assert result.content == "A draft [p:1]." and result.checked
-    assert result.completion.reasoning == "Draft reasoning"
-    assert result.coverage["status"] == "complete" and not result.coverage["unchecked"]
-    assert result.support_notes == ("Only half.",)
-    assert any("Kept the draft" in n for n in result.notes)
-    assert [(s.tool, s.found) for s in result.steps] == [("check", 2), ("revise", 0)]
-    assert sum(is_revising(r) for r in fake.requests) == 1
-
-
 def test_checker_binds_each_measured_and_sent_batch_to_its_own_sources():
     measured, sent = [], []
     fake = FakeProvider('{"sentences":[{"n":1,"verdict":"supported"}]}')
@@ -1044,100 +848,126 @@ def test_projected_output_snapshot_invalidates_reuse_beyond_ask_excerpt():
     assert len(fake.requests) == 2
 
 
-def test_large_newest_card_does_not_displace_a_smaller_usable_passage(monkeypatch):
-    pool = [
-        passage("Small", "An older fact.", 1),
-        replace(passage("Large", "Too big", 2), context="文" * 5000),
+def test_current_brief_keeps_every_covered_published_exchange(tmp_path):
+    fake = FakeProvider(agent_replies("Answer.", ANSWER))
+    messages = exchanges(8)
+    with app_for(tmp_path, fake) as client:
+        session_id = ready_session(client)
+        service = client.app.state.knowledge_service
+        service._brief_background = False
+        service.models = gateway(fake)
+        with service.sessions.begin() as db:
+            row = db.get(KnowledgeSession, session_id)
+            row.messages.extend(messages)
+            row.brief_json = brief.dump(brief.Stored(
+                brief.Brief(goal="Keep the thread"), through=messages[-1].id,
+            ))
+        ask(client, session_id, "Now what?")
+    generation, audit = [r for r in fake.requests if r.get("tools")]
+    quoted, current = generation["messages"][1:]
+    assert snapshot(quoted)["publishedTurns"] == [
+        {"question": question.content, "answer": answer.content}
+        for question, answer in zip(messages[::2], messages[1::2], strict=True)
     ]
-    fake = FakeProvider(agent_replies("The fact [1].", ANSWER))
-    models = gateway(fake)
-    monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(input=2400))
-    result = AskAgent(models).run("Explain", [], Toolbox(), models.models[0], "high", pool=pool)
-    [prompt] = [user(r) for r in fake.requests if writer(r)]
-    assert "An older fact." in prompt and "文" not in prompt
-    assert result.evidence == pool[:1] and result.content == "The fact [1]."
+    assert "Keep the thread" in current["content"] and current["content"].endswith("Now what?")
+    assert audit["messages"][:-2] == generation["messages"]
 
 
-@pytest.mark.parametrize("oversized", [True, False])
-def test_followups_keep_recent_citations_even_outside_the_pool_tail(monkeypatch, oversized):
-    pool = [passage(f"Card {n}", f"Body {n}.", n) for n in range(1, 64)]
-    if oversized:
-        pool[0] = replace(pool[0], context="文" * 5000)
-    # Newer cards compete with references used in both prior answers.
-    pool[2:] = [replace(item, context=str(item.ref) + "字" * 620) for item in pool[2:]]
-    history = [
-        Turn("user", "First?"), Turn("assistant", "The latter [2]."),
-        Turn("user", "Next?"), Turn("assistant", "The former [1]."),
-    ]
-    fake = FakeProvider(agent_replies("Former [1]. Latter [2].", ANSWER))
-    models = gateway(fake)
-    monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(input=2400))
-    result = AskAgent(models).run(
-        "Compare the two.", history, Toolbox(), models.models[0], "high", pool=pool
-    )
-    [request] = [r for r in fake.requests if writer(r)]
-    assert request["messages"][-2]["content"] == "The former [1]."
-    assert "Body 2." in user(request)
-    assert any("context window" in n for n in result.notes)
-    assert not result.rework and any(is_sentence_checking(r) for r in fake.requests)
-    if oversized:
-        assert result.evidence == pool[1:2] and result.content == "Former. Latter [1]."
-    else:
-        assert result.evidence == pool[:2] and result.content == "Former [1]. Latter [2]."
+def test_keeper_shrinks_one_exchange_only_and_keeps_failure_cursor():
+    previous = brief.Stored(brief.Brief(goal="Keep this"), edited=["goal"], through="previous")
+    for succeed in (True, False):
+        fake = FakeProvider(overflow(), "{}" if succeed else overflow())
+        models = gateway(fake)
+        result = brief.BriefKeeper(models).update(
+            models.models[0],
+            previous,
+            "Q" * 1500,
+            "A" * 6500,
+            set(),
+            supported_claims=["C" * 5000],
+            answered_id="next",
+        )
+        assert len(fake.requests) == 2
+        assert len(user(fake.requests[1])) < len(user(fake.requests[0]))
+        assert result.brief == previous.brief and result.edited == ["goal"]
+        if succeed:
+            assert result.through == "next" and result.partial == ["next"] and not result.error
+        else:
+            assert result.through == "previous" and result.error and result.gaps == ["next"]
+        assert brief.load(brief.dump(result)) == result
 
 
-@pytest.mark.parametrize("oversized", [False, True])
-def test_brief_pins_older_evidence_and_hides_conclusions_missing_support(monkeypatch, oversized):
-    pool = [passage(f"Report {n}", "字" * 620, n) for n in range(1, 66)]
-    pool[0] = replace(
-        pool[0],
-        text="Pin this.",
-        context="字" * 5000 if oversized else None,
-    )
-    pool[1] = replace(pool[1], text="Second source.")
-    rendered = (
-        "Constraints:\n- Keep this constraint\nSettled:\n- Both sources agree [1][2]\n"
-        "- A separate finding [2]\nOpen:\n- What changed?"
-    )
-    fake = FakeProvider(agent_replies("Done.", ANSWER))
-    models = gateway(fake)
-    monkeypatch.setattr(models, "context_limits", lambda _: ContextLimits(input=2400))
-    AskAgent(models).run(
-        "Continue", [], Toolbox(), models.models[0], "high", pool=pool, brief=rendered,
-    )
-    [prompt] = [user(r) for r in fake.requests if writer(r)]
-    assert "Second source." in prompt and "Settled:\n" in prompt
-    assert "- A separate finding [2]" in prompt
-    assert "Keep this constraint" in prompt and "What changed?" in prompt
-    if oversized:
-        assert "Both sources agree" not in prompt and "[1]" not in prompt
-    else:
-        assert "Pin this." in prompt and "Both sources agree [1][2]" in prompt
+def test_brief_waits_for_the_published_reply_and_keeps_stopped_constraints(tmp_path):
+    fake = FakeProvider(agent_replies("unused", brief={"goal": "Compare options"}))
+    with app_for(tmp_path, fake) as client:
+        session_id = ready_session(client)
+        service = client.app.state.knowledge_service
+        service._brief_background = False
+        service.models = gateway(fake)
+        messages = exchanges(3)
+        first, second, question, answer = messages[0], messages[2], messages[4], messages[5]
+        first.content = "排除信用卡业务"
+        second.content = "用中文表格比较"
+        first.context_json = second.context_json = '{"interrupted":"stopped"}'
+        question.content = "另外加上坏账率"
+        answer.context_json = '{"pending_approval":{"id":"card"}}'
+        answer.content = "Private approval title"
+        with service.sessions.begin() as db:
+            row = db.get(KnowledgeSession, session_id)
+            row.messages.extend([first, second, question, answer])
+        assert service.refresh_brief(session_id).through_message_id is None
+        assert not any(is_keeping_brief(r) for r in fake.requests)
+        with service.sessions.begin() as db:
+            published = db.get(SessionMessage, answer.id)
+            published.context_json = "{}"
+            published.content = "已按要求比较。"
+        assert service.refresh_brief(session_id).through_message_id == answer.id
+        [kept] = [user(r) for r in fake.requests if is_keeping_brief(r)]
+        assert "排除信用卡业务\n\n用中文表格比较\n\n另外加上坏账率" in kept
+        assert "已按要求比较。" in kept and "Private approval title" not in kept
 
 
-def test_writer_retry_does_not_claim_dropped_orientation():
-    item = passage("Report", "Original material.")
-    match = KeyResultMatch("key", "Orientation. " * 500, ((item,),))
-    tools = Toolbox((replace(lib(lambda _: [item]), key_results=lambda _: [match]),))
-    writers = []
+def test_middle_brief_failure_is_retried_before_a_later_exchange(tmp_path):
+    calls = []
 
-    def reject_first(request):
-        if writer(request):
-            writers.append(user(request))
-            if len(writers) == 1:
-                raise overflow()
+    def keeper(request):
+        assert is_keeping_brief(request)
+        calls.append(user(request))
+        if len(calls) == 1:
+            raise ModelError("transient failure")
+        return json.dumps({"goal": "Continue"})
 
-    fake = FakeProvider(agent_replies("Report [1]."), rule=reject_first)
-    models = gateway(fake)
-    result = AskAgent(models).run("Explain", [], tools, models.models[0], "high")
-    assert len(writers) == 2 and "Orientation." in writers[0] and "Orientation." not in writers[1]
-    assert "Original material." in writers[1] and result.evidence[0].key == item.key
-    assert result.key_results_used == []
+    fake = FakeProvider(keeper)
+    with app_for(tmp_path, fake) as client:
+        session_id = ready_session(client)
+        service = client.app.state.knowledge_service
+        service._brief_background = False
+        service.models = gateway(fake)
+        with service.sessions.begin() as db:
+            row = db.get(KnowledgeSession, session_id)
+            row.messages.extend(exchanges(3))
+            row.brief_json = brief.dump(
+                brief.Stored(brief.Brief(goal="Goal"), through="assistant0")
+            )
+        assert service.refresh_brief(session_id).error
+        with service.sessions() as db:
+            stored = brief.load(db.get(KnowledgeSession, session_id).brief_json)
+        assert stored.through == "assistant0" and stored.gaps == ["assistant1"]
+        # A delayed maintenance call cannot overwrite a concurrent coverage edit.
+        stale = replace(stored, gaps=[])
+        service._save_brief(session_id, replace(stale, through="assistant2"), expect=stale)
+        assert service.brief(session_id).through_message_id == "assistant0"
+        # One refresh closes the gap, then drains the remaining published exchange.
+        refreshed = service.refresh_brief(session_id)
+        assert refreshed.through_message_id == "assistant2" and not refreshed.error
+        assert len(calls) == 3
+        assert "user message 1" in calls[0] and "user message 1" in calls[1]
+        assert "user message 2" in calls[2]
 
 
 @pytest.mark.parametrize("legacy", [False, True])
 def test_clipped_reasoning_never_replays_but_the_entire_visible_exchange_does(legacy):
-    target = model("custom", kind="compatible", dialect="always_thinks")
+    target = replace(model("custom", kind="compatible", dialect="always_thinks"), api="chat")
     messages = exchanges(1)
     answer = "Opening. " + "A" * 7000 + " Closing."
     messages[-1].content = answer
@@ -1148,41 +978,39 @@ def test_clipped_reasoning_never_replays_but_the_entire_visible_exchange_does(le
         context.update(reasoning="secret", reasoningClipped=True)
     messages[-1].context_json = json.dumps(context)
     history = conversation_history(messages)
-    fake = FakeProvider(agent_replies("Summary.", {"action": "answer", "quote": "Opening."}))
+    fake = FakeProvider(agent_replies("Summary.", ANSWER))
     result = AskAgent(gateway(fake, target)).run("Rewrite", history, Toolbox(), target, "high")
-    assert result.content == "Summary." and not result.rework
-    plan, write = fake.requests[:2]
-    assert is_planning(plan) and writer(write)
-    for request in (plan, write):
-        assert "secret" not in str(request)
-        assert request["messages"][1:-1] == [
-            {"role": "user", "content": "user message 0"},
-            {"role": "assistant", "content": answer},
+    assert result.content == "Summary."
+    for request in fake.requests:
+        quoted, current = request["messages"][1:3]
+        assert snapshot(quoted)["publishedTurns"] == [
+            {"question": messages[0].content, "answer": answer},
         ]
-        assert answer not in user(request)
-    assert any(is_sentence_checking(r) for r in fake.requests)
+        assert current["content"].endswith("Rewrite")
+        assert "secret" not in str(request)
 
 
-def test_overlong_reasoning_is_marked_in_storage_and_never_sent_natively(tmp_path):
-    fake = FakeProvider(
-        agent_replies(
-            {"content": "An earlier reply.", "reasoning": "x" * (MAX_KEPT_REASONING + 1)},
-            ANSWER,
-        )
-    )
+def test_clipped_public_reasoning_and_complete_private_replay_have_different_lifetimes(tmp_path):
+    chain = "x" * (MAX_KEPT_REASONING + 1)
+    fake = FakeProvider(agent_replies(
+        {"content": "An earlier reply.", "reasoning": chain}, ANSWER,
+    ))
     with app_for(tmp_path, fake) as client:
         session_id = ready_session(client)
         service = client.app.state.knowledge_service
-        target = model("custom", kind="compatible", dialect="always_thinks")
-        service.models = gateway(fake, target)
-        message = ask(client, session_id)["assistantMessage"]
+        service._brief_background = False
+        service.models = gateway(fake)
+        saved = ask(client, session_id)["assistantMessage"]
         with service.sessions() as db:
-            context = json.loads(db.get(SessionMessage, message["id"]).context_json)
-        assert context["reasoning"] is None and context["reasoningClipped"] is True
+            ctx = json.loads(db.get(SessionMessage, saved["id"]).context_json)
+        assert ctx["reasoning"] is None and ctx["reasoningClipped"] is True
+        assert chain not in json.dumps(saved)
+        fake.replies[:] = [agent_replies("Continuing.", ANSWER)]
         fake.requests.clear()
-        ask(client, session_id, content="Continue")
-    [plan] = [r for r in fake.requests if is_planning(r)]
-    assert plan["messages"][-2] == {"role": "assistant", "content": "An earlier reply."}
+        ask(client, session_id)
+    replay = fake.requests[0]["messages"][-2]
+    assert replay["role"] == "assistant" and replay["content"] == "An earlier reply."
+    assert replay["reasoning_content"] == chain
 
 
 def test_brief_settles_only_matching_claim_and_pool_refs_with_their_origin():
@@ -1211,7 +1039,8 @@ def test_brief_settles_only_matching_claim_and_pool_refs_with_their_origin():
     assert changed.settled == [conclusion("Earlier", 37, origin="new")]
 
 
-def verified_message(message, text, ref):
+def verified_message(message, text, ref, *, pins=None):
+    source, revision, block = pins or (f"outside{ref}", f"revision{ref}", f"block{ref}")
     message.content = text
     message.citations_json = json.dumps(
         [
@@ -1219,7 +1048,9 @@ def verified_message(message, text, ref):
                 "id": f"citation{ref}",
                 "ref": ref,
                 "kind": "library",
-                "source_id": f"outside{ref}",
+                "source_id": source,
+                "source_revision_id": revision,
+                "block_id": block,
                 "source_title": "Prior source",
                 "quote": "Prior passage",
                 "locator": "Line",
@@ -1253,16 +1084,27 @@ def test_brief_migration_keeps_legacy_cursor_and_only_offers_current_claims(tmp_
     with app_for(tmp_path, fake) as client:
         session_id = ready_session(client)
         service = client.app.state.knowledge_service
+        service._brief_background = False
+        service.models = gateway(fake)
         messages = exchanges(4)
-        verified_message(messages[1], "Historical " + "a" * 8100 + " [1].", 1)
-        verified_message(messages[3], "Other statement [1].", 2)
-        verified_message(messages[5], "Legacy cursor [1].", 3)
-        verified_message(messages[7], "Current statement [1].", 37)
         old = brief.Stored(
             brief.Brief(goal="Previous"), through="assistant2", coverage_version=version
         )
         with service.sessions.begin() as db:
             row = db.get(KnowledgeSession, session_id)
+            # The brief rechecks the entire cited prefix against the live library.
+            pins = db.execute(
+                select(KnowledgeBaseSource.source_id, SourceIndexHead.revision_id, ContentBlock.id)
+                .join(SourceIndexHead, SourceIndexHead.source_id == KnowledgeBaseSource.source_id)
+                .join(ContentBlock, ContentBlock.revision_id == SourceIndexHead.revision_id)
+                .where(KnowledgeBaseSource.knowledge_base_id == row.knowledge_base_id)
+                .order_by(ContentBlock.ordinal)
+            ).first()
+            assert pins is not None
+            verified_message(messages[1], "Historical " + "a" * 8100 + " [1].", 1, pins=pins)
+            verified_message(messages[3], "Other statement [1].", 2, pins=pins)
+            verified_message(messages[5], "Legacy cursor [1].", 3, pins=pins)
+            verified_message(messages[7], "Current statement [1].", 37, pins=pins)
             row.messages.extend(messages)
             row.brief_json = brief.dump(old)
         service.refresh_brief(session_id)
@@ -1277,11 +1119,14 @@ def test_brief_migration_keeps_legacy_cursor_and_only_offers_current_claims(tmp_
     assert item.refs == [37] and item.message_id == "assistant3"
 
 
-def test_scoped_ask_omits_a_whole_sourced_conclusion_without_changing_storage(tmp_path):
+@pytest.mark.parametrize("revoked", [True, False])
+def test_scoped_ask_resets_derived_memory_only_on_a_scope_cut(tmp_path, revoked):
     fake = FakeProvider(agent_replies("Reply.", ANSWER))
     with app_for(tmp_path, fake) as client:
         session_id = ready_session(client)
         service = client.app.state.knowledge_service
+        service._brief_background = False
+        service.models = gateway(fake)
         messages = exchanges(1)
         verified_message(messages[1], "Prior [1].", 37)
         [outside] = json.loads(messages[1].citations_json)
@@ -1290,19 +1135,24 @@ def test_scoped_ask_omits_a_whole_sourced_conclusion_without_changing_storage(tm
             "kind": "web",
             "id": "citation1",
             "source_id": "",
+            "source_revision_id": None,
+            "block_id": None,
             "url": "https://example.invalid/report",
             "ref": 1,
         }
-        messages[1].citations_json = json.dumps([outside, available])
+        messages[1].citations_json = json.dumps([outside, available] if revoked else [available])
+        edited = "Use the units I specified."
         stored = brief.Stored(
             brief.Brief(
                 goal="In scope",
+                constraints=[edited, "Derived constraint"],
                 settled=[
                     brief.SettledItem(text="Requires both", by="sources", refs=[1, 37]),
                     brief.SettledItem(text="Available", by="sources", refs=[1]),
                     brief.SettledItem(text="Agreement", by="you", because="Agreed"),
                 ],
             ),
+            edited=[brief.constraint_path(edited)],
             through="assistant0",
         )
         with service.sessions.begin() as db:
@@ -1311,9 +1161,22 @@ def test_scoped_ask_omits_a_whole_sourced_conclusion_without_changing_storage(tm
             row.brief_json = brief.dump(stored)
         ask(client, session_id)
         with service.sessions() as db:
-            assert brief.load(db.get(KnowledgeSession, session_id).brief_json) == stored
-    plan, write = [r for r in fake.requests if is_planning(r) or writer(r)]
-    for request in (plan, write):
-        assert "Requires both" not in user(request)
-        assert "Available [1]" in user(request)
-        assert "Goal: In scope" in user(request) and "Agreement" in user(request)
+            saved = brief.load(db.get(KnowledgeSession, session_id).brief_json)
+    [opening, *later] = [request for request in fake.requests if request.get("tools")]
+    assert opening["messages"] == later[-1]["messages"][:-2]
+    sent = "\n".join(row["content"] for row in opening["messages"])
+    assert "Requires both" not in sent
+    assert edited in sent
+    if revoked:
+        assert saved.scope_generation == 1 and saved.through is None
+        assert saved.brief == brief.Brief(constraints=[edited])
+        assert saved.edited == stored.edited
+        assert "Derived constraint" not in sent
+        assert "Prior [1]." not in sent and "Prior passage" not in sent
+        assert "Goal: In scope" not in sent and "Agreement" not in sent
+        assert "Available [1]" not in sent
+    else:
+        assert saved == stored
+        assert "Derived constraint" in sent
+        assert "Available [1]" in sent
+        assert "Goal: In scope" in sent and "Agreement" in sent

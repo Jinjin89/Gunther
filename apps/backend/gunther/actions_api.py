@@ -17,9 +17,12 @@ from pydantic import Field
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
+from gunther import brief as briefs
 from gunther.actions_store import ActionsStore, canonical_digest, parse_source_origin
+from gunther.ask_turns import SessionConflict
 from gunther.database import session_scope
 from gunther.models import (
+    AskTranscriptEntry,
     Asset,
     KnowledgeBaseRecord,
     KnowledgeSession,
@@ -256,7 +259,16 @@ def _save_card(message, card, *, terminal=False):
     context = json.loads(message.context_json)
     context["pending_approval"] = card
     if terminal:
-        context.pop("action_resume", None)
+        if context.pop("action_resume", None) is not None:
+            # An in-turn proposal ends without publishing the model's working answer.
+            context["terminal_decision"] = True
+            message.citations_json = "[]"
+        context.pop("search_operations", None)
+    elif card["kind"] == "web_search":
+        checkpoint = context["action_resume"]["checkpoint"]
+        checkpoint["card"] = card
+        checkpoint["operation_ids"] = card["payload"]["operation_ids"]
+        checkpoint["pending_call_args"]["queries"] = card["payload"]["queries"]
     message.context_json = json.dumps(context, ensure_ascii=False)
 
 
@@ -283,9 +295,28 @@ def _current_turn(ctx, session, approval, message):
     if card.get("payloadDigest", approval.payload_digest) != approval.payload_digest:
         return False
     state = data.get("action_resume") or {}
+    if approval.kind == "web_search":
+        head = session.scalar(
+            select(AskTranscriptEntry.integrity_digest)
+            .where(AskTranscriptEntry.session_id == conversation.id)
+            .order_by(
+                AskTranscriptEntry.created_at.desc(), AskTranscriptEntry.seq.desc(),
+            ).limit(1)
+        )
+        if (
+            not head or state.get("head") != head or state.get("branch_tip") != message.id
+            or state["checkpoint"].get("pending_call_id") != approval.batch_id
+            or card.get("payloadDigest") != approval.payload_digest
+            or canonical_digest(card.get("payload")) != approval.payload_digest
+        ):
+            return False
     selected = json.loads(conversation.selected_source_ids_json)
     if state and (
         state.get("selected") != selected or state.get("focus") != conversation.focus_chapter_id
+        or (
+            "scope_generation" in state
+            and state["scope_generation"] != briefs.load(conversation.brief_json).scope_generation
+        )
     ):
         return False
     request = state.get("request", {})
@@ -294,9 +325,12 @@ def _current_turn(ctx, session, approval, message):
     ctx.attached_folder_ids = request.get("attached_folder_ids", [])
     ctx.allowed_source_ids = state.get("sources", selected)
     if state:
-        live, blocks = ctx.knowledge_service._ask_selection(
-            session, conversation, selected, libraries, reading=True,
-        )
+        try:
+            live, blocks = ctx.knowledge_service._ask_selection(
+                session, conversation, selected, libraries, reading=True,
+            )
+        except SessionConflict:
+            return False
         if not set(ctx.allowed_source_ids).issubset(live) or state.get("blocks") != blocks:
             return False
         if blocks is not None:
@@ -354,6 +388,48 @@ def _apply_batch(ctx, session, approval, message):
     return _finish_batch(ctx, session, approval, message, receipt)
 
 
+def _review_queries(
+    approval: ToolApproval, message: SessionMessage, edited: list[str] | None,
+) -> dict:
+    """Bind edits to the original reviewed slots. The transcript keeps the original call."""
+    payload = json.loads(approval.payload_json)
+    checkpoint = json.loads(message.context_json)["action_resume"]["checkpoint"]
+    card = checkpoint["card"]
+    if (
+        card.get("id") != approval.id
+        or card.get("payloadDigest") != approval.payload_digest
+        or canonical_digest(card.get("payload")) != approval.payload_digest
+    ):
+        raise ValueError("The paused search changed. Reopen the conversation.")
+    original = payload["queries"]
+    requested = original if edited is None else edited
+    if not 1 <= len(requested) <= len(original):
+        raise ValueError("Select one or more queries within the proposed batch size.")
+    # The same per-tool identity is used by the durable budget and native dispatch.
+    seen = {
+        " ".join(query.casefold().split())
+        for tool, query in checkpoint.get("seen", []) if tool == "search_web"
+    }
+    queries = []
+    for raw in requested:
+        query = raw.strip()
+        key = " ".join(query.casefold().split())
+        if not key or "\n" in raw or "\r" in raw or len(raw.splitlines()) != 1:
+            raise ValueError("Each search needs one nonempty line.")
+        if key in seen:
+            raise ValueError("Each search must be distinct and new to this turn.")
+        seen.add(key)
+        queries.append(query)
+    if queries != original:
+        payload["queries"] = queries
+        # Unticking another row must keep the operation IDs for unchanged queries.
+        slots = dict(zip(original, payload["operation_ids"], strict=True))
+        retained = {slots[q] for q in queries if q in slots}
+        spare = iter(key for key in slots.values() if key not in retained)
+        payload["operation_ids"] = [slots[q] if q in slots else next(spare) for q in queries]
+    return payload
+
+
 def decide(ctx, approval_id, body):
     approving = body.decision == "approve"
     result = None
@@ -364,6 +440,8 @@ def decide(ctx, approval_id, body):
             raise LookupError("Approval not found")
         if approval.status != "pending":
             raise ValueError("This approval is no longer pending")
+        if approval.payload_digest != body.expected_digest:
+            raise ValueError("Approval payload digest mismatch")
         resume = approval.kind in RESUME_KINDS
         ctx.knowledge_base_id, ctx.session_id = approval.knowledge_base_id, approval.session_id
         message = _owner_message(session, approval)
@@ -378,11 +456,21 @@ def decide(ctx, approval_id, body):
             if run and run.status == "paused" and run.session_id == ctx.session_id:
                 ctx.store.update_run(session, run.id, status="stopped")
         else:
+            reviewed = None
+            if approval.kind == "web_search":
+                if not message or run:
+                    raise ValueError("The paused search is unavailable")
+                if approving:
+                    reviewed = _review_queries(approval, message, body.approved_queries)
             approval = ctx.store.consume_approval(
                 session, approval_id, expected_digest=body.expected_digest,
                 decision="approved" if approving else "rejected",
             )
-            if resume and (
+            if reviewed is not None:
+                approval.payload_json = json.dumps(reviewed, ensure_ascii=False)
+                approval.payload_digest = canonical_digest(reviewed)
+                approval.summary = "\n".join(reviewed["queries"])
+            if approval.kind != "web_search" and resume and (
                 not run or run.status != "paused" or run.session_id != ctx.session_id
                 or run.knowledge_base_id != ctx.knowledge_base_id
             ):

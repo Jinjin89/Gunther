@@ -175,7 +175,7 @@ export function NoteItem({ note: initial, bases, nav, onResolved, onOpenBase, on
       )}
       {note.status === "filed" && (
         <SettledDecision bases={bases} knowledgeBases={note.knowledgeBaseId ? [{ id: note.knowledgeBaseId, title: bases.find((base) => base.id === note.knowledgeBaseId)?.title ?? "Library" }] : []} onOpenBase={onOpenBase}>
-          <p className="gx-decision-note">This note was filed as a read-only snapshot. Continue the thought in a new note.</p>
+          <p className="gx-decision-note">This Inbox copy is a read-only snapshot. Edit the filed note in its library.</p>
         </SettledDecision>
       )}
       {note.status === "archived" && (

@@ -34,9 +34,12 @@ from gunther.schemas import (
     SourceSummaryOut,
     UpdateAssertionStatusInput,
     UpdateNotebookNoteInput,
+    UpdateSourceContentInput,
     WebCaptureInput,
     WebCaptureOut,
 )
+from gunther.settings_api_common import require_desktop_owner
+from gunther.source_service import SourceEditConflict
 from gunther.storage_budget import StorageBudgetError
 from gunther.web_capture import (
     WebCaptureConflictError,
@@ -227,7 +230,7 @@ def sources(request: Request) -> list[SourceSummaryOut]:
 @router.get("/sources/{source_id}", response_model=SourceDetailOut)
 def source(source_id: str, request: Request) -> SourceDetailOut:
     try:
-        return _with_origins(request, [_service(request).get_source(source_id)])[0]
+        return _service(request).get_source(source_id)
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
 
@@ -235,10 +238,27 @@ def source(source_id: str, request: Request) -> SourceDetailOut:
 @router.patch("/sources/{source_id}", response_model=SourceSummaryOut)
 def rename_source(source_id: str, payload: RenameSourceInput, request: Request) -> SourceSummaryOut:
     try:
-        renamed = _service(request).rename_source(source_id, payload.title)
+        renamed = _service(request).rename_source(source_id, payload.title, payload.expected_title)
         return _with_origins(request, [renamed])[0]
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+    except SourceEditConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@router.patch("/sources/{source_id}/content", response_model=SourceDetailOut)
+def update_source_content(
+    source_id: str, payload: UpdateSourceContentInput, request: Request,
+) -> SourceDetailOut:
+    require_desktop_owner(request, "Editing library notes requires the desktop app.")
+    try:
+        return _service(request).update_source_content(source_id, payload)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except SourceEditConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 @router.post("/sources/{source_id}/file", response_model=FileSourceOut)

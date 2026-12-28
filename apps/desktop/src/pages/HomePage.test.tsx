@@ -1,6 +1,6 @@
 import type {
   ActivityItem, CreateSessionMessageInput, HomeRow, HomeSearchHit, HomeSearchMatch, HomeSearchResponse,
-  HomeSummary, KeyResultEvidence, ModelMenu, SessionMessage,
+  HomeSummary, KeyResultEvidence, ModelMenu, SessionMessage, ToolApprovalOut,
 } from "@gunther/contracts";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -9,6 +9,7 @@ import { forgetAskSkills } from "../components/search/skills";
 import { WEB_PREFERENCE_KEY } from "../models/askModel";
 import { persistentStorage } from "../persistentStorage";
 import { makeBase, makeSource } from "../test/fixtures";
+import { toolsApi } from "../toolsApi";
 import { HomePage } from "./HomePage";
 
 const api = vi.hoisted(() => ({
@@ -675,6 +676,83 @@ describe("Home Search and Ask modes", () => {
 });
 
 describe("Home conversation scope", () => {
+  it("shows computed checks and checklist reasons in the evidence panel", async () => {
+    const computed = {
+      id: "total", n: 1, refs: [4], text: "There were two sites.", verdict: "supported",
+      computed: true, reason: "",
+    };
+    const saved: SessionMessage = { ...answer, context: {
+      ...answer.context,
+      coverage: { status: "complete", considered: 1, checked: 1, unchecked: 0, claims: [computed] },
+      checklistFailures: [{ item: "Explain the exclusions", why: "Missing exclusion criteria." }],
+    } };
+    const { user } = await openThread([question, saved]);
+    const evidence = button(/Evidence & checks/);
+    expect(evidence).not.toHaveTextContent("verified");
+    await user.click(evidence);
+    const check = within(screen.getByRole("region", { name: "Answer check" }));
+    expect(check.getByText("1 claim matches output")).toBeVisible();
+    await user.click(check.getByText("1 checklist item unmet"));
+    expect(check.getByText("Explain the exclusions")).toBeVisible();
+    expect(check.getByText("Missing exclusion criteria.")).toBeVisible();
+  });
+
+  it("repairs a missed checklist item using the current model, effort and library scope", async () => {
+    const saved = { ...answer, context: {
+      ...answer.context, knowledgeBaseIds: [base.id],
+      checklistFailures: [{ item: "Describe site access", why: "Missing access details." }],
+    } };
+    const { user } = await openThread([question, saved]);
+    await user.click(button("Model: Summary"));
+    await user.click(screen.getByRole("menuitemradio", { name: "Analysis" }));
+    await user.click(button("Thinking effort: High"));
+    await user.click(screen.getByRole("menuitemradio", { name: "Low" }));
+    await user.click(button("Fix them"));
+    expect(api.sendMessageStream).toHaveBeenCalledExactlyOnceWith(session.id, expect.objectContaining({
+      content: expect.stringMatching(/verify and fix/i), fixMessageId: saved.id, knowledgeBaseIds: [base.id],
+      model: "Analysis", effort: "low", useTools: false, expectedKnowledgeBaseId: "@home",
+    }), expect.any(Function), expect.any(AbortSignal), workspaceId);
+  });
+
+  it("sends only the reviewed search queries and resumes the paused Home answer with Tools off", async () => {
+    const search: ToolApprovalOut = {
+      id: "search", sessionId: session.id, knowledgeBaseId: session.knowledgeBaseId, runId: null,
+      kind: "web_search", status: "pending", title: "Review searches", summary: "",
+      payload: { provider: "Public search", options: { depth: "basic" }, queries: ["skip this", "site counts"] },
+      payloadDigest: "original-search",
+      batchId: null, createdAt: at, resolvedAt: null,
+    };
+    const paused = { ...answer, content: "Waiting for review.", context: {
+      ...answer.context, pendingApproval: { ...search },
+      checklistFailures: [{ item: "Compare sites", why: "Search pending." }],
+    } };
+    vi.spyOn(toolsApi, "listApprovals").mockResolvedValue([search]);
+    const decide = vi.spyOn(toolsApi, "decideApproval").mockResolvedValue({
+      ...search, status: "approved", payloadDigest: "reviewed-search",
+      payload: { ...search.payload, queries: ["survey counts"] },
+    });
+    const resume = vi.spyOn(toolsApi, "resumeApprovalStream").mockResolvedValue({
+      session: {
+        ...session, summary: "", focusChapterId: null, selectedSourceIds: [], pinned: false,
+        parentSessionId: null, branchedFromMessageId: null, createdAt: at, updatedAt: at, messageCount: 2,
+      },
+      userMessage: question, assistantMessage: { ...answer, content: "Comparison complete." },
+    });
+    const { user } = await openThread([question, paused]);
+    expect(button("Tools")).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByRole("button", { name: "Fix them" })).toBeNull();
+    await user.click(screen.getByRole("checkbox", { name: "Include query 1" }));
+    const query = screen.getByRole("textbox", { name: "Query 2" });
+    await user.clear(query);
+    await user.type(query, "survey counts");
+    await user.click(button("Search & continue"));
+    expect(await screen.findByText("Comparison complete.")).toBeVisible();
+    expect(decide).toHaveBeenCalledExactlyOnceWith(search.id, "approve", search.payloadDigest, ["survey counts"]);
+    expect(resume).toHaveBeenCalledExactlyOnceWith(session.id, search.id, expect.any(Function), expect.any(AbortSignal), workspaceId);
+    expect(screen.getAllByText(question.content)).toHaveLength(1);
+    expect(api.sendMessageStream).not.toHaveBeenCalled();
+  });
+
   it("closes Evidence on Escape from a follow-up and keeps the draft and its library scope", async () => {
     const scoped = { ...answer, context: { ...answer.context, knowledgeBaseIds: [base.id] } };
     const { user } = await openThread([question, scoped]);

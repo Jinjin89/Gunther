@@ -2,7 +2,7 @@ import type { TrashItem, TrashItemKind } from "@gunther/contracts";
 import { knowledgeApi } from "../api";
 
 export type TrashTarget =
-  | { kind: Exclude<TrashItemKind, "output">; id: string }
+  | { kind: Exclude<TrashItemKind, "output">; id: string; workspaceId?: string }
   | { kind: "output"; id: string; libraryId: string; workspaceId: string; conversation: boolean };
 
 /** Everything a Trash change can touch, so every open list refreshes. */
@@ -19,10 +19,11 @@ export function announceTrashChange(trashedSourceId?: string) {
 
 export async function moveToTrash(target: TrashTarget): Promise<TrashItem> {
   let entry: TrashItem;
+  const options: [options?: { workspaceId: string }] = target.workspaceId ? [{ workspaceId: target.workspaceId }] : [];
   switch (target.kind) {
-    case "library": entry = await knowledgeApi.trashLibrary(target.id); break;
-    case "note": entry = await knowledgeApi.trashNote(target.id); break;
-    case "source": entry = await knowledgeApi.trashSource(target.id); break;
+    case "library": entry = await knowledgeApi.trashLibrary(target.id, ...options); break;
+    case "note": entry = await knowledgeApi.trashNote(target.id, ...options); break;
+    case "source": entry = await knowledgeApi.trashSource(target.id, ...options); break;
     case "output":
       entry = target.conversation
         ? await knowledgeApi.trashOutputConversation(target.libraryId, target.id, target.workspaceId)
@@ -33,8 +34,10 @@ export async function moveToTrash(target: TrashTarget): Promise<TrashItem> {
   return entry;
 }
 
-export async function restoreFromTrash(entry: Pick<TrashItem, "kind" | "id">): Promise<TrashItem> {
-  const restored = await knowledgeApi.restoreFromTrash(entry.kind, entry.id);
+export async function restoreFromTrash(entry: Pick<TrashItem, "kind" | "id">, options?: { workspaceId: string }): Promise<TrashItem> {
+  const restored = options
+    ? await knowledgeApi.restoreFromTrash(entry.kind, entry.id, options)
+    : await knowledgeApi.restoreFromTrash(entry.kind, entry.id);
   announceTrashChange();
   return restored;
 }

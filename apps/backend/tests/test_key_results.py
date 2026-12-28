@@ -66,7 +66,9 @@ def ask(client, session_id: str, **fields) -> dict:
 def setup(client, notes=None):
     # These tests exercise the Analysis lane's distiller. Index the notes without
     # also queuing assertion extraction for the same provider.
-    client.app.state.knowledge_service.extractor = None
+    service = client.app.state.knowledge_service
+    service.extractor = None
+    service._brief_background = False
     base_id, sources = library(client, notes=notes if notes is not None else {"Trial log": FACT})
     return base_id, sources, client.app.state.processing_worker
 
@@ -306,7 +308,9 @@ def test_restore_rejects_a_result_whose_creating_origin_was_undone(tmp_path: Pat
         assert list_results(client, base_id) == []
 
 
-def test_home_queues_on_filing_and_ignores_rework_asking_and_web_only(tmp_path: Path, monkeypatch):
+def test_home_queues_on_filing_and_ignores_inference_asking_and_web_only(
+    tmp_path: Path, monkeypatch,
+):
     fake = FakeProvider(reply())
     with app_for(
         tmp_path, fake, ai_summaries="off", tavily_api_key="tvly-test-0000000000001234",
@@ -315,21 +319,28 @@ def test_home_queues_on_filing_and_ignores_rework_asking_and_web_only(tmp_path: 
         home = create_session(client, "@home")
         origin = ask(client, home, knowledgeBaseIds=[base_id])
         assert origin["citations"][0]["kind"] == "library" and origin["keyResults"] is None
+        # A verified inference keeps its premise citation, but only a directly
+        # supported library finding can seed a Key Result when the session is filed.
         fake.replies[:] = [agent_replies(
-            "It measured moisture [1].",
-            {"action": "answer", "quote": "The trial measured soil moisture [1]."},
+            "The field team likely used a moisture sensor [1].",
+            {"action": "answer"}, checked=checks("inference"),
         )]
-        rework = ask(
-            client, home,
-            content="Shorten this: The trial measured soil moisture [1].",
-            knowledgeBaseIds=[base_id],
+        inference = ask(
+            client, home, content="What might the team have used?", knowledgeBaseIds=[base_id],
         )
-        assert rework["citations"] and rework["context"]["rework"]
+        assert inference["citations"] and "[i:1]" in inference["content"]
+        assert inference["context"]["coverage"]["status"] == "complete"
+        [claim] = inference["context"]["coverage"]["claims"]
+        assert claim["verdict"] == "inference"
+
         fake.replies[:] = [agent_replies(
-            "", framed={"clear": False, "ask_user": ["Which trial?"]},
+            "", {"action": "ask_user", "args": {"question": "Which trial?"}},
         )]
         asking = ask(client, home, skill="research", knowledgeBaseIds=[base_id])
+        assert asking["content"] == "Which trial?"
         assert asking["context"]["research"]["state"] == "asking"
+        assert asking["context"]["verificationStatus"] == "skipped"
+
         monkeypatch.setattr(online_search.TavilySearch, "_post", lambda self, body: httpx.Response(
             200, json={"results": [{
                 "url": "https://example.org/soil", "title": "Soil report", "content": FACT,
@@ -340,7 +351,9 @@ def test_home_queues_on_filing_and_ignores_rework_asking_and_web_only(tmp_path: 
             {"action": "search_web", "query": "soil moisture"},
             {"action": "answer"}, checked=checks("supported"),
         )]
-        web = ask(client, create_session(client, base_id), web=True)
+        # A fresh empty library has no private readings to trigger batch review.
+        web_base, _ = library(client, title="Public sources", notes={})
+        web = ask(client, create_session(client, web_base), web=True)
         assert web["citations"][0]["kind"] == "web" and web["keyResults"] is None
         assert not worker.run_once(ai=True)
         client.post(

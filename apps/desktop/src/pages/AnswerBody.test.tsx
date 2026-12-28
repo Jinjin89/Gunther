@@ -1,13 +1,36 @@
+import type { SessionMessage } from "@gunther/contracts";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { CitationDetails } from "../components/evidence/CitationButton";
 import { MarkdownView } from "../components/markdown/MarkdownView";
-import { AgentSteps, AnswerBody, citationNumbers, LiveAnswer } from "./AnswerBody";
+import { AgentSteps, AnswerBody, AnswerGaps, AnswerHistory, citationNumbers, LiveAnswer } from "./AnswerBody";
 import { applyAnswerEvent } from "./liveAnswer";
 
 describe("AnswerBody", () => {
+  it("labels an excluded answer and keeps its checklist readable without offering repair", async () => {
+    const onAsk = vi.fn();
+    const message: SessionMessage = {
+      id: "prior", sessionId: "session", role: "assistant", createdAt: "2026-10-01T08:00:00Z",
+      content: "An earlier comparison.", citations: [],
+      context: {
+        sourcesConsidered: 1, assertionsConsidered: 1, verifiedAssertions: 0,
+        retrievalMode: "selected", responderMode: "model", excludedFromContext: true,
+        checklistFailures: [{ item: "Compare both sites", why: "Only one site was included." }],
+      },
+    };
+    render(<>
+      <AnswerHistory context={message.context} />
+      <AnswerGaps message={message} onAsk={onAsk} />
+    </>);
+    expect(screen.getByText("Not in current context")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Fix them" })).toBeNull();
+    await userEvent.click(screen.getByText("1 checklist item unmet"));
+    expect(screen.getByText("Only one site was included.")).toBeVisible();
+    expect(onAsk).not.toHaveBeenCalled();
+  });
+
   it("links only citations that exist", () => {
     render(<AnswerBody content="A [4] and B [1]." numbers={[4, 6]} onCitation={vi.fn()} />);
     expect(screen.getByRole("button", { name: "Inspect citation 4" })).toBeVisible();
@@ -247,6 +270,53 @@ describe("AnswerBody", () => {
 
 describe("LiveAnswer", () => {
   const check = { type: "step", tool: "check", label: "Checked citations" } as const;
+
+  it("shows the plan above the steps and folds a redirected draft into its tool call", async () => {
+    let state = applyAnswerEvent({ text: "", steps: [] }, { type: "plan_update", items: [
+      { id: "bounds", text: "Confirm the scope", state: "supported", refs: [3] },
+      { id: "counts", text: "Compare counts", state: "contested", refs: [2, 3] },
+      { id: "dates", text: "Check dates", state: "open", refs: [] },
+      { id: "trend", text: "Identify trends", state: "gap", refs: [] },
+    ] });
+    const draft = "I will check the table. The values need another look.";
+    state = applyAnswerEvent(state, { type: "text", draftId: "intro", text: draft });
+    const { rerender, container } = render(<LiveAnswer state={state} />);
+    expect(screen.getByText(draft)).toBeVisible();
+    state = applyAnswerEvent(state, { type: "draft_to_step", draftId: "intro", stepId: "read" });
+    state = applyAnswerEvent(state, {
+      type: "step", state: "done", stepId: "read", tool: "read_source", label: "Read the table",
+      note: "Compare <b>both</b> rows",
+    });
+    rerender(<LiveAnswer state={state} />);
+    const plan = screen.getByRole("list", { name: "Research plan" });
+    const items = within(plan).getAllByRole("listitem");
+    expect(items).toHaveLength(4);
+    expect(items[0]).toHaveTextContent("Supported");
+    expect(items[1]).toHaveTextContent("Contested");
+    expect(items[1]).toHaveTextContent("Compare counts");
+    expect(items[2]).toHaveTextContent("Open");
+    expect(items[3]).toHaveTextContent("Gap");
+    expect(within(plan).getByLabelText("Evidence reference 2")).toBeVisible();
+    const steps = screen.getByRole("list", { name: "How this was answered" });
+    expect(plan.nextElementSibling).toBe(steps);
+    expect(within(steps).getByText("Read the table")).toBeVisible();
+    expect(within(steps).getByText("Compare <b>both</b> rows")).toBeVisible();
+    expect(container.querySelector(".message-body")).toBeNull();
+    const preview = within(steps).getByText("I will check the table.");
+    expect(within(steps).getByText(draft)).not.toBeVisible();
+    await userEvent.click(preview);
+    expect(within(steps).getByText(draft)).toBeVisible();
+  });
+
+  it("announces claim checking below the streamed draft until the check finishes", () => {
+    const state = applyAnswerEvent({ text: "A finding.", steps: [] }, { type: "checking", state: "running" });
+    const { rerender } = render(<LiveAnswer state={state} />);
+    const status = screen.getByRole("status");
+    expect(status).toHaveTextContent("Checking claims…");
+    expect(screen.getByText("A finding.").closest(".message-body")?.nextElementSibling).toBe(status);
+    rerender(<LiveAnswer state={applyAnswerEvent(state, { type: "checking", state: "done" })} />);
+    expect(screen.queryByRole("status")).toBeNull();
+  });
 
   it("shows citation progress below streamed text while keeping citation marks hidden", () => {
     const state = applyAnswerEvent({ text: "A finding [1].", steps: [] }, { ...check, state: "running" });

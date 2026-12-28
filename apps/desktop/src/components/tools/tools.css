@@ -68,6 +68,33 @@
 }
 .gx-tool-items li { padding-block: 5px; }
 .gx-tool-items li + li { border-block-start: 1px solid var(--tool-line); }
+.gx-tool-search, .gx-tool-queries { display: grid; gap: 8px; min-inline-size: 0; }
+.gx-tool-query {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 4px;
+}
+.gx-tool-query label {
+  display: grid;
+  place-items: center;
+  min-inline-size: 30px;
+  min-block-size: 34px;
+  cursor: pointer;
+}
+.gx-tool-query input[type="checkbox"] { margin: 0; accent-color: var(--gx-brand); cursor: inherit; }
+.gx-tool-query input[type="text"] {
+  min-inline-size: 0;
+  inline-size: 100%;
+  padding: 7px 9px;
+  border: 1px solid var(--gx-line-2);
+  border-radius: var(--gx-radius-sm);
+  background: var(--gx-surface);
+  color: var(--gx-ink);
+  font: inherit;
+}
+.gx-tool-query:has(input:checked) input[type="text"] { border-color: var(--gx-muted); }
+.gx-tool-query input:focus-visible { outline: 2px solid var(--gx-focus); outline-offset: 2px; }
 .gx-tool-card summary,
 .gx-step-error summary { cursor: pointer; }
 .gx-tool-card summary { color: var(--gx-muted); }

@@ -326,7 +326,7 @@ def retrieve(
             anchor=json.loads(block.anchor_json), support_text=snapshot.text,
             support_spans=snapshot.spans, source_origin="selected",
         )
-        citation.figures = nearby_figures(session, citation)
+        citation.figures = nearby_figures(session, citation, allowed_block_ids=block_ids)
         origin = (link.origin_kind, link.origin_id)
         groups[result_id][origin].append(evidence_from_citation(citation))
         sentences[result_id] = sentence

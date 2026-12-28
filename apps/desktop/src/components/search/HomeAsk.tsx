@@ -9,9 +9,9 @@ import type { KnowledgeBase } from "../../atlas";
 import { BrandMark } from "../../design/BrandMark";
 import type { ItemRef } from "../../items/itemRef";
 import { LibraryPicker } from "../../items/LibraryPicker";
-import { AgentSteps, AnswerBody, LiveAnswer, ResearchPlan, citationNumbers, usedSkill } from "../../pages/AnswerBody";
-import { EvidencePane, type EvidenceTarget } from "../../pages/EvidencePane";
-import { citationSummary, claimVerdict, evidenceClaims, runReceiptCitation } from "../../pages/EvidencePrimitives";
+import { AnswerBody, AnswerGaps, AnswerHistory, LiveAnswer, citationNumbers, usedSkill } from "../../pages/AnswerBody";
+import { EvidencePane, answerCheckClaims, type EvidenceTarget } from "../../pages/EvidencePane";
+import { citationSummary, claimVerdict, runReceiptCitation } from "../../pages/EvidencePrimitives";
 import { InterruptedNote, isInterrupted } from "../../pages/interrupted";
 import { isApproval, type LiveAnswerState } from "../../pages/liveAnswer";
 import type { ApprovalActions } from "../../pages/useAnswerRun";
@@ -41,6 +41,7 @@ export interface HomeAskProps {
   workspaceId?: string | null;
   focusMessageId?: string | null;
   filing?: boolean;
+  scopeReady?: boolean;
   onAsk: (question: string, retry?: AskRetryOptions) => void;
   onBackToSearch: () => void;
   onNew: () => void;
@@ -57,6 +58,14 @@ export interface HomeAskProps {
 
 function isDeliverable(item: Record<string, unknown>): item is Record<string, unknown> & ToolDeliverableOut {
   return typeof item?.runId === "string" && typeof item.name === "string" && typeof item.sizeBytes === "number";
+}
+
+export function hasPendingApproval(messages: SessionMessage[], actions?: ApprovalActions) {
+  return messages.some(({ context }) => {
+    const card = context.pendingApproval;
+    if (!isApproval(card) || card.status !== "pending") return false;
+    return !actions || actions.resolve(card)?.status === "pending";
+  });
 }
 
 /** Home and Library Chat share the same saved cards and live approval preview. */
@@ -96,7 +105,8 @@ export function AnswerTools({ message, live, actions, onInspect, onNotify, disab
       <RunReceiptDetail onNotify={onNotify} citation={runReceiptCitation(receipt.runId, receipt.name)} />
     </div>}
     {approval && <ApprovalCard approval={approval} busy={disabled || !actions || actions.busy}
-      onApprove={(card) => actions?.decide(card, "approve")} onReject={(card) => actions?.decide(card, "reject")}
+      onApprove={(card, queries) => actions?.decide(card, "approve", queries)}
+      onReject={(card) => actions?.decide(card, "reject")}
       onUndoBatch={(batchId) => actions?.undo(approval, batchId)} />}
   </>;
 }
@@ -104,7 +114,7 @@ export function AnswerTools({ message, live, actions, onInspect, onNotify, disab
 function checkSummary(message: SessionMessage) {
   let verified = 0;
   let flagged = 0;
-  for (const claim of evidenceClaims(message)) {
+  for (const claim of answerCheckClaims(message)) {
     const { tone } = claimVerdict(claim.verdict);
     if (tone === "verified") verified++;
     else if (tone !== "neutral") flagged++;
@@ -200,7 +210,7 @@ interface Inspection {
 
 export function HomeAsk({
   session, bases, messages, pending, live, actions, error, active, composer, scopeSummary, webUsedInSession, workspaceId = null,
-  focusMessageId, filing = false, onAsk, onBackToSearch, onNew, onFile, onOpenSource, onNotify, brief,
+  focusMessageId, filing = false, scopeReady = true, onAsk, onBackToSearch, onNew, onFile, onOpenSource, onNotify, brief,
 }: HomeAskProps) {
   const [inspection, setInspection] = useState<Inspection | null>(null);
   const selected = inspection && messages.find((message) => message.role === "assistant" && message.id === inspection.messageId);
@@ -216,6 +226,8 @@ export function HomeAsk({
   const panelId = useId();
   const opener = useRef<HTMLElement | null>(null);
   const busy = pending !== null;
+  const canFix = scopeReady && !busy && !filing && !actions?.busy && !session?.archived
+    && !hasPendingApproval(messages, actions);
 
   const inspect = (message: SessionMessage, index?: number) => {
     if (index !== undefined && !message.citations[index]) return;
@@ -282,12 +294,12 @@ export function HomeAsk({
         const expanded = selected?.id === id;
         const metadata = [context.modelLabel, context.effortLabel, context.skill && usedSkill(context.skill)].filter(Boolean).join(" · ");
         return <article key={id} data-message-id={id} ref={matchId === id ? match : undefined} className="gx-home-answer">
-          <ResearchPlan context={context} />
-          <AgentSteps steps={context.steps ?? []} />
+          <AnswerHistory context={context} />
           <CitationDetails.Provider value={citations}>
             <AnswerBody content={content} numbers={citationNumbers(citations)} onCitation={(index) => inspect(message, index)}
               supportNotes={context.supportNotes} coverage={context.coverage} />
           </CitationDetails.Provider>
+          {canFix && <AnswerGaps message={message} onAsk={onAsk} />}
           <AnswerTools message={message} actions={actions} disabled={filing} onNotify={onNotify} onInspect={(index) => inspect(message, index)} />
           {context.modelError && <p className="message-model-error" role="note">{context.modelError}{citations.length > 0 && " The quotes stand in for its answer."}</p>}
           {citations.length > 0 && <ol className="gx-home-sources" aria-label="Sources cited">

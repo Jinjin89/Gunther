@@ -1,6 +1,6 @@
 import type { NotebookNote, SourceDetail, TrashItem } from "@gunther/contracts";
 import { CircleAlert, RotateCcw, Trash2 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { knowledgeApi } from "../api";
 import type { KnowledgeBase } from "../atlas";
 import { useEscape, useShortcut } from "../shortcuts/shortcuts";
@@ -8,11 +8,11 @@ import { moveToTrash, restoreFromTrash } from "../trash/trash";
 import { ItemLayout, ItemSkeleton, type ItemNavigation } from "./ItemLayout";
 import { itemKey, type ItemRef } from "./itemRef";
 import { NoteItem } from "./NoteItem";
-import { SourceItem } from "./SourceItem";
+import { canLeaveNote, SourceItem, type SourceEditState } from "./SourceItem";
 
 type Loaded =
-  | { key: string; type: "source"; source: SourceDetail }
-  | { key: string; type: "note"; note: NotebookNote };
+  | { key: string; type: "source"; source: SourceDetail; workspaceId: string }
+  | { key: string; type: "note"; note: NotebookNote; workspaceId: string };
 
 export interface ItemPageProps {
   item: ItemRef;
@@ -29,16 +29,22 @@ export interface ItemPageProps {
   onCreateBase: () => void;
   onNotify: (message: string) => void;
   onTitle: (title: string) => void;
+  onEditStateChange?: (state: SourceEditState) => void;
   /** The open item went to Trash; the host offers Undo and moves on. */
-  onTrashed?: (entry: TrashItem) => void;
+  onTrashed?: (entry: TrashItem, workspaceId: string) => void;
 }
 
 async function loadItem(item: ItemRef): Promise<Loaded> {
   const key = itemKey(item);
-  if (item.type === "source") return { key, type: "source", source: await knowledgeApi.source(item.id) };
-  const note = (await knowledgeApi.notes()).find((candidate) => candidate.id === item.id);
+  // Every action on this item belongs to the workspace that supplied its contents.
+  const { workspaceId } = await knowledgeApi.workspaceBootstrap();
+  if (item.type === "source") {
+    const source = await knowledgeApi.source(item.id, workspaceId);
+    return { key, type: "source", source, workspaceId };
+  }
+  const note = (await knowledgeApi.notes(undefined, undefined, { workspaceId })).find((candidate) => candidate.id === item.id);
   if (!note) throw new Error("This note no longer exists.");
-  return { key, type: "note", note };
+  return { key, type: "note", note, workspaceId };
 }
 
 export function ItemPage(props: ItemPageProps) {
@@ -47,6 +53,23 @@ export function ItemPage(props: ItemPageProps) {
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [edit, setEdit] = useState<SourceEditState | null>(null);
+  const { onEditStateChange } = props;
+  const reportEdit = useCallback((state: SourceEditState | null) => {
+    setEdit((previous) => previous?.dirty === state?.dirty && previous?.saving === state?.saving ? previous : state);
+    onEditStateChange?.(state ?? { dirty: false, saving: false });
+  }, [onEditStateChange]);
+  const protectDraft = Boolean(edit?.dirty || edit?.saving);
+
+  useEffect(() => {
+    if (!protectDraft) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [protectDraft]);
 
   useEffect(() => {
     let active = true;
@@ -65,11 +88,11 @@ export function ItemPage(props: ItemPageProps) {
   const inTrash = current?.type === "source" && Boolean(current.source.trashedAt);
   const canTrash = Boolean(props.onTrashed) && (current?.type === "source" || current?.type === "note") && !inTrash;
   const trash = async () => {
-    if (!current || trashing.current) return;
+    if (!current || trashing.current || !canLeaveNote(edit)) return;
     trashing.current = true;
     try {
-      const entry = await moveToTrash(current.type === "note" ? { kind: "note", id: current.note.id } : { kind: "source", id: current.source.id });
-      props.onTrashed?.(entry);
+      const entry = await moveToTrash({ kind: current.type, id: item.id, workspaceId: current.workspaceId });
+      props.onTrashed?.(entry, current.workspaceId);
     } catch (reason) {
       props.onNotify(reason instanceof Error ? reason.message : "This item could not be moved to Trash.");
     } finally {
@@ -77,23 +100,35 @@ export function ItemPage(props: ItemPageProps) {
     }
   };
   const restore = async () => {
+    if (current?.type !== "source") return;
     try {
-      await restoreFromTrash({ kind: "source", id: item.id });
+      await restoreFromTrash({ kind: "source", id: item.id }, { workspaceId: current.workspaceId });
+      const source = await knowledgeApi.source(item.id, current.workspaceId);
+      setLoaded((previous) => previous === current ? { ...current, source } : previous);
       props.onNotify("Restored from Trash.");
-      setAttempt((value) => value + 1);
     } catch (reason) {
       props.onNotify(reason instanceof Error ? reason.message : "This item could not be restored.");
     }
   };
 
-  useEscape(onBack, true, "blur");
-  useShortcut("mod+[", onBack);
-  useShortcut("j", () => onNext?.(), { enabled: Boolean(onNext) });
-  useShortcut("k", () => onPrevious?.(), { enabled: Boolean(onPrevious) });
+  useEscape(onBack, !edit, "blur");
+  useShortcut("mod+[", onBack, { enabled: !edit });
+  useShortcut("j", () => onNext?.(), { enabled: !edit && Boolean(onNext) });
+  useShortcut("k", () => onPrevious?.(), { enabled: !edit && Boolean(onPrevious) });
   // ⌘⌫ deletes text inside a field, so it only moves the item from outside one.
-  useShortcut("mod+backspace", () => void trash(), { enabled: canTrash, allowInInputs: false });
+  useShortcut("mod+backspace", () => void trash(), { enabled: !edit && canTrash, allowInInputs: false });
 
-  const nav: ItemNavigation = { backLabel: props.backLabel, onBack, position: props.position, onPrevious, onNext, onTrash: canTrash ? () => void trash() : null };
+  const guarded = (go: () => void) => () => {
+    if (canLeaveNote(edit)) go();
+  };
+  const nav: ItemNavigation = {
+    backLabel: props.backLabel,
+    onBack: guarded(onBack),
+    position: props.position,
+    onPrevious: onPrevious && guarded(onPrevious),
+    onNext: onNext && guarded(onNext),
+    onTrash: canTrash ? () => void trash() : null,
+  };
 
   if (error && !current) {
     return (
@@ -121,5 +156,6 @@ export function ItemPage(props: ItemPageProps) {
 
   const shared = { bases: props.bases, nav, onResolved: props.onResolved, onOpenBase: props.onOpenBase, onNotify: props.onNotify, onTitle: props.onTitle };
   if (current.type === "note") return <NoteItem key={current.key} note={current.note} {...shared} onOpenNotebook={props.onOpenNotebook} onCreateBase={props.onCreateBase} />;
-  return <SourceItem key={current.key} source={current.source} {...shared} onCreateBase={props.onCreateBase} />;
+  return <SourceItem key={current.key} source={current.source} workspaceId={current.workspaceId}
+    {...shared} onCreateBase={props.onCreateBase} onEditStateChange={reportEdit} />;
 }

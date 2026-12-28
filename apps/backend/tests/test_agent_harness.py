@@ -1,57 +1,26 @@
-"""Ask's planning, inspection, concurrency and writer continuation contracts."""
+"""Ask's native calls, pinned reads, ordered observations and replay contracts."""
+
+from __future__ import annotations
 
 import json
 from dataclasses import replace
 from threading import Barrier, Event
 
 import pytest
-from fake_models import (
-    FakeProvider,
-    agent_replies,
-    gateway,
-    is_grading_notes,
-    is_looking_up,
-    is_planning,
-    is_revising,
-    is_sentence_checking,
-    model,
-)
-from pydantic import ValidationError
+from fake_models import FakeProvider, agent_replies, gateway, model
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
-from test_agent import (
-    CHECKED_ANSWER,
-    COMPARE,
-    RESEARCH,
-    acts,
-    app_for,
-    ask,
-    lib,
-    method_check,
-    passage,
-    ready_session,
-    run,
-    search,
-    web,
-    writer_prompts,
-)
+from test_agent import SIDECAR, app_for, lib, passage, ready_session
 
+from evals.sse import AnswerStreamError, ask_turn
 from gunther import trace
-from gunther.agent import (
-    CORE_SYSTEM,
-    PLAN_STAGE,
-    WRITE_STAGE,
-    AskAgent,
-    Limits,
-    _plan_prompt,
-    _write_prompt,
-)
-from gunther.ask_research import Budget, Graded, Selected
+from gunther.agent import CORE_SYSTEM, AskAgent, Limits
+from gunther.ask_research import Budget
 from gunther.ask_turns import _pool_state, _requested_refs, conversation_history, conversation_pool
 from gunther.claim_checks import check_evidence_hash
 from gunther.context import STOPPED_MARKER
 from gunther.database import Base
-from gunther.evidence import CONTEXT_CHARS, KeyResultMatch, Step, Toolbox, ToolFailure
+from gunther.evidence import CONTEXT_CHARS, KeyResultMatch, Toolbox, ToolFailure
 from gunther.evidence_reader import OUTLINE_CHARS, read_snapshot, read_targeted, source_outline
 from gunther.evidence_service import EvidenceService, _LibraryScope
 from gunther.key_result_origins import _pieces
@@ -71,22 +40,57 @@ from gunther.schemas import (
     CreateKnowledgeSessionInput,
     CreateSessionMessageInput,
 )
+from gunther.skillbook import ask_skills
 from gunther.tools.registry import ToolContext
 
 ANSWER = {"action": "answer"}
 
 
-def test_a_read_informs_the_next_decision_and_keeps_the_citation_short():
-    card = passage("Report", "A short card.", ref=1)
+def call(name, **arguments):
+    return {"name": name, "arguments": arguments}
+
+
+def batch(*calls):
+    return {"calls": list(calls)}
+
+
+def run(fake, toolbox, question="Compare.", history=(), **kwargs):
+    models = gateway(fake)
+    return AskAgent(models).run(question, history, toolbox, models.models[0], "high", **kwargs)
+
+
+def observations(request):
+    return [
+        json.loads(message["content"])
+        for message in request["messages"] if message["role"] == "tool"
+    ]
+
+
+def test_read_informs_the_next_decision_without_replacing_the_preview():
+    card = passage("Report", "A short card.")
     expanded = "A new lead. " + "Background. " * 30 + "The endpoint was independently checked."
-    fake = FakeProvider(agent_replies("It was checked [1].", search("read_source", "1"), ANSWER))
-    result = run(fake, Toolbox(reader=lambda _: expanded), pool=[card])
-    first, second = [r["messages"][-1]["content"] for r in fake.requests if is_planning(r)]
-    assert "A short card." in first and "A new lead." not in first
-    assert "(read) A new lead." in second and "independently checked" in second
-    assert "A new lead." in second.partition("Already tried:")[2]
-    assert result.evidence[0].text == card.text
-    assert result.evidence[0].context == expanded
+    fake = FakeProvider(agent_replies(
+        "It was checked [1].",
+        batch(call("search_library", query="endpoint")),
+        batch(call("read_source", ref=1)),
+        ANSWER,
+    ))
+    tools = Toolbox((lib(lambda _: [card]),), reader=lambda _: expanded)
+    result = run(fake, tools)
+    first, search, read, audit = fake.requests
+    assert not observations(first)
+    [hit] = observations(search)
+    [preview] = hit["results"]
+    assert preview["text"] == card.text and preview["ref"] == 1
+    assert expanded not in str(search)
+    earlier, full = observations(read)
+    assert earlier == hit
+    assert full["ref"] == preview["ref"] and full["text"] == expanded
+    assert full["quote"] == card.text
+    assert read["messages"] == audit["messages"][:-2]
+    [cited] = result.evidence
+    assert cited.text == card.text and cited.context == expanded
+    assert card.ref is None and not card.context
 
 
 @pytest.fixture
@@ -154,8 +158,7 @@ def reading():
     engine.dispose()
 
 
-@pytest.mark.parametrize("query", ["1: Results", "1 Results"])
-def test_open_then_read_a_named_section_of_the_pinned_source(reading, query):
+def test_outline_then_read_a_named_section_of_the_pinned_source(reading):
     service, item = reading
     scope = _LibraryScope(["s"], [], None, {})
     tools = Toolbox(
@@ -163,28 +166,27 @@ def test_open_then_read_a_named_section_of_the_pinned_source(reading, query):
         inspector=service._ask_inspector(scope),
         targeted_reader=service._ask_targeted_reader(scope),
     )
-    fake = FakeProvider(
-        agent_replies(
-            "An estimate [1]. The value rose [2].",
-            search("open_source", "1"),
-            search("read_source", "[1]"),
-            search("read_source", query),
-            ANSWER,
-        )
-    )
+    fake = FakeProvider(agent_replies(
+        "An estimate [1]. The value rose [2].",
+        batch(call("outline", ref=1)),
+        batch(call("read_source", ref=1)),
+        batch(call("read_source", ref=1, at="Results")),
+        ANSWER,
+    ))
     result = run(fake, tools, pool=[item])
-    plans = [r["messages"][-1]["content"] for r in fake.requests if is_planning(r)]
-    assert "open_source" in plans[0] and "1: Results" in plans[0]
-    contents = plans[1].partition("Already tried:")[2]
-    assert "Results · 4 blocks · pp. 2–3" in contents
+    opened, outlined, read, final, audit = fake.requests
+    assert "outline" in [tool["function"]["name"] for tool in opened["tools"]]
+    [index] = observations(outlined)
+    contents = index["outline"]
+    assert "Results" in contents and "4 blocks" in contents and "pp. 2–3" in contents
     assert "Table 2. Counts" in contents and "Figure 1. Change" in contents
     assert "Replacement" not in contents and "Bibliography" not in contents
     assert "The measured value rose." not in contents
-    assert "The measured value rose." in plans[-1]
-    assert result.steps[0].label == "Opened contents of “Report”"
-    assert result.steps[-1].label == "Read “Report” · Results"
+    _, first = observations(read)
+    _, prior, targeted = observations(final)
+    assert first == prior and first["ref"] == 1
+    assert targeted["ref"] == 2 and targeted["text"].startswith("Results\n\n")
     assert result.budget_usage["used"]["reads"] == 3
-    assert "[2] Results The measured value rose." in plans[-1].partition("Already tried:")[2]
     original, read = result.evidence
     assert original.ref == 1 and original.citation.block_id == "start"
     assert original.context == "Approach\n\nThe first estimate."
@@ -198,10 +200,9 @@ def test_open_then_read_a_named_section_of_the_pinned_source(reading, query):
     assert "A | 37" in read.context and "first estimate" not in read.context
     assert read.citation.support_text == read.context
     assert [s["blockId"] for s in read.citation.support_spans] == ["h2", "data", "grid", "plot"]
-    assert read.context in writer_prompts(fake)[0]
-    checker = next(r for r in fake.requests if is_sentence_checking(r))
-    assert read.context in checker["messages"][-1]["content"]
-    assert result.coverage["claims"][1]["evidenceHash"] == check_evidence_hash([2], {2: read})
+    assert final["messages"] == audit["messages"][:-2]
+    assert result.checked and result.coverage["claims"][-1]["refs"] == [2]
+    assert result.coverage["claims"][-1]["evidenceHash"] == check_evidence_hash([2], {2: read})
     with service.sessions() as db:
         pieces = _pieces(db, read.citation)
         assert ("data", "The measured value rose.") in [(b.id, text) for b, text in pieces]
@@ -212,49 +213,23 @@ def test_reading_a_table_already_in_context_keeps_the_other_section(reading):
     service, item = reading
     scope = _LibraryScope(["s"], [], None, {})
     tools = Toolbox(targeted_reader=service._ask_targeted_reader(scope))
-    fake = FakeProvider(
-        agent_replies(
-            "An estimate [1]. The value rose [2].",
-            search("read_source", "1: Approach"),
-            search("read_source", "1: Results"),
-            search("read_source", "1: Table 2"),
-            ANSWER,
-        )
-    )
+    fake = FakeProvider(agent_replies(
+        "An estimate [1]. The value rose [2].",
+        batch(call("read_source", ref=1, at="Approach")),
+        batch(call("read_source", ref=1, at="Results")),
+        batch(call("read_source", ref=1, at="Table 2")),
+        ANSWER,
+    ))
     result = run(fake, tools, pool=[item])
-    assert result.steps[-1].label == "Read “Report” · Table 2"
     original, read = result.evidence
     assert "The first estimate." in original.context
     assert "The first estimate." not in read.context
     assert read.context.count("The measured value rose.") == 1
     spans = read.citation.support_spans
     assert len(spans) == len({span["blockId"] for span in spans}) == 4
-    assert "[3] (library" not in writer_prompts(fake)[0]
-
-
-def test_lookup_uses_the_new_ref_and_hashes_the_targeted_passage(reading):
-    service, item = reading
-    tools = Toolbox(
-        targeted_reader=service._ask_targeted_reader(_LibraryScope(["s"], [], None, {}))
-    )
-    fake = FakeProvider(
-        agent_replies(
-            "The measured value rose [?].",
-            search("read_source", "1: Results"),
-            ANSWER,
-            checked={"sentences": [{"n": 1, "verdict": "unsourced"}]},
-            lookups={"claims": [{"claim": 1, "supports": [1]}]},
-        )
-    )
-    result = run(fake, tools, pool=[item])
-    [target] = result.evidence
-    assert target.ref == 2 and target.citation.block_id == "h2"
-    assert item.citation.block_id == "start" and not item.citation.support_spans
-    [lookup] = [r["messages"][-1]["content"] for r in fake.requests if is_looking_up(r)]
-    assert target.context in lookup and item.text not in lookup
-    [claim] = result.coverage["claims"]
-    assert claim["refs"] == [2] and claim["verdict"] == "supported"
-    assert claim["evidenceHash"] == check_evidence_hash([2], {2: target})
+    sent = observations(fake.requests[-2])
+    assert [row["ref"] for row in sent] == [1, 2, 2]
+    assert all("A | 37" in row["text"] for row in sent[1:])
 
 
 @pytest.mark.parametrize("overflow", [False, True])
@@ -271,15 +246,17 @@ def test_overlapping_reads_merge_by_block_and_reopen_with_the_saved_spans(readin
         first = read_snapshot([left, middle])
         second = read_snapshot([middle, right])
     tools = Toolbox(reader=lambda _: first, targeted_reader=lambda *_: second)
-    fake = FakeProvider(
-        agent_replies(
-            "Measurement [1].",
-            search("read_source", "1"),
-            search("read_source", "1: detail"),
-            ANSWER,
-        )
-    )
-    [read] = run(fake, tools, pool=[item]).evidence
+    fake = FakeProvider(agent_replies(
+        "Measurement [1].",
+        batch(call("read_source", ref=1)),
+        batch(call("read_source", ref=1, at="detail")),
+        ANSWER,
+    ))
+    result = run(fake, tools, pool=[item])
+    [read] = result.evidence
+    earlier, later = observations(fake.requests[-2])
+    assert earlier["ref"] == later["ref"] == 1
+    assert earlier["text"] == first.text and later["text"] == second.text
     expected = ["start", "h2"] if overflow else ["h1", "start", "h2"]
     assert [span["blockId"] for span in read.citation.support_spans] == expected
     assert read.context == (second.text if overflow else first.text + "\n\nA new detail.")
@@ -295,20 +272,21 @@ def test_overlapping_reads_merge_by_block_and_reopen_with_the_saved_spans(readin
     assert reopened.citation.support_spans == read.citation.support_spans
 
 
-def test_writer_and_checker_see_all_four_expansions():
+def test_four_reads_are_in_the_generation_prefix_and_the_private_audit():
     cards = [passage(f"Source {n}", f"Card {n}", n) for n in range(1, 5)]
-    plans = [search("read_source", str(card.ref)) for card in cards]
-    fake = FakeProvider(
-        agent_replies("They agree [1][2][3][4].", acts(*plans[:3]), plans[3], ANSWER)
-    )
+    reads = [call("read_source", ref=card.ref) for card in cards]
+    fake = FakeProvider(agent_replies(
+        "They agree [1][2][3][4].", batch(*reads[:3]), batch(reads[3]), ANSWER,
+    ))
     tools = Toolbox(reader=lambda item: f"Full passage {item.ref}.")
     result = run(fake, tools, pool=cards, budget=Budget(reads=4))
-    writer = writer_prompts(fake)[0]
-    checker = next(r["messages"][-1]["content"] for r in fake.requests if is_sentence_checking(r))
-    assert len(result.evidence) == 4
-    for item in result.evidence:
-        assert item.context in writer and item.context in checker
-        assert item.text not in writer
+    generation, audit = fake.requests[-2:]
+    assert audit["messages"][:-2] == generation["messages"]
+    assert result.checked and len(result.evidence) == 4
+    for item, observed in zip(result.evidence, observations(generation), strict=True):
+        assert observed["ref"] == item.ref
+        assert observed["text"] == item.context == f"Full passage {item.ref}."
+        assert observed["quote"] == item.text
 
 
 def test_explicit_headings_without_stored_paths_still_separate_sections(reading):
@@ -335,9 +313,8 @@ def test_targeting_respects_the_revision_anchor_and_allowed_blocks(reading):
         allowed = ["start", "data"]
         contents = source_outline(db, item, block_ids=allowed)
         assert "Results" in contents and "Table 2" not in contents
-        assert (
-            read_targeted(db, item, "Results", block_ids=allowed).text == "The measured value rose."
-        )
+        limited = read_targeted(db, item, "Results", block_ids=allowed)
+        assert limited.text == "The measured value rose."
         for focus in ("Table 2", "Replacement", "Excluded text"):
             with pytest.raises(ToolFailure):
                 read_targeted(db, item, focus, block_ids=allowed)
@@ -365,7 +342,9 @@ def test_targeting_respects_the_revision_anchor_and_allowed_blocks(reading):
 def test_readers_revalidate_live_sources_and_block_permissions(reading):
     service, item = reading
     blocks = ["start", "data"]
-    scope = _LibraryScope(["s"], [], ["start", "data", "plot"], {}, live=lambda db: (["s"], blocks))
+    scope = _LibraryScope(
+        ["s"], [], ["start", "data", "plot"], {}, live=lambda db: (["s"], blocks),
+    )
     inspect = service._ask_inspector(scope)
     read = service._ask_targeted_reader(scope)
     assert "Results" in inspect(item) and "Figure" not in inspect(item)
@@ -478,13 +457,11 @@ def test_search_admission_precedes_parallel_work_and_merging_follows_request_ord
         return [KeyResultMatch(query, f"Claim {query}", ((passage(query, query),),))]
 
     tools = Toolbox((replace(lib(fetch), key_results=matches),))
-    fake = FakeProvider(
-        agent_replies(
-            "First [1]. Second [3].",
-            acts(*(search("search_library", q) for q in queries)),
-            ANSWER,
-        )
-    )
+    fake = FakeProvider(agent_replies(
+        "First [1]. Second [3].",
+        batch(*(call("search_library", query=query) for query in queries)),
+        ANSWER,
+    ))
     token = REQUEST_ADMISSION.set(admit)
     try:
         with trace.tracing(current_trace):
@@ -492,40 +469,32 @@ def test_search_admission_precedes_parallel_work_and_merging_follows_request_ord
     finally:
         REQUEST_ADMISSION.reset(token)
     assert finished == ["second", "first"]
-    assert [step.query for step in result.steps] == ["first", "second"]
-    assert [(e["tool"], e["query"]) for e in events if e.get("state") == "done"] == [
-        ("search_library", "first"), ("search_library", "second"), ("check", ""),
+    assert [step.query for step in result.steps] == list(queries)
+    admitted = [step for step in result.steps if not step.error]
+    assert [step.query for step in admitted] == ["first", "second"]
+    assert [(entry.ref, entry.title) for entry in result.evidence] == [(1, "first"), (3, "second")]
+    assert [(entry.id, entry.refs) for entry in result.key_results_used] == [
+        ("first", [1]), ("second", [2]),
     ]
-    assert [(item.ref, item.title) for item in result.evidence] == [(1, "first"), (3, "second")]
-    assert [entry.id for entry in result.key_results_used] == ["first", "second"]
     assert [hit.query for hit in result.searched] == ["first", "second"]
     assert result.budget_usage["used"]["searches"] == 2
-    assert sum(is_grading_notes(r) for r in fake.requests) == 1
+    assert result.budget_usage["used"]["toolCalls"] == 3
 
-
-@pytest.mark.parametrize("stop_after", [1, 2])
-def test_stop_between_admission_and_dispatch_never_starts_or_charges_a_search(stop_after):
-    signal = Event()
-    events, launched = [], []
-
-    def emit(event):
-        if event.get("tool") == "search_web":
-            events.append(event)
-            if len(events) == stop_after:
-                signal.set()
-
-    frame = {"sub_questions": [{"text": q, "query": q} for q in ("first", "second")]}
-    fake = FakeProvider(agent_replies("No results yet.", framed=frame))
-    tools = Toolbox((web(lambda query: launched.append(query) or []),))
-    result = run(fake, tools, skill=RESEARCH, events=emit, stopping=signal.is_set)
-    assert launched == []
-    running = [e["label"] for e in events if e["state"] == "running"]
-    settled = [e["label"] for e in events if e["state"] == "done"]
-    assert len(running) == stop_after and settled == running
-    assert all(e.get("error") for e in events if e["state"] == "done")
-    assert result.research["state"] == "stopped_early"
-    assert result.budget_usage["used"]["searches"] == result.research["used"]["searches"] == 0
-    assert not any(s.tool == "search_web" for s in result.steps)
+    # A budget notice may follow the batch. Match observations by their wire call IDs.
+    messages = fake.requests[1]["messages"]
+    [dispatch] = [row for row in messages if row.get("tool_calls")]
+    calls = dispatch["tool_calls"]
+    ids = [tool["id"] for tool in calls]
+    responses = [row for row in messages if row["role"] == "tool"]
+    assert [row["tool_call_id"] for row in responses] == ids
+    rows = observations(fake.requests[1])
+    assert [row["status"] for row in rows] == [
+        "ok" if q in {"first", "second"} else "error" for q in queries
+    ]
+    assert [row["remaining"]["searches"] for row in rows] == [0, 0, 0]
+    assert [(event["state"], event["callId"]) for event in events if event["type"] == "step"] == [
+        (state, key) for state in ("running", "done") for key in ids
+    ]
 
 
 def test_also_searched_marks_only_admitted_hits_when_a_later_worker_finishes_first():
@@ -540,13 +509,11 @@ def test_also_searched_marks_only_admitted_hits_when_a_later_worker_finishes_fir
             second_done.set()
         return [passage(query, f"Passage {query}.")]
 
-    fake = FakeProvider(
-        agent_replies(
-            "No citations.",
-            acts(search("search_library", "first"), search("search_library", "second")),
-            ANSWER,
-        )
-    )
+    fake = FakeProvider(agent_replies(
+        "No citations.",
+        batch(call("search_library", query="first"), call("search_library", query="second")),
+        ANSWER,
+    ))
     chosen = gateway(fake)
     agent = AskAgent(chosen, limits=Limits(evidence=1))
     result = agent.run("Compare.", [], Toolbox((lib(fetch),)), chosen.models[0], "high")
@@ -558,272 +525,110 @@ def test_also_searched_marks_only_admitted_hits_when_a_later_worker_finishes_fir
     ]
 
 
-def test_failed_parallel_tool_keeps_its_slot_and_other_results():
+def test_failed_parallel_tool_keeps_its_slot_and_other_observations():
     def fetch(query):
         if query == "missing":
             raise ToolFailure("Not available")
         return [passage(query, "A usable result.")]
 
-    fake = FakeProvider(
-        agent_replies(
-            "A result [1].",
-            acts(search("search_library", "ok"), search("search_library", "missing")),
-            ANSWER,
-        )
-    )
+    fake = FakeProvider(agent_replies(
+        "A result [1].",
+        batch(call("search_library", query="ok"), call("search_library", query="missing")),
+        ANSWER,
+    ))
     result = run(fake, Toolbox((lib(fetch),)))
-    assert [(s.query, s.error) for s in result.steps] == [
-        ("ok", None),
-        ("missing", "Not available"),
+    assert [(step.query, step.error) for step in result.steps] == [
+        ("ok", None), ("missing", "Not available"),
     ]
     assert result.evidence[0].title == "ok"
+    ok, failed = observations(fake.requests[1])
+    assert ok["results"][0]["ref"] == 1
+    assert failed["status"] == "error" and failed["error"] == "Not available"
+    assert result.budget_usage["used"]["searches"] == 2
 
 
-@pytest.mark.parametrize(
-    ("sufficient", "keep", "plans"),
-    [
-        (True, [1], 1),
-        (False, [1], 2),
-        (None, [1], 2),
-        (True, [], 2),
-        (True, [9], 2),
-        (True, [True], 2),
-        (True, [1, 99], 2),
-        ("true", [1], 2),
-    ],
-)
-def test_only_sufficient_kept_evidence_skips_replanning(sufficient, keep, plans):
-    grade = {"keep": keep}
-    if sufficient is not None:
-        grade["sufficient"] = sufficient
-    fake = FakeProvider(
-        agent_replies(
-            "An answer [1].",
-            search("search_library", "topic"),
-            ANSWER,
-            kept=lambda _: json.dumps(grade),
-        )
-    )
-    result = run(fake, Toolbox((lib(lambda _: [passage("Finding", "A result.")]),)))
-    assert sum(is_planning(r) for r in fake.requests) == plans
-    assert result.content.startswith("An answer")
+def test_invalid_and_unavailable_reads_close_their_calls_without_touching_the_reader():
+    opened = []
+    fake = FakeProvider(agent_replies(
+        "No such passage.",
+        batch(call("read_source", ref=True), call("read_source", ref=99)),
+        ANSWER,
+    ))
+    result = run(fake, Toolbox(reader=opened.append), pool=[passage("Valid", "Safe.", 1)])
+    assert not opened and not result.evidence
+    assert result.budget_usage["used"]["reads"] == 1
+    assert result.budget_usage["used"]["toolCalls"] == 2
+    invalid, missing = observations(fake.requests[1])
+    assert invalid["status"] == missing["status"] == "error"
+    assert invalid["code"] == "invalid_call"
+    assert all(step.error for step in result.steps)
 
 
-@pytest.mark.parametrize(("schema", "row"), [(Selected, True), (Graded, {"n": True})])
-def test_grading_requires_integer_ids_and_boolean_sufficiency(schema, row):
-    with pytest.raises(ValidationError):
-        schema.model_validate({"keep": [row], "sufficient": True})
-    with pytest.raises(ValidationError):
-        schema.model_validate({"keep": [], "sufficient": 1})
-
-
-def test_sufficiency_does_not_suppress_a_requested_read_or_thin_research():
-    def grade(_):
-        return json.dumps(
-            {"keep": [{"n": 1, "serves": "q1", "says": "A lead."}], "sufficient": True}
-        )
-
-    tools = Toolbox((lib(lambda _: [passage("Result", "A lead.")]),), reader=lambda _: "New detail")
-    fake = FakeProvider(
-        agent_replies(
-            "Result [1].",
-            acts(search("search_library", "topic"), search("read_source", "1")),
-            ANSWER,
-            kept=lambda _: json.dumps({"keep": [1], "sufficient": True}),
-        )
-    )
-    run(fake, tools)
-    assert sum(is_planning(r) for r in fake.requests) == 2
-    assert "New detail" in writer_prompts(fake)[0]
-
-    frame = {"sub_questions": [{"text": "Which result?", "query": "result"}]}
-    fake = FakeProvider(agent_replies("Result [1].", ANSWER, framed=frame, kept=grade))
-    result = run(fake, tools, skill=RESEARCH)
-    assert result.work.status("q1") == "thin"
-    assert sum(is_planning(r) for r in fake.requests) == 1
-
-
-def test_revision_continues_the_same_writer_at_the_requested_effort_and_cache_key():
-    revised = f"{CHECKED_ANSWER} Their methods differed [1]."
-    fake = FakeProvider(
-        agent_replies(
-            CHECKED_ANSWER,
-            search("search_library", "claim"),
-            ANSWER,
-            checked=method_check(
-                (True, False, True), [{"n": n, "verdict": "supported"} for n in range(1, 4)]
-            ),
-            revised=revised,
-        )
-    )
-    target = model("custom", kind="compatible", dialect="reasoning_effort")
-    agent = AskAgent(gateway(fake, target))
-    result = agent.run(
-        "Compare the measurements.",
-        [Turn("user", "Use the first report.")],
-        Toolbox((lib(lambda _: [passage("Report", "Two measurements.")]),)),
-        target,
-        "high",
-        skill=COMPARE,
-        cache_key="session-key",
-    )
-    assert result.content == revised
-    assert all(r["prompt_cache_key"] == "session-key" for r in fake.requests)
-    [writer] = [
-        r
-        for r in fake.requests
-        if not (is_planning(r) or is_grading_notes(r) or is_sentence_checking(r) or is_revising(r))
+def test_research_method_and_checklist_travel_on_the_active_turn_and_audit():
+    skill = ask_skills()["research"]
+    item = passage("Survey", "Two groups were observed.")
+    plan = [{"id": "counts", "text": "Compare groups", "state": "open", "refs": [1]}]
+    fake = FakeProvider(agent_replies(
+        "Two groups were observed [1].",
+        batch(call("search_library", query="groups", note="Check the group count")),
+        batch(call("plan", items=plan)),
+        ANSWER,
+    ))
+    events = []
+    result = run(fake, Toolbox((lib(lambda _: [item]),)), skill=skill, events=events.append)
+    initial, found, planned, audit = fake.requests
+    settings = json.loads(initial["messages"][-1]["content"].splitlines()[1])
+    assert initial["messages"][0]["content"].startswith(CORE_SYSTEM)
+    assert settings["skill"]["method"] == skill.unified_method()
+    assert settings["skill"]["check"] == list(skill.checklist)
+    assert skill.unified_method() not in initial["messages"][0]["content"]
+    assert [step.tool for step in result.steps] == ["search_library", "plan"]
+    assert result.steps[0].note == "Check the group count"
+    assert result.steps[0].label != result.steps[0].note
+    assert result.plan_items == plan
+    assert [e["items"] for e in events if e["type"] == "plan_update"] == [plan]
+    assert result.research["state"] == "done"
+    assert initial["tools"] == found["tools"] == planned["tools"] == audit["tools"]
+    assert audit["messages"][:-2] == planned["messages"]
+    checklist = json.loads(audit["messages"][-1]["content"].splitlines()[-1])["checklist"]
+    assert checklist == [
+        {"item": n, "text": task} for n, task in enumerate(skill.checklist, 1)
     ]
-    [revision] = [r for r in fake.requests if is_revising(r)]
-    assert revision["reasoning_effort"] == writer["reasoning_effort"] == "high"
-    assert revision["messages"][:-2] == writer["messages"]
-    assert revision["messages"][-2] == {"role": "assistant", "content": CHECKED_ANSWER}
-    assert revision["messages"][-1]["role"] == "user"
-    assert "item 2 is missing" in revision["messages"][-1]["content"]
 
 
-@pytest.mark.parametrize("truncated", [False, True])
-def test_revision_replays_its_models_reasoning_and_only_saves_a_complete_rewrite(
-    tmp_path, truncated
-):
-    draft = "The marker is CD3D [1]."
-    revision = "CD3D marks T cells [1]."
-    fake = FakeProvider(
-        agent_replies(
-            {"content": draft, "reasoning": "draft reasoning"},
-            search("search_library", "CD3D"),
-            ANSWER,
-            checked=method_check((True, False, True), [{"n": 1, "verdict": "supported"}]),
-            revised={
-                "content": revision,
-                "reasoning": "revision reasoning",
-                "finish": "length" if truncated else "stop",
-            },
-        )
+def test_failed_checklist_keeps_the_streamed_answer_and_session_cache_key():
+    chosen = replace(
+        model("custom", kind="compatible", dialect="reasoning_effort"), api="chat",
     )
-    with app_for(tmp_path, fake) as client:
-        session_id = ready_session(client)
-        target = model("custom", kind="compatible", dialect="always_thinks")
-        client.app.state.knowledge_service.models = gateway(fake, target)
-        answer = ask(client, session_id, skill="compare")["assistantMessage"]
-        with client.app.state.knowledge_service.sessions() as db:
-            message = db.get(SessionMessage, answer["id"])
-            context = json.loads(message.context_json)
-            assert message.content == (draft if truncated else revision)
-    [request] = [r for r in fake.requests if is_revising(r)]
-    assert request["messages"][-2] == {
-        "role": "assistant",
-        "content": draft,
-        "reasoning_content": "draft reasoning",
-    }
-    feedback = request["messages"][-1]["content"]
-    assert feedback.startswith("This answer did not pass") and "You are" not in feedback
-    assert context["reasoning"] == ("draft reasoning" if truncated else "revision reasoning")
-    assert sum(is_sentence_checking(r) for r in fake.requests) == (1 if truncated else 2)
-    if truncated:
-        assert any("cut short" in note for note in context["notes"])
-        assert context["steps"][-1]["error"]
-
-
-def test_ask_turns_recheck_library_membership_after_search_before_reading(tmp_path):
-    fake = FakeProvider(
-        agent_replies(
-            "No further reading available.",
-            search("search_library", "CD3D"),
-            search("open_source", "1"),
-            search("read_source", "1: marker"),
-            ANSWER,
-        )
+    skill = ask_skills()["compare"]
+    draft = "The estimates differed [1]."
+    fake = FakeProvider(agent_replies(
+        draft,
+        batch(call("search_library", query="estimate")),
+        ANSWER,
+        checked={"checklist": [
+            {"item": i, "passed": i != 2, "why": "Missing uncertainty" if i == 2 else ""}
+            for i, _ in enumerate(skill.checklist, 1)
+        ]},
+    ))
+    events = []
+    result = AskAgent(gateway(fake, chosen)).run(
+        "Compare the measurements.", [],
+        Toolbox((lib(lambda _: [passage("Report", "Two measurements.")]),)),
+        chosen, "high", skill=skill, cache_key="session-key", events=events.append,
     )
-    with app_for(tmp_path, fake) as client:
-        session_id = ready_session(client)
-        service = client.app.state.knowledge_service
-
-        def unfile_after_search(request):
-            if is_grading_notes(request):
-                with service.sessions.begin() as db:
-                    base_id = db.get(KnowledgeSession, session_id).knowledge_base_id
-                    link = db.scalars(
-                        select(KnowledgeBaseSource).where(
-                            KnowledgeBaseSource.knowledge_base_id == base_id,
-                        )
-                    ).one()
-                    db.delete(link)
-
-        fake.rule = unfile_after_search
-        answer = ask(client, session_id, content="What marks T cells?")["assistantMessage"]
-    searched, opened, targeted = answer["context"]["steps"]
-    assert searched["found"] == 1
-    for step in (opened, targeted):
-        assert step["found"] == 0 and "outside the current source selection" in step["error"]
-
-
-def test_ask_turns_scope_cache_keys_to_sessions_and_wire_the_library_readers(tmp_path):
-    fake = FakeProvider(
-        agent_replies(
-            "CD3D marks T cells [1].",
-            acts(search("search_library", "CD3D"), search("search_library", "marker")),
-            search("open_source", "1"),
-            search("read_source", "1: marker"),
-            ANSWER,
-        )
-    )
-    with app_for(tmp_path, fake) as client:
-        session_id = ready_session(client)
-        other_id = ready_session(client)
-        target = model("custom", kind="compatible", dialect="reasoning_effort")
-        client.app.state.knowledge_service.models = gateway(fake, target)
-
-        def turn(key):
-            start = len(fake.requests)
-            answer = ask(client, key, content="What marks T cells?")["assistantMessage"]
-            requests = fake.requests[start:]
-            keys = {req["prompt_cache_key"] for req in requests if is_planning(req)}
-            assert len(keys) == 1
-            return keys.pop(), answer["context"]["steps"]
-
-        cache_key, steps = turn(session_id)
-        assert cache_key and session_id not in cache_key
-        assert [step["tool"] for step in steps] == [
-            "search_library",
-            "search_library",
-            "open_source",
-            "read_source",
-        ]
-        assert all(step["found"] for step in steps)
-        assert turn(session_id)[0] == cache_key
-        assert turn(other_id)[0] != cache_key
-
-
-def test_stable_prompts_put_evidence_before_changing_requests():
-    pool = [passage("Later", "Two.", 12), passage("Earlier", "One.", 2)]
-    tools = Toolbox((lib(lambda _: []),), notes=("Library description",))
-    plan = _plan_prompt(
-        "First question", tools, ["first try"], pool, left="Budget left: 1", brief="Keep it short"
-    )
-    again = _plan_prompt(
-        "Another question",
-        tools,
-        ["next try"],
-        pool[::-1],
-        left="Budget left: 0",
-        brief="Keep it short",
-    )
-    assert plan.index("[2]") < plan.index("[12]") < plan.index("Keep it short")
-    assert plan.index("Library description") < plan.index(PLAN_STAGE)
-    assert plan.index(PLAN_STAGE) < plan.index("Actions offered:")
-    assert plan.index("Already tried:") < plan.index("Budget left:") < plan.index("First question")
-    assert plan.partition("Already tried:")[0] == again.partition("Already tried:")[0]
-    steps = [Step("search_library", "Search notes")]
-    prompt = _write_prompt("First question", tools, pool, steps, orientation=["Checked finding"])
-    other = _write_prompt(
-        "Another question", tools, pool[::-1], [], orientation=["Checked finding"]
-    )
-    assert prompt.index("[2]") < prompt.index("[12]") < prompt.index("Checked finding")
-    assert prompt.index("Checked finding") < prompt.index(WRITE_STAGE)
-    assert prompt.index(WRITE_STAGE) < prompt.index("Search notes")
-    assert prompt.endswith("Latest message:\nFirst question")
-    assert prompt.partition("What I did:")[0] == other.partition("Latest message:")[0]
+    opening, generation, audit = fake.requests
+    assert result.content == draft == "".join(e["text"] for e in events if e["type"] == "text")
+    assert result.checklist_failures == [
+        {"item": skill.checklist[1], "why": "Missing uncertainty"},
+    ]
+    for request in (opening, generation, audit):
+        assert request["prompt_cache_key"] == "session-key"
+        assert request["reasoning_effort"] == "high"
+    assert audit["messages"][:-2] == generation["messages"]
+    assert audit["messages"][-2]["content"] == draft
+    assert "draftHash" in audit["messages"][-1]["content"]
+    assert all("draftHash" not in row.item.content for row in result.new_transcript_records)
 
 
 @pytest.mark.parametrize("key", ["pending_approval", "pendingApproval"])
@@ -844,13 +649,17 @@ def test_paused_evidence_is_private_and_only_the_resume_restores_its_reserved_re
     assert conversation_pool(messages) == []
     public, numbered = _pool_state(messages)
     assert public == [] and numbered == 42
-    fake = FakeProvider(agent_replies("New evidence [43]."))
+    fake = FakeProvider(agent_replies(
+        "New evidence [43].", batch(call("search_library", query="public")), ANSWER,
+    ))
     result = run(
         fake, Toolbox((lib(lambda _: [passage("Public", "New evidence.")]),)),
         history=conversation_history(messages), pool=public, numbered=numbered,
     )
     assert result.evidence[0].ref == 43
-    assert "Private" not in str(fake.requests) and paused.content not in str(fake.requests)
+    sent = str(fake.requests)
+    assert private.quote not in sent and paused.content not in sent
+    assert "Private analysis" not in sent
     restored, _ = _pool_state(messages, resumed=paused)
     [item] = restored
     assert (item.ref, item.run_id, item.text) == (42, "run-1", private.quote)
@@ -879,17 +688,24 @@ def test_display_number_selects_the_last_published_source_before_the_pool_cap():
         question, conversation_history(messages), Toolbox(), models.models[0], "high",
         pool=[passage("Second", "Unrelated.", 1), source], requested_refs=set(mapping.values()),
     )
-    assert result.evidence == [source]
-    [prompt] = writer_prompts(fake)
-    assert source.text in prompt and "Unrelated." not in prompt
-    assert prompt.endswith(question)
+    [citation] = result.evidence
+    assert citation.ref == 37 and citation.key == source.key
+    assert result.content == "Explanation [1]."
+    summary, current = fake.requests[0]["messages"][1:]
+    assert summary["role"] == current["role"] == "user"
+    assert "Approve this" not in str(fake.requests)
+    assert json.loads(current["content"].splitlines()[1])["requestedRefs"] == [37]
+    assert current["content"].endswith(question)
+    audit_messages = str(fake.requests[-1]["messages"])
+    assert source.text in audit_messages and "Unrelated." not in audit_messages
 
 
-def test_tools_collect_feeds_and_stopped_turn_links_with_web_off(tmp_path, monkeypatch):
+def test_only_current_turn_links_authorize_tools_with_web_off(tmp_path, monkeypatch):
     monkeypatch.setattr("gunther.ask_turns._require_runner", lambda _: None)
     fake = FakeProvider(agent_replies("See https://example.org/assistant", ANSWER))
     with app_for(tmp_path, fake) as client:
         service = client.app.state.knowledge_service
+        service._brief_background = False
         session_id = service.create_knowledge_session("@home", CreateKnowledgeSessionInput()).id
         service.create_session_turn(
             session_id, CreateSessionMessageInput(content="Read https://example.org/prior."),
@@ -909,105 +725,197 @@ def test_tools_collect_feeds_and_stopped_turn_links_with_web_off(tmp_path, monke
             tool_context=tools,
         )
     assert not tools.use_web
-    assert tools.given_urls == {
-        "https://example.org/current", "https://example.org/prior", "https://example.org/stopped",
-    }
+    assert tools.given_urls == {"https://example.org/current"}
 
 
-def test_stopped_comparison_keeps_the_whole_discussion_and_checks_each_table_row():
-    discussion = [
-        ("数字银行和传统银行怎么比较？", "先比较渠道和风控 [1]。"),
-        ("获客渠道呢？", "数字银行主要在线上获客 [1]。"),
-        ("传统银行呢？", "线下网点也能获客 [1]。"),
-        ("再说说成本", "成本结构取决于网点和系统 [1]。"),
-        ("风控有什么区别？", "要区分数据和审核流程 [1]。"),
-        ("还有哪些客户？", "小微企业也需要授信 [1]。"),
-        ("为什么平台也参与？", "平台连接交易场景 [1]。"),
-        ("展开第三点", "第三点讲平台获客 [1]。"),
+def test_membership_is_rechecked_after_search_before_each_read(tmp_path, monkeypatch):
+    fake = FakeProvider(agent_replies(
+        "No further reading available.",
+        batch(call("search_library", query="CD3D")),
+        batch(call("outline", ref=1)),
+        batch(call("read_source", ref=1, at="marker")),
+        ANSWER,
+    ))
+    with app_for(tmp_path, fake) as client:
+        sid = ready_session(client)
+        service = client.app.state.knowledge_service
+        service._brief_background = False
+        monkeypatch.setattr(service, "preload_scope_evidence", lambda *args, **kw: ([], ""))
+
+        def revoke(request):
+            rows = observations(request)
+            if len(rows) != 1:
+                return
+            [hit] = rows[0]["results"]
+            assert rows[0]["status"] == "ok" and hit["ref"] == 1
+            with service.sessions.begin() as db:
+                base_id = db.get(KnowledgeSession, sid).knowledge_base_id
+                link = db.scalars(select(KnowledgeBaseSource).where(
+                    KnowledgeBaseSource.knowledge_base_id == base_id,
+                )).one()
+                db.delete(link)
+
+        fake.rule = revoke
+        with pytest.raises(AnswerStreamError, match="selected passages changed") as conflict:
+            ask_turn(client, sid, {"content": "What marks T cells?"}, headers=SIDECAR)
+        assert conflict.value.status == 409
+        with service.sessions() as db:
+            assert not db.get(KnowledgeSession, sid).messages
+
+    # The final generation sees both refusals before the membership check blocks publication.
+    search, outline, read = observations(fake.requests[3])
+    assert search["status"] == "ok"
+    for row in (outline, read):
+        assert row["status"] == "error"
+        assert "outside the current source selection" in row["error"]
+
+
+def test_cache_keys_are_session_scoped_and_library_readers_are_connected(tmp_path, monkeypatch):
+    fake = FakeProvider()
+    with app_for(tmp_path, fake) as client:
+        a, b = ready_session(client), ready_session(client)
+        service = client.app.state.knowledge_service
+        service._brief_background = False
+        monkeypatch.setattr(service, "preload_scope_evidence", lambda *args, **kw: ([], ""))
+        target = replace(
+            model("custom", kind="compatible", dialect="reasoning_effort"), api="chat",
+        )
+        service.models = gateway(fake, target)
+
+        def turn(sid):
+            offset = len(fake.requests)
+            fake.replies[:] = [agent_replies(
+                "CD3D marks T cells [1].",
+                batch(
+                    call("search_library", query="CD3D"), call("search_library", query="marker"),
+                ),
+                batch(call("outline", ref=1)),
+                batch(call("read_source", ref=1, at="marker")),
+                ANSWER,
+            )]
+            reply = ask_turn(client, sid, {"content": "What marks T cells?"}, headers=SIDECAR)
+            requests = fake.requests[offset:]
+            keys = {req["prompt_cache_key"] for req in requests if req.get("tools")}
+            assert len(keys) == 1
+            return keys.pop(), reply["assistantMessage"]["context"]["steps"]
+
+        key, steps = turn(a)
+        assert key and a not in key
+        assert [step["tool"] for step in steps] == [
+            "search_library", "search_library", "outline", "read_source",
+        ]
+        assert all(step["found"] for step in steps)
+        assert turn(a)[0] == key
+        assert turn(b)[0] != key
+
+
+def test_stopped_followup_imports_only_published_turns_and_audits_each_table_row():
+    exchanges = [
+        ("比较两个渠道。", "先看线上申请 [1]。"),
+        ("还有哪些渠道？", "线下网点也能获客 [1]。"),
+        ("审核呢？", "要区分线上和面谈 [1]。"),
     ]
     messages = []
-    for question, answer in discussion:
+    for question, answer in exchanges:
         messages.extend([
             SessionMessage(role="user", content=question, context_json="{}"),
-            SessionMessage(
-                role="assistant", content=answer, context_json="{}", citations_json='[{"ref":1}]',
-            ),
+            SessionMessage(role="assistant", content=answer, context_json="{}",
+                           citations_json='[{"ref":1}]'),
         ])
-    stopped = "把之前的点放到表格里，我的意思是……"
+    interrupted = "做成表格，我的意思是……"
     messages.append(SessionMessage(
-        role="user", content=stopped, context_json='{"interrupted":"stopped"}',
+        role="user", content=interrupted, context_json='{"interrupted":"stopped"}',
     ))
-    latest = "用表格比较数字银行和传统银行的区别"
-    focus = "比较两类银行的获客渠道与授信审核"
-    header = "| 维度 | 数字银行 | 传统银行 |"
+    latest = "用表格比较两组"
+    header = "| 维度 | 甲 | 乙 |"
     rows = ["| 获客 | 线上 [1] | 网点 [1] |", "| 授信 | 线上审核 [2] | 面谈审核 [2] |"]
     table = "\n".join([header, "| --- | --- | --- |", *rows])
-    plan = acts(search("search_library", "银行授信"), search("read_source", "1"))
     fake = FakeProvider(agent_replies(
-        table, {**plan, "focus": focus, "quote": discussion[-1][1]}, ANSWER,
-        checked={"sentences": [
-            {"n": 1, "verdict": "nonfactual"},
-            {"n": 2, "verdict": "supported"},
-            {"n": 3, "verdict": "supported"},
-        ]},
+        table,
+        batch(call("search_library", query="授信"), call("read_source", ref=1)),
+        ANSWER,
+        checked={"sentences": [{"n": 1, "verdict": "nonfactual", "support": []}]},
     ))
     tools = Toolbox(
-        (lib(lambda _: [passage("授信", "数字银行线上审核，传统银行可面谈审核。")]),),
-        reader=lambda _: "数字银行在线上获客，传统银行也通过网点获客。",
+        (lib(lambda _: [passage("授信", "甲方线上审核，乙方可面谈审核。")]),),
+        reader=lambda _: "甲方在线上获客，乙方也通过网点获客。",
     )
     result = run(
         fake, tools, latest, history=conversation_history(messages),
-        pool=[passage("渠道", "两类银行的获客渠道不同。", 1)], brief="讨论平台获客",
+        pool=[passage("渠道", "两组的获客渠道不同。", 1)], brief="讨论平台获客",
     )
-    assert result.content == table and result.checked and not result.rework
-    assert [s.tool for s in result.steps] == ["search_library", "read_source"]
-    plans = [r for r in fake.requests if is_planning(r)]
-    [write] = [r for r in fake.requests if WRITE_STAGE in r["messages"][-1]["content"]]
-    assert len(plans) == 2
-    expected = [{"role": m.role, "content": m.content} for m in messages]
-    expected.append({"role": "assistant", "content": STOPPED_MARKER})
-    for request in [*plans, write]:
-        assert request["messages"][0] == {"role": "system", "content": CORE_SYSTEM}
-        assert request["messages"][1:-1] == expected
-        assert f"Latest message:\n{latest}" in request["messages"][-1]["content"]
-    assert "Not settled by the sources:" not in str(fake.requests)
-    [grade] = [r for r in fake.requests if is_grading_notes(r)]
-    assert focus in grade["messages"][-1]["content"]
-    [check] = [r for r in fake.requests if is_sentence_checking(r)]
-    for row in rows:
-        assert f"{row} (Table header {header})" in check["messages"][-1]["content"]
-    checked_rows = [r for r in result.coverage["claims"] if "tableRow" in r]
-    assert [r["refs"] for r in checked_rows] == [[1], [2]]
-    assert all(r["verdict"] == "supported" for r in checked_rows)
+    assert result.content == table and result.checked
+    opening, generation, audit = fake.requests
+    assert [item["role"] for item in opening["messages"]] == ["system", "user", "user"]
+    quoted, current = opening["messages"][1:]
+    data = json.loads(quoted["content"].split("\n", 1)[1])
+    assert data["publishedTurns"] == [{"question": q, "answer": a} for q, a in exchanges]
+    assert data["brief"] == "讨论平台获客"
+    assert interrupted not in quoted["content"] and STOPPED_MARKER not in quoted["content"]
+    assert current["content"].endswith(latest)
+    assert audit["messages"][:-2] == generation["messages"]
+    checked = [claim for claim in result.coverage["claims"] if "tableRow" in claim]
+    assert [claim["refs"] for claim in checked] == [[1], [2]]
+    assert all(claim["verdict"] == "supported" for claim in checked)
+    for row, claim in zip(rows, checked, strict=True):
+        assert row in claim["text"] and header in claim["tableHeader"]
 
 
-def test_plan_and_write_wire_prefix_only_appends_completed_exchanges():
-    fake = FakeProvider(agent_replies(
-        "Confirmed [1].", search("search_library", "trial"), ANSWER,
-        checked={"sentences": [{"n": 1, "verdict": "supported"}]},
-    ))
-    target = model("custom", kind="compatible", dialect="reasoning_effort")
+def test_wire_prefix_only_appends_closed_exchanges_and_excludes_private_audits():
+    fake = FakeProvider()
+    tools = Toolbox((lib(lambda _: [passage("Trial", "Confirmed.")]),), notes=("Library note",))
+    target = replace(
+        model("custom", kind="compatible", dialect="reasoning_effort"), api="chat",
+    )
     agent = AskAgent(gateway(fake, target))
-    toolbox = Toolbox((lib(lambda _: [passage("Trial", "Confirmed.")]),))
-    history = []
-    pool = []
-    expected = [{"role": "system", "content": CORE_SYSTEM}]
-    for number, question in enumerate(("Find the result.", "Explain it.", "Compare both.")):
-        offset = len(fake.requests)
+    records = ()
+    previous = []
+    for index, question in enumerate(("Find the result.", "Explain it.", "Compare both.")):
+        fake.replies[:] = [agent_replies(
+            "Confirmed [1].", batch(call("search_library", query="trial")), ANSWER,
+        )]
+        start = len(fake.requests)
         result = agent.run(
-            question, history, toolbox, target, "high", pool=pool,
-            brief=f"Focus {number}", cache_key="stable-session",
+            question, [], tools, target, "high", cache_key="shared-key",
+            transcript_records=records, brief=f"Focus {index}",
         )
-        calls = [r for r in fake.requests[offset:] if r["messages"][0]["content"] == CORE_SYSTEM]
-        assert len(calls) == (3 if number == 0 else 2)
-        assert all(is_planning(r) for r in calls[:-1])
-        assert WRITE_STAGE in calls[-1]["messages"][-1]["content"]
-        for request in calls:
-            assert request["prompt_cache_key"] == "stable-session"
-            assert json.dumps(request["messages"][:-1]).encode() == json.dumps(expected).encode()
-        expected.extend([
-            {"role": "user", "content": question},
-            {"role": "assistant", "content": result.content},
-        ])
-        history.extend([Turn("user", question), Turn("assistant", result.content, target.ref)])
-        pool = result.evidence
+        opened, generation, audit = fake.requests[start:]
+        system, *visible = opened["messages"]
+        assert system["role"] == "system" and system["content"].startswith(CORE_SYSTEM)
+        assert visible[:-1] == previous
+        assert visible[-1]["content"].endswith(question)
+        assert "Library note" in visible[-1]["content"]
+        assert "draftHash" not in str(visible)
+        for request in (opened, generation, audit):
+            assert request["tools"] == fake.requests[0]["tools"]
+            assert request["messages"][0] == fake.requests[0]["messages"][0]
+            assert request["prompt_cache_key"] == "shared-key"
+        assert generation["messages"][:-2] == opened["messages"]
+        assert audit["messages"][:-2] == generation["messages"]
+        previous = audit["messages"][1:-1]
+        records += result.new_transcript_records
+        assert records[-1].item.content == result.content
+        assert result.checked
+
+
+def test_draft_moves_before_the_first_step_and_checking_follows_final_text():
+    first = batch(call("search_library", query="total", note="Read the counts"))
+    first["content"] = "I will check the count."
+    final = "The total rose [1]."
+    fake = FakeProvider(first, agent_replies(final, ANSWER))
+    events = []
+    result = run(
+        fake, Toolbox((lib(lambda _: [passage("Report", "The total rose.")]),)),
+        events=events.append,
+    )
+    [redirect] = [event for event in events if event["type"] == "draft_to_step"]
+    draft = [e for e in events if e["type"] == "text" and e["draftId"] == redirect["draftId"]]
+    answer = [e for e in events if e["type"] == "text" and e["draftId"] != redirect["draftId"]]
+    assert "".join(e["text"] for e in draft) == redirect["text"] == first["content"]
+    assert "".join(e["text"] for e in answer) == result.content == final
+    start, done = [e for e in events if e["type"] == "step"]
+    assert start["callId"] == done["callId"] == redirect["stepId"] == result.steps[0].call_id
+    checking = [e for e in events if e["type"] == "checking"]
+    assert [event["state"] for event in checking] == ["running", "done"]
+    ordered = [draft[-1], redirect, start, done, answer[0], answer[-1], *checking]
+    assert [events.index(event) for event in ordered] == sorted(events.index(e) for e in ordered)

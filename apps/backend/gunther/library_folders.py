@@ -52,6 +52,7 @@ from sqlalchemy.orm import Session, aliased, sessionmaker
 from gunther import key_results
 from gunther.actions_store import parse_source_origin
 from gunther.database import session_scope
+from gunther.knowledge_index import current_reading
 from gunther.models import (
     Assertion,
     Asset,
@@ -65,6 +66,7 @@ from gunther.models import (
     RecordingSession,
     Source,
     SourceDigest,
+    SourceIndexHead,
     SourcePaper,
     SourceRevision,
     TopicNode,
@@ -93,6 +95,7 @@ WATCHED_MODELS = (
     RecordingSession,
     Source,
     SourceDigest,
+    SourceIndexHead,
     SourcePaper,
     SourceRevision,
     TopicNode,
@@ -334,8 +337,16 @@ class LibraryFolders:
                     "object": object_label,
                     "status": status,
                 })
-            summaries = {row.source_id: row for row in session.scalars(select(SourcePaper))}
-            digests = {row.source_id: row for row in session.scalars(select(SourceDigest))}
+            summaries = {
+                row.source_id: row for row in session.scalars(
+                    select(SourcePaper).join(SourceIndexHead, current_reading(SourcePaper))
+                )
+            }
+            digests = {
+                row.source_id: row for row in session.scalars(
+                    select(SourceDigest).join(SourceIndexHead, current_reading(SourceDigest))
+                )
+            }
             topics: dict[str, list[TopicNode]] = defaultdict(list)
             for topic in session.scalars(
                 select(TopicNode).order_by(TopicNode.position, TopicNode.created_at, TopicNode.id)

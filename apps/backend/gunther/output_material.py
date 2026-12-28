@@ -26,6 +26,7 @@ from gunther.evidence_reader import (
     read_snapshot,
     readable_blocks,
 )
+from gunther.knowledge_index import current_reading
 from gunther.library_lookup import SearchHit
 from gunther.models import (
     Asset,
@@ -505,9 +506,9 @@ class OutputMaterialService:
         digests = (
             dict(
                 session.execute(
-                    select(SourceDigest.source_id, SourceDigest.overview).where(
-                        SourceDigest.source_id.in_(shown)
-                    )
+                    select(SourceDigest.source_id, SourceDigest.overview)
+                    .join(SourceIndexHead, current_reading(SourceDigest))
+                    .where(SourceDigest.source_id.in_(shown))
                 ).all()
             )
             if shown

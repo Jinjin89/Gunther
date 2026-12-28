@@ -6,7 +6,7 @@ from sqlalchemy import func, select, update
 
 from gunther import digest, library_topics, papers, vector_index
 from gunther.database import session_scope
-from gunther.knowledge_index import embeddable, enqueue_asset_parse
+from gunther.knowledge_index import current_reading, embeddable, enqueue_asset_parse
 from gunther.llm import AnalysisNeedsModel, ModelError
 from gunther.models import (
     BlockEmbedding,
@@ -244,7 +244,10 @@ def source_paper(source_id: str, request: Request):
 
     with session_scope(request.app.state.knowledge_service.sessions) as session:
         source = session.get(Source, source_id)
-        row = session.get(SourcePaper, source_id)
+        row = session.scalar(
+            select(SourcePaper).join(SourceIndexHead, current_reading(SourcePaper))
+            .where(SourcePaper.source_id == source_id)
+        )
         if source is None or row is None:
             raise HTTPException(404, "This source has not been read yet")
         return {
@@ -266,14 +269,21 @@ def source_paper(source_id: str, request: Request):
 
 
 def _digest_state(session, source_id: str, index) -> dict[str, object]:
+    head = session.get(SourceIndexHead, source_id)
     job = session.scalar(
         select(ProcessingJob)
-        .where(ProcessingJob.source_id == source_id, ProcessingJob.kind == "digest")
-        .order_by(ProcessingJob.created_at.desc())
+        .where(
+            ProcessingJob.source_id == source_id,
+            ProcessingJob.kind == "digest",
+            ProcessingJob.revision_id == head.revision_id,
+        )
+        .order_by(
+            ProcessingJob.state.in_(("queued", "running")).desc(),
+            ProcessingJob.updated_at.desc(),
+        )
         .limit(1)
-    )
+    ) if head else None
     row = session.get(SourceDigest, source_id)
-    head = session.get(SourceIndexHead, source_id)
     if job is not None and job.state in {"queued", "running"}:
         state = "writing"
     elif row is not None:
@@ -321,6 +331,7 @@ def write_source_digest(source_id: str, request: Request):
 
     index = request.app.state.knowledge_service.index
     with session_scope(index.sessions) as session:
+        session.connection().exec_driver_sql("BEGIN IMMEDIATE")
         source = session.get(Source, source_id)
         if source is None or source.trashed_at is not None:
             raise HTTPException(404, "Source was not found")

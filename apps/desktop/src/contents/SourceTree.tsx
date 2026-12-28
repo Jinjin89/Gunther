@@ -4,7 +4,7 @@ import { DndContext, KeyboardSensor, PointerSensor, closestCenter, pointerWithin
 import { ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Plus, Search, X } from "lucide-react";
 import type { ContentsItemRef, LibraryContents as Contents, TrashItem } from "@gunther/contracts";
 import { persistentStorage } from "../persistentStorage";
-import { knowledgeApi } from "../api";
+import { ApiRequestError, knowledgeApi } from "../api";
 import { moveToTrash } from "../trash/trash";
 import { applyMove, buildTree, dropTarget, findSource, naturalOrder, nodeRef, sourcesIn, subtreeStats, visibleRows, type ContentsNode, type ContentsRow, type DropPosition } from "./contentsTree";
 import { EmptyRow, ScopeTick, SectionRow, SourceRow, UnplacedRow, type DropMark } from "./ContentsRow";
@@ -19,6 +19,8 @@ const plural = (count: number, word: string) => `${count.toLocaleString()} ${wor
 const SUGGEST_FROM = 6;
 const POLL_MS = 2500;
 
+type SourceRename = { id: string; kind: "source"; expectedTitle: string };
+type InlineEdit = SourceRename | { id: string; kind: "section"; fresh: boolean };
 type Picker = { mode: "move"; moving: ContentsItemRef[] } | { mode: "add"; section: { id: string; title: string } };
 type SectionNode = Extract<ContentsNode, { type: "section" }>;
 
@@ -55,7 +57,8 @@ export function SourceTree({ baseId, contents, onContents, loadFailed, onLoadFai
   const [error, setError] = useState("");
   const [collapsed, setCollapsed] = useState<Set<string>>(() => readCollapsed(baseId));
   const [filter, setFilter] = useState("");
-  const [editing, setEditing] = useState<{ id: string; kind: "section" | "source"; fresh: boolean } | null>(null);
+  const [editing, setEditing] = useState<InlineEdit | null>(null);
+  const [conflict, setConflict] = useState<{ id: string; title: string } | null>(null);
   const [picker, setPicker] = useState<Picker | null>(null);
   const [noteSection, setNoteSection] = useState<string | null>(null);
   const [suggesting, setSuggesting] = useState(false);
@@ -175,20 +178,27 @@ export function SourceTree({ baseId, contents, onContents, loadFailed, onLoadFai
     } catch (reason) { setError(message(reason, "The section could not be saved.")); }
     await load();
   };
-  const renameSource = async (id: string, title: string) => {
+  const renameSource = async ({ id, expectedTitle }: SourceRename, title: string) => {
     setEditing(null);
-    const now = contentsRef.current;
-    const source = now?.sources.find((item) => item.id === id);
-    if (!now || !source || !title || source.title === title) return;
-    await change({ ...now, sources: now.sources.map((item) => item.id === id ? { ...item, title } : item) }, async () => {
-      await knowledgeApi.renameSource(id, title);
-      return readContents();
-    });
+    if (!title || title === expectedTitle) return;
+    setError("");
+    try {
+      await knowledgeApi.renameSource(id, title, { expectedTitle });
+      setConflict((pending) => pending?.id === id ? null : pending);
+      await load();
+    } catch (reason) {
+      if (reason instanceof ApiRequestError && reason.status === 409) {
+        setConflict({ id, title });
+        await load();
+      } else {
+        setError(message(reason, "The source could not be renamed."));
+      }
+    }
   };
   const cancelEdit = async () => {
     const was = editing;
     setEditing(null);
-    if (was?.fresh) await change(null, () => knowledgeApi.deleteSection(baseId, was.id));
+    if (was?.kind === "section" && was.fresh) await change(null, () => knowledgeApi.deleteSection(baseId, was.id));
   };
   const sortSection = (node: SectionNode) => {
     const now = contentsRef.current;
@@ -300,6 +310,10 @@ export function SourceTree({ baseId, contents, onContents, loadFailed, onLoadFai
           <input value={filter} placeholder="Filter contents" aria-label="Filter contents" onChange={(event) => setFilter(event.target.value)} onKeyDown={(event) => { if (event.key === "Escape" && !isImeEvent(event) && filter) { event.stopPropagation(); setFilter(""); } }} />
           {filter && <button type="button" aria-label="Clear filter" onClick={() => setFilter("")}><X size={13} /></button>}
         </label>
+      {conflict && <p role="alert" className="contents-error">
+        The source changed while you were renaming it. Choose Rename again to review “{conflict.title}”.
+        <button type="button" aria-label="Discard proposed name" onClick={() => setConflict(null)}><X size={13} /></button>
+      </p>}
       {error && <p role="alert" className="contents-error">{error}<button type="button" aria-label="Dismiss" onClick={() => setError("")}><X size={13} /></button></p>}
       <label className="contents-scope">
         <ScopeTick label="All sources" checked={selection.mode === "all"} mixed={selection.mode === "selected" && selected.size > 0}
@@ -328,12 +342,18 @@ export function SourceTree({ baseId, contents, onContents, loadFailed, onLoadFai
                 onAddSources={() => setPicker({ mode: "add", section: { id: row.id, title: node?.section.title ?? "" } })} />;
             }
             if (row.type === "source") {
-              return <SourceRow key={row.key} row={row} dragDisabled={filtering} drop={mark}
+              const source = row.source;
+              if (!source) return null;
+              const rename = editing?.kind === "source" && editing.id === row.id ? editing : null;
+              const pending = conflict?.id === row.id ? conflict : null;
+              const displayRow = rename && pending ? { ...row, source: { ...source, title: pending.title } } : row;
+              return <SourceRow key={row.key} row={displayRow} dragDisabled={filtering} drop={mark}
                 current={activeSourceId === row.id} checked={selected.has(row.id)}
-                editing={editing?.kind === "source" && editing.id === row.id}
+                editing={Boolean(rename)}
                 onSelect={() => onSource(row.id)} onCheck={(checked) => check([row.id], checked)} onOnly={() => only([row.id])}
-                onRename={() => setEditing({ id: row.id, kind: "source", fresh: false })}
-                onSave={(title) => void renameSource(row.id, title)} onCancel={() => setEditing(null)}
+                onRename={() => setEditing({ id: row.id, kind: "source", expectedTitle: source.title })}
+                onSave={(title) => { if (rename) void renameSource(rename, title); }}
+                onCancel={() => { setEditing(null); if (pending) setConflict(null); }}
                 onMove={() => setPicker({ mode: "move", moving: [{ kind: "source", id: row.id }] })}
                 onTakeOut={() => void move([{ kind: "source", id: row.id }], null, null)}
                 onTrash={() => void trashSource(row.id)} />;

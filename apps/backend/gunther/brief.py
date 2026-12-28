@@ -31,6 +31,7 @@ ANSWER_CHARS = 8_000
 EDITED_MARK = "(edited by the user)"
 GOAL_PATH = "goal"
 OPEN_MAX = 8
+GAP_MAX = OPEN_MAX
 SETTLED_MAX = 12
 COVERAGE_VERSION = 2
 
@@ -114,6 +115,8 @@ class Stored:
     gaps: list[str] = field(default_factory=list)
     partial: list[str] = field(default_factory=list)
     coverage_version: int = COVERAGE_VERSION
+    scope_generation: int = 0
+    knowledge_base_ids: list[str] = field(default_factory=list)
 
 
 def constraint_path(text: str) -> str:
@@ -126,6 +129,11 @@ def settled_path(text: str) -> str:
 
 def open_path(text: str) -> str:
     return f"open:{text}"
+
+
+def pending_gaps(stored: Stored, answered_id: str) -> list[str]:
+    """Bound retry metadata by the same working set as the open questions."""
+    return [*dict.fromkeys([*stored.gaps, answered_id])][-GAP_MAX:]
 
 
 def load(raw: str | None) -> Stored:
@@ -148,7 +156,11 @@ def load(raw: str | None) -> Stored:
     version = data.get("coverage_version", 0 if through else COVERAGE_VERSION)
     return Stored(
         brief=brief,
-        gaps=ids("gaps"),
+        scope_generation=(
+            data["scope_generation"] if type(data.get("scope_generation")) is int else 0
+        ),
+        knowledge_base_ids=ids("knowledge_base_ids"),
+        gaps=ids("gaps")[-GAP_MAX:],
         partial=ids("partial"),
         coverage_version=version if version in (0, 1, COVERAGE_VERSION) else 0,
         edited=edited,
@@ -162,6 +174,8 @@ def dump(stored: Stored) -> str:
     return json.dumps(
         {
             "brief": stored.brief.model_dump(),
+            "scope_generation": stored.scope_generation,
+            "knowledge_base_ids": stored.knowledge_base_ids,
             "edited": stored.edited,
             "through": stored.through,
             "gaps": stored.gaps,
@@ -171,6 +185,25 @@ def dump(stored: Stored) -> str:
             "last_change": stored.last_change.model_dump() if stored.last_change else None,
         },
         ensure_ascii=False,
+    )
+
+
+def after_scope_cut(stored: Stored) -> Stored:
+    """Discard derived memory and its cursor. Only explicitly edited lines survive."""
+    before = stored.brief
+    mine = set(stored.edited)
+    kept = Brief(
+        goal=before.goal if GOAL_PATH in mine else "",
+        constraints=[t for t in before.constraints if constraint_path(t) in mine],
+        open=[t for t in before.open if open_path(t) in mine],
+        settled=[
+            item.model_copy(update={"message_id": None}) for item in before.settled
+            if settled_path(item.text) in mine
+        ],
+    )
+    return Stored(
+        brief=kept, edited=edited_paths(stored, kept),
+        scope_generation=stored.scope_generation + 1, knowledge_base_ids=stored.knowledge_base_ids,
     )
 
 
@@ -487,9 +520,7 @@ class BriefKeeper:
             )
         except ModelError as error:
             logger.info("The brief could not be updated: %s", error)
-            return replace(stored, error=str(error), gaps=list(dict.fromkeys(
-                [*stored.gaps, answered_id]
-            )))
+            return replace(stored, error=str(error), gaps=pending_gaps(stored, answered_id))
         merged = merge(
             stored, fresh, pool_refs, question, supported_claims, answered_id=answered_id
         )

@@ -437,7 +437,8 @@ export function HomePage({
   // refresh after reconnecting. An explicit [] always means all libraries.
   const inherited = shown ? (pending !== null && pendingScope ? pendingScope : homeAsk.sessionScopeIds) : searchIds;
   const mentionIds = asking ? draftState.mentionIds ?? inherited : searchIds;
-  const unavailable = basesReady && !scopeAvailable(mentionIds);
+  const scopeReady = scopeAvailable(mentionIds);
+  const unavailable = basesReady && !scopeReady;
 
   const runSearch = (query: string, ids: string[], kind: HomeSearchKind) => {
     // Facets and restored searches bypass the composer. Apply the API's
@@ -536,14 +537,16 @@ export function HomePage({
 
   const askNow = (question: string, retry?: AskRetryOptions) => {
     const text = question.trim();
-    if (!workspaceId || checking || !text || pending !== null || deciding || filing || !scopeAvailable(mentionIds)) return;
+    if (!workspaceId || checking || !text || pending !== null || deciding || filing || !scopeReady) return;
     if (retry?.knowledgeBaseIds && !scopeAvailable(retry.knowledgeBaseIds)) {
       onNotify("This question used an unavailable library. Edit the question and choose its scope before sending.");
       return;
     }
     const budgeted = skill && (askSkills.find((item) => item.command === skill)?.budgets.length ?? 0) > 1;
-    const options: AskRetryOptions = retry ? { ...retry } : {
+    // Repairs follow the current scope and model just like a question typed into the composer.
+    const options: AskRetryOptions = retry && !retry.fixMessageId ? { ...retry } : {
       style: readAnswerStyle(),
+      ...(retry?.fixMessageId ? { fixMessageId: retry.fixMessageId } : {}),
       ...(mentionIds.length ? { knowledgeBaseIds: mentionIds } : {}),
       ...(feedSources.length || session?.selectedSourceIds?.length ? { selectedSourceIds: feedSources } : {}),
       ...(skill ? { skill } : {}),
@@ -719,7 +722,7 @@ export function HomePage({
       webAvailable={webAvailable}
       onWebChange={setWeb}
       busy={asking ? pending !== null : search.searching}
-      disabled={filing || deciding || !scopeAvailable(mentionIds)}
+      disabled={filing || deciding || !scopeReady}
       stopLabel={live?.research && !live.text ? "Stop and write" : "Stop"}
       onStop={homeAsk.cancel}
       skill={asking ? skill : null}
@@ -759,6 +762,7 @@ export function HomePage({
       webUsedInSession={messages.some((message) => message.context.webSearched || message.citations.some(isWebCitation))}
       workspaceId={workspaceId}
       filing={filing}
+      scopeReady={Boolean(workspaceId && !checking && scopeReady)}
       focusMessageId={match && match.sessionId === session?.id ? match.messageId : null}
       onAsk={askNow}
       onBackToSearch={returnToSearch}

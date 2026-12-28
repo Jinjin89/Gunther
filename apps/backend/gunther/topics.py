@@ -15,7 +15,7 @@ from sqlalchemy import case, delete, func, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from gunther.database import session_scope
-from gunther.knowledge_index import new_id
+from gunther.knowledge_index import current_reading, live_block_ids, new_id
 from gunther.models import (
     Asset,
     ContentBlock,
@@ -71,7 +71,10 @@ def topic_block_ids(session: Session, base_id: str, topic_id: str) -> list[str]:
     selected = subtree_ids(session, base_id, topic_id)
     return list(
         session.scalars(
-            select(TopicEvidenceLink.block_id).where(TopicEvidenceLink.topic_id.in_(selected))
+            select(TopicEvidenceLink.block_id).where(
+                TopicEvidenceLink.topic_id.in_(selected),
+                TopicEvidenceLink.block_id.in_(live_block_ids()),
+            )
         )
     )
 
@@ -462,6 +465,7 @@ class TopicService:
             source_id: (authors, year)
             for source_id, authors, year in session.execute(
                 select(SourcePaper.source_id, SourcePaper.authors, SourcePaper.year)
+                .join(SourceIndexHead, current_reading(SourcePaper))
                 .join(KnowledgeBaseSource, KnowledgeBaseSource.source_id == SourcePaper.source_id)
                 .where(member)
             )

@@ -43,11 +43,11 @@ interface AnswerRunOptions {
 }
 
 type Decision = ToolApprovalDecisionInput["decision"];
-type SavedApproval = ToolApprovalOut & { undone?: boolean };
+export type SavedApproval = ToolApprovalOut & { undone?: boolean; continueTurn?: () => void };
 export interface ApprovalActions {
   busy: boolean;
   resolve: (card: ToolApprovalOut) => SavedApproval | undefined;
-  decide: (card: ToolApprovalOut, decision: Decision) => void;
+  decide: (card: ToolApprovalOut, decision: Decision, approvedQueries?: string[]) => void;
   undo: (card: ToolApprovalOut, batchId: string) => void;
 }
 
@@ -60,6 +60,18 @@ function ownsApproval(session: KnowledgeSession, card: ToolApprovalOut) {
   // Branches copy message history, but never the authority to act on its approvals.
   return (!card.sessionId || card.sessionId === session.id)
     && (!card.knowledgeBaseId || card.knowledgeBaseId === session.knowledgeBaseId);
+}
+
+function matchesDecision(session: KnowledgeSession, proposal: ToolApprovalOut, receipt: ToolApprovalOut, queries?: string[]) {
+  if (!isApproval(receipt) || !ownsApproval(session, receipt)
+    || receipt.id !== proposal.id || receipt.kind !== proposal.kind) return false;
+  if (!queries) return receipt.payloadDigest === proposal.payloadDigest;
+
+  // Query edits change the digest and can reassign operation IDs within the reviewed batch.
+  return receipt.kind === "web_search" && receipt.status === "approved"
+    && JSON.stringify(receipt.payload.provider) === JSON.stringify(proposal.payload.provider)
+    && JSON.stringify(receipt.payload.options) === JSON.stringify(proposal.payload.options)
+    && JSON.stringify(receipt.payload.queries) === JSON.stringify(queries);
 }
 
 const EMPTY: LiveAnswerState = { steps: [], text: "" };
@@ -208,7 +220,8 @@ export function useAnswerRun(options: AnswerRunOptions) {
   }, [detach, hear, listen, show]);
 
   const resumeApproval = useCallback(async (sessionId: string, approvalId: string) => {
-    if (current.current?.pending || latest.current.session?.id !== sessionId) return;
+    const session = latest.current.session;
+    if (current.current?.pending || session?.id !== sessionId || session.archived) return;
     detach();
     const listener = newListener(sessionId, latest.current.expectedWorkspaceId);
     current.current = listener;
@@ -219,7 +232,7 @@ export function useAnswerRun(options: AnswerRunOptions) {
     ));
   }, [detach, hear, listen, show]);
 
-  const applyDecision = async (card: ToolApprovalOut, action: Decision | "undo") => {
+  const applyDecision = async (card: ToolApprovalOut, action: Decision | "undo", approvedQueries?: string[]) => {
     const session = latest.current.session;
     if (!session || session.archived || current.current?.pending || operation.current || !ownsApproval(session, card)) return;
     const request = new AbortController();
@@ -233,8 +246,13 @@ export function useAnswerRun(options: AnswerRunOptions) {
         resolved = { ...card, batchId: null, undone: true };
         refreshSources();
       } else {
-        resolved = await toolsApi.decideApproval(card.id, action, card.payloadDigest);
-        if (resolved.id !== card.id || resolved.payloadDigest !== card.payloadDigest || resolved.kind !== card.kind) {
+        const search = card.kind === "web_search" && action === "approve";
+        const queries = search ? approvedQueries?.map((query) => query.trim()) : undefined;
+        if (search && !queries?.length) throw new Error("Review and select at least one search query.");
+        resolved = queries
+          ? await toolsApi.decideApproval(card.id, action, card.payloadDigest, queries)
+          : await toolsApi.decideApproval(card.id, action, card.payloadDigest);
+        if (!matchesDecision(session, card, resolved, queries)) {
           throw new Error("The approval changed. Reopen this chat to review it.");
         }
         if (action === "approve" && approvalFlow[card.kind] === "batch") refreshSources();
@@ -264,14 +282,22 @@ export function useAnswerRun(options: AnswerRunOptions) {
   const actions: ApprovalActions = {
     busy: deciding || pending !== null || !options.session || options.session.archived,
     resolve: (card) => {
-      if (options.session && !ownsApproval(options.session, card)) return undefined;
+      const session = options.session;
+      if (session && !ownsApproval(session, card)) return undefined;
       const local = decisions.get(card.id);
       if (local?.undone) return local;
-      // listApprovals only returns pending proposals. A saved receipt owns its final status.
-      if (card.status !== "pending") return card;
-      return local ?? (closedCards.has(card.id) ? undefined : card);
+      // A saved decision supersedes a stale pending snapshot, including a revised search digest.
+      const receipt = card.status === "pending" ? local : card;
+      if (!receipt) return closedCards.has(card.id) ? undefined : card;
+      if (!session || session.archived || approvalFlow[receipt.kind] !== "resume"
+        || (receipt.status !== "approved" && receipt.status !== "rejected")) return receipt;
+
+      // Only the current conversation head can still have an outstanding native call.
+      const paused = session.messages.at(-1)?.context.pendingApproval;
+      if (!isApproval(paused) || paused.id !== receipt.id || paused.kind !== receipt.kind) return receipt;
+      return { ...receipt, continueTurn: () => void resumeApproval(session.id, receipt.id) };
     },
-    decide: (card, decision) => void applyDecision(card, decision),
+    decide: (card, decision, approvedQueries) => void applyDecision(card, decision, approvedQueries),
     undo: (card, batchId) => { if (card.batchId === batchId) void applyDecision(card, "undo"); },
   };
 

@@ -1,4 +1,4 @@
-import type { Effort, ModelProvider, ModelRole, ModelsOverview, ProviderKind, ProviderTestResult } from "@gunther/contracts";
+import type { Effort, ModelProvider, ModelRole, ModelsOverview, ProviderKind, ProviderTestResult, WireApi } from "@gunther/contracts";
 import { EFFORTS } from "@gunther/contracts";
 import { Check, ChevronRight, CircleAlert, Plug, Plus, RefreshCw, Server, Trash2, TriangleAlert, X } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
@@ -17,7 +17,15 @@ interface ModelDraft {
   dialect: string | null;
 }
 
+const protocolNames = {
+  auto: "Auto",
+  chat: "Chat Completions",
+  responses: "OpenAI Responses",
+  messages: "Anthropic Messages",
+} satisfies Record<WireApi, string>;
+
 interface ProviderDraft {
+  api: WireApi;
   name: string;
   baseUrl: string;
   /** undefined: keep the saved key; "": remove it. */
@@ -27,6 +35,7 @@ interface ProviderDraft {
 
 const draftOf = (provider: ModelProvider): ProviderDraft => ({
   name: provider.name,
+  api: provider.api ?? "auto",
   baseUrl: provider.baseUrl,
   models: provider.models.map((model) => ({
     id: model.id,
@@ -36,14 +45,24 @@ const draftOf = (provider: ModelProvider): ProviderDraft => ({
   })),
 });
 
-const validUrl = (value: string) => {
+function providerOrigin(value: string) {
   try {
     const url = new URL(value.trim());
-    return url.protocol === "http:" || url.protocol === "https:";
+    return url.protocol === "http:" || url.protocol === "https:" ? url.origin : null;
   } catch {
-    return false;
+    return null;
   }
-};
+}
+
+const detectedProtocols = { chat: "Chat", responses: "Responses", messages: "Messages" };
+
+function connectionProtocol(result: ProviderTestResult) {
+  const probe = result.probe ?? result.toolProbe;
+  const api = result.probedApi ?? probe?.probedApi ?? probe?.wireApi ?? result.wireApi;
+  if (!api) return null;
+  const fallback = result.nativeTools === false || probe?.nativeTools === false || probe?.ok === false;
+  return detectedProtocols[api] + (fallback ? " · Text fallback" : "");
+}
 
 function ProviderEditor({ provider, overview, onOverview, onRemoved, onNotify }: {
   provider: ModelProvider;
@@ -63,14 +82,25 @@ function ProviderEditor({ provider, overview, onOverview, onRemoved, onNotify }:
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<"saving" | "testing" | "removing" | null>(null);
   const changed = JSON.stringify(draft) !== JSON.stringify(initial);
-  const urlProblem = validUrl(draft.baseUrl) ? null : "Use a full address starting with http:// or https://.";
+  const origin = providerOrigin(draft.baseUrl);
+  const newServer = provider.keySet && origin !== null && origin !== providerOrigin(provider.baseUrl);
+  const apiKey = newServer ? draft.apiKey?.trim() ?? "" : draft.apiKey;
+  const needsKey = newServer && !provider.keyOptional && !apiKey;
+  const urlProblem = origin ? null : "Use a full address starting with http:// or https://.";
+  const blocked = busy !== null || Boolean(urlProblem) || needsKey;
   const known = new Map(provider.models.map((model) => [model.id, model]));
 
   const edit = (next: Partial<ProviderDraft>) => {
-    setDraft((current) => ({ ...current, ...next }));
+    setDraft((current) => {
+      const updated = { ...current, ...next };
+      if ("baseUrl" in next && providerOrigin(current.baseUrl) !== providerOrigin(updated.baseUrl)) {
+        delete updated.apiKey;
+      }
+      return updated;
+    });
     setResult(null);
     setError(null);
-    if ("baseUrl" in next || "apiKey" in next) setAvailable(null);
+    if ("baseUrl" in next || "apiKey" in next || "api" in next) setAvailable(null);
   };
   const editModel = (id: string, next: Partial<ModelDraft>) => edit({ models: draft.models.map((model) => model.id === id ? { ...model, ...next } : model) });
   const addModel = (id: string) => {
@@ -80,16 +110,19 @@ function ProviderEditor({ provider, overview, onOverview, onRemoved, onNotify }:
     setNewModel("");
   };
 
-  const test = async () => {
+  const input = {
+    name: draft.name, baseUrl: draft.baseUrl.trim(), api: draft.api, models: draft.models,
+    ...(apiKey !== undefined ? { apiKey } : {}),
+  };
+
+  const test = async (probeTools = false) => {
+    if (blocked) return;
     setBusy("testing");
     setError(null);
     setResult(null);
     const testedDraft = JSON.stringify(draft);
     try {
-      const tested = await knowledgeApi.testProvider(provider.id, {
-        name: draft.name, baseUrl: draft.baseUrl.trim(), models: draft.models,
-        ...(draft.apiKey !== undefined ? { apiKey: draft.apiKey } : {}),
-      });
+      const tested = await knowledgeApi.testProvider(provider.id, probeTools ? { ...input, probeTools } : input);
       if (JSON.stringify(currentDraft.current) !== testedDraft) return;
       setResult(tested);
       setAvailable(tested.ok ? tested.available : null);
@@ -102,16 +135,11 @@ function ProviderEditor({ provider, overview, onOverview, onRemoved, onNotify }:
   };
 
   const save = async () => {
-    if (urlProblem || !changed) return;
+    if (blocked || !changed) return;
     setBusy("saving");
     setError(null);
     try {
-      const next = await knowledgeApi.updateProvider(provider.id, {
-        name: draft.name,
-        baseUrl: draft.baseUrl.trim(),
-        ...(draft.apiKey !== undefined ? { apiKey: draft.apiKey } : {}),
-        models: draft.models.map((model) => ({ id: model.id, label: model.label, vision: model.vision, dialect: model.dialect })),
-      });
+      const next = await knowledgeApi.updateProvider(provider.id, input);
       onOverview(next);
       announceModelsChanged();
       setDraft(draftOf(next.providers.find((item) => item.id === provider.id) ?? provider));
@@ -138,12 +166,17 @@ function ProviderEditor({ provider, overview, onOverview, onRemoved, onNotify }:
   };
 
   const offered = available?.filter((id) => !draft.models.some((model) => model.id === id)) ?? [];
+  const protocol = result?.ok ? connectionProtocol(result) : null;
   const outcome = error
     ? <p className="service-outcome is-error" role="alert"><CircleAlert size={14} />{error}</p>
     : result
       ? <p className={`service-outcome ${result.ok ? result.warning ? "is-warning" : "is-ok" : "is-error"}`} role={result.ok ? "status" : "alert"}>
         {result.ok ? result.warning ? <TriangleAlert size={14} /> : <Check size={14} /> : <CircleAlert size={14} />}
-        <span>{result.message}{result.ok && ` ${result.available.length} models offered.`}{result.warning && <small>{result.warning}</small>}</span>
+        <span>
+          {result.message}{result.ok && ` ${result.available.length} models offered.`}
+          {protocol && <small>Protocol: {protocol}</small>}
+          {result.warning && <small>{result.warning}</small>}
+        </span>
       </p>
       : busy === "testing" ? <p className="service-outcome" role="status"><span className="gx-spinner" aria-hidden="true" />Connecting…</p> : null;
 
@@ -158,12 +191,30 @@ function ProviderEditor({ provider, overview, onOverview, onRemoved, onNotify }:
         <label htmlFor={`${baseId}-url`}>Base URL</label>
         <div className="service-control">
           <input id={`${baseId}-url`} className="is-mono" type="url" value={draft.baseUrl} spellCheck={false} aria-invalid={Boolean(urlProblem) || undefined} onChange={(event) => edit({ baseUrl: event.target.value })} />
-          <small className={urlProblem ? "is-problem" : ""}>{urlProblem ?? "Where its OpenAI-compatible API lives."}</small>
+          <small className={urlProblem ? "is-problem" : ""}>{urlProblem ?? "Where the provider accepts API requests."}</small>
         </div>
       </div>
       <div className="service-field">
-        <label htmlFor={`${baseId}-key`}>API key{provider.keySource === "environment" && draft.apiKey === undefined && <span className="service-source" title="Set in the backend's environment or .env file. A key saved here takes its place.">from .env</span>}</label>
-        <div className="service-control"><ProviderKeyField provider={provider} value={draft.apiKey} inputId={`${baseId}-key`} onChange={(apiKey) => edit({ apiKey })} /></div>
+        <label htmlFor={`${baseId}-protocol`}>Protocol</label>
+        <div className="service-control gx-select-label">
+          <select id={`${baseId}-protocol`} value={draft.api} onChange={(event) => edit({ api: event.target.value as WireApi })}>
+            {Object.entries(protocolNames).map(([api, label]) => <option key={api} value={api}>{label}</option>)}
+          </select>
+          {draft.api === "auto" && provider.wireApi && !protocol && draft.baseUrl.trim() === provider.baseUrl && <small>Active: {protocolNames[provider.wireApi]}</small>}
+        </div>
+      </div>
+      <div className="service-field">
+        <label htmlFor={`${baseId}-key`}>API key{!newServer && provider.keySource === "environment" && draft.apiKey === undefined && <span className="service-source" title="Set in the backend's environment or .env file. A key saved here takes its place.">from .env</span>}</label>
+        <div className="service-control">
+          <ProviderKeyField provider={newServer ? { ...provider, keySet: false, keyHint: null } : provider}
+            value={draft.apiKey} inputId={`${baseId}-key`} onChange={(apiKey) => edit({ apiKey })}
+            {...(newServer && { describedBy: `${baseId}-key-change` })} />
+          {newServer && <small id={`${baseId}-key-change`} className={needsKey ? "is-problem" : ""} role={needsKey ? "alert" : "note"}>
+            {provider.keyOptional
+              ? "Server changed. The saved key will be cleared. Leave blank for a keyless local server, or enter a new key."
+              : "Changing the server address clears the saved key. Enter a key for the new server before testing or saving."}
+          </small>}
+        </div>
       </div>
       <div className="service-field">
         <label>Models</label>
@@ -191,7 +242,7 @@ function ProviderEditor({ provider, overview, onOverview, onRemoved, onNotify }:
           <div className="provider-model-add">
             <input type="text" className="is-mono" value={newModel} placeholder="Model id, e.g. glm-5.3-flash" spellCheck={false} aria-label="Model id to add" onChange={(event) => setNewModel(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !isImeEvent(event)) { event.preventDefault(); addModel(newModel); } }} />
             <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" disabled={!newModel.trim()} onClick={() => addModel(newModel)}><Plus size={13} />Add</button>
-            <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" disabled={busy !== null || Boolean(urlProblem)} onClick={() => void test()}><RefreshCw size={13} />Fetch models</button>
+            <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" disabled={blocked} onClick={() => void test()}><RefreshCw size={13} />Fetch models</button>
           </div>
           {available && <div className="provider-offered" aria-label="Models this provider offers">
             {offered.length === 0 ? <small>Every model it offers is already added.</small> : offered.slice(0, 60).map((id) => <button type="button" key={id} className="gx-chip" onClick={() => addModel(id)}><Plus size={12} /><span>{id}</span></button>)}
@@ -204,9 +255,9 @@ function ProviderEditor({ provider, overview, onOverview, onRemoved, onNotify }:
       <div className="service-outcome-slot" aria-live="polite">{outcome}</div>
       <div className="service-actions">
         <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm provider-remove" disabled={busy !== null} onClick={() => void remove()}><Trash2 size={13} />Remove</button>
-        <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" disabled={busy !== null || Boolean(urlProblem)} onClick={() => void test()}><Plug size={13} />{busy === "testing" ? "Testing…" : "Test connection"}</button>
+        <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" disabled={blocked} onClick={() => void test(true)}><Plug size={13} />{busy === "testing" ? "Testing…" : "Test connection"}</button>
         {changed && <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" disabled={busy !== null} onClick={() => { setDraft(initial); setResult(null); setError(null); }}>Discard</button>}
-        <button type="submit" className="gx-btn gx-btn-primary gx-btn-sm" disabled={!changed || busy !== null || Boolean(urlProblem)}>{busy === "saving" ? "Saving…" : "Save"}</button>
+        <button type="submit" className="gx-btn gx-btn-primary gx-btn-sm" disabled={!changed || blocked}>{busy === "saving" ? "Saving…" : "Save"}</button>
       </div>
     </footer>
   </form>;

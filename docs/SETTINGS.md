@@ -4,16 +4,16 @@ Use Settings to configure providers, app behavior and diagnostics. The installed
 
 ## Models and services
 
-Add a provider with its address, key and model IDs. Fetch models where the provider supports it, or enter an ID directly. Choose the model's vision and thinking capabilities and test the connection. Provider presets and defaults live in the registry. [Model registry](../apps/backend/gunther/model_registry.py)
+Add a provider with its address, key, protocol (`Auto`, `Responses`, `Messages`, or `Chat`), and model IDs. Fetch models where the provider supports it, or enter an ID directly. Choose the model's vision and thinking capabilities and test the connection (including synthetic tool-calling protocol probing for compatible servers). Official OpenAI and Anthropic origins automatically select native `Responses` and `Messages`; custom base URLs default to `Chat` unless explicitly configured or verified by probing. Changing a keyed provider's server origin clears the inherited saved key so credentials are never forwarded to another host. Provider presets and defaults live in the registry. [Model registry](../apps/backend/gunther/model_registry.py)
 
 | Job | Use |
 | --- | --- |
-| Analysis | Capture analysis, structure review, summaries and topic overviews |
+| Analysis | Capture analysis, structure review, summaries, topic overviews and async Conversation Briefs |
 | Ask | Answers and research turns |
 | Outputs | Studio builds and work on saved reports and decks |
 | Photos | Image-aware capture summaries |
 
-Ask shows a missing model or key when it has no usable choice. Outputs resolves its own model and fallback. Ask conversations can switch model and effort. Gunther records the model for each answer and replays reasoning only where the chosen model's protocol needs it. The common effort scale runs from Off through Max. The gateway adapts it to the provider and reports the effort used. [Model gateway](../apps/backend/gunther/llm.py) · [Effort profiles](../apps/backend/gunther/model_profiles.py)
+Ask shows a missing model or key when it has no usable choice. Outputs resolves its own model and fallback. Ask conversations can switch model and effort. Gunther records the model for each answer and replays reasoning only where the chosen model's protocol needs it (encrypted items on Responses, signed thinking blocks on Messages, full-history `reasoning_content` on DeepSeek/Kimi K3/reasoners, and turn-scoped replay on GLM/Qwen). The common effort scale runs from Off through Max. The gateway adapts it to the provider and reports the effort used. [Model gateway](../apps/backend/gunther/llm.py) · [Effort profiles](../apps/backend/gunther/model_profiles.py)
 
 Services configures Tavily web search and capture summaries, including whether summaries may use photos. Test connection checks the current form values. Provider and service keys stay in the private settings file. The UI sees masked state. Paired phones can list allowed models and use their roles. Provider edits and diagnostics require desktop ownership.
 

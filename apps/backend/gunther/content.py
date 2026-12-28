@@ -151,14 +151,35 @@ def search_tokens(value: str, *, include_stopwords: bool = False) -> list[str]:
     return tokens
 
 
+def includes_quote(normalized_body: str, quote: str) -> bool:
+    """Match the source wording across whitespace-only layout changes."""
+    passage = " ".join(quote.split())
+    return bool(passage) and passage in normalized_body
+
+
+def asset_reading_text(content: str) -> str:
+    """Hide the import envelope only on asset-backed captures, preserving text offsets."""
+    if not content.startswith("# Original file\n"):
+        return content
+    lines = content.splitlines(keepends=True)
+    metadata = True
+    for i, line in enumerate(lines):
+        heading = re.match(r"^#{1,6}\s+(.+)$", line.strip())
+        if heading:
+            metadata = heading[1] != "Your context"
+        if metadata:
+            lines[i] = re.sub(r"[^\r\n]", " ", line)
+        if heading and heading[1] == "Extracted content":
+            break
+    return "".join(lines)
+
+
 def parse_content(content: str) -> list[ParsedBlock]:
     blocks: list[ParsedBlock] = []
     stack: list[tuple[int, int, str]] = []
     page: int | None = None
     region: dict[str, object] = {}
     offset = 0
-    skip_metadata = content.startswith("# Original file\n")
-    metadata_section = skip_metadata
     for raw in content.splitlines(keepends=True):
         line = raw.strip()
         start = offset + len(raw) - len(raw.lstrip())
@@ -188,16 +209,6 @@ def parse_content(content: str) -> list[ParsedBlock]:
         heading = re.match(r"^(#{1,6})\s+(.+)$", line)
         if heading:
             level, title = len(heading[1]), heading[2]
-            if skip_metadata:
-                if title == "Extracted content":
-                    skip_metadata = metadata_section = False
-                    stack.clear()
-                    continue
-                metadata_section = title not in {"Your context", "Extracted content"}
-                if title in {"Original file", "OCR provenance", "Processing note"}:
-                    continue
-            if metadata_section:
-                continue
             while stack and stack[-1][0] >= level:
                 stack.pop()
             parent = stack[-1][1] if stack else None
@@ -213,8 +224,6 @@ def parse_content(content: str) -> list[ParsedBlock]:
                 )
             )
             stack.append((level, len(blocks) - 1, title))
-            continue
-        if metadata_section:
             continue
         anchor: dict[str, object] = dict(region)
         if page is not None:

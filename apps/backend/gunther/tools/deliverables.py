@@ -11,7 +11,9 @@ import posixpath
 import re
 import stat
 import xml.etree.ElementTree as ET
+from itertools import islice
 from pathlib import Path, PurePosixPath
+from typing import Any
 from urllib.parse import quote
 from zipfile import BadZipFile, ZipFile
 
@@ -24,6 +26,7 @@ from gunther.tools.staging import SNAPSHOT_BYTES, put, safe_name, tree_files, ve
 # Bound the inspection working set, including expansion of compressed data.
 MAX_TOTAL = 4 * SNAPSHOT_BYTES
 MAX_OUTPUTS = 64
+PREVIEW_BYTES = 1200  # A three-row tool observation, separate from the desktop file inspector.
 FORMULA_NOTICE = "Formulas are saved; values recalculate when opened in Excel."
 _TEXT = {
     ".txt": "text/plain",
@@ -63,6 +66,15 @@ def _inert(value: str) -> str:
     return value
 
 
+def _preview_text(value: str, limit: int) -> str:
+    """Keep a clipped display field from turning part of a number into a proof."""
+    if len(value) <= limit:
+        return value
+    # Drop a trailing numeric run, including grouping, signs and incomplete exponents.
+    # The display and the verified preview always refer to the same inspected prefix.
+    return re.sub(r"[+−-]?\d[\d, .]*(?:[Ee][+−-]?\d*)?\Z", "", value[:limit])
+
+
 def _delimited(data, delimiter):
     rows = []
     digest = hashlib.sha256()
@@ -79,7 +91,7 @@ def _delimited(data, delimiter):
         digest.update(canonical_digest(clean).encode())
         columns = max(columns, len(clean))
         if count < 25:
-            rows.append([value[:256] for value in clean[:20]])
+            rows.append([_preview_text(value, 256) for value in clean[:20]])
         count += 1
     return export.getvalue().encode(), {
         "rows": rows,
@@ -219,7 +231,8 @@ def _sheet(archive, key, shared):
             if r <= 25 and c <= 20:
                 values = rows.setdefault(r, [])
                 values.extend([""] * (c - len(values)))
-                values[c - 1] = (("=" + formula[0]) if formula else value)[:256]
+                shown = ("=" + formula[0]) if formula else value
+                values[c - 1] = _preview_text(shown, 256)
     digest = canonical_digest([(k, cells[k]) for k in sorted(cells)])
     preview = {
         "rows": [rows.get(i, []) for i in range(1, max(rows, default=0) + 1)],
@@ -275,10 +288,91 @@ def _workbook(data):
         }
 
 
+def _preview_grid(suffix: str, inspected: dict[str, Any]) -> dict[str, Any]:
+    """Use the already inspected cells. The first spreadsheet row names its columns."""
+    if suffix == ".xlsx":
+        inspected = inspected["worksheets"][0]
+    rows = inspected["rows"]
+    return {
+        "columns": rows[0] if rows else [],
+        "sampleRows": rows[1:4],
+        "rowCount": max(0, inspected["row_count"] - 1),
+    }
+
+
+def _preview_json(value: Any, limit: int = PREVIEW_BYTES) -> dict[str, Any]:
+    records = value if isinstance(value, list) else [value]
+    sample = records[:3]
+    if all(isinstance(item, dict) for item in sample):
+        keys = dict.fromkeys(islice((key for row in sample for key in row), limit))
+        headers = list(keys)
+        rows = [[row.get(key) for key in headers] for row in sample]
+    elif all(isinstance(item, list) for item in sample):
+        width = min(limit, max(map(len, sample), default=0))
+        headers = [str(index) for index in range(width)]
+        rows = sample
+    else:
+        headers = ["value"]
+        rows = [[item] for item in sample]
+    return {"columns": headers, "sampleRows": rows, "rowCount": len(records)}
+
+
+def _bounded_preview(grid: dict[str, Any], max_bytes: int) -> dict[str, Any]:
+    """Keep valid JSON and aligned rows even when escaped Unicode exceeds the budget."""
+    if max_bytes < 2:
+        raise ValueError("The preview budget must fit a JSON object")
+    rows = grid["sampleRows"]
+    headers = grid["columns"]
+    # Every column consumes at least a byte in the encoded header.
+    width = min(len(headers), max_bytes)
+    while width:
+        result = {
+            "columns": headers[:width],
+            "sampleRows": [row[:width] for row in rows],
+            "rowCount": grid["rowCount"],
+        }
+        if len(json.dumps(result, allow_nan=False)) <= max_bytes:
+            return result
+        if width == 1:
+            # Keep the first three examples usable even for a single long text column.
+            samples = [result["columns"], *result["sampleRows"]]
+            for row in samples:
+                if row and isinstance(row[0], str):
+                    row[0] = _preview_text(row[0], max_bytes)
+            while len(json.dumps(result, allow_nan=False)) > max_bytes:
+                strings = [row for row in samples if row and isinstance(row[0], str) and row[0]]
+                if not strings:
+                    break
+                longest = max(strings, key=lambda row: len(row[0]))
+                longest[0] = _preview_text(longest[0], len(longest[0]) // 2)
+            if len(json.dumps(result, allow_nan=False)) <= max_bytes:
+                return result
+        width //= 2
+    result = {"columns": [], "sampleRows": [], "rowCount": grid["rowCount"]}
+    return result if len(json.dumps(result)) <= max_bytes else {}
+
+
+def artifact_preview(path: Path, max_bytes: int = PREVIEW_BYTES) -> dict[str, Any]:
+    """Read a bounded sample of the inert file. Never execute formulas or deserialize binaries."""
+    suffix = path.suffix.lower()
+    if suffix not in {".csv", ".tsv", ".xlsx", ".json"}:
+        raise ValueError("Tabular previews support CSV, TSV, XLSX and JSON files only")
+    data = verified_bytes(path)
+    if suffix == ".json":
+        grid = _preview_json(json.loads(data.decode("utf-8-sig")), max_bytes)
+    elif suffix == ".xlsx":
+        grid = _preview_grid(suffix, _workbook(data))
+    else:
+        _, preview = _delimited(data, "," if suffix == ".csv" else "\t")
+        grid = _preview_grid(suffix, preview)
+    return _bounded_preview(grid, max_bytes)
+
+
 def inspect_deliverable(path: Path, *, export_dir: Path, run_id: str) -> dict:
     name = safe_name(path.name)
     suffix = path.suffix.lower()
     data = verified_bytes(path)
+    grid = None
     try:
         if suffix in {".png", ".jpg", ".jpeg", ".webp"}:
             data, preview = _image(data)
@@ -293,7 +387,9 @@ def inspect_deliverable(path: Path, *, export_dir: Path, run_id: str) -> dict:
             text = data.decode("utf-8-sig")
             preview = {"text": "\n".join(text[:32000].splitlines()[:80])}
             if suffix == ".json":
-                preview["canonical_sha256"] = canonical_digest(json.loads(text))
+                value = json.loads(text)
+                preview["canonical_sha256"] = canonical_digest(value)
+                grid = _preview_json(value)
         else:
             raise ValueError("Unsupported or active output type. Use an inert text file instead.")
     except (
@@ -310,7 +406,7 @@ def inspect_deliverable(path: Path, *, export_dir: Path, run_id: str) -> dict:
     if len(data) > SNAPSHOT_BYTES:
         raise ValueError("Clean output exceeds byte limit")
     digest = put(export_dir / name, data)
-    return ToolDeliverableOut(
+    card = ToolDeliverableOut(
         run_id=run_id,
         name=name,
         media_type=media,
@@ -319,6 +415,11 @@ def inspect_deliverable(path: Path, *, export_dir: Path, run_id: str) -> dict:
         download_url=f"/api/tools/runs/{run_id}/files/{quote(name)}",
         preview=preview,
     ).model_dump(mode="json", by_alias=True)
+    if suffix in {".csv", ".tsv", ".xlsx"}:
+        grid = _preview_grid(suffix, preview)
+    if grid is not None:
+        card["artifactPreview"] = _bounded_preview(grid, PREVIEW_BYTES)
+    return card
 
 
 def inspect_outputs(work_root: Path, *, export_dir: Path, run_id: str) -> list[dict]:

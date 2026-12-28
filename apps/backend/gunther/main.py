@@ -224,6 +224,7 @@ def create_app(
     active_settings = settings
     engine = create_database_engine(active_settings.database_url)
     unsubscribe_settings: Callable[[], None] | None = None
+    knowledge_service: KnowledgeService | None = None
     resource_lock = Lock()
     settings_lock = Lock()
     disposed = False
@@ -238,6 +239,8 @@ def create_app(
             try:
                 if unsubscribe_settings is not None:
                     unsubscribe_settings()
+                if knowledge_service is not None:
+                    knowledge_service.stop_brief_workers()
             finally:
                 engine.dispose()
 
@@ -405,6 +408,9 @@ def create_app(
             **docs_options,
         )
         application.state.knowledge_service = knowledge_service
+        knowledge_service._brief_background = (
+            background_tasks and not active_settings.database_url.endswith(":memory:")
+        )
         application.state.processing_worker = worker
         application.state.trash_service = trash_service
         application.state.library_folders = library_folders

@@ -1,10 +1,13 @@
 import type { SourceDetail } from "@gunther/contracts";
-import { ArrowRight, AudioLines, Camera, FileText, Globe, NotebookText, Search, Table2, type LucideIcon } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
-import { knowledgeApi, recordingAssetUrl, sourceAssetUrl } from "../api";
+import { ArrowRight, AudioLines, Camera, CircleAlert, FileText, Globe, LoaderCircle, NotebookText, PenLine, Search, Table2, type LucideIcon } from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ApiRequestError, knowledgeApi, recordingAssetUrl, sourceAssetUrl } from "../api";
 import type { KnowledgeBase } from "../atlas";
+import { MarkdownEditor, preloadMarkdownEditor } from "../components/markdown/MarkdownEditor";
 import { countWords } from "../components/markdown/markdownEditing";
 import { openSettings } from "../components/SettingsLayout";
+import { keyResultsChanged } from "../keyResults/events";
+import { formatCombo, useEscape, useShortcut, withShortcut } from "../shortcuts/shortcuts";
 import { ClaimsList, FileDecision, ReviewDecision, SettledDecision } from "./Decision";
 import { AsideSection, DetailsList, formatDate, ItemHeader, ItemLayout, shortHash, type DetailRow, type IdentityTone, type ItemNavigation } from "./ItemLayout";
 import { SOURCE_KIND_LABEL } from "./itemRef";
@@ -39,8 +42,20 @@ const VIEW_IDENTITY: Record<SourceView, { icon: LucideIcon; tone: IdentityTone; 
   text: { icon: NotebookText, tone: "clay", label: "Note" },
 };
 
+export interface SourceEditState {
+  dirty: boolean;
+  saving: boolean;
+}
+
+export function canLeaveNote(edit: SourceEditState | null) {
+  if (edit?.saving) return false;
+  return !edit?.dirty || window.confirm("Discard unsaved edits to this note?");
+}
+
 export interface SourceItemProps {
   source: SourceDetail;
+  workspaceId: string;
+  onEditStateChange: (state: SourceEditState | null) => void;
   bases: KnowledgeBase[];
   nav: ItemNavigation;
   onResolved: (message: string) => void;
@@ -50,18 +65,20 @@ export interface SourceItemProps {
   onTitle: (title: string) => void;
 }
 
-export function SourceItem({ source: initial, bases, nav, onResolved, onOpenBase, onCreateBase, onNotify, onTitle }: SourceItemProps) {
+export function SourceItem({ source: initial, workspaceId, onEditStateChange, bases, nav, onResolved, onOpenBase, onCreateBase, onNotify, onTitle }: SourceItemProps) {
   const [source, setSource] = useState(initial);
+  const [editing, setEditing] = useState(false);
   const [retryingAnalysis, setRetryingAnalysis] = useState(false);
   useEffect(() => setSource(initial), [initial]);
   useEffect(() => onTitle(source.title), [onTitle, source.title]);
   useEffect(() => {
+    if (editing) return;
     if (!source.recordingDurationPending && source.analysis?.state !== "queued" && source.analysis?.state !== "running") return;
     let alive = true;
     let timer: number;
     const check = async () => {
       try {
-        const next = await knowledgeApi.source(source.id);
+        const next = await knowledgeApi.source(source.id, workspaceId);
         if (alive) {
           setSource(next);
           if (next.assertionCount !== source.assertionCount) window.dispatchEvent(new CustomEvent("gunther:inbox-updated"));
@@ -72,9 +89,16 @@ export function SourceItem({ source: initial, bases, nav, onResolved, onOpenBase
     };
     timer = window.setTimeout(() => void check(), 2500);
     return () => { alive = false; window.clearTimeout(timer); };
-  }, [source]);
+  }, [source, editing, workspaceId]);
 
-  const view = sourceView(source.kind, source.content, source.asset?.mediaType, Boolean(source.asset), source.recordingId);
+  const view = source.canEditContent ? "text" : sourceView(source.kind, source.content, source.asset?.mediaType, Boolean(source.asset), source.recordingId);
+  const editable = source.canEditContent ?? (
+    source.kind === "note" && view === "text" && !source.asset && !source.isDerived && !source.trashedAt && !source.webSnapshot
+  );
+  useEffect(() => {
+    if (editable) preloadMarkdownEditor();
+  }, [editable]);
+  useShortcut(["e", "mod+e"], () => setEditing(true), { enabled: editable && !editing, allowInInputs: false });
   // Pasted text keeps the identity of the kind it was captured as.
   const identity = view === "text" && source.kind !== "note"
     ? { ...VIEW_IDENTITY[source.kind === "link" ? "web" : source.kind === "image" ? "image" : source.kind === "table" ? "table" : "document"], label: SOURCE_KIND_LABEL[source.kind] }
@@ -97,14 +121,15 @@ export function SourceItem({ source: initial, bases, nav, onResolved, onOpenBase
   const state = !libraries.length ? "unfiled" : pending ? "review" : "settled";
 
   const refresh = async () => {
-    const next = await knowledgeApi.source(source.id);
-    setSource(next);
+    const next = await knowledgeApi.source(source.id, workspaceId);
+    // A summary or review started before a save may finish after it.
+    setSource((current) => current === source ? next : current);
     return next;
   };
 
   const fileTo = async (baseId: string) => {
     try {
-      await knowledgeApi.fileSource(source.id, baseId);
+      await knowledgeApi.fileSource(source.id, baseId, { workspaceId });
       window.dispatchEvent(new CustomEvent("gunther:inbox-updated"));
       window.dispatchEvent(new CustomEvent("gunther:sources-updated"));
       const base = bases.find((item) => item.id === baseId);
@@ -119,7 +144,7 @@ export function SourceItem({ source: initial, bases, nav, onResolved, onOpenBase
       await knowledgeApi.updateSourceAssertionStatuses(source.id, {
         status,
         reason: status === "verified" ? "Accepted from the source page" : "Disputed from the source page",
-      });
+      }, { workspaceId });
       window.dispatchEvent(new CustomEvent("gunther:inbox-updated"));
       onResolved(status === "verified" ? `Accepted ${pending} ${pending === 1 ? "claim" : "claims"} as trusted knowledge.` : "Claims kept as disputed evidence.");
     } catch (reason) {
@@ -132,7 +157,7 @@ export function SourceItem({ source: initial, bases, nav, onResolved, onOpenBase
       await knowledgeApi.updateAssertionStatus(id, {
         status,
         reason: status === "verified" ? "Reviewed on the source page" : "Disputed on the source page",
-      });
+      }, { workspaceId });
       await refresh();
       window.dispatchEvent(new CustomEvent("gunther:inbox-updated"));
     } catch (reason) {
@@ -143,8 +168,8 @@ export function SourceItem({ source: initial, bases, nav, onResolved, onOpenBase
   const retryAnalysis = async () => {
     setRetryingAnalysis(true);
     try {
-      const analysis = await knowledgeApi.retrySourceAnalysis(source.id);
-      setSource((previous) => ({ ...previous, analysis }));
+      const analysis = await knowledgeApi.retrySourceAnalysis(source.id, { workspaceId });
+      setSource((current) => current === source ? { ...current, analysis } : current);
     } catch (reason) {
       onNotify(reason instanceof Error ? reason.message : "Analysis could not be retried.");
     } finally {
@@ -155,6 +180,18 @@ export function SourceItem({ source: initial, bases, nav, onResolved, onOpenBase
   const canRetryAnalysis = analysis && (analysis.state === "failed" || analysis.state === "needs_model" || analysis.state === "cancelled");
 
   const created = formatDate(source.createdAt);
+  if (editing) {
+    return <LibraryNoteEditor
+      source={source}
+      workspaceId={workspaceId}
+      nav={nav}
+      onEditStateChange={onEditStateChange}
+      onCommit={setSource}
+      onClose={() => setEditing(false)}
+      onNotify={onNotify}
+    />;
+  }
+
   let kicker = identity.label;
   let meta: Array<string | null> = [created];
   let details: Array<DetailRow | null> = [];
@@ -250,12 +287,183 @@ export function SourceItem({ source: initial, bases, nav, onResolved, onOpenBase
   return (
     <ItemLayout
       nav={nav}
+      actions={editable && (
+        <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" onClick={() => setEditing(true)}
+          title={`${withShortcut("Edit", "note-edit")} / ${formatCombo("mod+e")}`}>
+          <PenLine size={14} />Edit
+        </button>
+      )}
       header={<ItemHeader icon={identity.icon} tone={identity.tone} kicker={kicker} title={source.title} meta={meta} />}
       aside={aside}
     >
       {/* Written after the capture is read; a placeholder title may change with it. */}
-      <DigestCard sourceId={source.id} onWritten={() => { void refresh().catch(() => undefined); }} />
+      <DigestCard key={source.contentHash} sourceId={source.id} workspaceId={workspaceId} onWritten={() => { void refresh().catch(() => undefined); }} />
       {body}
+    </ItemLayout>
+  );
+}
+
+const NOTE_BODY_LIMIT = 1_000_000;
+const NOTE_MIN_LENGTH = 3;
+
+function validateNote(title: string, content: string) {
+  if (!title) return "Give this note a title.";
+  if (Array.from(title).length > 160) return "Use at most 160 characters for the title.";
+  // Each code point uses one or two UTF-16 units. Count only at the boundaries.
+  const text = content.trim();
+  if (text.length < 2 * NOTE_MIN_LENGTH && Array.from(text).length < NOTE_MIN_LENGTH) {
+    return "Write at least three characters in the note.";
+  }
+  if (content.length > NOTE_BODY_LIMIT && Array.from(content).length > NOTE_BODY_LIMIT) {
+    return "Shorten the note to 1,000,000 characters or fewer.";
+  }
+  return null;
+}
+
+interface LibraryNoteEditorProps extends Pick<SourceItemProps, "source" | "workspaceId" | "nav" | "onEditStateChange" | "onNotify"> {
+  onCommit: (updated: SourceDetail) => void;
+  onClose: () => void;
+}
+
+function LibraryNoteEditor({ source, workspaceId, nav, onEditStateChange, onCommit, onClose, onNotify }: LibraryNoteEditorProps) {
+  // Keep the exact version the user opened, including any Markdown hidden in the reader.
+  const [base, setBase] = useState(source);
+  const [draft, setDraft] = useState({ title: source.title, content: source.content });
+  const latest = useRef(draft);
+  const [preview, setPreview] = useState(false);
+  const [operation, setOperation] = useState<"save" | "reload" | null>(null);
+  const pending = useRef(false);
+  const saving = operation !== null;
+  const [error, setError] = useState<{ message: string; conflict: boolean } | null>(null);
+  const title = draft.title.trim();
+  const dirty = title !== base.title || draft.content !== base.content;
+  const validation = validateNote(title, draft.content);
+  const canSave = dirty && !saving && !validation;
+
+  useLayoutEffect(() => {
+    // The host can compare snapshots before opening a note created asynchronously.
+    onEditStateChange({ dirty, saving });
+  }, [dirty, saving, draft, onEditStateChange]);
+  useLayoutEffect(() => () => onEditStateChange(null), [onEditStateChange]);
+
+  const change = (patch: Partial<typeof draft>) => {
+    const next = { ...latest.current, ...patch };
+    latest.current = next;
+    setDraft(next);
+  };
+  const cancel = () => {
+    if (canLeaveNote({ dirty, saving: pending.current })) onClose();
+  };
+  const togglePreview = () => {
+    if (!pending.current) setPreview((value) => !value);
+  };
+
+  const submit = async (action: "save" | "reload") => {
+    if (pending.current) return;
+    const reload = action === "reload";
+    if (reload && !canLeaveNote({ dirty, saving })) return;
+    if (!reload && !canSave) return;
+    pending.current = true;
+    setOperation(action);
+    if (!reload) setError(null);
+    const submitted = draft;
+    try {
+      const updated = reload
+        ? await knowledgeApi.source(base.id, workspaceId)
+        : await knowledgeApi.updateSourceContent(base.id, {
+          title,
+          content: submitted.content,
+          expectedContentHash: base.contentHash ?? "",
+          expectedTitle: base.title,
+        }, { workspaceId });
+      onCommit(updated);
+      // Keep any last editor change delivered while the inputs were being disabled.
+      if (latest.current === submitted) onClose();
+      else {
+        setBase(updated);
+        setError(null);
+      }
+      if (reload) return;
+      window.dispatchEvent(new CustomEvent("gunther:sources-updated"));
+      window.dispatchEvent(new CustomEvent("gunther:inbox-updated"));
+      for (const library of updated.knowledgeBases ?? []) keyResultsChanged(library.id, true);
+      onNotify("Note updated.");
+    } catch (reason) {
+      setError({
+        message: reason instanceof Error ? reason.message : "The note could not be updated.",
+        conflict: reload || (reason instanceof ApiRequestError && reason.status === 409),
+      });
+    } finally {
+      pending.current = false;
+      setOperation(null);
+    }
+  };
+
+  const save = () => void submit("save");
+  useEscape(cancel);
+  useShortcut("mod+s", save);
+  useShortcut("mod+e", togglePreview);
+
+  const libraryCount = base.knowledgeBases?.length ?? 0;
+  const actions = <>
+    <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" disabled={saving}
+      onClick={togglePreview} title={withShortcut(preview ? "Write" : "Preview", "note-preview")}>
+      {preview ? "Write" : "Preview"}
+    </button>
+    <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" disabled={saving} onClick={cancel}>Cancel</button>
+    <button type="button" className="gx-btn gx-btn-primary gx-btn-sm" disabled={!canSave}
+      onClick={save} title={`Save  ${formatCombo("mod+s")}`}>
+      {operation === "save" && <LoaderCircle className="spin" aria-hidden="true" size={13} />}
+      {operation === "save" ? "Saving…" : "Save"}
+    </button>
+  </>;
+  const titleSlot = <input
+    className="gx-item-title is-editable"
+    aria-label="Note title"
+    value={draft.title}
+    onChange={(event) => change({ title: event.target.value })}
+    disabled={saving}
+    placeholder="Note title"
+  />;
+
+  return (
+    <ItemLayout
+      nav={nav}
+      actions={actions}
+      header={<ItemHeader
+        icon={NotebookText} tone="clay" kicker="Note" title={draft.title} titleSlot={titleSlot}
+        meta={[
+          libraryCount > 0 ? "Saving creates a new revision and updates search, the summary and Key Results." : null,
+          libraryCount > 1 ? `Changes apply to all ${libraryCount} libraries.` : null,
+        ]}
+      />}
+    >
+      {error && (
+        <div className="gx-banner is-error" role="alert">
+          <CircleAlert size={16} />
+          <span><strong>{error.message}</strong>
+            {error.conflict && <small>Copy any edits you want to keep before reloading.</small>}
+          </span>
+          {error.conflict && <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm"
+            disabled={saving} onClick={() => void submit("reload")}>
+            {operation === "reload" ? "Reloading…" : "Reload latest"}
+          </button>}
+        </div>
+      )}
+      {validation && <p className="gx-reader-warning" role="status">{validation}</p>}
+      {preview ? <TextBody content={draft.content} /> : (
+        <MarkdownEditor
+          value={draft.content}
+          onChange={(content) => change({ content })}
+          ariaLabel="Note text"
+          autoFocus
+          maxLength={NOTE_BODY_LIMIT}
+          disabled={saving}
+          onTogglePreview={togglePreview}
+          onSubmit={save}
+          onEscape={cancel}
+        />
+      )}
     </ItemLayout>
   );
 }

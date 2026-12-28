@@ -543,22 +543,35 @@ def test_database_failure_is_logged_not_raised(tmp_path, caplog):
         engine.dispose()
 
 
-def test_ask_and_brief_are_tagged_at_their_entry_points(tmp_path):
+def test_ask_and_brief_are_tagged_at_their_entry_points(tmp_path, monkeypatch):
     from fake_models import agent_replies
     from test_agent import app_for, ready_session
 
-    fake = CountingProvider(agent_replies("CD3D marks T cells [1]."), counts=COUNTS)
+    replies = agent_replies(
+        "CD3D marks T cells [1].",
+        {"action": "search_library", "query": "CD3D"},
+        {"action": "answer"},
+        brief={"goal": "Learn markers"},
+    )
+    fake = CountingProvider(replies, counts=COUNTS)
     with app_for(tmp_path, fake) as client:
         session_id = ready_session(client)
+        service = client.app.state.knowledge_service
+        queued = []
+        monkeypatch.setattr(service, "_schedule_brief", queued.append)
         client.delete("/api/usage", headers=SIDECAR)
         before = len(fake.requests)
-        ask_turn(client, session_id, {"content": "What marks T cells?"}, headers=SIDECAR)
-        client.app.state.knowledge_service.refresh_brief(session_id)
+        turn = ask_turn(client, session_id, {"content": "What marks T cells?"}, headers=SIDECAR)
+        assert queued == [session_id]
+        saved = service.refresh_brief(session_id)
+        assert saved.through_message_id == turn["assistantMessage"]["id"]
         rows = client.get("/api/usage/recent?limit=200", headers=SIDECAR).json()["requests"]
-        assert len(rows) == len(fake.requests) - before
-        assert {r["job"] for r in rows} == {"ask", "analysis"}
+        assert len(rows) == len(fake.requests) - before == 4
         assert all(r["ref"] == session_id for r in rows)
-        assert all(r["detail"] == "brief" for r in rows if r["job"] == "analysis")
+        # The search, draft and private audit share one job. Only the keeper uses Analysis.
+        assert sum(r["job"] == "ask" for r in rows) == 3
+        [refresh] = [r for r in rows if r["job"] == "analysis"]
+        assert refresh["detail"] == "brief"
 
 
 def test_output_build_tags_every_nested_request(tmp_path):

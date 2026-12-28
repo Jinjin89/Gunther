@@ -20,12 +20,98 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 Effort = Literal["off", "low", "medium", "high", "max"]
-EFFORTS: tuple[Effort, ...] = ("off", "low", "medium", "high", "max")
+THINKING_EFFORTS: tuple[Effort, ...] = ("low", "medium", "high", "max")
+EFFORTS: tuple[Effort, ...] = ("off", *THINKING_EFFORTS)
 EFFORT_LABELS = {"off": "Off", "low": "Low", "medium": "Medium", "high": "High", "max": "Max"}
 
 ProviderKind = Literal["deepseek", "kimi", "glm", "qwen", "openai", "anthropic", "compatible"]
+WireApi = Literal["auto", "chat", "responses", "messages"]
+ResolvedWireApi = Literal["chat", "responses", "messages"]
+CapabilityTier = Literal["core", "extended"]
+ReasoningReplay = Literal[
+    "none", "turn_tools", "full_history", "responses_items", "anthropic_thinking",
+]
+
+
+@dataclass(frozen=True)
+class ModelCapabilities:
+    wire_api: ResolvedWireApi
+    reasoning_replay: ReasoningReplay
+    native_tools: bool = True
+    parallel_tools: bool = True
+    stream_tools: bool = True
+    supports_note_param: bool = True
+    tier: CapabilityTier = "extended"
+    cache_min_tokens: int = 1024
+    cache_ttl_seconds: int | None = None
+
+
+# Only these provider-owned versioned roots support automatic native selection.
+OFFICIAL_WIRE_APIS: dict[tuple[str, str], ResolvedWireApi] = {
+    ("openai", "https://api.openai.com/v1"): "responses",
+    ("anthropic", "https://api.anthropic.com/v1"): "messages",
+}
+
+
+def normalize_provider_base_url(url: str) -> str:
+    """Canonical comparison key for an API root. Ambiguous origins cannot match."""
+    if any(c in url for c in "?#@\\") or any(c.isspace() or not c.isprintable() for c in url):
+        return ""
+    try:
+        parts = urlsplit(url)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return ""
+    if not host or parts.scheme not in ("https", "http") or parts.netloc.endswith(":"):
+        return ""
+    if ":" in host:
+        host = f"[{host}]"
+    default = 443 if parts.scheme == "https" else 80
+    suffix = f":{port}" if port is not None and port != default else ""
+    return f"{parts.scheme}://{host}{suffix}{parts.path.rstrip('/')}"
+
+
+def provider_origin(base_url: str) -> tuple[str, str, int] | None:
+    """Bind saved credentials to a scheme, a canonical host and an effective port."""
+    normalized = normalize_provider_base_url(base_url)
+    if not normalized:
+        return None
+    parts = urlsplit(normalized)
+    assert parts.hostname is not None
+    port = parts.port
+    if port is None:
+        port = 443 if parts.scheme == "https" else 80
+    return parts.scheme, parts.hostname, port
+
+
+def resolve_wire_api(
+    kind: str, base_url: str, api: WireApi = "auto", probed_api: ResolvedWireApi | None = None,
+) -> ResolvedWireApi:
+    """Route by explicit choice or verified endpoint identity, never by a model label."""
+    if api != "auto":
+        return api
+    official = OFFICIAL_WIRE_APIS.get((kind, normalize_provider_base_url(base_url)))
+    if official:
+        return official
+    return probed_api if probed_api in ("responses", "messages", "chat") else "chat"
+
+
+def messages_endpoint(base_url: str, resource: str) -> str:
+    root = base_url.rstrip("/")
+    if not root.endswith("/v1"):
+        root += "/v1"
+    return f"{root}/{resource}"
+
+
+def messages_headers(api_key: str | None) -> dict[str, str]:
+    headers = {"anthropic-version": "2023-06-01", "content-type": "application/json"}
+    if api_key:
+        headers["x-api-key"] = api_key
+    return headers
+
 
 # These Chat Completions endpoints can accept an explicit cache routing key.
 # A compatible server may opt out on its first request for a particular model.
@@ -179,6 +265,17 @@ DIALECTS: dict[str, Dialect] = {
             min_max_tokens=16_000,
         ),
         Dialect(
+            "anthropic_adaptive",
+            "Adaptive thinking with output effort (Claude)",
+            THINKING_EFFORTS,
+            {
+                level: Params(body={
+                    "thinking": {"type": "adaptive"}, "output_config": {"effort": level},
+                })
+                for level in THINKING_EFFORTS
+            },
+        ),
+        Dialect(
             "anthropic_budget",
             "Thinking off or with a token budget (Claude)",
             ("off", "low", "medium", "high", "max"),
@@ -223,8 +320,10 @@ RULES: tuple[Rule, ...] = (
     Rule("qwen", r"thinking|qwq", "always_thinks"),
     Rule("qwen", r"vl|omni", "qwen_budget", vision=True),
     Rule("qwen", r"qwen3|qwen-(plus|max|flash|turbo)", "qwen_budget"),
-    Rule("openai", r"^(gpt-5|o\d)", "reasoning_effort", vision=True),
+    Rule("openai", r"^(gpt-[56]|o\d)", "reasoning_effort", vision=True),
     Rule("openai", r"^gpt-4", "none", vision=True),
+    # Claude 5 uses adaptive thinking instead of manual token budgets.
+    Rule("anthropic", r"claude-(?:opus|sonnet|haiku)-5(?:[.-]|$)", "anthropic_adaptive", True),
     Rule("anthropic", r"claude", "anthropic_budget", vision=True),
 )
 
@@ -250,3 +349,37 @@ def profile_for(
     )
     chosen = DIALECTS.get(dialect or "") or DIALECTS[rule.dialect if rule else "none"]
     return ModelProfile(chosen, vision if vision is not None else bool(rule and rule.vision))
+
+
+def capabilities_for(
+    kind: str,
+    model_id: str,
+    base_url: str,
+    api: WireApi = "auto",
+    *,
+    dialect: str | None = None,
+    probed: ResolvedWireApi | None = None,
+) -> ModelCapabilities:
+    """Freeze one replay policy and the provider's documented cache granularity."""
+    wire = resolve_wire_api(kind, base_url, api, probed)
+    if wire == "responses":
+        return ModelCapabilities(wire, "responses_items", cache_ttl_seconds=1800)
+    if wire == "messages":
+        return ModelCapabilities(wire, "anthropic_thinking", cache_ttl_seconds=300)
+    if kind == "compatible" and api == "auto" and probed is None:
+        return ModelCapabilities(
+            wire, "none", native_tools=False, parallel_tools=False, tier="core",
+        )
+    chosen = profile_for(kind, model_id, dialect=dialect).dialect
+    if (
+        chosen.keeps_reasoning
+        or (kind == "deepseek" and chosen.id != "none")
+        or (kind == "kimi" and chosen.id == "effort_always_on")
+    ):
+        return ModelCapabilities(
+            wire, "full_history",
+            cache_min_tokens=64 if kind == "deepseek" else 1024,
+        )
+    if chosen.id != "none" and kind in ("kimi", "glm", "qwen"):
+        return ModelCapabilities(wire, "turn_tools")
+    return ModelCapabilities(wire, "none")

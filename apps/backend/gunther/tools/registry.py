@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import cache, lru_cache
@@ -13,11 +14,11 @@ from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import update
+from sqlalchemy.orm import Session
 
 from gunther.database import session_scope
 from gunther.evidence import Evidence, Tool
 from gunther.models import ToolApproval
-from gunther.web_capture import WebCaptureError, normalize_web_url
 
 
 class Reach(StrEnum):
@@ -66,6 +67,7 @@ class ToolContext:
     allowed_knowledge_base_ids: Sequence[str] | None = None
     given_urls: set[str] = field(default_factory=set)
     tainted_by_external: bool = False
+    is_paired_device: bool = False
     attached_folder_ids: Sequence[str] = ()
     enabled_mcp_server_ids: Sequence[str] = ()
     use_web: bool = False
@@ -87,6 +89,18 @@ class ToolContext:
             assets = getattr(self.asset_service, "assets_dir", None)
             self.runs_dir = (Path(assets).parent if assets else self.work_root) / "runs"
         self.given_urls = set(self.given_urls)
+
+    def may_fetch_directly(self, url: str) -> bool:
+        """Use only this turn's explicit public URLs, before any private or external input."""
+        from gunther.web_capture import WebCaptureError, normalize_web_url
+
+        if not self.use_web or self.is_paired_device or self.tainted_by_external:
+            return False
+        try:
+            normalized = normalize_web_url(url).url
+        except (WebCaptureError, ValueError):
+            return False
+        return any(_same_url(link, normalized) for link in self.given_urls)
 
     def storage(self):
         if self.store is None:
@@ -132,13 +146,15 @@ class ToolContext:
         run_id=None,
         batch_id=None,
         summary="",
+        session: Session | None = None,
     ) -> ToolResult:
         from gunther.actions_store import canonical_digest
 
         digest = canonical_digest(payload)
-        with session_scope(self.sessions) as session:
+        # A checkpoint owner must be able to roll back both writes together.
+        with nullcontext(session) if session is not None else session_scope(self.sessions) as db:
             approval = self.storage().create_approval(
-                session,
+                db,
                 session_id=self.session_id,
                 knowledge_base_id=self.knowledge_base_id,
                 run_id=run_id,
@@ -148,7 +164,7 @@ class ToolContext:
                 payload=payload,
                 batch_id=batch_id,
             )
-            session.flush()
+            db.flush()
             if approval.payload_digest != digest:
                 raise ValueError("Approval payload does not match its digest")
             card = approval_card(approval)
@@ -303,10 +319,12 @@ class ToolRegistry:
             try:
                 validate_args(spec.input_schema, call.args)
                 if spec.given_urls_only:
+                    from gunther.web_capture import normalize_web_url
+
                     url = normalize_web_url(call.args["url"]).url
-                    if ctx.tainted_by_external or not any(
-                        _same_url(link, url) for link in ctx.given_urls
-                    ):
+                    if ctx.is_paired_device:
+                        return ToolResult(error="Reviewed web fetches require the desktop.")
+                    if not ctx.may_fetch_directly(url):
                         run_id = ctx.begin_run(spec.name, "web", args={"url": url})
                         ctx.update_run(run_id, status="paused")
                         return ctx.approval(
@@ -340,6 +358,8 @@ class ToolRegistry:
 
 
 def _same_url(link: str, normalized: str) -> bool:
+    from gunther.web_capture import WebCaptureError, normalize_web_url
+
     try:
         return normalize_web_url(link).url == normalized
     except (WebCaptureError, ValueError):
@@ -357,6 +377,7 @@ def schema(fields: dict, *required: str) -> dict:
 
 def build_tool_registry(context: ToolContext) -> ToolRegistry:
     from gunther.tools import commands_tool, folders_tool, mcp_client, organize_tool, python_tool
+    from gunther.tools.deliverables import MAX_OUTPUTS
     from gunther.tools.web_tool import fetch_web
 
     registry = ToolRegistry(context)
@@ -371,6 +392,14 @@ def build_tool_registry(context: ToolContext) -> ToolRegistry:
                 {
                     "code": string,
                     "packages": strings,
+                    "artifact_ids": {
+                        **strings,
+                        "maxItems": MAX_OUTPUTS,
+                        "description": (
+                            "Verified IDs from this conversation. Each file is copied to "
+                            "inputs/artifacts/<name> for this run."
+                        ),
+                    },
                     "goal": string,
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 90},
                 },
@@ -440,7 +469,9 @@ def build_tool_registry(context: ToolContext) -> ToolRegistry:
     return registry
 
 
-RESUME_KINDS = frozenset({"packages_lookup", "packages", "web_url", "command", "mcp_call"})
+RESUME_KINDS = frozenset({
+    "packages_lookup", "packages", "web_url", "web_search", "command", "mcp_call",
+})
 
 
 def _resume(context, approval):

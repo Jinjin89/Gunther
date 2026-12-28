@@ -1,6 +1,6 @@
 import type { DigestCitation, SourceDigest, SourceDigestState } from "@gunther/contracts";
 import { ArrowUp, CircleAlert, LoaderCircle, RefreshCw, Sparkles } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { knowledgeApi } from "../../api";
 
 type Profile = SourceDigest["profile"];
@@ -30,8 +30,9 @@ function engineLabel(digest: SourceDigest): string {
 /**
  * A capture's summary. Each key point can open the passages it came from.
  */
-export function DigestCard({ sourceId, onWritten, onCite, onAsk }: {
+export function DigestCard({ sourceId, workspaceId, onWritten, onCite, onAsk }: {
   sourceId: string;
+  workspaceId?: string;
   onWritten?: () => void;
   onCite?: (digest: SourceDigest, citation: DigestCitation) => void;
   onAsk?: (question: string, submit: boolean) => void;
@@ -47,47 +48,45 @@ export function DigestCard({ sourceId, onWritten, onCite, onAsk }: {
   const onWrittenRef = useRef(onWritten);
   onWrittenRef.current = onWritten;
 
-  const load = useCallback(async () => {
-    const next = await knowledgeApi.sourceDigest(sourceId);
-    setStatus(next);
-    const waiting = next.state === "reading" || next.state === "writing";
-    // A summary may retitle a capture that still had a placeholder name.
-    if (wasWaiting.current && next.state === "ready") onWrittenRef.current?.();
-    wasWaiting.current = waiting;
-    return next;
-  }, [sourceId]);
-
   useEffect(() => {
     setStatus(null);
     setOpen(null);
     wasWaiting.current = false;
-  }, [sourceId]);
+  }, [sourceId, workspaceId]);
 
   useEffect(() => {
     let active = true;
     let timer: number | undefined;
     polls.current = 0;
-    const tick = () => {
-      void load().then((next) => {
+    const tick = async () => {
+      try {
+        const next = await knowledgeApi.sourceDigest(sourceId, workspaceId ? { workspaceId } : undefined);
         if (!active) return;
-        if ((next.state === "reading" || next.state === "writing") && polls.current < POLL_LIMIT) {
+        setStatus(next);
+        const waiting = next.state === "reading" || next.state === "writing";
+        // A summary may retitle a capture that still had a placeholder name.
+        if (wasWaiting.current && next.state === "ready") onWrittenRef.current?.();
+        wasWaiting.current = waiting;
+        if (waiting && polls.current < POLL_LIMIT) {
           polls.current += 1;
-          timer = window.setTimeout(tick, POLL_MS);
+          timer = window.setTimeout(() => void tick(), POLL_MS);
         }
-      }).catch(() => undefined);
+      } catch {
+        // The source remains readable if its summary is unavailable.
+      }
     };
-    tick();
+    void tick();
     return () => {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [follow, load]);
+  }, [follow, sourceId, workspaceId]);
 
   const writeAgain = async () => {
     setAsking(true);
     setError(null);
     try {
-      setStatus(await knowledgeApi.writeSourceDigest(sourceId));
+      setStatus(await knowledgeApi.writeSourceDigest(sourceId, workspaceId ? { workspaceId } : undefined));
       wasWaiting.current = true;
       setFollow((value) => value + 1);
     } catch (reason) {
@@ -126,6 +125,7 @@ export function DigestCard({ sourceId, onWritten, onCite, onAsk }: {
       <Sparkles size={14} />
       <h2>{text.heading}</h2>
       <span className="gx-digest-fill" />
+      {status.stale && <span className="gx-digest-status">Outdated</span>}
       {waiting
         ? <span className="gx-digest-status"><LoaderCircle className="spin" size={12} />Writing again…</span>
         : <button type="button" className="gx-icon-button" disabled={asking} onClick={() => void writeAgain()} title={status.stale ? "The source changed. Write the summary again" : "Write the summary again"} aria-label="Write the summary again"><RefreshCw size={13} /></button>}

@@ -1,5 +1,5 @@
 import type { ModelProvider, ModelsOverview } from "@gunther/contracts";
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ModelSettings } from "./ModelSettings";
@@ -76,6 +76,30 @@ describe("ModelSettings", () => {
     expect(api.saveModelRoles).toHaveBeenLastCalledWith({ ask: { model: "deepseek/deepseek-flash", effort: "max" } });
   });
 
+  it("shows the active auto protocol and keeps an override through testing and reopening", async () => {
+    api.modelsOverview.mockResolvedValue(overview({ providers: [{ ...deepseek, wireApi: "chat" }] }));
+    api.testProvider.mockResolvedValue({ ok: true, message: "Connected.", available: [] });
+    api.updateProvider.mockResolvedValue(overview({
+      providers: [{ ...deepseek, api: "responses", wireApi: "responses" }],
+    }));
+    const user = userEvent.setup();
+    render(<ModelSettings onNotify={vi.fn()} />);
+    const provider = await screen.findByRole("button", { name: /^DeepSeek/ });
+    await user.click(provider);
+    const protocol = screen.getByRole("combobox", { name: "Protocol" });
+    expect(protocol).toHaveValue("auto");
+    expect(screen.getByText("Active: Chat Completions")).toBeVisible();
+    await user.selectOptions(protocol, "responses");
+    expect(screen.queryByText("Active: Chat Completions")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Test connection" }));
+    expect(api.testProvider).toHaveBeenCalledWith(deepseek.id, expect.objectContaining({ api: "responses" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(api.updateProvider).toHaveBeenCalledWith(deepseek.id, expect.objectContaining({ api: "responses" }));
+    await user.click(provider);
+    await user.click(provider);
+    expect(screen.getByRole("combobox", { name: "Protocol" })).toHaveValue("responses");
+  });
+
   it("fetches the models a provider offers and adds one", async () => {
     api.testProvider.mockResolvedValue({ ok: true, message: "Connected, and the key works.", warning: null, available: ["deepseek-flash", "deepseek-v4-pro", "deepseek-v5-preview"], overview: overview() });
     api.updateProvider.mockResolvedValue(overview());
@@ -85,7 +109,7 @@ describe("ModelSettings", () => {
     expect(screen.getByText("from .env")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Fetch models" }));
     expect(api.testProvider).toHaveBeenCalledWith("deepseek", {
-      name: "DeepSeek", baseUrl: "https://api.deepseek.com", models: [
+      name: "DeepSeek", baseUrl: "https://api.deepseek.com", api: "auto", models: [
         { id: "deepseek-flash", label: "Flash", vision: null, dialect: null },
         { id: "deepseek-v4-pro", label: "V4 Pro", vision: null, dialect: null },
       ],
@@ -95,7 +119,7 @@ describe("ModelSettings", () => {
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(api.updateProvider).toHaveBeenCalledWith("deepseek", {
       name: "DeepSeek",
-      baseUrl: "https://api.deepseek.com",
+      baseUrl: "https://api.deepseek.com", api: "auto",
       models: [
         { id: "deepseek-flash", label: "Flash", vision: null, dialect: null },
         { id: "deepseek-v4-pro", label: "V4 Pro", vision: null, dialect: null },
@@ -114,7 +138,7 @@ describe("ModelSettings", () => {
     await userEvent.click(screen.getByRole("button", { name: "Add" }));
     await userEvent.click(screen.getByRole("button", { name: "Fetch models" }));
     expect(api.testProvider).toHaveBeenCalledWith("deepseek", {
-      name: "DeepSeek", baseUrl: "https://api.deepseek.com",
+      name: "DeepSeek", baseUrl: "https://api.deepseek.com", api: "auto",
       models: [{ id: "provided-model", label: "", vision: null, dialect: null }],
     });
     expect(api.updateProvider).not.toHaveBeenCalled();
@@ -133,6 +157,102 @@ describe("ModelSettings", () => {
     expect(api.updateProvider).not.toHaveBeenCalled();
     await userEvent.type(key, "{Enter}");
     expect(api.updateProvider).toHaveBeenCalledWith("deepseek", expect.objectContaining({ apiKey: "sk-new-0000000000009999" }));
+  });
+
+  it("requires a fresh key for a different server origin before testing or saving", async () => {
+    const user = userEvent.setup();
+    const updated = { ...deepseek, baseUrl: "https://gateway.example:8443/v1" };
+    api.testProvider.mockResolvedValue({ ok: true, available: [], message: "Connected.", wireApi: "chat" });
+    api.updateProvider.mockResolvedValue(overview({ providers: [updated] }));
+    render(<ModelSettings onNotify={vi.fn()} />);
+    await user.click(await screen.findByRole("button", { name: /^DeepSeek/ }));
+    const address = screen.getByLabelText("Base URL");
+    const test = screen.getByRole("button", { name: "Test connection" });
+    const fetchModels = screen.getByRole("button", { name: "Fetch models" });
+    const save = screen.getByRole("button", { name: "Save" });
+
+    fireEvent.change(address, { target: { value: "https://API.DEEPSEEK.COM:443/v2" } });
+    expect(save).toBeEnabled();
+    expect(test).toBeEnabled();
+    expect(screen.getByText("•••• 1234")).toBeVisible();
+    for (const value of ["http://api.deepseek.com", "https://api.deepseek.com:8443", updated.baseUrl]) {
+      fireEvent.change(address, { target: { value } });
+      expect(screen.getByRole("alert")).toHaveTextContent("Changing the server address clears the saved key");
+      expect(save).toBeDisabled();
+      expect(test).toBeDisabled();
+      expect(fetchModels).toBeDisabled();
+    }
+
+    expect(screen.queryByText("•••• 1234")).toBeNull();
+    const key = screen.getByLabelText("API key");
+    await user.type(key, "   {Enter}");
+    expect(api.testProvider).not.toHaveBeenCalled();
+    expect(api.updateProvider).not.toHaveBeenCalled();
+    await user.clear(key);
+    await user.type(key, "fresh-key");
+    await user.click(test);
+    expect(api.testProvider).toHaveBeenCalledWith(deepseek.id, expect.objectContaining({
+      baseUrl: updated.baseUrl, apiKey: "fresh-key", probeTools: true,
+    }));
+    await user.click(save);
+    expect(api.updateProvider).toHaveBeenCalledWith(deepseek.id, expect.objectContaining({
+      baseUrl: updated.baseUrl, apiKey: "fresh-key",
+    }));
+  });
+
+  it("clears the old key explicitly when a compatible provider moves to a keyless local server", async () => {
+    const provider: ModelProvider = {
+      ...deepseek, id: "compatible", kind: "compatible", name: "Gateway",
+      baseUrl: "https://gateway.example/v1", keySource: "saved", keyOptional: true,
+    };
+    const baseUrl = "http://127.0.0.1:11434/v1";
+    const local: ModelProvider = { ...provider, baseUrl, keySet: false, keyHint: null, keySource: "none" };
+    api.modelsOverview.mockResolvedValue(overview({ providers: [provider] }));
+    api.testProvider.mockResolvedValue({ ok: true, message: "Connected.", available: [] });
+    api.updateProvider.mockResolvedValue(overview({ providers: [local] }));
+    const user = userEvent.setup();
+    render(<ModelSettings onNotify={vi.fn()} />);
+    await user.click(await screen.findByRole("button", { name: /^Gateway/ }));
+    fireEvent.change(screen.getByLabelText("Base URL"), { target: { value: baseUrl } });
+    expect(screen.getByText(/leave blank for a keyless local server/i)).toBeVisible();
+    expect(screen.getByLabelText("API key")).toHaveValue("");
+    expect(screen.queryByText("•••• 1234")).toBeNull();
+
+    const test = screen.getByRole("button", { name: "Test connection" });
+    const fetchModels = screen.getByRole("button", { name: "Fetch models" });
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(test).toBeEnabled();
+    expect(fetchModels).toBeEnabled();
+    expect(save).toBeEnabled();
+    const cleared = expect.objectContaining({ baseUrl, apiKey: "" });
+    await user.click(test);
+    await user.click(fetchModels);
+    expect(api.testProvider).toHaveBeenNthCalledWith(1, provider.id, cleared);
+    expect(api.testProvider).toHaveBeenNthCalledWith(2, provider.id, cleared);
+    await user.click(save);
+    expect(api.updateProvider).toHaveBeenCalledWith(provider.id, cleared);
+  });
+
+  it.each([
+    ["responses", true, "Responses"],
+    ["messages", true, "Messages"],
+    ["chat", true, "Chat"],
+    ["chat", false, "Chat · Text fallback"],
+  ] as const)("shows the tested %s protocol and native tool support (%s)", async (wireApi, nativeTools, label) => {
+    const provider = { ...deepseek, kind: "compatible" as const, name: "Gateway" };
+    api.modelsOverview.mockResolvedValue(overview({ providers: [provider] }));
+    api.testProvider.mockResolvedValue({
+      ok: true, available: [], message: "Connected.", wireApi,
+      probe: { probedApi: wireApi, nativeTools },
+    });
+    render(<ModelSettings onNotify={vi.fn()} />);
+    await userEvent.click(await screen.findByRole("button", { name: /^Gateway/ }));
+    await userEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    expect(api.testProvider).toHaveBeenCalledWith(provider.id, expect.objectContaining({
+      api: "auto", probeTools: true,
+    }));
+    expect(await screen.findByText(`Protocol: ${label}`)).toBeVisible();
+    expect(api.updateProvider).not.toHaveBeenCalled();
   });
 
   it("refuses an address that cannot work", async () => {

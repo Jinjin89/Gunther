@@ -1,4 +1,6 @@
-import type { ConversationContext, OutputSection, ResearchUsed } from "@gunther/contracts";
+import type {
+  AskPlanItemOut, AskRetryOptions, ConversationContext, OutputSection, ResearchUsed, SessionMessage,
+} from "@gunther/contracts";
 import {
   BookOpen, ChevronRight, CircleAlert, ClipboardCheck, Code2, Cpu, FilePenLine, FolderOutput,
   FolderPlus, Globe2, Library, ListChecks, LoaderCircle, PenLine, Plug,
@@ -118,6 +120,41 @@ export function AnswerBody({ content, numbers, onCitation, supportNotes, coverag
   </div>;
 }
 
+export function ChecklistFailures({ context }: { context: ConversationContext }) {
+  const failures = context.checklistFailures ?? [];
+  if (!failures.length) return null;
+  return <details className="gx-ask-failures" onClick={(event) => event.stopPropagation()}>
+    <summary>{failures.length} checklist {failures.length === 1 ? "item" : "items"} unmet</summary>
+    <ul>{failures.map(({ item, why }, index) => <li key={index}>
+      <strong dir="auto">{item}</strong>{why && <p dir="auto">{why}</p>}
+    </li>)}</ul>
+  </details>;
+}
+
+/** A repair is a new question about this particular saved answer, including on older turns. */
+export function AnswerGaps({ message, onAsk }: {
+  message: SessionMessage;
+  onAsk: (question: string, options: AskRetryOptions) => void;
+}) {
+  const { context } = message;
+  if (message.role !== "assistant" || context.interrupted || context.modelError) return null;
+  const unsupported = context.coverage?.claims.filter(({ verdict }) =>
+    verdict === "not" || verdict === "unsourced" || verdict === "partly",
+  ).length ?? 0;
+  const unmet = context.checklistFailures?.length ?? 0;
+  if (!unsupported && !unmet) return null;
+  return <div className="gx-answer-gaps" role="group" aria-label="Answer issues">
+    <div>
+      {unsupported > 0 && <span>{unsupported} {unsupported === 1 ? "claim" : "claims"} unsupported</span>}
+      <ChecklistFailures context={context} />
+    </div>
+    {!context.excludedFromContext && <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" onClick={(event) => {
+      event.stopPropagation();
+      onAsk("Verify and fix", { fixMessageId: message.id });
+    }}>Fix them</button>}
+  </div>;
+}
+
 /** "Used: Compare sources": the skill an answer followed, beside the model line. */
 export function usedSkill(skill: NonNullable<ConversationContext["skill"]>): string {
   return `Used: ${skill.title}${skill.auto ? " (picked by Ask)" : ""}`;
@@ -155,6 +192,22 @@ function StepError({ error }: { error: string }) {
   </details>;
 }
 
+const sentences = typeof Intl.Segmenter === "function"
+  ? new Intl.Segmenter(undefined, { granularity: "sentence" }) : null;
+
+function StepDraft({ text }: { text: string }) {
+  const full = text.trim();
+  const first = sentences?.segment(full).containing(0)?.segment.trim() ?? full;
+  return <details className="gx-step-draft" onClick={(event) => event.stopPropagation()}>
+    <summary>
+      <ChevronRight size={12} aria-hidden="true" />
+      <span className="gx-step-preview" dir="auto">{first}</span>
+      <span className="gx-step-expanded">Step introduction</span>
+    </summary>
+    <div dir="auto">{full}</div>
+  </details>;
+}
+
 /** What the agent did to answer, including the time spent on each action. */
 export function AgentSteps({ steps }: { steps: AnswerStep[] }) {
   if (!steps.length) return null;
@@ -168,13 +221,15 @@ export function AgentSteps({ steps }: { steps: AnswerStep[] }) {
       const result = running || error || action ? null : stepResult(step);
       const detail = result === 0 ? "nothing found" : typeof result === "number"
         ? `${result} ${result === 1 ? "result" : "results"}` : result;
-      return <li key={index} className={error ? "is-error" : ""}>
+      return <li key={step.stepId ?? step.callId ?? index} className={error ? "is-error" : ""}>
         {running ? <LoaderCircle size={12} className="spin" /> : error ? <CircleAlert size={12} /> : <Icon size={12} />}
         <span>{running ? runningLabel(step.label) : step.label}</span>
         {detail !== null && <small>{detail}</small>}
         {!running && typeof elapsed === "number" && Number.isFinite(elapsed) && elapsed >= 0 &&
           <small className="gx-step-duration">{(elapsed / 1000).toFixed(1)}s</small>}
         {error && <StepError error={error} />}
+        {step.note && <div className="gx-step-note" dir="auto">{step.note}</div>}
+        {step.draftText?.trim() && <StepDraft text={step.draftText} />}
       </li>;
     })}
   </ol>;
@@ -215,18 +270,50 @@ export function ResearchPlan({ context }: { context: ConversationContext }) {
   </details>;
 }
 
+export function AnswerHistory({ context }: { context: ConversationContext }) {
+  return <>
+    {context.excludedFromContext && <p className="gx-rebuilt-note" role="note">Not in current context</p>}
+    {context.rebuiltNotice && <p className="gx-rebuilt-note" role="note" dir="auto">{context.rebuiltNotice}</p>}
+    <ResearchPlan context={context} />
+    <AgentSteps steps={context.steps ?? []} />
+  </>;
+}
+
+const planStates: Record<AskPlanItemOut["state"], string> = {
+  open: "Open", supported: "Supported", contested: "Contested", gap: "Gap",
+};
+
+function AnswerPlan({ items }: { items: AskPlanItemOut[] }) {
+  return <ol className="gx-answer-plan" aria-label="Research plan">
+    {items.map(({ id, text, state, refs }) => <li key={id}>
+      <span className="gx-plan-state" data-state={state}>{planStates[state]}</span>
+      <div dir="auto">{text}
+        {refs.map((ref) => <span key={ref} className="gx-plan-ref" role="img"
+          aria-label={`Evidence reference ${ref}`}>[{ref}]</span>)}
+      </div>
+    </li>)}
+  </ol>;
+}
+
 /** The answer while it is being written: the searches so far, then the text as it arrives. */
 export function LiveAnswer({ state, className = "" }: { state: LiveAnswerState; className?: string }) {
   const activeStep = state.steps.filter((step) => step.running).at(-1);
-  return <article className={`conversation-message role-assistant is-live ${className}`} aria-live="polite" aria-busy="true">
+  return <article className={`conversation-message role-assistant is-live ${className}`} aria-live="polite" aria-busy={!state.checking}>
     <div className="message-author"><span className="assistant-mark"><BrandMark size={14} busy /></span><span>Gunther</span></div>
-    {state.research && <LiveResearch research={state.research} />}
+    {state.planItems?.length ? <AnswerPlan items={state.planItems} />
+      : state.research && <LiveResearch research={state.research} />}
     <AgentSteps steps={state.steps} />
-    {state.text
-      ? <>
-        <div className="message-body"><AnswerBody content={state.text} numbers={[]} hideCitations /></div>
-        {activeStep && <div className="live-wait" role="status"><span><i /><i /><i /></span><small>{runningLabel(activeStep.label)}…</small></div>}
-      </>
-      : <div className="live-wait"><span><i /><i /><i /></span><small>{state.steps.length ? "Reading what it found…" : "Working out what to look up…"}</small></div>}
+    {state.text && <div className="message-body">
+      <AnswerBody content={state.text} numbers={[]} hideCitations />
+    </div>}
+    {state.checking
+      ? <div className="live-wait gx-claim-check" role="status">
+        <ClipboardCheck size={13} aria-hidden="true" /><small>Checking claims…</small>
+      </div>
+      : (!state.text || activeStep) && <div className="live-wait" role="status">
+        <span><i /><i /><i /></span>
+        <small>{activeStep && state.text ? runningLabel(activeStep.label) + "…"
+          : state.steps.length ? "Reading what it found…" : "Working out what to look up…"}</small>
+      </div>}
   </article>;
 }

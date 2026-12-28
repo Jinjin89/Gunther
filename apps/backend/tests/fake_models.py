@@ -7,12 +7,14 @@ request, and can enforce a provider's rules, e.g. GLM refusing ``medium``.
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import closing
 from pathlib import Path
 from threading import Lock
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -55,7 +57,24 @@ def api_error(kind: type[openai.APIStatusError], status: int, message: str) -> E
     return kind(message, response=response, body={"error": {"message": message}})
 
 
-def _chunks(content: str, reasoning: str | None, finish: str) -> Iterator[ChatCompletionChunk]:
+def _calls(reply: dict[str, Any], number: int) -> list[dict[str, Any]]:
+    """Accept both the SDK shape and the shorter form used by scripted conversations."""
+    calls = []
+    for index, call in enumerate(reply.get("tool_calls") or reply.get("calls") or []):
+        function = call.get("function", call)
+        raw = function.get("arguments", function.get("args", {}))
+        calls.append({
+            "id": call.get("id") or call.get("call_id") or f"call_{number}_{index}",
+            "name": function["name"],
+            "arguments": raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False),
+        })
+    return calls
+
+
+def _chunks(
+    content: str, reasoning: str | None, finish: str,
+    calls: list[dict[str, Any]] | None = None, usage: dict[str, Any] | None = None,
+) -> Iterator[ChatCompletionChunk]:
     def chunk(delta: dict[str, Any], finish_reason: str | None = None) -> ChatCompletionChunk:
         return ChatCompletionChunk.model_validate(
             {
@@ -64,6 +83,7 @@ def _chunks(content: str, reasoning: str | None, finish: str) -> Iterator[ChatCo
                 "created": 0,
                 "model": "fake",
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+                **({"usage": usage} if finish_reason and usage else {}),
             }
         )
 
@@ -71,7 +91,63 @@ def _chunks(content: str, reasoning: str | None, finish: str) -> Iterator[ChatCo
         yield chunk({"role": "assistant", "reasoning_content": reasoning})
     for start in range(0, len(content), 7):
         yield chunk({"content": content[start : start + 7]})
+    for index, call in enumerate(calls or []):
+        yield chunk({"tool_calls": [{
+            "index": index, "id": call["id"], "type": "function",
+            "function": {"name": call["name"], "arguments": ""},
+        }]})
+        raw = call["arguments"]
+        for start in range(0, len(raw), 7):
+            yield chunk({"tool_calls": [{
+                "index": index, "function": {"arguments": raw[start : start + 7]},
+            }]})
     yield chunk({}, finish)
+
+
+def _events(
+    reply: dict[str, Any], calls: list[dict[str, Any]], number: int,
+) -> Iterator[SimpleNamespace]:
+    """Mirror the SDK's streamed Responses objects, with separate item and call IDs."""
+    output: list[dict[str, Any]] = []
+    if reply.get("reasoning"):
+        output.append({"type": "reasoning", "encrypted_content": reply["reasoning"], "summary": []})
+    if content := reply.get("content"):
+        output.append({
+            "type": "message", "role": "assistant", "phase": reply.get("phase", "final_answer"),
+            "content": [{"type": "output_text", "text": content, "annotations": []}],
+        })
+    for call in calls:
+        output.append({
+            "type": "function_call", "name": call["name"], "call_id": call["id"],
+            "arguments": call["arguments"],
+        })
+    for index, item in enumerate(output):
+        item["id"] = f"item_{number}_{index}"
+        item["status"] = "completed"
+        fields = {"output_index": index, "item_id": item["id"]}
+        initial = dict(item, status="in_progress")
+        if item["type"] == "message":
+            initial["content"] = []
+        if item["type"] == "function_call":
+            initial["arguments"] = ""
+        yield SimpleNamespace(type="response.output_item.added", item=initial, **fields)
+        if item["type"] in {"message", "function_call"}:
+            if item["type"] == "message":
+                event = "response.output_text.delta"
+                value = item["content"][0]["text"]
+                fields.update(phase=item["phase"], content_index=0)
+            else:
+                event = "response.function_call_arguments.delta"
+                value = item["arguments"]
+            for start in range(0, len(value), 7):
+                yield SimpleNamespace(type=event, delta=value[start : start + 7], **fields)
+        yield SimpleNamespace(type="response.output_item.done", item=item, **fields)
+    incomplete = reply.get("finish") == "length"
+    status = "incomplete" if incomplete else "completed"
+    result = SimpleNamespace(
+        id=f"resp_{number}", status=status, output=output, usage=reply.get("usage"),
+    )
+    yield SimpleNamespace(type="response." + status, response=result)
 
 
 class FakeProvider:
@@ -98,13 +174,18 @@ class FakeProvider:
     def completions(self) -> FakeProvider:
         return self
 
+    @property
+    def responses(self) -> FakeProvider:
+        return self
+
     def factory(self, _model: ModelInfo) -> FakeProvider:
         return self
 
-    def create(self, **request: Any) -> Iterator[ChatCompletionChunk]:
+    def create(self, **request: Any) -> Iterator[ChatCompletionChunk | SimpleNamespace]:
         # Reserve the reply in request order. Rules and replies can wait on other calls.
         with self._lock:
             self.requests.append(request)
+            number = len(self.requests)
             reply: Any = (
                 self.replies.pop(0) if len(self.replies) > 1 else (self.replies or ["OK"])[0]
             )
@@ -126,8 +207,12 @@ class FakeProvider:
             raise reply
         if isinstance(reply, str):
             reply = {"content": reply}
+        calls = _calls(reply, number)
+        if "input" in request:
+            return _events(reply, calls, number)
         return _chunks(
-            reply.get("content", ""), reply.get("reasoning"), reply.get("finish", "stop")
+            reply.get("content", ""), reply.get("reasoning"),
+            reply.get("finish", "tool_calls" if calls else "stop"), calls, reply.get("usage"),
         )
 
 
@@ -223,8 +308,6 @@ def is_sentence_checking(request: dict[str, Any]) -> bool:
 
 
 def _quiet_sentence_check(request: dict[str, Any]) -> dict[str, Any]:
-    import re
-
     prompt = str(request["messages"][-1]["content"])
     return {
         "sentences": [
@@ -258,6 +341,147 @@ def is_framing(request: dict[str, Any]) -> bool:
     return FRAMER_MARK in tail and '"title": "Frame"' in tail
 
 
+def _body(value: Any) -> str:
+    if isinstance(value, list):
+        return "\n".join(str(part.get("text", "")) for part in value if isinstance(part, dict))
+    return str(value or "")
+
+
+def _messages(request: dict[str, Any]) -> list[dict[str, Any]]:
+    """A read-only role/content view of the two SDK wire formats."""
+    if "messages" in request:
+        return request["messages"]
+    messages = []
+    for item in request.get("input", []):
+        if item.get("type") == "function_call_output":
+            messages.append({"role": "tool", "content": _body(item["output"])})
+        elif item.get("role"):
+            messages.append({**item, "content": _body(item.get("content"))})
+    return messages
+
+
+def _json_dicts(body: str) -> Iterator[dict[str, Any]]:
+    """Tools and user data may wrap one or more JSON records in text."""
+    decoder = json.JSONDecoder()
+    offset = 0
+    while (start := body.find("{", offset)) >= 0:
+        try:
+            obj, offset = decoder.raw_decode(body, start)
+        except ValueError:
+            offset = start + 1
+        else:
+            if isinstance(obj, dict):
+                yield obj
+
+
+def _passages(
+    request: dict[str, Any], *, latest_search: bool = False,
+) -> dict[int, list[str]]:
+    found: dict[int, list[str]] = {}
+
+    def collect(value: Any) -> None:
+        if isinstance(value, list):
+            for entry in value:
+                collect(entry)
+        elif isinstance(value, dict):
+            ref = value.get("ref")
+            if isinstance(ref, int):
+                for key in ("text", "excerpt", "preview", "snippet", "context", "passage"):
+                    part = value.get(key)
+                    if isinstance(part, str) and part.strip():
+                        found.setdefault(ref, []).append(part.strip())
+            for entry in value.values():
+                collect(entry)
+
+    if latest_search:
+        collect(library_search_result(request, allow_disabled=True).get("results", []))
+        return found
+
+    for message in _messages(request):
+        if message["role"] not in {"tool", "user"}:
+            continue
+        body = _body(message.get("content"))
+        if message["role"] == "user":
+            if "<selected_sources>" in body:
+                body = body.partition("<selected_sources>")[2].partition("</selected_sources>")[0]
+            elif body.startswith("Quoted conversation data"):
+                body = body[body.find("{"):] if "{" in body else ""
+            else:
+                body = ""
+        for obj in _json_dicts(body):
+            collect(obj)
+        for number, passage in re.findall(r"^\[(\d+)\]\s+(.+)$", body, re.M):
+            found.setdefault(int(number), []).append(passage)
+    return found
+
+
+def _audit_report(
+    request: dict[str, Any], audit: dict[str, Any], checked: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Supply proofs from the disclosed snapshots without modifying explicit fake verdicts."""
+    excerpts = _passages(request)
+    for key, passages in audit["pinnedExcerpts"].items():
+        excerpts.setdefault(int(key), []).extend(passages)
+    overrides = {row["n"]: row for row in (checked or {}).get("sentences", [])}
+    rows = []
+    for claim in audit["claims"]:
+        n, refs = claim["n"], claim["refs"]
+        row = overrides.get(n, {})
+        proof = []
+        for ref in refs:
+            spans = [part for part in excerpts.get(ref, []) if part.strip()]
+            if spans:
+                # Complete pinned text is a valid quote even for a paraphrased claim.
+                # For sections containing Markdown tables, quote a prose paragraph rather
+                # than spanning across a table block.
+                quote = max(
+                    enumerate(spans),
+                    key=lambda pair: (pair[1] in claim["text"], pair[0]),
+                )[1]
+                if "\n\n" in quote and "|" in quote:
+                    prose = [
+                        part.strip() for part in quote.split("\n\n")
+                        if part.strip() and "|" not in part
+                    ]
+                    if prose:
+                        quote = max(prose, key=len)
+                proof.append({"ref": ref, "kind": "quote", "quote": quote})
+        fallback = "supported" if refs else "nonfactual"
+        rows.append({"n": n, "support": proof, "verdict": fallback, **row})
+    checks = (checked or {}).get("checklist")
+    if checks is None:
+        checks = [{"item": task["item"], "passed": True} for task in audit["checklist"]]
+    return {"sentences": rows, "checklist": checks}
+
+
+def _plan_call(plan: dict[str, Any]) -> dict[str, Any]:
+    """Express legacy test inputs as one native call, without changing the fixture."""
+    if "calls" in plan or "tool_calls" in plan:
+        return plan
+    action = plan.get("action", plan.get("name", ""))
+    args = dict(plan.get("args") or plan.get("arguments") or {})
+    query = plan.get("query", "")
+    if action == "search_library":
+        args["query"] = query or args.get("query") or "the question"
+    elif action == "search_web":
+        args["queries"] = plan.get("queries") or args.get("queries") or [query]
+    elif action in {"read_source", "outline"}:
+        number, _, at = query.partition(" ")
+        args["ref"] = plan.get("ref") or args.get("ref") or int(number.strip("[]") or 1)
+        if action == "read_source" and at:
+            args["at"] = at
+    elif action == "run_python":
+        for key in ("goal", "code", "inputs", "packages", "artifact_ids"):
+            if key in plan:
+                args[key] = plan[key]
+    elif action == "web.fetch" and query:
+        args.setdefault("url", query)
+    if plan.get("note"):
+        args["note"] = plan["note"]
+    call = {"name": action.replace(".", "_"), "arguments": args}
+    return {"calls": [call]}
+
+
 def agent_replies(
     answer: Reply,
     *plans: dict[str, Any],
@@ -284,14 +508,26 @@ def agent_replies(
     function of the request, returning a dict or text) says otherwise.
     """
 
-    import json
-
     queue = list(plans) or [
         {"action": "search_library", "query": ""},
         {"action": "answer"},
     ]
 
     def reply(request: dict[str, Any]) -> Any:
+        if any(tool.get("function", tool).get("name") == "report_checks"
+               for tool in request.get("tools", [])):
+            messages = _messages(request)
+            last = messages[-1]
+            if last["role"] == "user":
+                for data in _json_dicts(_body(last.get("content"))):
+                    if "draftHash" in data and "claims" in data:
+                        found = checked(request) if callable(checked) else checked
+                        args = _audit_report(request, data, found)
+                        return {"calls": [{"name": "report_checks", "arguments": args}]}
+            plan = queue.pop(0) if queue else {"action": "answer"}
+            if plan.get("action") != "answer":
+                return _plan_call(plan)
+            return answer(request) if callable(answer) else answer
         if is_planning(request):
             plan = queue.pop(0) if len(queue) > 1 else queue[0]
             return json.dumps(plan)
@@ -331,21 +567,39 @@ def agent_replies(
     return reply
 
 
-def cite_search_pool(request: dict[str, Any]) -> str:
-    """Give retrieval fixtures an answer with citations to their actual passages."""
+def library_search_result(
+    request: dict[str, Any], *, allow_disabled: bool = False,
+) -> dict[str, Any]:
+    """Read the library observation shared by the answer and its private audit."""
+    tool = next(message for message in reversed(_messages(request)) if message["role"] == "tool")
+    result = json.loads(_body(tool["content"]))
+    if allow_disabled and result.get("code") == "disabled":
+        return {"results": []}
+    assert result["status"] == "ok", result
+    return result
 
-    pool = str(request["messages"][-1]["content"]).partition("\nThe pool:\n")[2]
-    refs = re.findall(r"^\[(\d+)\] \(", pool, flags=re.M)
-    citations = "".join(f"[{ref}]" for ref in refs)
-    return f"Retrieved evidence {citations}." if refs else "No evidence found."
+
+def cite_search_pool(request: dict[str, Any]) -> str:
+    """Cite only this search, even when earlier turns disclosed other passages."""
+    refs = _passages(request, latest_search=True)
+    if not refs:
+        return "No evidence found."
+    return "Retrieved evidence " + "".join(f"[{ref}]" for ref in refs) + "."
 
 
 def ask_from_search(client, session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """Use a test model to cite the pool when a route fixture is testing retrieval."""
-
+    """Exercise retrieval with the route's question, independently of small-scope preloading."""
     service = client.app.state.knowledge_service
-    fake = FakeProvider(agent_replies(cite_search_pool))
-    with patch.object(service, "models", gateway(fake)):
+    fake = FakeProvider(agent_replies(
+        cite_search_pool,
+        {"action": "search_library", "query": payload["content"]},
+        {"action": "answer"},
+    ))
+    with (
+        patch.object(service, "models", gateway(fake)),
+        patch.object(service, "preload_scope_evidence", return_value=([], "")),
+        patch.object(service, "_brief_background", False, create=True),
+    ):
         return ask_turn(client, session_id, payload)
 
 
