@@ -1,4 +1,8 @@
-import type { FeedItemOut, FeedItemsPageOut, FeedSubscriptionOut } from "@gunther/contracts";
+import type {
+  FeedCatalogEntryOut, FeedContentBlockOut, FeedItemOut, FeedItemsPageOut, FeedPreferencesOut, FeedReaderOut,
+  FeedSubscriptionOut, FeedTranslationOut,
+} from "@gunther/contracts";
+import { createHash, webcrypto } from "node:crypto";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -6,6 +10,7 @@ import { ApiRequestError, requestResponse } from "../api";
 import { feedsApi, refreshDueFeeds } from "../feedsApi";
 import { saveBlob } from "../saveBlob";
 import { makeBase } from "../test/fixtures";
+import { openSettings } from "../components/SettingsLayout";
 import { FeedsPage } from "./FeedsPage";
 import { HomePage } from "./HomePage";
 
@@ -28,13 +33,19 @@ const api = vi.mocked(feedsApi);
 const workspaceId = "wsp_desk";
 const bases = [makeBase({ id: "design", title: "Design" }), makeBase({ id: "ecology", title: "Ecology" })];
 const stamp = "2026-12-26T08:30:00Z";
+const provenance = {
+  catalogId: null, domain: null, language: null, readerPolicy: "manual",
+} as const;
+
 const stream: FeedSubscriptionOut = {
+  ...provenance,
   id: "s1", adapter: "rss_atom", category: "papers", title: "Field notes", config: {}, siteUrl: null, finalUrl: null,
   knowledgeBaseId: "design", libraryTitle: "Design", refreshIntervalMinutes: 240, lastFetchedAt: stamp, retryAfter: null,
   lastStatus: "ok", lastError: null, skippedEntriesCount: 0, unreadCount: 3, enabled: true,
   createdAt: stamp, updatedAt: stamp,
 };
 const blogStream: FeedSubscriptionOut = {
+  ...provenance,
   id: "s2", adapter: "page_links", category: "articles", title: "Engineering Notes", config: {}, siteUrl: null, finalUrl: null,
   knowledgeBaseId: null, libraryTitle: null, refreshIntervalMinutes: 60, lastFetchedAt: stamp, retryAfter: null,
   lastStatus: "ok", lastError: null, skippedEntriesCount: 0, unreadCount: 1, enabled: true,
@@ -50,10 +61,12 @@ function entry(id: string, title: string, partial: Partial<FeedItemOut> = {}): F
     state: "unread", bookmarked: false, versionDigest: `v-${id}`, subscriptionIds: [stream.id],
     sources: [{ subscriptionId: stream.id, title: stream.title, adapter: stream.adapter, category: stream.category, knowledgeBaseId: "design" }],
     categories: ["papers"], media: [], readingMinutes: null, blocks: [], images: [], hasReaderCache: false,
+    language: "en", depth: "summary", readerCapability: "web", translation: null,
     libraryMatches: [], extra: {}, ...partial,
   };
 }
 const first = entry("one", "Reading the landscape", {
+  readerCapability: "arxiv_html", depth: "abstract",
   publishedAt: "2026-12-25T00:00:00Z", summary: "#### METHODS\nWe recorded the paths.\n\n#### RESULTS\nTwo crossed.",
   venue: "Public spaces", identifiers: ["doi:10.1000/123", "arxiv:2612.12345", "pmid:101"],
   pdfUrl: "https://papers.example/one.pdf",
@@ -74,7 +87,7 @@ function page(items: FeedItemOut[], nextCursor: string | null = null): FeedItems
     for (const cat of new Set(item.categories)) byCategory[cat] = (byCategory[cat] ?? 0) + 1;
   }
   return {
-    items, nextCursor, counts: {
+    items, nextCursor, hasModel: true, counts: {
       unread: items.filter((item) => item.state === "unread").length,
       saved: items.filter((item) => item.bookmarked).length,
       all: items.length,
@@ -82,6 +95,22 @@ function page(items: FeedItemOut[], nextCursor: string | null = null): FeedItems
     },
   };
 }
+function block(kind: FeedContentBlockOut["kind"], text: string, extra: Partial<FeedContentBlockOut> = {}): FeedContentBlockOut {
+  return {
+    kind, text, level: null, items: [], ordered: false, runs: [], itemRuns: [], caption: null, headers: [], rows: [],
+    url: null, alt: null, links: [], ...extra,
+  };
+}
+
+function translated(item: FeedItemOut, changes: Partial<FeedTranslationOut> = {}): FeedTranslationOut {
+  return {
+    itemId: item.id, scope: "card", targetLanguage: "zh", sourceLanguage: "en",
+    title: "城市与自然", summary: changes.scope === "article" ? null : "观察路线。", blocks: [],
+    model: "Analysis", truncated: false,
+    cached: true, createdAt: stamp, ...changes,
+  };
+}
+
 function setup() {
   const props = {
     workspaceId, onWorkspaceConflict: vi.fn(), bases, onNotify: vi.fn(), onAskFromFeeds: vi.fn(),
@@ -100,6 +129,15 @@ const ready = () => screen.findByRole("button", { name: first.title });
 
 beforeEach(() => {
   vi.stubGlobal("innerWidth", 1280);
+  vi.stubGlobal("crypto", webcrypto);
+  vi.spyOn(feedsApi, "getPreferences").mockResolvedValue({ displayMode: "original", readingLanguage: null });
+  vi.spyOn(feedsApi, "savePreferences").mockImplementation(async (changes) => ({
+    displayMode: changes.displayMode ?? "original", readingLanguage: changes.readingLanguage ?? null,
+  }));
+  vi.spyOn(feedsApi, "getCatalog").mockResolvedValue({ entries: [], bridgeConfigured: false });
+  vi.spyOn(feedsApi, "translateCards").mockResolvedValue({ translations: [], skippedIds: [] });
+  vi.spyOn(feedsApi, "translateArticle").mockResolvedValue(translated(first, { scope: "article" }));
+  vi.spyOn(feedsApi, "getCachedTranslation").mockRejectedValue(new ApiRequestError("No cached translation", 404));
   vi.spyOn(feedsApi, "preview");
   vi.spyOn(feedsApi, "subscribe");
   vi.spyOn(feedsApi, "getBridgeSettings").mockResolvedValue({
@@ -115,14 +153,19 @@ beforeEach(() => {
   vi.spyOn(feedsApi, "loadImageBlob").mockResolvedValue(new Blob(["png"], { type: "image/png" }));
   vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:http://127.0.0.1/img-1");
   vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
-  vi.spyOn(feedsApi, "loadReader").mockResolvedValue({
-    itemId: second.id, url: second.url, finalUrl: second.url, host: second.host, title: second.title, byline: "A. Author",
-    blocks: [
-      { kind: "heading", text: "Overview", level: 2, items: [], url: null, alt: null, links: [] },
-      { kind: "paragraph", text: "Clean full article text.", level: null, items: [], url: null, alt: null, links: [] },
-    ],
-    images: [{ kind: "image", text: "", level: null, items: [], url: "https://cdn.example/photo.jpg", alt: "City map", links: [] }],
-    truncated: false, cached: false, wordCount: 420, readingMinutes: 2,
+  vi.spyOn(feedsApi, "loadReader").mockImplementation(async (_workspace, itemId): Promise<FeedReaderOut> => {
+    const item = [first, second, third].find((entry) => entry.id === itemId)!;
+    return {
+      itemId, contentDigest: "reader-" + itemId, language: "en",
+      url: item.url, finalUrl: item.url, host: item.host, title: item.title, byline: "A. Author",
+      sourceKind: item.readerCapability === "arxiv_html" ? "arxiv_html" : "web",
+      blocks: [
+        block("heading", "Overview", { level: 2 }),
+        block("paragraph", "Clean full article text."),
+      ],
+      images: [block("image", "", { url: "https://cdn.example/photo.jpg", alt: "City map" })],
+      truncated: false, cached: false, wordCount: 420, readingMinutes: 2,
+    };
   });
   vi.spyOn(feedsApi, "updateSubscription").mockResolvedValue({ ...stream, category: "articles" });
   vi.spyOn(feedsApi, "deleteSubscription").mockResolvedValue(undefined);
@@ -133,8 +176,267 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-describe("Feeds v2", () => {
-  it("opens Web-first SubscribeSheet without Default Library Inbox and binds preview/subscribe to workspace", async () => {
+describe("Feeds Pro", () => {
+  it("filters Discover locally and keeps catalog identity and cadence after preview", async () => {
+    const source: FeedCatalogEntryOut = {
+      id: "indexed", title: "Clinical letters", titleZh: "临床通讯", domain: "medicine", authority: "journal",
+      publisher: "Science desk", description: "Reports from practice", descriptionZh: "临床研究", language: "en",
+      category: "papers", expectedDepth: "abstract", adapter: "europe_pmc", config: { query: "medicine" },
+      requiresBridge: false, reason: "Indexed records", verifiedAt: stamp, refreshIntervalMinutes: 60,
+    };
+    const channel: FeedCatalogEntryOut = {
+      ...source, id: "economy", title: "Quarterly bulletin", titleZh: "季度公报", requiresBridge: true,
+      language: "zh", domain: "finance_macro", adapter: "rsshub", config: { route: "reports" },
+    };
+    api.getCatalog.mockResolvedValue({ entries: [source, channel], bridgeConfigured: false });
+    api.preview.mockResolvedValue({
+      adapter: source.adapter, suggestedTitle: source.title, suggestedCategory: source.category,
+      discoveryMethod: null, warning: null, siteUrl: null, finalUrl: null, resolvedConfig: source.config,
+      discoveredFeeds: [], entries: [first], skippedCount: 0,
+    });
+    api.subscribe.mockResolvedValue({ ...stream, catalogId: source.id });
+    const { user } = setup();
+    await ready();
+    await user.click(button("Follow"));
+    const sheet = within(screen.getByRole("dialog", { name: "Subscribe" }));
+    expect(sheet.getByRole("button", { name: "Discover" })).toHaveAttribute("aria-pressed", "true");
+    await user.click(await sheet.findByText(/Optional RSSHub channels/));
+    expect(sheet.getByRole("button", { name: /Set up RSSHub bridge/ })).toBeVisible();
+    await user.click(sheet.getByRole("button", { name: "Medicine" }));
+    expect(sheet.queryByText(/Quarterly bulletin/)).toBeNull();
+    await user.click(within(sheet.getByRole("group", { name: "Catalog language" })).getByRole("button", { name: "EN" }));
+    await user.type(sheet.getByRole("searchbox"), "临床");
+    expect(sheet.getByText(/Clinical letters/)).toBeVisible();
+    expect(api.getCatalog).toHaveBeenCalledOnce();
+    await user.click(sheet.getByRole("button", { name: "Preview" }));
+    expect(api.preview).toHaveBeenCalledWith(workspaceId, { adapter: source.adapter, config: source.config });
+    await user.click(sheet.getByRole("button", { name: "Subscribe" }));
+    expect(api.subscribe).toHaveBeenCalledWith(workspaceId, expect.objectContaining({
+      adapter: source.adapter, config: source.config, category: source.category, catalogId: source.id,
+      domain: source.domain, refreshIntervalMinutes: 60, readerPolicy: "manual",
+    }));
+  });
+
+  it("uses scalar offsets for inline links, rejects unsafe runs and keeps tables and figures in article order", async () => {
+    const href = "https://papers.example/details";
+    const photo = block("image", "", { url: "https://cdn.example/map.jpg", caption: "River map", alt: "River" });
+    api.listItems.mockResolvedValue(page([{ ...first, language: "other", blocks: [
+      block("heading", "Context"),
+      block("paragraph", "🧭读 docs here", {
+        runs: [{ start: 3, end: 7, marks: ["strong", "code"], href }],
+        links: [{ text: "legacy link", url: href }],
+      }),
+      block("heading", "Measurements"),
+      block("paragraph", "unsafe", { runs: [{ start: 0, end: 6, marks: ["em"], href: "javascript:alert(1)" }] }),
+      block("paragraph", "short", { runs: [{ start: 1, end: 100, marks: ["strong"], href }] }),
+      photo,
+      block("table", "", { headers: ["Site", "Count"], rows: [["North", "42"]], caption: "Crossings" }),
+      block("heading", "Discussion"),
+    ], images: [photo] }]));
+    const { user } = setup();
+    await ready();
+    await user.click(button(first.title));
+    const article = within(screen.getByRole("article"));
+    const link = article.getByRole("link", { name: "docs" });
+    expect(link).toHaveAttribute("href", href);
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    expect(link.querySelector("strong code")).toHaveTextContent("docs");
+    expect(article.queryByText("legacy link")).toBeNull();
+    expect(article.getByText("unsafe").closest("a, em")).toBeNull();
+    expect(article.getByText("short").closest("strong")).toBeNull();
+    expect(article.getByRole("columnheader", { name: "Count" })).toBeVisible();
+    expect(article.getByRole("cell", { name: "42" })).toBeVisible();
+    expect(article.getByRole("region", { name: "Crossings" })).toHaveAttribute("tabindex", "0");
+    expect(article.getAllByRole("button", { name: /Show image from/ })).toHaveLength(1);
+    expect(api.loadImageBlob).not.toHaveBeenCalled();
+    await user.click(article.getByText(/Contents · 3 sections/));
+    expect(screen.getByRole("article").querySelector('[lang="other"]')).toBeNull();
+    await user.click(article.getByRole("button", { name: "Measurements" }));
+    expect(article.getByRole("heading", { name: "Measurements" })).toHaveFocus();
+  });
+
+  it("can load full papers alongside a PDF and limits automatic fetches to explicit opens", async () => {
+    api.listSubscriptions.mockResolvedValue([{ ...stream, readerPolicy: "on_open" }]);
+    const { user } = setup();
+    await ready();
+    await user.click(button("Split"));
+    expect(api.loadReader).not.toHaveBeenCalled();
+    const paper = within(screen.getByRole("article"));
+    await user.click(paper.getByRole("button", { name: "Read full paper" }));
+    expect(api.loadReader).toHaveBeenCalledWith(workspaceId, first.id, first.versionDigest);
+    expect(button("Copy BibTeX")).toBeVisible();
+    await user.click(button(third.title));
+    await user.click(button(third.title));
+    expect(api.loadReader).toHaveBeenCalledWith(workspaceId, third.id, third.versionDigest,
+      { mode: "on_open", subscriptionId: stream.id });
+    expect(api.loadReader).toHaveBeenCalledTimes(2);
+    expect(api.importItem).not.toHaveBeenCalled();
+  });
+
+  it("uses the exact auto-reader owner on shared items and respects a null owner", async () => {
+    const shared = { subscriptionIds: [blogStream.id, stream.id], sources: [...second.sources, ...third.sources] };
+    const blocked = { ...second, ...shared, autoReaderEligible: false };
+    const unowned = { ...first, ...shared, autoReaderEligible: true, autoReaderSubscriptionId: null };
+    const upgraded: FeedItemOut = {
+      ...third, ...shared, depth: "unknown", autoReaderEligible: true, autoReaderSubscriptionId: stream.id,
+    };
+    api.listItems.mockResolvedValue(page([blocked, unowned, upgraded]));
+    api.listSubscriptions.mockResolvedValue([
+      { ...blogStream, readerPolicy: "on_open" }, { ...stream, readerPolicy: "on_open" },
+    ]);
+    const { user } = setup();
+    await ready();
+    for (const item of [blocked, unowned]) {
+      await user.click(button(item.title));
+      expect(api.loadReader).not.toHaveBeenCalled();
+      await user.click(button("Back"));
+    }
+    await user.click(button(upgraded.title));
+    expect(api.loadReader).toHaveBeenCalledOnce();
+    expect(api.loadReader).toHaveBeenCalledWith(workspaceId, upgraded.id, upgraded.versionDigest,
+      { mode: "on_open", subscriptionId: stream.id });
+  });
+
+  it("waits for the saved reading language before accepting the translation shortcut", async () => {
+    let finish!: (prefs: FeedPreferencesOut) => void;
+    const pending = new Promise<FeedPreferencesOut>((resolve) => { finish = resolve; });
+    api.getPreferences.mockReturnValue(pending);
+    const { user } = setup();
+    await user.keyboard("t");
+    expect(api.savePreferences).not.toHaveBeenCalled();
+    await act(async () => {
+      finish({ displayMode: "original", readingLanguage: "en" });
+      await pending;
+    });
+    await ready();
+    await user.keyboard("t");
+    expect(api.savePreferences).toHaveBeenCalledOnce();
+    expect(api.savePreferences).toHaveBeenCalledWith({ displayMode: "bilingual", readingLanguage: "en" }, workspaceId);
+  });
+
+  it("switches reading modes, pairs translated paragraphs and retains the original", async () => {
+    const paragraph = "The paths crossed twice.";
+    const original = { ...first, blocks: [block("paragraph", paragraph)] };
+    api.listItems.mockResolvedValue(page([original, second]));
+    const staleTitle = "过期标题";
+    const stale = translated(second, { title: staleTitle, sourceDigest: "0".repeat(64) });
+    api.translateCards.mockResolvedValue({ translations: [translated(first), stale], skippedIds: [] });
+    api.translateArticle.mockResolvedValue(translated(first, {
+      scope: "article", blocks: [{ index: 0, text: "路径交叉两次。", items: null, caption: null, headers: null, rows: null }],
+    }));
+    const { user } = setup();
+    await ready();
+    const modes = within(screen.getByRole("group", { name: "Desk display mode" }));
+    await user.click(modes.getByRole("button", { name: "双语" }));
+    expect(await screen.findByRole("button", { name: "城市与自然" })).toHaveTextContent(first.title);
+    expect(api.translateCards).toHaveBeenCalledOnce();
+    const digest = ({ summary, title }: FeedItemOut) =>
+      createHash("sha256").update(JSON.stringify({ summary, title })).digest("hex");
+    expect(api.translateCards).toHaveBeenCalledWith(workspaceId, {
+      itemIds: [original.id, second.id], targetLanguage: "zh",
+      expectedDigests: { [original.id]: digest(original), [second.id]: digest(second) },
+    });
+    expect(button(second.title)).toBeVisible();
+    expect(screen.queryByText(staleTitle)).toBeNull();
+    await user.click(button("城市与自然"));
+    const article = within(screen.getByRole("article"));
+    expect(await article.findByText("路径交叉两次。")).toHaveClass("feed-bi-trans");
+    expect(article.getByText(paragraph)).toBeVisible();
+    expect(api.translateArticle).toHaveBeenCalledWith(workspaceId, first.id, {
+      source: "feed", expectedVersion: first.versionDigest, targetLanguage: "zh",
+    });
+    await user.click(within(screen.getByRole("group", { name: "Reader display mode" })).getByRole("button", { name: "译文" }));
+    expect(article.queryByText(paragraph)).toBeNull();
+    expect(article.getByText("路径交叉两次。")).toBeVisible();
+    await user.click(article.getByRole("button", { name: "Show original" }));
+    expect(article.getByText(paragraph)).toBeVisible();
+    expect(api.savePreferences).toHaveBeenLastCalledWith({ displayMode: "original", readingLanguage: "zh" }, workspaceId);
+    expect(original.blocks[0]?.text).toBe(paragraph);
+    expect(api.listItems.mock.calls.filter(([, params]) => params?.tab === "unread")).toHaveLength(1);
+    expect(api.translateArticle).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { content: "a snippet", withImage: false },
+    { content: "an image-only item", withImage: true },
+  ])("pairs the summary of $content and displays its translation alone on request", async ({ withImage }) => {
+    const summary = "沿河步行。";
+    const title = "城市步道";
+    const item = entry("walk", title, {
+      summary, depth: "snippet", language: "zh", categories: ["articles"],
+      sources: second.sources.map((source) => ({ ...source, adapter: "web_watch" })),
+      subscriptionIds: [blogStream.id],
+      blocks: withImage ? [block("image", "", { url: "https://cdn.example/path.jpg", alt: "River path" })] : [],
+    });
+    const text = "Walk along the river.";
+    api.getPreferences.mockResolvedValue({ displayMode: "bilingual", readingLanguage: "en" });
+    api.listItems.mockResolvedValue(page([item]));
+    api.translateArticle.mockResolvedValue(translated(item, {
+      scope: "article", sourceLanguage: "zh", targetLanguage: "en", title: "City paths",
+      summary: withImage ? text : null,
+      blocks: [{ index: 0, text, items: null, caption: null, headers: null, rows: null }],
+    }));
+    const { user } = setup();
+    const card = await screen.findByRole("button", { name: title });
+    expect(within(card).getByText(title).closest(".feed-headline")).toHaveAttribute("lang", "zh");
+    expect(within(card).getByText(summary)).toHaveAttribute("lang", "zh");
+    await user.click(card);
+    const paper = screen.getByRole("article");
+    const article = within(paper);
+    expect(paper).not.toHaveAttribute("lang");
+    expect(article.getByText("Details & provenance").closest('[lang="zh"]')).toBeNull();
+    expect(article.getByText(title)).toHaveAttribute("lang", "zh");
+    expect(await article.findByText(text)).toHaveClass("feed-bi-trans");
+    expect(article.getByText(text)).toHaveAttribute("lang", "en");
+    expect(article.getByText(summary)).toHaveAttribute("lang", "zh");
+    await user.click(within(screen.getByRole("group", { name: "Reader display mode" }))
+      .getByRole("button", { name: "译文" }));
+    expect(article.queryByText(summary)).toBeNull();
+    expect(article.getByText(text)).toBeVisible();
+    expect(article.queryAllByRole("button", { name: /Show image from/ })).toHaveLength(withImage ? 1 : 0);
+    expect(api.loadImageBlob).not.toHaveBeenCalled();
+  });
+
+  it("ignores a late feed translation once the full article is on screen", async () => {
+    let finishFeed!: (value: FeedTranslationOut) => void;
+    const pendingFeed = new Promise<FeedTranslationOut>((resolve) => { finishFeed = resolve; });
+    api.getPreferences.mockResolvedValue({ displayMode: "bilingual", readingLanguage: "zh" });
+    api.translateArticle.mockReturnValueOnce(pendingFeed).mockResolvedValueOnce(translated(second, {
+      scope: "article", blocks: [{ index: 1, text: "全文译文", items: null, caption: null, headers: null, rows: null }],
+    }));
+    const { user } = setup();
+    await user.click(await screen.findByRole("button", { name: second.title }));
+    expect(api.translateArticle).toHaveBeenCalledWith(workspaceId, second.id, expect.objectContaining({ source: "feed" }));
+    await user.click(button("Read full"));
+    const article = within(screen.getByRole("article"));
+    expect(await article.findByText("全文译文")).toBeVisible();
+    expect(api.translateArticle).toHaveBeenLastCalledWith(workspaceId, second.id, {
+      source: "reader", expectedVersion: second.versionDigest, targetLanguage: "zh",
+      expectedContentDigest: "reader-" + second.id,
+    });
+    await act(async () => {
+      finishFeed(translated(second, { scope: "article", title: "摘要标题" }));
+      await pendingFeed;
+    });
+    expect(article.queryByText("摘要标题")).toBeNull();
+    expect(article.getByText("全文译文")).toBeVisible();
+    expect(api.listItems).toHaveBeenCalledWith(workspaceId, { tab: "unread", targetLanguage: "zh" });
+  });
+
+  it("offers model settings when a language filter is in use and translation needs a model", async () => {
+    api.listItems.mockResolvedValue({ ...page([first]), hasModel: false });
+    const { user } = setup();
+    await ready();
+    await user.click(within(screen.getByRole("group", { name: "Language filter" })).getByRole("button", { name: "EN" }));
+    await waitFor(() => expect(api.listItems).toHaveBeenLastCalledWith(workspaceId, { tab: "unread", language: "en" }));
+    await user.keyboard("t");
+    await user.click(await screen.findByRole("button", { name: "Settings → Models" }));
+    expect(openSettings).toHaveBeenCalledWith("models");
+    expect(api.translateCards).not.toHaveBeenCalled();
+    expect(api.translateArticle).not.toHaveBeenCalled();
+  });
+
+  it("binds website preview and subscription to the workspace", async () => {
     const updates = observeUpdates();
     const url = "https://blog.example/";
     api.preview.mockResolvedValue({
@@ -150,6 +452,7 @@ describe("Feeds v2", () => {
     const sheet = within(dialog);
     expect(sheet.queryByText(/Default Library/i)).not.toBeInTheDocument();
     expect(sheet.getByText(/Nothing enters Inbox or a library until you choose Keep/i)).toBeVisible();
+    await user.click(sheet.getByRole("button", { name: "Website or feed" }));
     await user.type(sheet.getByLabelText(/Website, blog, channel/i), url);
     await user.click(sheet.getByRole("button", { name: "Find updates" }));
     expect(api.preview).toHaveBeenCalledWith(workspaceId, { adapter: "auto", config: { url } });
@@ -165,6 +468,7 @@ describe("Feeds v2", () => {
     await ready();
     await user.keyboard("x");
     await user.click(button("Follow"));
+    await user.click(button("Website or feed"));
     await user.type(screen.getByLabelText(/Website, blog, channel/i), "https://private.example/");
     rerender(<FeedsPage {...props} workspaceId="wsp_other" />);
     await ready();
@@ -172,6 +476,7 @@ describe("Feeds v2", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(screen.queryByRole("group", { name: "Selected entries" })).not.toBeInTheDocument();
     await user.click(button("Follow"));
+    await user.click(button("Website or feed"));
     expect(screen.getByLabelText(/Website, blog, channel/i)).toHaveValue("");
   });
 
@@ -313,6 +618,37 @@ describe("Feeds v2", () => {
 });
 
 describe("Workspace-bound feed requests", () => {
+  it("commits the final Original selection after closing Feeds and before the next preferences read", async () => {
+    api.getPreferences.mockRestore();
+    api.savePreferences.mockRestore();
+    const original: FeedPreferencesOut = { displayMode: "original", readingLanguage: "en" };
+    const bilingual: FeedPreferencesOut = { ...original, displayMode: "bilingual" };
+    const reply = (value: FeedPreferencesOut) => new Response(JSON.stringify(value));
+    let finish!: (response: Response) => void;
+    const transport = vi.mocked(requestResponse)
+      .mockResolvedValueOnce(reply(original))
+      .mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce(reply(original))
+      .mockResolvedValueOnce(reply(original));
+    const { user, unmount } = setup();
+    await ready();
+    const modes = within(screen.getByRole("group", { name: "Desk display mode" }));
+    await user.click(modes.getByRole("button", { name: "双语" }));
+    await user.click(modes.getByRole("button", { name: "原文" }));
+    unmount();
+    const reopening = feedsApi.getPreferences(workspaceId);
+    expect(transport).toHaveBeenCalledTimes(2);
+    finish(reply(bilingual));
+    await expect(reopening).resolves.toEqual(original);
+    expect(transport.mock.calls.map(([, init]) => [init?.method, init?.body])).toEqual([
+      ["GET", undefined], ["PUT", JSON.stringify(bilingual)], ["PUT", JSON.stringify(original)], ["GET", undefined],
+    ]);
+    for (const [path, , options] of transport.mock.calls) {
+      expect(path).toBe("/feeds/preferences");
+      expect(options).toMatchObject({ expectedWorkspaceId: workspaceId });
+    }
+  });
+
   it("orders a dismissal after its own read without holding up a bookmark", async () => {
     api.updateItemState.mockRestore();
     let finish!: (response: Response) => void;

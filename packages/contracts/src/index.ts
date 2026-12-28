@@ -2226,24 +2226,128 @@ export type FeedAdapterKind =
   | "rsshub"
   | "arxiv"
   | "pubmed"
-  | "web_watch";
+  | "web_watch"
+  | "europe_pmc"
+  | "openalex"
+  | "sec_edgar";
 export type FeedPreviewAdapterKind = "auto" | FeedAdapterKind;
 export type FeedCategory = "articles" | "news" | "papers" | "media" | "discussions" | "releases";
 export type FeedItemState = "unread" | "read" | "dismissed";
+export type FeedLanguage = "zh" | "en" | "other";
+export type FeedTargetLanguage = "zh" | "en";
+export type FeedDisplayMode = "original" | "bilingual" | "translated";
+export type FeedDepth = "unknown" | "link" | "snippet" | "summary" | "abstract" | "body" | "record";
+export type FeedReaderCapability = "none" | "web" | "arxiv_html" | "pmc_jats";
+export type FeedReaderPolicy = "manual" | "on_open";
+export type FeedDomain = "medicine" | "research_ai" | "finance_macro" | "chinese_finance_tech";
+export type FeedAuthority = "primary" | "journal" | "index" | "newsroom";
+export type FeedRunMark = "strong" | "em" | "code" | "sub" | "sup";
 
 export interface FeedInlineLinkOut {
   text: string;
   url: string;
 }
 
+/** Half-open Unicode scalar offsets in the containing text or list item. */
+export interface FeedInlineRunOut {
+  start: number;
+  end: number;
+  marks: FeedRunMark[];
+  href: string | null;
+}
+
 export interface FeedContentBlockOut {
-  kind: "heading" | "paragraph" | "quote" | "list" | "code" | "image";
+  kind: "heading" | "paragraph" | "quote" | "list" | "code" | "image" | "table";
   text: string;
   level: number | null;
   items: string[];
+  ordered: boolean;
+  runs: FeedInlineRunOut[];
+  itemRuns: FeedInlineRunOut[][];
+  caption: string | null;
+  headers: string[];
+  rows: string[][];
   url: string | null;
   alt: string | null;
   links: FeedInlineLinkOut[];
+}
+
+export interface FeedTranslatedBlockOut {
+  index: number;
+  text: string | null;
+  items: string[] | null;
+  caption: string | null;
+  headers: string[] | null;
+  rows: string[][] | null;
+}
+
+export interface FeedTranslationOut {
+  itemId: string;
+  sourceDigest?: string | null;
+  scope: "card" | "article";
+  targetLanguage: FeedTargetLanguage;
+  sourceLanguage: FeedLanguage | null;
+  title: string | null;
+  summary: string | null;
+  blocks: FeedTranslatedBlockOut[];
+  model: string;
+  truncated: boolean;
+  cached: boolean;
+  createdAt: string;
+}
+
+export interface FeedCardTranslationBatchInput {
+  itemIds: string[];
+  targetLanguage: FeedTargetLanguage;
+  expectedDigests?: Record<string, string>;
+}
+
+export interface FeedCardTranslationBatchOut {
+  translations: FeedTranslationOut[];
+  skippedIds: string[];
+}
+
+export interface FeedArticleTranslationInput {
+  source?: "feed" | "reader";
+  targetLanguage: FeedTargetLanguage;
+  expectedVersion?: string | null;
+  expectedContentDigest?: string | null;
+}
+
+export interface FeedPreferencesOut {
+  readingLanguage: FeedTargetLanguage | null;
+  displayMode: FeedDisplayMode;
+}
+
+export interface FeedPreferencesInput {
+  readingLanguage?: FeedTargetLanguage | null;
+  displayMode?: FeedDisplayMode | null;
+  clearReadingLanguage?: boolean;
+}
+
+export interface FeedCatalogEntryOut {
+  id: string;
+  domain: FeedDomain;
+  authority: FeedAuthority;
+  category: FeedCategory;
+  language: FeedLanguage;
+  title: string;
+  titleZh: string;
+  publisher: string;
+  description: string;
+  descriptionZh: string;
+  reason: string;
+  expectedDepth: FeedDepth;
+  adapter: FeedAdapterKind;
+  config: Record<string, unknown>;
+  requiresBridge: boolean;
+  verifiedAt: string | null;
+  refreshIntervalMinutes: number;
+}
+
+export interface FeedCatalogOut {
+  entries: FeedCatalogEntryOut[];
+  bridgeConfigured: boolean;
 }
 
 export interface FeedMediaOut {
@@ -2271,6 +2375,9 @@ export interface FeedPreviewInput {
 export interface FeedSubscriptionInput {
   adapter: FeedAdapterKind;
   config: Record<string, unknown>;
+  catalogId?: string | null;
+  domain?: FeedDomain | null;
+  readerPolicy?: FeedReaderPolicy;
   title?: string | null;
   category?: FeedCategory | null;
   knowledgeBaseId?: string | null;
@@ -2279,6 +2386,7 @@ export interface FeedSubscriptionInput {
 
 export interface FeedSubscriptionUpdateInput {
   title?: string | null;
+  readerPolicy?: FeedReaderPolicy | null;
   category?: FeedCategory | null;
   knowledgeBaseId?: string | null;
   clearKnowledgeBase?: boolean;
@@ -2290,6 +2398,10 @@ export interface FeedSubscriptionOut {
   id: string;
   adapter: FeedAdapterKind;
   category: FeedCategory;
+  catalogId: string | null;
+  domain: FeedDomain | null;
+  language: FeedLanguage | null;
+  readerPolicy: FeedReaderPolicy;
   title: string;
   config: Record<string, unknown>;
   siteUrl: string | null;
@@ -2322,6 +2434,8 @@ export interface FeedDiscoveredLinkOut {
 export interface FeedPreviewEntryOut {
   title: string;
   url: string;
+  language: FeedLanguage | null;
+  depth: FeedDepth;
   authors: string[];
   venue: string | null;
   summary: string;
@@ -2369,6 +2483,10 @@ export interface FeedItemOut extends FeedPreviewEntryOut {
   blocks: FeedContentBlockOut[];
   images: FeedContentBlockOut[];
   hasReaderCache: boolean;
+  readerCapability: FeedReaderCapability;
+  autoReaderEligible?: boolean;
+  autoReaderSubscriptionId?: string | null;
+  translation: FeedTranslationOut | null;
   libraryMatches: FeedLibraryMatchOut[];
   extra: Record<string, unknown>;
 }
@@ -2384,6 +2502,7 @@ export interface FeedItemsPageOut {
   items: FeedItemOut[];
   nextCursor: string | null;
   counts: FeedCountsOut;
+  hasModel: boolean;
 }
 
 export interface FeedRefreshResultOut {
@@ -2408,10 +2527,15 @@ export interface FeedRefreshOut {
 
 export interface FeedReaderInput {
   expectedVersion?: string | null;
+  mode?: "manual" | "cache_only" | "on_open";
+  subscriptionId?: string | null;
 }
 
 export interface FeedReaderOut {
   itemId: string;
+  contentDigest?: string | null;
+  sourceKind: "web" | "arxiv_html" | "pmc_jats";
+  language: FeedLanguage | null;
   url: string;
   finalUrl: string;
   host: string;

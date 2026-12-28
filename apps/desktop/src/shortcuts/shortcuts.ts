@@ -56,6 +56,7 @@ export const SHORTCUTS = [
   { id: "feed-reader", keys: ["l"], label: "Load full article", group: "Feeds" },
   { id: "feed-focus", keys: ["f"], label: "Focus reader", group: "Feeds" },
   { id: "feed-view", keys: ["m"], label: "Switch Magazine / Split view", group: "Feeds" },
+  { id: "feed-translate", keys: ["t"], label: "Switch Original / Bilingual / Translated", group: "Feeds" },
   { id: "feed-select", keys: ["x"], label: "Toggle item selection", group: "Feeds" },
   { id: "note-edit", keys: ["e"], label: "Edit the open note", group: "Writing" },
   { id: "note-preview", keys: ["mod+e"], label: "Switch writing and preview", group: "Writing" },

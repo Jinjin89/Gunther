@@ -109,6 +109,7 @@ def test_empty_database_is_created_and_versioned(tmp_path: Path) -> None:
             (38, "knowledge_feeds"),
             (39, "feeds_v2_structured_and_bridge"),
             (40, "feed_entry_absence_tracking"),
+            (41, "feeds_pro"),
         ]
         assert get_schema_version(engine) == LATEST_SCHEMA_VERSION
     finally:
@@ -117,7 +118,10 @@ def test_empty_database_is_created_and_versioned(tmp_path: Path) -> None:
 
 def test_v37_upgrade_adds_feed_indexes_and_preserves_independent_items(tmp_path: Path) -> None:
     engine = make_engine(tmp_path)
-    tables = {"feed_subscriptions", "feed_items", "feed_entries", "feed_item_keys"}
+    tables = {
+        "feed_subscriptions", "feed_items", "feed_entries", "feed_item_keys",
+        "feed_item_translations",
+    }
     url_indexes = {"ix_web_snapshots_original_url", "ix_web_snapshots_final_url"}
     previous = MetaData()
     for table in Base.metadata.sorted_tables:
@@ -138,7 +142,7 @@ def test_v37_upgrade_adds_feed_indexes_and_preserves_independent_items(tmp_path:
         assert tables.issubset(inspector.get_table_names())
         assert url_indexes.issubset(i["name"] for i in inspector.get_indexes("web_snapshots"))
         assert {i["name"] for i in inspector.get_indexes("feed_items")} == {
-            "ix_feed_items_stream", "ix_feed_items_bookmarked",
+            "ix_feed_items_stream", "ix_feed_items_bookmarked", "ix_feed_items_language_stream",
         }
         for name in ("feed_entries", "feed_item_keys"):
             assert ["item_id"] in [i["column_names"] for i in inspector.get_indexes(name)]

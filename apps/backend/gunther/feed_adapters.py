@@ -7,8 +7,8 @@ import mimetypes
 import os
 import re
 import time
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
 from email.message import Message
@@ -21,7 +21,7 @@ from io import BytesIO
 from ipaddress import ip_address
 from itertools import chain, islice
 from threading import BoundedSemaphore, Event, Lock, RLock
-from typing import Protocol
+from typing import Any, Literal, Protocol
 from urllib.parse import (
     parse_qs,
     parse_qsl,
@@ -39,7 +39,13 @@ from defusedxml import ElementTree as safe_xml
 from defusedxml.common import DefusedXmlException
 
 from gunther.asset_service import _decode_text
-from gunther.library_lookup import PUBMED_HOST, normalize_feed_identifiers
+from gunther.feed_language import normalize_language_code
+from gunther.library_lookup import (
+    ARXIV_NUMBER,
+    PUBMED_HOST,
+    arxiv_resolver_number,
+    normalize_feed_identifiers,
+)
 from gunther.online_search import OnlineSearchProvider
 from gunther.schemas import WebSearchOut, WebSearchSourceOut
 from gunther.service_settings import _LOCAL_BRIDGE_NETWORKS, normalize_feed_bridge_url
@@ -71,9 +77,14 @@ ACCEPT = (
     "application/feed+json, application/atom+xml, application/rss+xml, "
     "application/xml, text/xml;q=0.9, text/html;q=0.5"
 )
-FEED_TYPES = {"application/feed+json", "application/atom+xml", "application/rss+xml"}
+FEED_TYPES = {
+    "application/feed+json", "application/atom+xml", "application/rss+xml", "application/rdf+xml",
+}
+RDF = "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}"
+RSS1 = "{http://purl.org/rss/1.0/}"
 ATOM = "{http://www.w3.org/2005/Atom}"
 XML_BASE = "{http://www.w3.org/XML/1998/namespace}base"
+XML_LANG = "{http://www.w3.org/XML/1998/namespace}lang"
 ARXIV = "{http://arxiv.org/schemas/atom}"
 DC = "{http://purl.org/dc/elements/1.1/}"
 CONTENT = "{http://purl.org/rss/1.0/modules/content/}encoded"
@@ -84,6 +95,8 @@ MAX_SUMMARY = 4000
 MAX_TITLE = 500
 MAX_CONTENT = 32_000
 MAX_BLOCKS = 120
+MAX_READER_CONTENT = 96_000
+MAX_READER_BLOCKS = 320
 MAX_TOTAL_LINKS = 40
 MAX_IMAGES = MAX_LINKS = 8
 # Keep enclosure and discovery menus as small as the inline link set.
@@ -121,6 +134,8 @@ class FeedEntry:
     images: tuple[dict, ...] = ()
     media: tuple[dict, ...] = ()
     reading_minutes: int | None = None
+    depth: str = "unknown"
+    language: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -353,33 +368,90 @@ def _squash(value, limit: int) -> str:
     return text.encode("utf-8", "replace").decode()
 
 
-class _Text(HTMLParser):
-    """An inert tokenizer. Never copy attributes, hidden subtrees or media."""
+class _Visible(HTMLParser):
+    """Use the same hidden subtrees for scoring, plain text and typed blocks."""
 
     hidden = {
         "script", "style", "iframe", "svg", "form", "template", "noscript", "head",
         "nav", "header", "footer", "aside", "object", "title",
     }
+    void = {
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+        "param", "source", "track", "wbr",
+    }
+    hidden_roles = {"navigation", "banner", "contentinfo", "complementary"}
+
+    def __init__(self):
+        super().__init__()
+        self.skip: list[str] = []
+
+    @classmethod
+    def is_hidden(cls, tag, values):
+        return bool(
+            tag in cls.hidden or "hidden" in values
+            or (values.get("aria-hidden") or "").strip().casefold() == "true"
+            or cls.hidden_roles.intersection((values.get("role") or "").casefold().split())
+        )
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        if self.skip or self.is_hidden(tag, values):
+            if tag not in self.void:
+                self.skip.append(tag)
+        else:
+            self.start(tag, values)
+
+    def handle_endtag(self, tag):
+        if self.skip:
+            # Closing a hidden ancestor also closes any implied descendants.
+            for index in range(len(self.skip) - 1, -1, -1):
+                if self.skip[index] == tag:
+                    del self.skip[index:]
+                    break
+        else:
+            self.end(tag)
+
+
+class _HtmlLanguage(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.language = None
+        self.started = False
+
+    def handle_starttag(self, tag, attrs):
+        if self.started:
+            return
+        self.started = True
+        if tag == "html":
+            values = dict(attrs)
+            self.language = (
+                (values.get("lang") or "").strip() or (values.get("xml:lang") or "").strip() or None
+            )
+
+
+def extract_html_lang(html: str) -> str | None:
+    """Read the document's language declaration without consulting nested fragments."""
+    parser = _HtmlLanguage()
+    with suppress(ValueError, AssertionError):
+        parser.feed(html[:2 * MAX_DOCUMENT])
+    return parser.language
+
+
+class _Text(_Visible):
+    """An inert tokenizer. Never copy attributes, hidden subtrees or media."""
+
     blocks = {"p", "div", "br", "li", "h1", "h2", "h3", "h4", "section", "tr"}
 
     def __init__(self):
         super().__init__()
-        self.skip = []
         self.parts = []
 
-    def handle_starttag(self, tag, attrs):
-        # An embed is a void element, even when it has no closing slash.
-        if tag == "embed":
-            return
-        if tag in self.hidden:
-            self.skip.append(tag)
-        elif not self.skip and tag in self.blocks:
+    def start(self, tag, attrs):
+        if tag in self.blocks:
             self.parts.append("\n")
 
-    def handle_endtag(self, tag):
-        if self.skip and self.skip[-1] == tag:
-            self.skip.pop()
-        elif not self.skip and tag in self.blocks:
+    def end(self, tag):
+        if tag in self.blocks:
             self.parts.append("\n")
 
     def handle_data(self, data):
@@ -416,13 +488,13 @@ def _reading_minutes(text: str) -> int | None:
     return max(1, round((words + cjk / 2) / 220))
 
 
-def _image(images: list[dict], attrs: dict, base_url: str) -> dict | None:
+def _image(attrs: dict, base_url: str) -> dict | None:
     for dimension in ("width", "height"):
         size = str(attrs.get(dimension) or "").strip().lower().removesuffix("px").strip()
         if re.fullmatch(r"0*[01](?:\.0+)?", size):
             return None
     url = _url(attrs.get("src"), base_url)
-    if url and not any(image["url"] == url for image in images):
+    if url:
         return {"kind": "image", "url": url, "alt": _squash(attrs.get("alt"), MAX_TITLE)}
     return None
 
@@ -432,115 +504,155 @@ def _encoded_size(value) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
 
 
-class _ReadingScope(_Text):
-    """Locate the largest visible article or main without copying each candidate's HTML."""
-
-    # Reuse the plain text tokenizer's hidden subtrees, without collecting line breaks.
-    blocks = frozenset()
+class _ReadingScope(_Visible):
+    """Measure visible prose before applying the reader's storage limit."""
 
     def __init__(self, html: str):
         super().__init__()
         self.html = html
         self.line = 1
         self.line_start = 0
-        self.visible = 0
-        self.depth = {"article": 0, "main": 0}
-        self.starts: dict[str, tuple[int, int]] = {}
+        self.prose = 0
+        self.anchor = False
+        self.starts: dict[str, list[tuple[int, int]]] = {"article": [], "main": [], "body": []}
         self.best: dict[str, tuple[int, int, int]] = {}
 
     def _offset(self) -> int:
-        # Parser positions advance monotonically. Keep just the current line offset.
         line, column = self.getpos()
         while self.line < line:
             self.line_start = self.html.index("\n", self.line_start) + 1
             self.line += 1
         return self.line_start + column
 
-    def handle_starttag(self, tag, attrs):
-        super().handle_starttag(tag, attrs)
-        if not self.skip and tag in self.depth:
-            # The outermost subtree includes all nested text of the same kind.
-            if not self.depth[tag]:
-                self.starts[tag] = self._offset() + len(self.get_starttag_text()), self.visible
-            self.depth[tag] += 1
+    def start(self, tag, attrs):
+        if tag == "a":
+            self.anchor = True
+        elif tag in self.starts:
+            self.starts[tag].append((self._offset() + len(self.get_starttag_text()), self.prose))
 
     def handle_data(self, data):
-        if self.starts and not self.skip:
-            self.visible += len("".join(data.split()))
+        if not self.skip and not self.anchor:
+            self.prose += len("".join(data.split()))
 
-    def _finish(self, tag: str, end: int):
-        start, before = self.starts.pop(tag)
-        score = self.visible - before
-        if score and (tag not in self.best or score > self.best[tag][0]):
+    def _finish(self, tag, end):
+        start, before = self.starts[tag].pop()
+        score = self.prose - before
+        if score and score > self.best.get(tag, (0,))[0]:
             self.best[tag] = score, start, end
 
-    def handle_endtag(self, tag):
-        if not self.skip and self.depth.get(tag):
-            self.depth[tag] -= 1
-            if not self.depth[tag]:
-                self._finish(tag, self._offset())
-        super().handle_endtag(tag)
+    def end(self, tag):
+        if tag == "a":
+            self.anchor = False
+        elif self.starts.get(tag):
+            self._finish(tag, self._offset())
 
     def selected(self) -> str:
-        for tag in tuple(self.starts):
-            self._finish(tag, len(self.html))
-        match = self.best.get("article") or self.best.get("main")
+        for tag, stack in self.starts.items():
+            while stack:
+                self._finish(tag, len(self.html))
+        article = self.best.get("article")
+        main = self.best.get("main")
+        # An enclosing main also counts the article and its surrounding stories.
+        if main and article and main[1] <= article[1] <= main[2]:
+            match = article
+        else:
+            match = max(filter(None, (article, main)), default=self.best.get("body"))
         if not match:
             return self.html
         _, start, end = match
         return self.html[start:end]
 
 
-class _Blocks(HTMLParser):
-    """Produce typed text and opt-in URLs only. Never retain a tag or an attribute map."""
+_MARKS = {
+    "strong": "strong", "b": "strong", "em": "em", "i": "em", "code": "code",
+    "sub": "sub", "sup": "sup",
+}
 
-    headings = {"h1": 2, "h2": 2, "h3": 3, "h4": 4}
-    boundaries = _Text.blocks | {"article", "main", "figure", "figcaption", "hr"}
-    containers = {"blockquote": "quote", "code": "code", "pre": "code", "ol": "list", "ul": "list"}
 
-    def __init__(self, base: str, limit: int):
+class _Inline:
+    """Normalize whitespace and record marks at the moment text becomes visible."""
+
+    def __init__(self):
+        self.parts: list[str] = []
+        self.runs: list[dict] = []
+        self.length = 0
+        self.space = False
+
+    def add(self, data, marks, href, *, verbatim=False):
+        if not data:
+            return
+        data = data.replace("\x00", "").encode("utf-8", "replace").decode()
+        if not data:
+            return
+        if verbatim:
+            if not self.length:
+                data = data.lstrip("\n")
+        else:
+            pending = self.space or data[0].isspace()
+            self.space = data[-1].isspace()
+            data = " ".join(data.split())
+            if not data:
+                return
+            if self.length and pending:
+                self.parts.append(" ")
+                self.length += 1
+        start = self.length
+        self.parts.append(data)
+        self.length += len(data)
+        if not data or (not marks and not href):
+            return
+        last = self.runs[-1] if self.runs else None
+        if (
+            last and last.get("href") == href and last["marks"] == marks
+            and last["end"] == start
+        ):
+            last["end"] = self.length
+        else:
+            run = {"start": start, "end": self.length, "marks": marks}
+            if href:
+                run["href"] = href
+            self.runs.append(run)
+
+    def value(self):
+        return "".join(self.parts).rstrip()
+
+
+class _Blocks(_Visible):
+    """Emit inert blocks under one compact JSON budget, including expanded URLs."""
+
+    headings = {f"h{i}": min(4, max(2, i)) for i in range(1, 7)}
+    containers = {"blockquote": "quote", "pre": "code", "ol": "list", "ul": "list", "dl": "list"}
+    boundaries = _Text.blocks | {"article", "main", "figure", "figcaption", "hr", "body"}
+    max_columns = 16
+    max_rows = 60
+
+    def __init__(self, base, limit, max_blocks):
         super().__init__()
         self.base = base
-        # The caller may request a shorter reading. Also bound the complete stored
-        # [blocks, images] payload, including JSON escaping and expanded links.
         self.remaining = limit
-        self.storage = MAX_CONTENT - len(b"[[],[]]")
+        self.storage = max(MAX_CONTENT, limit) - len(b"[[],[]]")
+        self.max_blocks = max(0, min(MAX_READER_BLOCKS, max_blocks))
         self.truncated = False
         self.link_count = 0
         self.blocks: list[dict] = []
         self.images: list[dict] = []
         self.text: list[str] = []
-        self.skip: list[str] = []
         self.container = ""
-        self.parts: list[str] = []
-        self.links: list[dict] = []
-        self.anchor: tuple[str, int] | None = None
-        self.items: list[str] = []
+        self.inline = _Inline()
+        self.styles: dict[str, str] = {}
+        self.href = None
+        self.items: list[_Inline] = []
         self.in_item = False
-
-    def _end_link(self):
-        if self.anchor:
-            url, start = self.anchor
-            text = _squash("".join(self.parts[start:]), MAX_TITLE + 1)
-            if text and (
-                len(text) > MAX_TITLE or len(self.links) >= MAX_LINKS
-                or self.link_count + len(self.links) >= MAX_TOTAL_LINKS
-            ):
-                self.truncated = True
-            elif text:
-                self.links.append({"text": text, "url": url})
-            self.anchor = None
-
-    def _end_item(self):
-        self._end_link()
-        if self.in_item:
-            item = " ".join("".join(self.parts).split())
-            if item and len(self.items) >= 30:
-                self.truncated = True
-            elif item:
-                self.items.append(item)
-        self.parts.clear()
-        self.in_item = False
+        self.figure_start = None
+        self.figure_caption = ""
+        self.in_caption = False
+        self.table: dict | None = None
+        self.row: list[str] = []
+        self.occupied: list[int] = []
+        self.in_row = False
+        self.row_span = self.col_span = 1
+        self.cell = ""
+        self.has_header = False
 
     def _reserve(self, size: int) -> bool:
         if size > self.remaining or size > self.storage:
@@ -550,41 +662,119 @@ class _Blocks(HTMLParser):
         self.storage -= size
         return True
 
-    def add_image(self, attrs: dict):
-        image = _image(self.images, attrs, self.base)
-        if image and len(self.images) >= MAX_IMAGES:
+    def _store(self, block, text=""):
+        if len(self.blocks) >= self.max_blocks:
             self.truncated = True
-        elif image and self._reserve(_encoded_size(image) + int(bool(self.images))):
-            self.images.append(image)
+            return False
+        cost = _encoded_size(block) + int(bool(self.blocks))
+        if cost > self.storage:
+            self.truncated = True
+            return False
+        self.storage -= cost
+        self.blocks.append(block)
+        if text:
+            self.remaining -= len(text.encode()) + int(bool(self.text))
+            self.text.append(text)
+        return True
 
-    def reading(self) -> tuple[tuple[dict, ...], tuple[dict, ...], str, int | None, bool]:
+    def add_image(self, attrs, *, inline=False):
+        # A repeated illustration still has a position in the article. The opt-in
+        # allowlist needs a single copy per URL.
+        image = _image(attrs, self.base)
+        if not image:
+            return
+        known = any(stored["url"] == image["url"] for stored in self.images)
+        if known and not inline:
+            return
+        if (
+            (not known and len(self.images) >= MAX_IMAGES)
+            or (inline and len(self.blocks) >= self.max_blocks)
+        ):
+            self.truncated = True
+            return
+        if inline:
+            self._flush(continuing=True)
+            if len(self.blocks) >= self.max_blocks:
+                self.truncated = True
+                return
+        cost = _encoded_size(image)
+        size = 0 if known else cost + int(bool(self.images))
+        if inline:
+            size += cost + int(bool(self.blocks))
+        if self._reserve(size):
+            if not known:
+                self.images.append(image)
+            if inline:
+                self.blocks.append(dict(image))
+
+    def reading(self):
         text = "\n".join(self.text)
         return tuple(self.blocks), tuple(self.images), text, _reading_minutes(text), self.truncated
 
-    def _add_block(self, kind: str, value: str):
-        if len(self.blocks) >= MAX_BLOCKS:
-            self.truncated = True
+    def _format(self, block, lines):
+        """Clip marks against retained text and add legacy labels within the shared limit."""
+        links = []
+        group = []
+        limit = min(MAX_LINKS, MAX_TOTAL_LINKS - self.link_count)
+        href_budget = min(self.remaining, self.storage)
+        for inline, text in lines:
+            runs = []
+            line_links = []
+            for span in inline.runs:
+                if span["start"] >= len(text):
+                    break
+                run = {**span, "end": min(span["end"], len(text))}
+                if href := run.get("href"):
+                    # Relative links can expand to a long base URL in every marked run.
+                    # Bound the expansion before serializing the block for its exact budget.
+                    if len(href) > href_budget:
+                        self.truncated = True
+                        del run["href"]
+                    elif (
+                        line_links and line_links[-1]["url"] == href
+                        and not text[line_links[-1]["end"]:run["start"]].strip()
+                    ):
+                        line_links[-1]["end"] = run["end"]
+                    elif len(links) + len(line_links) >= limit:
+                        self.truncated = True
+                        del run["href"]
+                    else:
+                        line_links.append({"url": href, "start": run["start"], "end": run["end"]})
+                    if "href" in run:
+                        href_budget -= len(href)
+                if run["marks"] or "href" in run:
+                    runs.append(run)
+            group.append(runs)
+            for link in line_links:
+                label = text[link["start"]:link["end"]]
+                if len(label) > MAX_TITLE:
+                    self.truncated = True
+                links.append({"url": link["url"], "text": label[:MAX_TITLE]})
+        if not any(group):
             return
+        changes = {"item_runs": group} if block["kind"] == "list" else {"runs": group[0]}
+        if links:
+            changes["links"] = links
+        size = _encoded_size(changes) - 1  # Replace the opening brace with a comma.
+        if self._reserve(size):
+            block.update(changes)
+            self.link_count += len(links)
+
+    def _add_block(self, kind, value, lines):
+        separator = int(bool(self.blocks))
+        available = max(0, self.remaining - int(bool(self.text)))
+        if len(value.encode()) > available:
+            self.truncated = True
+            value = value.encode()[:available].decode(errors="ignore").rstrip()
 
         def make_block(text):
             if kind == "list":
-                return {"kind": kind, "items": text.splitlines()}
+                return {"kind": kind, "items": text.splitlines(), "ordered": self.container == "ol"}
             if kind == "heading":
                 return {"kind": kind, "text": text, "level": self.headings[self.container]}
             return {"kind": kind, "text": text}
 
-        # A block separator is one newline in the reading and one comma in JSON.
-        separator = int(bool(self.blocks))
-        available = max(0, self.remaining - separator)
-        raw = value.encode()
-        if len(raw) > available:
-            self.truncated = True
-            value = raw[:available].decode(errors="ignore").rstrip()
-        block = make_block(value)
-        size = _encoded_size(block) + separator
-        if size > self.storage:
-            # Only the final oversized block needs a search. Cut at a Unicode
-            # character boundary while accounting for list syntax and escaping.
+        if _encoded_size(make_block(value)) + separator > self.storage:
             self.truncated = True
             low, high = 0, len(value)
             while low < high:
@@ -594,118 +784,261 @@ class _Blocks(HTMLParser):
                 else:
                     high = middle - 1
             value = value[:low].rstrip()
-            block = make_block(value)
-            size = _encoded_size(block) + separator
         if not value:
             self.remaining = 0
             return
-        self.remaining -= len(value.encode()) + separator
-        self.storage -= size
-        for link in self.links:
-            # Keep visible text even if there is no room for the expanded URL.
-            overhead = 1 if "links" in block else len(b',"links":[]')
-            if link["text"] in value and self._reserve(_encoded_size(link) + overhead):
-                block.setdefault("links", []).append(link)
-                self.link_count += 1
-        self.blocks.append(block)
-        self.text.append(value)
+        block = make_block(value)
+        if self._store(block, value):
+            self._format(block, zip(lines, block.get("items", [value]), strict=False))
 
-    def _flush(self):
-        self._end_link()
+    def _end_item(self, *, continuing=False):
+        if self.in_item and self.inline.length:
+            if len(self.items) < 30:
+                self.items.append(self.inline)
+            else:
+                self.truncated = True
+        self.inline = _Inline()
+        if not continuing:
+            self.in_item = False
+            self.styles.pop("dt", None)
+            self.href = None
+
+    def _flush(self, *, continuing=False):
         tag = self.container
         kind = "heading" if tag in self.headings else self.containers.get(tag, "paragraph")
         if kind == "list":
-            self._end_item()
-            value = "\n".join(self.items)
-        elif kind == "code":
-            value = "".join(self.parts).strip("\n")
+            self._end_item(continuing=continuing)
+            lines = self.items
         else:
-            value = " ".join("".join(self.parts).split())
-        if value := value.rstrip():
-            self._add_block(kind, value)
-        self.parts.clear()
-        self.items.clear()
-        self.links.clear()
-        self.container = ""
+            lines = [self.inline]
+        value = "\n".join(part.value() for part in lines)
+        if value:
+            self._add_block(kind, value, lines)
+        self.inline = _Inline()
+        self.items = []
+        if not continuing:
+            self.container = ""
+            self.href = None
 
-    def handle_starttag(self, tag, attrs):
-        if tag == "embed":
+    def _span(self, raw, limit):
+        value = (raw or "").strip().lstrip("0")
+        if not value.isascii() or not value.isdecimal():
+            return 1
+        if len(value) > len(str(limit)) or int(value) > limit:
+            self.truncated = True
+            return limit
+        return int(value)
+
+    def _finish_cell(self):
+        if not self.cell:
             return
-        if tag in _Text.hidden:
-            self.skip.append(tag)
+        value = self.inline.value()
+        if self.cell == "caption":
+            self.table["caption"] = value
+        else:
+            # The cursor passes over cells occupied by earlier rows. A spanned
+            # cell contributes text only at its top-left coordinate.
+            start = len(self.row)
+            while start < self.max_columns and any(self.occupied[start:start + self.col_span]):
+                start += 1
+            stop = min(start + self.col_span, self.max_columns)
+            if stop - start < self.col_span:
+                self.truncated = True
+            if start < stop:
+                self.row.extend([""] * (stop - len(self.row)))
+                self.row[start] = value
+                for column in range(start, stop):
+                    self.occupied[column] = self.row_span
+        self.cell = ""
+        self.inline = _Inline()
+
+    def _finish_row(self):
+        self._finish_cell()
+        if not self.in_row:
             return
-        if self.skip:
+        self.in_row = False
+        # Include trailing occupied slots even when a row has no explicit cells.
+        width = max((i + 1 for i, count in enumerate(self.occupied) if count), default=0)
+        self.row.extend([""] * (width - len(self.row)))
+        self.occupied = [max(0, count - 1) for count in self.occupied]
+        if self.row:
+            if self.has_header and not self.table["headers"] and not self.table["rows"]:
+                self.table["headers"] = self.row
+            elif len(self.table["rows"]) < self.max_rows:
+                self.table["rows"].append(self.row)
+            else:
+                self.truncated = True
+        self.row = []
+        self.has_header = False
+
+    def _finish_table(self):
+        self._finish_row()
+        table = self.table
+        self.table = None
+        width = max(map(len, table["rows"]), default=0)
+        width = max(width, len(table["headers"]))
+        for row in table["rows"]:
+            row.extend([""] * (width - len(row)))
+        if table["headers"]:
+            table["headers"].extend([""] * (width - len(table["headers"])))
+        content = [table.get("caption") or "", *table["headers"]]
+        while table["rows"] or any(content):
+            text = "\n".join(filter(None, [*content, *map(" | ".join, table["rows"])]))
+            if (
+                _encoded_size(table) + int(bool(self.blocks)) <= self.storage
+                and len(text.encode()) + int(bool(self.text)) <= self.remaining
+            ):
+                self._store(table, text)
+                return
+            self.truncated = True
+            if not table["rows"]:
+                break
+            table["rows"].pop()
+
+    def _finish_figure(self):
+        caption = self.figure_caption
+        start = self.figure_start
+        self.figure_start = None
+        self.figure_caption = ""
+        if caption:
+            if start is None:
+                start = len(self.blocks)
+            for image in self.blocks[start:]:
+                if image["kind"] == "image":
+                    if self._reserve(_encoded_size(caption) + len(b',"caption":')):
+                        image["caption"] = caption
+                    return
+            self._add_block("paragraph", caption, [])
+
+    def start(self, tag, attrs):
+        if len(self.blocks) >= self.max_blocks:
+            self.truncated = True
             return
-        if tag == "img":
-            self.add_image(dict(attrs))
+        if self.table is not None:
+            if tag == "tr":
+                self._finish_row()
+                self.in_row = True
+            elif tag in {"caption", "td", "th"}:
+                self._finish_cell()
+                self.cell = tag
+                if tag != "caption":
+                    self.in_row = True
+                    self.col_span = self._span(attrs.get("colspan"), self.max_columns)
+                    self.row_span = self._span(attrs.get("rowspan"), self.max_rows + 1)
+                self.has_header |= tag == "th"
+            elif tag in self.boundaries:
+                self.inline.add(" ", [], None)
             return
-        if self.container in {"pre", "code"}:
+        if tag == "table":
+            self._flush()
+            self.table = {"kind": "table", "headers": [], "rows": []}
+            self.occupied = [0] * self.max_columns
+        elif tag == "img":
+            self.add_image(attrs, inline=True)
+        elif tag == "figure":
+            self._flush()
+            self.figure_start = len(self.blocks)
+        elif tag == "figcaption":
+            self._flush()
+            self.in_caption = True
+        elif self.in_caption:
+            if tag in self.boundaries:
+                self.inline.add(" ", [], None)
+        elif self.container == "pre":
             if tag == "br":
-                self.parts.append("\n")
-            return
-        if tag == "a" and (not self.container or self.container == "blockquote" or self.in_item):
-            self._end_link()
-            if url := _url(dict(attrs).get("href"), self.base):
-                self.anchor = (url, len(self.parts))
-        elif self.container in {"ul", "ol"}:
-            if tag == "li":
+                self.inline.add("\n", [], None, verbatim=True)
+        elif tag == "a":
+            self.href = _url(attrs.get("href"), self.base)
+        elif tag in _MARKS:
+            self.styles[tag] = _MARKS[tag]
+        elif self.container in {"ul", "ol", "dl"}:
+            if tag in {"li", "dt", "dd"}:
                 self._end_item()
                 self.in_item = True
+                if tag == "dt":
+                    self.styles[tag] = "strong"
             elif tag in self.boundaries:
-                self.parts.append(" ")
+                self.inline.add(" ", [], None)
         elif self.container == "blockquote":
             if tag in self.boundaries:
-                self.parts.append(" ")
-        elif tag in self.headings or tag in self.containers:
+                self.inline.add(" ", [], None)
+        elif tag == "p" or tag in self.headings or tag in self.containers:
             self._flush()
             self.container = tag
         elif tag in self.boundaries:
             self._flush()
 
-    def handle_endtag(self, tag):
-        if self.skip:
-            if self.skip[-1] == tag:
-                self.skip.pop()
-        elif tag == "a":
-            self._end_link()
-        elif tag == "li" and self.container in {"ul", "ol"}:
-            self._end_item()
-        elif tag == self.container or (not self.container and tag in self.boundaries):
+    def end(self, tag):
+        if self.table is not None:
+            if tag in {"td", "th", "caption"}:
+                self._finish_cell()
+            elif tag == "tr":
+                self._finish_row()
+            elif tag == "table":
+                self._finish_table()
+        elif tag == "figcaption":
+            self.in_caption = False
+            self.figure_caption = self.inline.value()
+            self.inline = _Inline()
+        elif tag == "figure":
             self._flush()
+            self._finish_figure()
+        elif tag == "a":
+            self.href = None
+        elif tag == self.container or (
+            self.container in {"", "p"} and tag in self.boundaries
+        ):
+            self._flush()
+        elif tag in {"li", "dt", "dd"} and self.container in {"ul", "ol", "dl"}:
+            self._end_item()
+        else:
+            self.styles.pop(tag, None)
 
     def handle_data(self, data):
-        if self.skip:
+        if self.skip or (self.table is not None and not self.cell):
             return
-        if not self.remaining or len(self.blocks) == MAX_BLOCKS:
-            if data.strip():
-                self.truncated = True
-        else:
-            self.parts.append(data.replace("\x00", "").encode("utf-8", "replace").decode())
+        if self.remaining <= 0 or len(self.blocks) >= self.max_blocks:
+            self.truncated |= bool(data.strip())
+            return
+        marks = list(dict.fromkeys(self.styles.values()))
+        self.inline.add(data, marks, self.href, verbatim=self.container == "pre")
+
+    def finish(self):
+        if self.table is not None:
+            self._finish_table()
+        self._flush()
+        if self.figure_start is not None or self.figure_caption:
+            self._finish_figure()
 
 
 def extract_structured_blocks(
     html: str, base_url: str, *, max_chars: int = MAX_CONTENT,
 ) -> tuple[tuple[dict, ...], tuple[dict, ...], str, int | None]:
     """Return blocks, opt-in images, their plain reading text and estimated minutes."""
-    return extract_structured_blocks_ex(html, base_url, max_chars=max_chars)[:4]
+    blocks, images, text, minutes, _ = extract_structured_blocks_ex(
+        html, base_url, max_chars=max_chars,
+    )
+    return blocks, images, text, minutes
 
 
 def extract_structured_blocks_ex(
-    html: str, base_url: str, *, max_chars: int = MAX_CONTENT,
+    html: str, base_url: str, *, max_chars: int = MAX_CONTENT, max_blocks: int = MAX_BLOCKS,
 ) -> tuple[tuple[dict, ...], tuple[dict, ...], str, int | None, bool]:
     """Include whether markup, prose or metadata was omitted by a parser limit."""
-    return _parse_blocks(html, base_url, max_chars).reading()
+    return _parse_blocks(html, base_url, max_chars, max_blocks).reading()
 
 
-def _parse_blocks(html: str, base_url: str, max_chars: int = MAX_CONTENT) -> _Blocks:
-    limit = max(0, min(MAX_CONTENT, max_chars))
-    parser = _Blocks(base_url, limit)
+def _parse_blocks(
+    html: str, base_url: str, max_chars: int = MAX_CONTENT, max_blocks: int = MAX_BLOCKS,
+) -> _Blocks:
+    limit = max(0, min(MAX_READER_CONTENT, max_chars))
+    parser = _Blocks(base_url, limit, max_blocks)
     # Find the reading within the public fetch limit before applying its markup
     # allowance. Ordinary feed fragments skip this extra tokenization pass.
     scan_limit = 2 * MAX_DOCUMENT
     parser.truncated = len(html) > scan_limit
     html = html[:scan_limit]
-    if re.search(r"<(?:article|main)[\s/>]", html, re.IGNORECASE):
+    if re.search(r"<(?:article|main|body)[\s/>]", html, re.IGNORECASE):
         scope = _ReadingScope(html)
         try:
             scope.feed(html)
@@ -720,8 +1053,181 @@ def _parse_blocks(html: str, base_url: str, max_chars: int = MAX_CONTENT) -> _Bl
     except (ValueError, AssertionError):
         # Preserve earlier readable blocks even if a later declaration is malformed.
         parser.truncated = True
-    parser._flush()
+    parser.finish()
     return parser
+
+
+def _local(node: ET.Element) -> str:
+    return node.tag.rpartition("}")[2]
+
+
+def _jats_markup(node: ET.Element, level=1) -> Iterator[str]:
+    """Map the JATS vocabulary to the shared tokenizer without copying arbitrary attributes."""
+    name = _local(node)
+    if name in {"permissions", "graphic", "inline-graphic"}:
+        return
+    if name in {"inline-formula", "disp-formula", "alternatives"}:
+        # Alternatives encode the same expression. Prefer TeX, then a single
+        # MathML rendering, then the visible text supplied by the publisher.
+        tex = _text(node, ".//{*}tex-math")
+        math = node.find(".//{*}math")
+        if tex:
+            value = tex
+        elif math is not None:
+            # MathML semantics gives the rendered expression first, followed by
+            # annotations that may simply repeat it in other encodings.
+            expression = math.find(".//{*}semantics/*")
+            if expression is None:
+                expression = math
+            value = "".join(t for t in expression.itertext() if not t.isspace()).strip()
+        else:
+            value = "".join(node.itertext()).strip()
+        if value:
+            yield f"<p>{escape(value)}</p>" if name == "disp-formula" else escape(value)
+        return
+    if name in {"fig", "table-wrap"}:
+        caption = _text(node, "{*}caption") or _text(node, "{*}label")
+        if name == "table-wrap" and (table := node.find(".//{*}table")) is not None:
+            yield "<table>"
+            if caption and table.find("{*}caption") is None:
+                yield f"<caption>{escape(caption)}</caption>"
+            for child in table:
+                yield from _jats_markup(child, level)
+            yield "</table>"
+        elif caption:
+            yield f"<p>{escape(caption)}</p>"
+        if name == "table-wrap":
+            for foot in node.iterfind("{*}table-wrap-foot"):
+                yield from _jats_markup(foot, level)
+        return
+    tags = {
+        "abstract": "section", "sec": "section", "title": f"h{min(4, level + 1)}",
+        "p": "p", "list-item": "li", "bold": "strong", "italic": "em", "monospace": "code",
+        "disp-quote": "blockquote", "break": "br", "code": "pre",
+        "table-wrap-foot": "section", "fn": "div",
+    }
+    tag = tags.get(name, "")
+    if name == "list":
+        tag = "ol" if node.get("list-type") in {"order", "ordered", "alpha-lower"} else "ul"
+    elif name in {"table", "thead", "tbody", "tr", "td", "th", "caption", "sub", "sup"}:
+        tag = name
+    elif name == "ext-link":
+        tag = "a"
+    if tag:
+        href = node.get("{http://www.w3.org/1999/xlink}href") or ""
+        if tag == "a":
+            yield f'<a href="{escape(href)}">'
+        elif tag in {"td", "th"}:
+            spans = "".join(
+                f' {key}="{escape(node.attrib[key])}"' for key in ("rowspan", "colspan")
+                if key in node.attrib
+            )
+            yield f"<{tag}{spans}>"
+        else:
+            yield f"<{tag}>"
+    yield escape(node.text or "")
+    for child in node:
+        yield from _jats_markup(child, level + int(name == "sec"))
+        yield escape(child.tail or "")
+    if tag:
+        yield f"</{tag}>"
+
+
+@dataclass(frozen=True, slots=True)
+class JatsDocument:
+    blocks: tuple[dict, ...]
+    images: tuple[dict, ...]
+    text: str
+    reading_minutes: int | None
+    truncated: bool
+    title: str
+    authors: tuple[str, ...]
+    pmcid: str | None
+    language: str | None
+    has_body: bool
+
+
+def _declared_pmcid(meta: ET.Element) -> str | None:
+    for node in meta.iterfind("{*}article-id"):
+        if node.get("pub-id-type", "").casefold() not in {"pmc", "pmcid"}:
+            continue
+        value = (node.text or "").strip().upper()
+        if value.isascii() and value.isdecimal():
+            value = "PMC" + value
+        if len(value) <= 64 and _PMCID.fullmatch(value):
+            return value
+    return None
+
+
+def extract_jats_document(
+    xml_bytes: bytes, base_url: str, *, max_chars: int = MAX_READER_CONTENT,
+    max_blocks: int = MAX_READER_BLOCKS,
+) -> JatsDocument:
+    """Read inert JATS article metadata and prose through the same bounded block writer."""
+    root = _xml(xml_bytes, allow_external_doctype_root="article")
+    if _local(root) != "article":
+        raise ValueError("Expected a JATS article.")
+    meta = root.find("{*}front/{*}article-meta")
+    if meta is None:
+        meta = root
+    title = _squash(_text(meta, "{*}title-group/{*}article-title"), MAX_TITLE)
+    authors = []
+    for author in meta.iterfind("{*}contrib-group/{*}contrib"):
+        if author.get("contrib-type", "author") != "author":
+            continue
+        name = author.find("{*}name")
+        if name is None:
+            raw = _text(author, "{*}collab") or _text(author, "{*}string-name")
+        else:
+            raw = " ".join(_text(name, "{*}" + key) for key in ("given-names", "surname"))
+        if label := _squash(raw, 240):
+            authors.append(label)
+    limit = max(0, min(MAX_READER_CONTENT, max_chars))
+    parser = _Blocks(base_url, limit, max_blocks)
+    # Abstract and body share one markup and storage budget. Track the boundary
+    # in emitted blocks so a missing, empty or fully clipped body cannot pass.
+    markup_left = limit * 8
+    body_start = None
+    language = root.get(XML_LANG) or meta.get(XML_LANG)
+    for section in chain(meta.iterfind("{*}abstract"), root.iterfind("{*}body")):
+        if _local(section) == "body":
+            if body_start is None:
+                body_start = len(parser.blocks)
+            language = section.get(XML_LANG) or language
+        for part in _jats_markup(section):
+            parser.feed(part[:markup_left])
+            markup_left -= len(part)
+            if markup_left < 0:
+                parser.truncated = True
+                break
+        if markup_left < 0:
+            break
+        parser.finish()
+    parser.close()
+    parser.finish()
+    blocks, images, text, minutes, truncated = parser.reading()
+    has_body = body_start is not None and any(
+        block["kind"] != "heading" and (
+            block.get("text") or block.get("items") or any(map(any, block.get("rows", ())))
+        )
+        for block in blocks[body_start:]
+    )
+    return JatsDocument(
+        blocks, images, text, minutes, truncated, title, tuple(authors), _declared_pmcid(meta),
+        language, has_body,
+    )
+
+
+def extract_jats_blocks(
+    xml_bytes: bytes, base_url: str, *, max_chars: int = MAX_READER_CONTENT,
+    max_blocks: int = MAX_READER_BLOCKS,
+):
+    """Keep the seven-field block API for callers that only need the reading and byline."""
+    doc = extract_jats_document(xml_bytes, base_url, max_chars=max_chars, max_blocks=max_blocks)
+    return (
+        doc.blocks, doc.images, doc.text, doc.reading_minutes,
+        doc.truncated, doc.title, doc.authors,
+    )
 
 
 def _date(value: str) -> datetime | None:
@@ -801,6 +1307,7 @@ def _xml_attachments(item, base):
 def _entry(
     url, *, title, guid="", summary="", authors=(), date="", identifiers=(),
     venue=None, pdf_url=None, categories=(), content="", base="", attachments=(), access_key=None,
+    depth=None, language=None, metadata=None,
 ) -> FeedEntry | None:
     if not url:
         return None
@@ -812,22 +1319,40 @@ def _entry(
         [v.strip() for v in identifiers if isinstance(v, str) and 0 < len(v) <= 4096],
     )
     local_id = guid.strip() if isinstance(guid, str) else ""
-    body = content if isinstance(content, str) and content else escape(summary)
+    if depth in {"snippet", "link"}:
+        body = ""
+    else:
+        body = content if isinstance(content, str) and content else escape(summary)
     reading = _parse_blocks(body, base or url)
     media = _attachments(attachments, reading, access_key)
     blocks, images, text, minutes, truncated = reading.reading()
-    extra = {"categories": tags} if tags else {}
+    extra = dict(metadata or {})
+    if tags:
+        extra["categories"] = tags
+    # Multiple prose units or a sustained paragraph with structure distinguish
+    # a readable body from the short summaries in syndication feeds.
+    if depth is None:
+        prose = sum(bool(b.get("text") or b.get("items") or b.get("rows")) for b in blocks)
+        structured = any(b["kind"] != "paragraph" or b.get("runs") for b in blocks)
+        if prose >= 2 or (len(text) >= 600 and structured):
+            depth = "body"
+        else:
+            depth = "summary" if text or summary else "link"
     if truncated:
         extra["truncated"] = True
     return FeedEntry(
         guid=local_id or url,
         url=url, pdf_url=pdf_url, title=_squash(_plain(title, MAX_TITLE), MAX_TITLE) or url,
         summary=(summary or text)[:MAX_SUMMARY], authors=names,
-        identifiers=tuple(key for key in keys if not key.startswith("url:")),
+        identifiers=tuple(key for key in keys if not key.startswith("url:")) + (
+            ("pmcid:" + extra["pmcid"],) if extra.get("pmcid") else ()
+        ),
         venue=_metadata_text(venue, MAX_TITLE, access_key) or None,
         published_at=_date(raw_date) if raw_date else None, published_text=raw_date or None,
         extra=extra,
         blocks=blocks, images=images, media=media, reading_minutes=minutes,
+        depth=depth,
+        language=normalize_language_code(language) if isinstance(language, str) else None,
     )
 
 
@@ -940,14 +1465,14 @@ def _text(node: ET.Element, path: str) -> str:
 
 def _content(node: ET.Element, path: str, *, access_key=None) -> str:
     found = node.find(path)
-    if found is None:
+    if found is None or _Visible.is_hidden("", found.attrib):
         return ""
     if not len(found):
         return _plain(found.text)
     # Preserve block separation and suppress active elements in inline XHTML too.
     def visible(part):
         tag = part.tag.rpartition("}")[2].casefold()
-        if part is not found and tag in _Text.hidden:
+        if part is not found and _Visible.is_hidden(tag, part.attrib):
             return
         if tag in _Text.blocks:
             yield "\n"
@@ -967,7 +1492,9 @@ def _content(node: ET.Element, path: str, *, access_key=None) -> str:
 def _markup(item, base, *paths, access_key=None):
     """Use rich content when present, preserving the separate publisher summary."""
     def xhtml(node):
-        tag = node.tag.rpartition("}")[2]
+        tag = _local(node).lower()
+        if _Visible.is_hidden(tag, node.attrib):
+            return
         attrs = "".join(
             f' {key}="{escape(value)}"'
             for key, value in node.attrib.items()
@@ -982,7 +1509,7 @@ def _markup(item, base, *paths, access_key=None):
 
     for path in paths:
         node = item.find(path)
-        if node is None:
+        if node is None or _Visible.is_hidden(_local(node).lower(), node.attrib):
             continue
         text = "".join(xhtml(node)) if len(node) else node.text or ""
         if access_key and len(node):
@@ -1069,7 +1596,47 @@ OFFICIAL_FEED_ROUTES = (
     ),
 )
 
-_ACADEMIC = ("doi:", "arxiv:", "pmid:")
+_ACADEMIC = ("doi:", "arxiv:", "pmid:", "pmcid:")
+_PMCID = re.compile(r"PMC[0-9]+")
+
+
+def pmc_fulltext_url(identifiers: Sequence[str], extra: Mapping[str, Any]) -> str | None:
+    raw = extra.get("pmcid")
+    candidates = (v[6:] for v in identifiers if isinstance(v, str) and v.startswith("pmcid:"))
+    for value in chain((raw,), candidates):
+        if isinstance(value, str) and len(value) <= 64 and _PMCID.fullmatch(value):
+            return f"https://www.ebi.ac.uk/europepmc/webservices/rest/{value}/fullTextXML"
+    return None
+
+
+def arxiv_html_url(identifiers: Sequence[str], extra: Mapping[str, Any]) -> str | None:
+    version = extra.get("arxivVersion")
+    for key in identifiers:
+        if (
+            not isinstance(key, str) or not key.startswith("arxiv:")
+            or len(key) > MAX_WEB_URL_LENGTH
+        ):
+            continue
+        value = key[6:]
+        if match := ARXIV_NUMBER.fullmatch(value):
+            if (
+                isinstance(version, str) and len(version) <= MAX_WEB_URL_LENGTH
+                and (updated := ARXIV_NUMBER.fullmatch(version))
+                and updated["work"].casefold() == match["work"].casefold()
+            ):
+                value = version
+            return f"https://arxiv.org/html/{value}"
+    return None
+
+
+def reader_capability_for(
+    url: str, identifiers: Sequence[str], extra: Mapping[str, Any],
+) -> Literal["none", "web", "arxiv_html", "pmc_jats"]:
+    if pmc_fulltext_url(identifiers, extra):
+        return "pmc_jats"
+    if arxiv_html_url(identifiers, extra):
+        return "arxiv_html"
+    return "web" if _url(url) else "none"
 
 
 def infer_category(
@@ -1077,8 +1644,10 @@ def infer_category(
     identifiers: Sequence[str] = (), route: str = "",
 ) -> str:
     """Use structured feed data. Keep URL and route arguments for existing callers."""
-    if adapter in {"arxiv", "pubmed"}:
+    if adapter in {"arxiv", "pubmed", "europe_pmc", "openalex"}:
         return "papers"
+    if adapter == "sec_edgar":
+        return "releases"
     if adapter == "web_watch":
         return "news"
     if media:
@@ -1088,12 +1657,40 @@ def infer_category(
     return "articles"
 
 
+def filter_block_resources(
+    blocks: Iterable[dict], keep: Callable[[dict], bool],
+) -> tuple[dict, ...]:
+    """Apply the same resource predicate to stored links, runs, lists and images."""
+    def clean_runs(runs):
+        cleaned = []
+        for run in runs:
+            href = run.get("href")
+            if href and not keep({"url": href}):
+                if not run.get("marks"):
+                    continue
+                run = {k: v for k, v in run.items() if k != "href"}
+            cleaned.append(run)
+        return cleaned
+
+    result = []
+    for block in blocks:
+        if block.get("kind") == "image" and not keep(block):
+            continue
+        current = dict(block)
+        if block.get("links"):
+            current["links"] = list(filter(keep, block["links"]))
+        if block.get("runs"):
+            current["runs"] = clean_runs(block["runs"])
+        for field_name in ("item_runs", "itemRuns"):
+            if block.get(field_name):
+                current[field_name] = [clean_runs(runs) for runs in block[field_name]]
+        result.append(current)
+    return tuple(result)
+
+
 def _filter_resources(entry: FeedEntry, keep) -> FeedEntry:
     """Remove private targets while preserving the surrounding text and safe links."""
-    blocks = tuple(
-        {**block, "links": list(filter(keep, block["links"]))} if block.get("links") else block
-        for block in entry.blocks
-    )
+    blocks = filter_block_resources(entry.blocks, keep)
     images = tuple(filter(keep, entry.images))
     media = tuple(filter(keep, entry.media))
     pdf_url = entry.pdf_url if entry.pdf_url and keep({"url": entry.pdf_url}) else None
@@ -1207,7 +1804,7 @@ def _schema_entries(body: str, base: str):
         if url and url != base and title:
             yield _entry(
                 url, title=title, summary=_plain(item.get("description")),
-                date=item.get("datePublished"), content=item.get("articleBody"),
+                date=item.get("datePublished"), depth="link",
             )
 
 
@@ -1304,7 +1901,9 @@ class _Discovery(HTMLParser):
                 and self.anchor not in self.links and len(self.articles) < MAX_ENTRIES
                 and len(label) >= 12
             ):
-                self.articles.setdefault(self.anchor, _entry(self.anchor, title=label))
+                self.articles.setdefault(
+                    self.anchor, _entry(self.anchor, title=label, depth="link"),
+                )
             self.anchor = ""
             self.label.clear()
         elif self.context and tag == self.context[-1]:
@@ -1389,6 +1988,15 @@ def _explicit(node):
                 yield value
 
 
+def _arxiv_number(guid: str) -> str | None:
+    if len(guid) > MAX_WEB_URL_LENGTH:
+        return None
+    raw = guid.partition(":")[2] if guid.lower().startswith("arxiv:") else guid
+    if ARXIV_NUMBER.fullmatch(raw):
+        return raw
+    return arxiv_resolver_number(link) if (link := _url(guid)) else None
+
+
 def _atom(root, final, access_key=None):
     base = _base(final, root)
     read = partial(_content, access_key=access_key)
@@ -1397,6 +2005,12 @@ def _atom(root, final, access_key=None):
         guid = _text(item, ATOM + "id")
         entry_base = _base(base, item)
         url = _atom_link(item, entry_base) or _url(guid)
+        metadata = {}
+        if paper := _arxiv_number(guid) or _arxiv_number(url or ""):
+            url = url or f"https://arxiv.org/abs/{paper}"
+            metadata["arxivVersion"] = paper
+            if updated := _text(item, ATOM + "updated"):
+                metadata["updatedAt"] = updated
         content, source = _markup(
             item, entry_base, ATOM + "content", ATOM + "summary", access_key=access_key,
         )
@@ -1409,13 +2023,87 @@ def _atom(root, final, access_key=None):
             venue=_text(item, ARXIV + "journal_ref") or _text(item, DC + "publisher"),
             categories=(c.get("term") for c in item.findall(ATOM + "category")),
             pdf_url=_atom_link(item, entry_base, pdf=True),
-            identifiers=chain((guid,), _explicit(item)),
+            identifiers=chain((guid,), _explicit(item)), metadata=metadata,
+            language="en" if paper else item.get(XML_LANG) or root.get(XML_LANG),
+            depth="abstract" if paper else None,
         )
 
     return _entries(
         root.iterfind(ATOM + "entry"), decode,
         title=_squash(read(root, ATOM + "title"), 160),
         site_url=_atom_link(root, base),
+    )
+
+
+def _rdf(root, channel, final, access_key=None):
+    """RSS 1.0 items are siblings of the channel, identified by rdf:about."""
+    root_base = _base(final, root)
+    base = _base(root_base, channel)
+    read = partial(_content, access_key=access_key)
+
+    def subject(node, attribute, parent):
+        reference = node.get(RDF + attribute, node.get(attribute))
+        if reference is None:
+            return None
+        # RDF joins use the full IRI, including fragments that HTTP requests omit.
+        try:
+            value = urljoin(_base(parent, node), reference.strip())
+        except ValueError:
+            return None
+        return value if 0 < len(value) <= MAX_WEB_URL_LENGTH else None
+
+    def ordered_items():
+        items = root.iterfind(RSS1 + "item")
+        listing = channel.find(RSS1 + "items")
+        sequence = listing.find(RDF + "Seq") if listing is not None else None
+        if sequence is None:
+            for item in items:
+                yield subject(item, "about", root_base), item
+            return
+        by_subject = {}
+        for item in items:
+            if key := subject(item, "about", root_base):
+                by_subject.setdefault(key, item)
+        sequence_base = _base(_base(base, listing), sequence)
+        for member in sequence.iterfind(RDF + "li"):
+            key = subject(member, "resource", sequence_base)
+            yield key, by_subject.get(key)
+
+    def decode(pair):
+        about, item = pair
+        if item is None:
+            return None
+        entry_base = _base(root_base, item)
+        link = item.find(RSS1 + "link")
+        link_base = _base(entry_base, link) if link is not None else entry_base
+        url = _url(_text(item, RSS1 + "link"), link_base) or _url(about)
+        content, source = _markup(
+            item, entry_base, CONTENT, RSS1 + "description", access_key=access_key,
+        )
+        # PRISM's namespace version varies between publishers.
+        prism = {
+            _local(child): "".join(child.itertext()).strip() for child in item
+            if child.tag.startswith("{http://prismstandard.org/namespaces/basic/")
+        }
+        # A DOI can arrive as a bare value or as a resolver URL in prism:url.
+        identifiers = list(_explicit(item))
+        if resolver := _url(prism.get("url"), entry_base):
+            identifiers.extend(normalize_feed_identifiers([resolver], ()))
+        return _entry(
+            url or _url(prism.get("url"), entry_base), guid=about,
+            title=read(item, RSS1 + "title"), access_key=access_key,
+            summary=read(item, RSS1 + "description") or read(item, CONTENT),
+            content=content, base=source, attachments=_xml_attachments(item, entry_base),
+            date=_text(item, DC + "date") or prism.get("publicationDate"),
+            authors=("".join(a.itertext()) for a in item.findall(DC + "creator")),
+            venue=_text(item, DC + "publisher") or prism.get("publicationName"),
+            identifiers=identifiers,
+            language=_text(item, DC + "language") or _text(channel, DC + "language"),
+        )
+
+    return _entries(
+        ordered_items(), decode, title=_squash(read(channel, RSS1 + "title"), 160),
+        site_url=_url(_text(channel, RSS1 + "link"), base),
     )
 
 
@@ -1439,6 +2127,7 @@ def _rss(root, channel, final, access_key=None):
             authors=("".join(a.itertext()) for a in item if a.tag in {"author", DC + "creator"}),
             categories=(c.text for c in item.findall("category")),
             venue=_text(item, DC + "publisher") or _text(item, "{*}publicationName"),
+            language=_text(item, DC + "language") or _text(channel, "language"),
             identifiers=_explicit(item),
         )
 
@@ -1511,6 +2200,7 @@ def _json_feed(body, final, *, bridge=False, access_key=None):
             authors=(a.get("name") for a in authors if isinstance(a, dict))
             if isinstance(authors, list) else (),
             date=item.get("date_published"), identifiers=[guid],
+            language=item.get("language") or data.get("language"),
         )
 
     return _entries(items, decode, title=title, site_url=_url(home, final))
@@ -1549,9 +2239,11 @@ def _decode_feed(body: bytes, final: str, *, bridge=False, access_key=None) -> F
                     del node.attrib[name]
     if root.tag == ATOM + "feed":
         return _atom(root, final, access_key)
+    if root.tag == RDF + "RDF" and (channel := root.find(RSS1 + "channel")) is not None:
+        return _rdf(root, channel, final, access_key)
     if root.tag == "rss" and (channel := root.find("channel")) is not None:
         return _rss(root, channel, final, access_key)
-    raise ValueError("Expected RSS 2.0, Atom 1.0 or a JSON Feed.")
+    raise ValueError("Expected RSS 1.0/2.0, Atom 1.0 or a JSON Feed.")
 
 
 def _syndication(response, final, requested, *, method="direct", category=None):
@@ -1693,7 +2385,8 @@ def _sitemap_entry(record):
         slug = unquote(urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1])
         title = re.sub(r"[-_]+", " ", re.sub(r"\.[a-zA-Z0-9]+$", "", slug))
     entry = _entry(
-        url, title=title, date=_text(node, _NEWS + "news/" + _NEWS + "publication_date"),
+        url, title=title, depth="link",
+        date=_text(node, _NEWS + "news/" + _NEWS + "publication_date"),
     )
     # lastmod orders the sitemap. It does not establish publication.
     if modified != datetime.min:
@@ -2474,8 +3167,12 @@ class _Arxiv:
             "sortOrder": "descending", "max_results": 30,
         })
         result = _fetch_feed("https://export.arxiv.org/api/query?" + params, http)
+        entries = tuple(replace(e, depth="abstract", language="en") for e in result.entries)
         label = config["query"] or ", ".join(config["categories"])
-        return _resolved(replace(result, title="arXiv · " + label[:140]), "arxiv", config, "arxiv")
+        return _resolved(
+            replace(result, title="arXiv · " + label[:140], entries=entries),
+            "arxiv", config, "arxiv",
+        )
 
 
 def _pubmed_date(pub_date):
@@ -2503,7 +3200,7 @@ def _pubmed_article(record):
     markup = []
     for section in article.findall("Abstract/AbstractText"):
         label = _squash(_plain(section.get("Label"), 160), 160)
-        text = _plain("".join(section.itertext()))
+        text = _plain("".join(section.itertext()), MAX_CONTENT)
         if text:
             sections.append(f"#### {label}\n\n{text}" if label else text)
             if label:
@@ -2516,10 +3213,19 @@ def _pubmed_article(record):
         for a in article.findall("AuthorList/Author")
     ]
     doi = _text(record, "PubmedData/ArticleIdList/ArticleId[@IdType='doi']")
+    pmcid = _text(record, "PubmedData/ArticleIdList/ArticleId[@IdType='pmc']")
+    types = [
+        _squash("".join(t.itertext()), 160)
+        for t in article.findall("PublicationTypeList/PublicationType")
+    ]
+    metadata = {"publicationTypes": list(filter(None, types))}
+    if _PMCID.fullmatch(pmcid):
+        metadata["pmcid"] = pmcid
     return _entry(
         f"https://{PUBMED_HOST}/{pmid}/", guid=pmid,
         title=_text(article, "ArticleTitle"), summary="\n\n".join(sections),
         content="".join(markup),
+        depth="abstract", language=_text(article, "Language"), metadata=metadata,
         date=_pubmed_date(article.find("Journal/JournalIssue/PubDate")),
         authors=authors, venue=_text(article, "Journal/Title"),
         identifiers=[f"pmid:{pmid}", doi],
@@ -2568,19 +3274,370 @@ class _Pubmed:
         return _resolved(result, "pubmed", config, "pubmed")
 
 
+def _max_results(config):
+    value = config.get("max_results", config.get("maxResults", 30))
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("The result limit must be an integer.")
+    return max(1, min(value, 30))
+
+
+def _paper_config(config):
+    oa = config.get("open_access_only", config.get("openAccessOnly", False))
+    if not isinstance(oa, bool):
+        raise ValueError("Open access must be enabled or disabled.")
+    return {"query": _query(config), "open_access_only": oa, "max_results": _max_results(config)}
+
+
+def _api_document(http: FeedHttp, url: str) -> dict:
+    response, _ = http.get(url, "application/json")
+    if response is None:
+        raise ValueError("The data service returned an empty response.")
+    return _json(response.body)
+
+
+def _object(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _objects(value):
+    if isinstance(value, list):
+        yield from (member for member in value if isinstance(member, dict))
+
+
+def _citation_data(count, open_access, pmcid=None):
+    extra = {}
+    if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+        extra["citedByCount"] = count
+    if isinstance(open_access, bool) or open_access in ("Y", "N"):
+        extra["openAccess"] = open_access is True or open_access == "Y"
+    if isinstance(pmcid, str) and len(pmcid) <= 64 and _PMCID.fullmatch(pmcid):
+        extra["pmcid"] = pmcid
+    return extra
+
+
+def _paper_results(adapter, config, records, decode, title):
+    if not isinstance(records, list):
+        raise ValueError("The research index did not return a result list.")
+    entries = _entries(
+        islice(_objects(records), config["max_results"]), decode, title=title[:160],
+    )
+    return _resolved(entries, adapter, config, adapter, category="papers")
+
+
+def _doi_url(raw):
+    if not isinstance(raw, str) or len(raw) > MAX_WEB_URL_LENGTH:
+        return None
+    identifiers = normalize_feed_identifiers((), [raw])
+    doi = next((key[4:] for key in identifiers if key.startswith("doi:")), None)
+    return _url("https://doi.org/" + doi) if doi else None
+
+
+class _EuropePmc:
+    def normalize(self, config):
+        scope = config.get("scope", "all")
+        if scope == "peer_reviewed":
+            scope = "exclude_preprints"
+        if scope not in ("all", "preprints", "exclude_preprints"):
+            raise ValueError("Choose all literature, preprints or exclude preprints.")
+        return {**_paper_config(config), "scope": scope}
+
+    def fetch(self, config, http, *, discover=False):
+        # Scheduled polls may still hold a scope saved under the previous name.
+        config = self.normalize(config)
+        query = config["query"]
+        if config["scope"] != "all" or config["open_access_only"]:
+            query = f"({query})"
+        if config["scope"] == "preprints":
+            query += " AND SRC:PPR"
+        elif config["scope"] == "exclude_preprints":
+            query += " AND NOT SRC:PPR"
+        if config["open_access_only"]:
+            query += " AND OPEN_ACCESS:Y"
+        params = urlencode({
+            "query": f"({query}) sort_date:y", "format": "json", "resultType": "core",
+            "pageSize": config["max_results"],
+        })
+        url = "https://www.ebi.ac.uk/europepmc/webservices/rest/search?" + params
+        response = _api_document(http, url)
+        records = _object(response.get("resultList")).get("result")
+        if records is None and response.get("hitCount") == 0:
+            records = []
+        return _paper_results(
+            "europe_pmc", config, records, self._article, "Europe PMC · " + config["query"],
+        )
+
+    @staticmethod
+    def _article(record):
+        source = _squash(record.get("source"), 20)
+        pmid = _squash(record.get("pmid"), 32)
+        pid = _squash(record.get("id"), 160) or pmid
+        doi = _doi_url(record.get("doi"))
+        if source == "MED" and not pmid:
+            pmid = pid
+        if source and pid:
+            url = f"https://europepmc.org/article/{quote(source, safe='')}/{quote(pid, safe='')}"
+        else:
+            url = doi or _url(record.get("fullTextUrl"))
+        journal = _object(_object(record.get("journalInfo")).get("journal"))
+        book = _object(record.get("bookOrReportDetails"))
+        venue = journal.get("title") or book.get("publisher") or None
+        if not venue and source == "PPR":
+            venue = "Preprint"
+        authors = _objects(_object(record.get("authorList")).get("author"))
+        names = (
+            author.get("fullName") or author.get("collectiveName") or " ".join(filter(None, (
+                _squash(author.get("firstName"), 120), _squash(author.get("lastName"), 120),
+            )))
+            for author in authors
+        )
+        links = _objects(_object(record.get("fullTextUrlList")).get("fullTextUrl"))
+        pdf = next((
+            public for link in links if link.get("documentStyle") == "pdf"
+            and link.get("availabilityCode") == "OA" and (public := _url(link.get("url")))
+        ), None)
+        extra = _citation_data(
+            record.get("citedByCount"), record.get("isOpenAccess"), record.get("pmcid"),
+        )
+        return _entry(
+            url, guid=url, title=record.get("title"), authors=names, venue=venue,
+            content=record.get("abstractText"), depth="abstract", pdf_url=pdf,
+            date=record.get("firstPublicationDate"), language=record.get("language"),
+            identifiers=[doi, f"pmid:{pmid}"], metadata=extra,
+        )
+
+
+def _inverted_abstract(index) -> str:
+    """Keep only bounded token positions. No allocation depends on the maximum index."""
+    if not isinstance(index, dict):
+        return ""
+    words = {}
+    for token, offsets in index.items():
+        if not isinstance(offsets, list) or not isinstance(token, str):
+            continue
+        for position in offsets:
+            # Even one code point per word exhausts the reading budget at this position.
+            if type(position) is int and 0 <= position < MAX_CONTENT:
+                words.setdefault(position, token)
+    # Repeated occurrences can otherwise expand a single long token billions of times.
+    parts = []
+    remaining = MAX_CONTENT
+    for position in sorted(words):
+        token = words[position][:remaining].strip()
+        if token:
+            parts.append(token)
+            remaining -= len(token) + 1
+        if remaining <= 0:
+            break
+    return " ".join(parts)
+
+
+class _OpenAlex:
+    def normalize(self, config):
+        sort_by = config.get("sort_by", config.get("sortBy", "date"))
+        if sort_by not in ("date", "cited"):
+            raise ValueError("Choose date or citation count for the sort order.")
+        return {**_paper_config(config), "sort_by": sort_by}
+
+    def fetch(self, config, http, *, discover=False):
+        filters = "has_abstract:true" + (",is_oa:true" if config["open_access_only"] else "")
+        params = urlencode({
+            "search": config["query"], "filter": filters,
+            "sort": (
+                "cited_by_count:desc" if config["sort_by"] == "cited" else "publication_date:desc"
+            ),
+            "per-page": config["max_results"],
+        })
+        records = _api_document(http, "https://api.openalex.org/works?" + params).get("results")
+        return _paper_results(
+            "openalex", config, records, self._article, "OpenAlex · " + config["query"],
+        )
+
+    @staticmethod
+    def _article(record):
+        location = _object(record.get("primary_location"))
+        best = _object(record.get("best_oa_location"))
+        ids = _object(record.get("ids"))
+        doi = _doi_url(record.get("doi")) or _doi_url(ids.get("doi"))
+        url = _url(location.get("landing_page_url")) or doi or _url(record.get("id"))
+        pmid = ids.get("pmid")
+        if isinstance(pmid, str) and pmid.isascii() and pmid.isdigit():
+            pmid = "pmid:" + pmid
+        authors = (
+            _object(row.get("author")).get("display_name")
+            for row in _objects(record.get("authorships"))
+        )
+        abstract = _inverted_abstract(record.get("abstract_inverted_index"))
+        extra = _citation_data(
+            record.get("cited_by_count"), _object(record.get("open_access")).get("is_oa"),
+            ids.get("pmcid"),
+        )
+        return _entry(
+            url, guid=record.get("id"), title=record.get("title") or record.get("display_name"),
+            venue=_object(location.get("source")).get("display_name"), authors=authors,
+            content=escape(abstract), depth="abstract", identifiers=[doi, pmid], metadata=extra,
+            date=record.get("publication_date"), language=record.get("language"),
+            pdf_url=_url(location.get("pdf_url")) or _url(best.get("pdf_url")),
+        )
+
+
+class _SecEdgar:
+    forms = ("10-K", "10-Q", "8-K", "20-F", "6-K")
+    columns = (
+        "accessionNumber", "filingDate", "form", "primaryDocument", "primaryDocDescription",
+        "reportDate", "items",
+    )
+
+    def normalize(self, config):
+        cik = config.get("cik")
+        if not isinstance(cik, str) or not re.fullmatch(r"[0-9]{1,10}", cik) or int(cik) == 0:
+            raise ValueError("Enter a nonzero SEC CIK of one to ten digits.")
+        forms = config.get("forms", list(self.forms))
+        if not isinstance(forms, list) or not forms:
+            raise ValueError("Choose at least one SEC filing form.")
+        selected = set()
+        for raw in forms:
+            if not isinstance(raw, str) or not re.fullmatch(r"[A-Za-z0-9/-]{1,20}", raw):
+                raise ValueError("Enter valid SEC form codes.")
+            selected.add(raw.upper())
+        return {
+            "cik": cik.zfill(10), "forms": sorted(selected), "max_results": _max_results(config),
+        }
+
+    def fetch(self, config, http, *, discover=False):
+        cik = config["cik"]
+        endpoint = f"https://data.sec.gov/submissions/CIK{cik}.json"
+        response, final = http.get(endpoint, "application/json")
+        if response is None:
+            return FetchResult(not_modified=True, final_url=final)
+        issuer = _json(response.body)
+        returned = str(issuer.get("cik"))
+        if not re.fullmatch(r"[0-9]{1,10}", returned) or returned.zfill(10) != cik:
+            raise ValueError("The SEC returned a different CIK.")
+        recent = _object(issuer.get("filings")).get("recent")
+        if not isinstance(recent, dict):
+            raise ValueError("The SEC returned no recent filing data.")
+        columns = {name: recent[name] for name in self.columns if name in recent}
+        if (
+            not {"accessionNumber", "filingDate", "form"}.issubset(columns)
+            or not all(isinstance(values, list) for values in columns.values())
+            or len({len(values) for values in columns.values()}) != 1
+        ):
+            raise ValueError("SEC filing arrays have inconsistent lengths or missing columns.")
+        name = _squash(issuer.get("name"), MAX_TITLE) or f"CIK {cik}"
+        entries = []
+        skipped = 0
+        selected = set(config["forms"])
+        for index, form in enumerate(columns["form"]):
+            if not isinstance(form, str) or not form or form != form.strip():
+                skipped += 1
+                continue
+            if form not in selected:
+                continue
+            row = {key: column[index] for key, column in columns.items()}
+            # Missing history is unsafe even when the corrupt row follows a full window.
+            if not self._valid_filing(row):
+                skipped += 1
+                continue
+            if len(entries) >= config["max_results"]:
+                continue
+            if filing := self._filing(row, issuer=name, cik=cik):
+                entries.append(filing)
+            else:
+                skipped += 1
+        result = FetchResult(
+            entries=tuple(entries), title=name, skipped_count=skipped, incomplete=bool(skipped),
+        )
+        return _resolved(
+            _validated(result, response, final), "sec_edgar", config, "sec_edgar",
+            category="releases",
+        )
+
+    @staticmethod
+    def _valid_filing(row):
+        accession = row["accessionNumber"]
+        if not isinstance(accession, str) or not re.fullmatch(
+            r"[0-9]{10}-[0-9]{2}-[0-9]{6}", accession,
+        ):
+            return False
+        date = row["filingDate"]
+        if not isinstance(date, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date):
+            return False
+        try:
+            datetime.fromisoformat(date)
+        except ValueError:
+            return False
+        return True
+
+    @staticmethod
+    def _filing(row, *, issuer, cik):
+        accession = row["accessionNumber"]
+        date = row["filingDate"]
+        folder = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{accession.replace('-', '')}/"
+        document = row.get("primaryDocument")
+        # EDGAR filenames are single path components. Never resolve publisher path syntax.
+        if not isinstance(document, str) or not re.fullmatch(
+            r"[A-Za-z0-9_-][A-Za-z0-9._-]*", document,
+        ):
+            document = accession + "-index.html"
+        url = folder + document
+        form = row["form"]
+        report = _squash(row.get("reportDate"), 32)
+        items = _squash(row.get("items"), MAX_TITLE)
+        description = _squash(row.get("primaryDocDescription"), MAX_TITLE)
+        title = f"{issuer} · {form} · {date}"
+        metadata = {
+            "cik": cik, "issuer": issuer, "form": form, "filingDate": date,
+            "reportDate": report, "items": items, "accessionNumber": accession,
+            "primaryDocument": document, "primaryDocDescription": description,
+        }
+        fields = [
+            ("Issuer", issuer), ("Form", form), ("Filed", date), ("Report date", report),
+            ("Items", items), ("Description", description), ("Accession", accession),
+        ]
+        rows = "".join(
+            f"<tr><td>{escape(label)}</td><td>{escape(value)}</td></tr>"
+            for label, value in fields if value
+        )
+        return _entry(
+            _url(url), guid=accession, title=escape(title), date=date, venue=issuer,
+            summary=" · ".join(value for _, value in fields if value),
+            content=f"<table><tr><th>Field</th><th>Value</th></tr>{rows}</table>",
+            depth="record", metadata={"filing": metadata}, language="en",
+        )
+
+
 class _WebWatch:
     def normalize(self, config):
         topic = config.get("topic", "general")
         if topic not in ("general", "news"):
             raise ValueError("Choose General or News for Web Watch.")
-        return {"query": _query(config, limit=400), "topic": topic}
+        domains = config.get("domains", [])
+        if not isinstance(domains, list) or len(domains) > 10:
+            raise ValueError("Enter up to 10 bare public domain names.")
+        normalized = []
+        for value in domains:
+            if not isinstance(value, str) or not value or any(c in value for c in "/\\:@?#%"):
+                raise ValueError("Enter bare public domain names without paths or ports.")
+            if not (target := _url("https://" + value)):
+                raise ValueError("Enter a public domain name.")
+            host = urlsplit(target).hostname
+            if re.fullmatch(r"[0-9.]+", host) or any(c.isspace() for c in value):
+                raise ValueError("Enter a domain name without an IP address or whitespace.")
+            normalized.append(host)
+        result = {"query": _query(config, limit=400), "topic": topic}
+        if normalized:
+            result["domains"] = sorted(set(normalized))
+        return result
 
     def fetch(self, config, http, *, discover=False):
         if not http.search or not http.search.available:
             raise ValueError("Set up web search in Settings → Search.")
         try:
             with _network_slot(TOTAL_TIMEOUT_SECONDS):
-                result = http.search.search(config["query"], topic=config["topic"], answer=False)
+                scope = {"include_domains": config["domains"]} if config.get("domains") else {}
+                result = http.search.search(
+                    config["query"], topic=config["topic"], answer=False, **scope,
+                )
         except (AttributeError, LookupError, TypeError, ValueError) as exc:
             raise ValueError("Web search returned a malformed response.") from exc
         if not isinstance(result, WebSearchOut) or not isinstance(result.sources, list):
@@ -2591,7 +3648,10 @@ class _WebWatch:
         def decode(source):
             if not isinstance(source, WebSearchSourceOut):
                 raise ValueError("Web search returned a malformed result.")
-            return _entry(_url(source.url), title=source.title, summary=_plain(source.snippet))
+            return _entry(
+                _url(source.url), title=source.title, summary=_plain(source.snippet, 700),
+                depth="snippet",
+            )
 
         entries = _entries(result.sources, decode, title=config["query"][:160])
         return _resolved(entries, "web_watch", config, "web_watch")
@@ -2601,6 +3661,7 @@ ADAPTERS: Mapping[str, FeedAdapter] = {
     "auto": _Auto(), "rss_atom": _Syndication(), "page_links": _PageLinks(),
     "sitemap": _Sitemap(), "rsshub": _Rsshub(), "arxiv": _Arxiv(),
     "pubmed": _Pubmed(), "web_watch": _WebWatch(),
+    "europe_pmc": _EuropePmc(), "openalex": _OpenAlex(), "sec_edgar": _SecEdgar(),
 }
 
 

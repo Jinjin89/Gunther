@@ -1,13 +1,18 @@
 import type {
-  FeedBridgeSettingsInput, FeedBridgeSettingsOut, FeedBridgeTestOut, FeedCategory,
+  FeedArticleTranslationInput, FeedBridgeSettingsInput, FeedBridgeSettingsOut, FeedBridgeTestOut,
+  FeedCardTranslationBatchInput, FeedCardTranslationBatchOut, FeedCatalogOut, FeedCategory, FeedDomain,
   FeedItemImportInput, FeedItemImportOut, FeedItemsAskInput, FeedItemsAskOut, FeedItemsPageOut,
   FeedItemStateInput, FeedOpmlImportInput, FeedOpmlImportOut, FeedPreviewInput, FeedPreviewOut,
-  FeedReaderOut, FeedRefreshOut, FeedSubscriptionInput, FeedSubscriptionOut, FeedSubscriptionUpdateInput,
+  FeedLanguage, FeedPreferencesInput, FeedPreferencesOut, FeedReaderInput, FeedReaderOut, FeedRefreshOut,
+  FeedSubscriptionInput, FeedSubscriptionOut, FeedSubscriptionUpdateInput, FeedTargetLanguage, FeedTranslationOut,
 } from "@gunther/contracts";
 import { isWorkspaceIdentityMismatch, knowledgeApi, requestResponse } from "./api";
 
 interface FeedItemsParams {
   tab?: "unread" | "saved" | "all";
+  language?: FeedLanguage;
+  domain?: FeedDomain;
+  targetLanguage?: FeedTargetLanguage;
   category?: FeedCategory;
   subscriptionId?: string;
   knowledgeBaseId?: string;
@@ -51,7 +56,7 @@ function segment(id: string) {
   return encodeURIComponent(id);
 }
 
-function query(params: FeedItemsParams & { dueOnly?: boolean }) {
+function query(params: FeedItemsParams & { dueOnly?: boolean; scope?: "card" | "article"; source?: "feed" | "reader" }) {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
     if (value !== undefined) search.set(key, String(value));
@@ -77,9 +82,27 @@ function refresh(workspaceId: string, subscriptionId?: string, opts?: { dueOnly?
 }
 
 // The settings endpoints require the same desktop workspace header as the desk.
-async function bridge<T>(method: "GET" | "PUT" | "POST", workspaceId?: string, input?: FeedBridgeSettingsInput) {
+async function settings<T>(path: string, method: "GET" | "PUT" | "POST", workspaceId?: string, input?: unknown) {
   const id = workspaceId ?? (await knowledgeApi.workspaceBootstrap()).workspaceId;
-  return json<T>(id, method === "POST" ? "/feeds/bridge/test" : "/feeds/bridge", method, input);
+  return json<T>(id, path, method, input);
+}
+
+// The desk and Settings can mount independently while another view is still saving.
+const preferenceTails = new Map<string, Promise<FeedPreferencesOut>>();
+async function preferences(workspaceId?: string, input?: FeedPreferencesInput) {
+  const id = workspaceId ?? (await knowledgeApi.workspaceBootstrap()).workspaceId;
+  const send = () => json<FeedPreferencesOut>(id, "/feeds/preferences", input ? "PUT" : "GET", input);
+  const previous = preferenceTails.get(id);
+  const request = previous ? previous.then(send, (reason) => {
+    if (isWorkspaceIdentityMismatch(reason)) throw reason;
+    return send();
+  }) : send();
+  preferenceTails.set(id, request);
+  try {
+    return await request;
+  } finally {
+    if (preferenceTails.get(id) === request) preferenceTails.delete(id);
+  }
 }
 
 // Each state change must follow the last queued change to every item it touches.
@@ -108,6 +131,16 @@ async function updateItemState(workspaceId: string, input: FeedItemStateInput) {
 }
 
 export const feedsApi = {
+  getCatalog: (workspaceId: string) => json<FeedCatalogOut>(workspaceId, "/feeds/catalog"),
+  getPreferences: (workspaceId?: string) => preferences(workspaceId),
+  savePreferences: (input: FeedPreferencesInput, workspaceId?: string) => preferences(workspaceId, input),
+  translateCards: (workspaceId: string, input: FeedCardTranslationBatchInput) =>
+    json<FeedCardTranslationBatchOut>(workspaceId, "/feeds/items/translations", "POST", input),
+  translateArticle: (workspaceId: string, itemId: string, input: FeedArticleTranslationInput) =>
+    json<FeedTranslationOut>(workspaceId, `/feeds/items/${segment(itemId)}/translation`, "POST", input),
+  getCachedTranslation: (workspaceId: string, itemId: string, params: {
+    scope: FeedTranslationOut["scope"]; targetLanguage: FeedTargetLanguage; source?: "feed" | "reader";
+  }) => json<FeedTranslationOut>(workspaceId, `/feeds/items/${segment(itemId)}/translation${query(params)}`),
   listSubscriptions: (workspaceId: string) => json<FeedSubscriptionOut[]>(workspaceId, "/feeds"),
   preview: (workspaceId: string, input: FeedPreviewInput) =>
     json<FeedPreviewOut>(workspaceId, "/feeds/preview", "POST", input),
@@ -121,17 +154,17 @@ export const feedsApi = {
   refresh,
   listItems: (workspaceId: string, params: FeedItemsParams = {}) =>
     json<FeedItemsPageOut>(workspaceId, `/feeds/items${query(params)}`),
-  loadReader: (workspaceId: string, itemId: string, expectedVersion?: string | null) =>
-    json<FeedReaderOut>(workspaceId, `/feeds/items/${segment(itemId)}/reader`, "POST", { expectedVersion }),
+  loadReader: (workspaceId: string, itemId: string, expectedVersion?: string | null, opts?: Omit<FeedReaderInput, "expectedVersion">) =>
+    json<FeedReaderOut>(workspaceId, `/feeds/items/${segment(itemId)}/reader`, "POST", { ...opts, expectedVersion }),
   async loadImageBlob(workspaceId: string, itemId: string, url: string): Promise<Blob> {
     const response = await responseFor(workspaceId, `/feeds/items/${segment(itemId)}/image`, "POST", { url });
     return response.blob();
   },
-  getBridgeSettings: (workspaceId?: string) => bridge<FeedBridgeSettingsOut>("GET", workspaceId),
+  getBridgeSettings: (workspaceId?: string) => settings<FeedBridgeSettingsOut>("/feeds/bridge", "GET", workspaceId),
   saveBridgeSettings: (input: FeedBridgeSettingsInput, workspaceId?: string) =>
-    bridge<FeedBridgeSettingsOut>("PUT", workspaceId, input),
+    settings<FeedBridgeSettingsOut>("/feeds/bridge", "PUT", workspaceId, input),
   testBridgeSettings: (input?: FeedBridgeSettingsInput, workspaceId?: string) =>
-    bridge<FeedBridgeTestOut>("POST", workspaceId, input),
+    settings<FeedBridgeTestOut>("/feeds/bridge/test", "POST", workspaceId, input),
   updateItemState,
   importItem: (workspaceId: string, itemId: string, input: FeedItemImportInput) =>
     json<FeedItemImportOut>(workspaceId, `/feeds/items/${segment(itemId)}/import`, "POST", input),

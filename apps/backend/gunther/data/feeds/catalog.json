@@ -1,0 +1,1019 @@
+[
+  {
+    "id": "pubmed.clinical",
+    "domain": "medicine",
+    "authority": "index",
+    "category": "papers",
+    "language": "en",
+    "title": "Clinical studies",
+    "title_zh": "临床与转化医学",
+    "publisher": "PubMed",
+    "description": "Clinical trials and translational studies indexed by the National Library of Medicine.",
+    "description_zh": "美国国家医学图书馆收录的临床试验与转化医学研究。",
+    "reason": "Compare outcomes by study design.",
+    "expected_depth": "abstract",
+    "adapter": "pubmed",
+    "config": {
+      "query": "Clinical Trial[Publication Type] AND humans[MeSH Terms]",
+      "max_results": 30
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "europe_pmc.oa",
+    "domain": "medicine",
+    "authority": "index",
+    "category": "papers",
+    "language": "en",
+    "title": "Recent open medical research",
+    "title_zh": "最新开放医学研究",
+    "publisher": "Europe PMC",
+    "description": "Open-access reports on diagnosis, prevention and treatment.",
+    "description_zh": "关于诊断、预防与治疗的新近开放研究。",
+    "reason": "Find studies with accessible full text.",
+    "expected_depth": "abstract",
+    "adapter": "europe_pmc",
+    "config": {
+      "query": "(TITLE_ABS:clinical OR TITLE_ABS:biology)",
+      "scope": "all",
+      "open_access_only": true
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "europe_pmc.preprints",
+    "domain": "medicine",
+    "authority": "index",
+    "category": "papers",
+    "language": "en",
+    "title": "Life science preprints",
+    "title_zh": "生命科学预印本",
+    "publisher": "Europe PMC",
+    "description": "Early results from biology and clinical preprint repositories.",
+    "description_zh": "生物与临床预印本平台的早期研究成果。",
+    "reason": "Follow findings before journal review.",
+    "expected_depth": "abstract",
+    "adapter": "europe_pmc",
+    "config": {
+      "query": "(PUBLISHER:\"bioRxiv\" OR PUBLISHER:\"medRxiv\")",
+      "scope": "preprints"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "biorxiv.all",
+    "domain": "medicine",
+    "authority": "index",
+    "category": "papers",
+    "language": "en",
+    "title": "bioRxiv across disciplines",
+    "title_zh": "生物学预印本全览",
+    "publisher": "bioRxiv",
+    "description": "New biology preprints across all subject areas.",
+    "description_zh": "涵盖各个生物学领域的新预印本。",
+    "reason": "Inspect methods early in the publication process.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://connect.biorxiv.org/biorxiv_xml.php?subject=all"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "medrxiv.all",
+    "domain": "medicine",
+    "authority": "index",
+    "category": "papers",
+    "language": "en",
+    "title": "medRxiv across disciplines",
+    "title_zh": "医学预印本全览",
+    "publisher": "medRxiv",
+    "description": "Unreviewed reports from clinical and population research.",
+    "description_zh": "临床医学与人群健康研究的待评议报告。",
+    "reason": "Track early findings and verify later revisions.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://connect.medrxiv.org/medrxiv_xml.php?subject=all"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "nejm.current",
+    "domain": "medicine",
+    "authority": "journal",
+    "category": "papers",
+    "language": "en",
+    "title": "Current issue of NEJM",
+    "title_zh": "《新英格兰医学杂志》当期目录",
+    "publisher": "The New England Journal of Medicine",
+    "description": "Clinical studies and commentary in the latest issue.",
+    "description_zh": "当期临床研究与医学评论。",
+    "reason": "Locate trial reports and accompanying editorials.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://www.nejm.org/action/showFeed?jc=nejm&type=etoc&feed=rss"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "thelancet.current",
+    "domain": "medicine",
+    "authority": "journal",
+    "category": "papers",
+    "language": "en",
+    "title": "The Lancet current issue",
+    "title_zh": "《柳叶刀》当期目录",
+    "publisher": "The Lancet",
+    "description": "Research and perspectives on clinical practice and global health.",
+    "description_zh": "临床实践与全球健康领域的研究和观点。",
+    "reason": "Read global health results alongside commentary.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://www.thelancet.com/rssfeed/lancet_current.xml"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "cell.current",
+    "domain": "medicine",
+    "authority": "journal",
+    "category": "papers",
+    "language": "en",
+    "title": "Cell current issue",
+    "title_zh": "《细胞》当期目录",
+    "publisher": "Cell",
+    "description": "Current molecular and cellular biology articles.",
+    "description_zh": "当期分子与细胞生物学论文。",
+    "reason": "Connect experimental findings with underlying mechanisms.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://www.cell.com/cell/current.rss"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "science.current",
+    "domain": "medicine",
+    "authority": "journal",
+    "category": "papers",
+    "language": "en",
+    "title": "Science current issue",
+    "title_zh": "《科学》当期目录",
+    "publisher": "Science",
+    "description": "Research and editorial selections across the sciences.",
+    "description_zh": "覆盖自然科学各领域的论文和编辑精选。",
+    "reason": "Trace life science discoveries across disciplines.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://www.science.org/action/showFeed?type=etoc&feed=rss&jc=science"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "bmj.recent",
+    "domain": "medicine",
+    "authority": "journal",
+    "category": "papers",
+    "language": "en",
+    "title": "Recent BMJ articles",
+    "title_zh": "《英国医学杂志》最新文章",
+    "publisher": "The BMJ",
+    "description": "Clinical evidence, policy analysis and practice articles.",
+    "description_zh": "临床证据、卫生政策分析与诊疗实践文章。",
+    "reason": "Connect research with clinical decisions.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://www.bmj.com/rss/recent.xml"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "plos.medicine",
+    "domain": "medicine",
+    "authority": "journal",
+    "category": "papers",
+    "language": "en",
+    "title": "PLOS Medicine research",
+    "title_zh": "PLOS 医学研究",
+    "publisher": "PLOS Medicine",
+    "description": "Open research on public health and clinical outcomes.",
+    "description_zh": "公共卫生与临床结局领域的开放研究。",
+    "reason": "Read original studies with public methods.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://journals.plos.org/plosmedicine/feed/atom"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "elife.recent",
+    "domain": "medicine",
+    "authority": "journal",
+    "category": "papers",
+    "language": "en",
+    "title": "Recent eLife research",
+    "title_zh": "eLife 最新研究",
+    "publisher": "eLife",
+    "description": "Life science papers and associated editorial assessments.",
+    "description_zh": "生命科学论文及相关编辑评议。",
+    "reason": "Follow public assessments of new results.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://elifesciences.org/rss/recent.xml"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "arxiv.ai_ml",
+    "domain": "research_ai",
+    "authority": "index",
+    "category": "papers",
+    "language": "en",
+    "title": "Artificial intelligence and ML",
+    "title_zh": "人工智能与机器学习",
+    "publisher": "arXiv",
+    "description": "Recent papers in the artificial intelligence and machine learning categories.",
+    "description_zh": "人工智能与机器学习分类的最新预印本。",
+    "reason": "Track versioned research on models and algorithms.",
+    "expected_depth": "abstract",
+    "adapter": "arxiv",
+    "config": {
+      "categories": [
+        "cs.AI",
+        "cs.LG"
+      ]
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "arxiv.nlp",
+    "domain": "research_ai",
+    "authority": "index",
+    "category": "papers",
+    "language": "en",
+    "title": "Computation and language",
+    "title_zh": "计算与语言",
+    "publisher": "arXiv",
+    "description": "New computational linguistics and language modeling papers.",
+    "description_zh": "计算语言学与语言建模新论文。",
+    "reason": "Follow language datasets and evaluation methods.",
+    "expected_depth": "abstract",
+    "adapter": "arxiv",
+    "config": {
+      "categories": [
+        "cs.CL"
+      ]
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "arxiv.qfin",
+    "domain": "research_ai",
+    "authority": "index",
+    "category": "papers",
+    "language": "en",
+    "title": "Quantitative finance",
+    "title_zh": "量化金融",
+    "publisher": "arXiv",
+    "description": "Quantitative finance preprints on markets, portfolios and risk.",
+    "description_zh": "市场、投资组合与风险相关的量化金融预印本。",
+    "reason": "Discover new statistical methods for finance.",
+    "expected_depth": "abstract",
+    "adapter": "arxiv",
+    "config": {
+      "categories": [
+        "q-fin"
+      ]
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "arxiv.qbio",
+    "domain": "research_ai",
+    "authority": "index",
+    "category": "papers",
+    "language": "en",
+    "title": "Quantitative biology",
+    "title_zh": "定量生物学",
+    "publisher": "arXiv",
+    "description": "Quantitative models and computational tools for biology.",
+    "description_zh": "生物学定量模型与计算工具。",
+    "reason": "Track mathematical approaches to life science.",
+    "expected_depth": "abstract",
+    "adapter": "arxiv",
+    "config": {
+      "categories": [
+        "q-bio"
+      ]
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "openalex.ai",
+    "domain": "research_ai",
+    "authority": "index",
+    "category": "papers",
+    "language": "en",
+    "title": "Open AI systems research",
+    "title_zh": "人工智能系统开放研究",
+    "publisher": "OpenAlex",
+    "description": "Open-access research on building and evaluating AI systems.",
+    "description_zh": "人工智能系统构建与评估方面的开放研究。",
+    "reason": "Compare studies across research venues.",
+    "expected_depth": "abstract",
+    "adapter": "openalex",
+    "config": {
+      "query": "artificial intelligence systems",
+      "open_access_only": true
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "openalex.econ_fin",
+    "domain": "research_ai",
+    "authority": "index",
+    "category": "papers",
+    "language": "en",
+    "title": "Economics and finance research",
+    "title_zh": "经济与金融研究",
+    "publisher": "OpenAlex",
+    "description": "Open macroeconomics and finance papers with abstracts.",
+    "description_zh": "附摘要的宏观经济和金融开放论文。",
+    "reason": "Find accessible work across economics journals.",
+    "expected_depth": "abstract",
+    "adapter": "openalex",
+    "config": {
+      "query": "macroeconomics finance",
+      "open_access_only": true
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "jmlr.recent",
+    "domain": "research_ai",
+    "authority": "journal",
+    "category": "papers",
+    "language": "en",
+    "title": "Recent machine learning papers",
+    "title_zh": "机器学习最新论文",
+    "publisher": "JMLR",
+    "description": "Newly published machine learning research from the journal.",
+    "description_zh": "期刊新近发表的机器学习研究。",
+    "reason": "Follow peer-reviewed learning theory and methods.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://jmlr.org/jmlr.xml"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "openai.news",
+    "domain": "research_ai",
+    "authority": "primary",
+    "category": "articles",
+    "language": "en",
+    "title": "OpenAI news",
+    "title_zh": "OpenAI 最新消息",
+    "publisher": "OpenAI",
+    "description": "Official announcements, model releases and research posts.",
+    "description_zh": "官方公告、模型发布与研究文章。",
+    "reason": "Follow the original product and research announcements.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://openai.com/news/rss.xml"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "deepmind.blog",
+    "domain": "research_ai",
+    "authority": "primary",
+    "category": "articles",
+    "language": "en",
+    "title": "DeepMind research blog",
+    "title_zh": "DeepMind 研究博客",
+    "publisher": "Google DeepMind",
+    "description": "Research notes on AI methods and scientific applications.",
+    "description_zh": "人工智能方法与科学应用的研究笔记。",
+    "reason": "Read technical accounts from the research teams.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://deepmind.google/blog/rss.xml"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "huggingface.blog",
+    "domain": "research_ai",
+    "authority": "primary",
+    "category": "articles",
+    "language": "en",
+    "title": "Hugging Face engineering",
+    "title_zh": "Hugging Face 技术博客",
+    "publisher": "Hugging Face",
+    "description": "Open models, libraries and applied machine learning tutorials.",
+    "description_zh": "开源模型、工具库和机器学习实践教程。",
+    "reason": "Find implementations and reproducible examples.",
+    "expected_depth": "body",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://huggingface.co/blog/feed.xml"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "quanta.mag",
+    "domain": "research_ai",
+    "authority": "newsroom",
+    "category": "news",
+    "language": "en",
+    "title": "Quanta Magazine",
+    "title_zh": "量子杂志",
+    "publisher": "Quanta Magazine",
+    "description": "Reporting on mathematics, physics, computing and biology.",
+    "description_zh": "数学、物理、计算与生物领域的深度报道。",
+    "reason": "Understand the research context behind results.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://www.quantamagazine.org/feed/"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "mit.techreview",
+    "domain": "research_ai",
+    "authority": "newsroom",
+    "category": "news",
+    "language": "en",
+    "title": "Technology Review",
+    "title_zh": "麻省理工科技评论",
+    "publisher": "MIT Technology Review",
+    "description": "Reporting on emerging technologies and their effects on society.",
+    "description_zh": "新兴技术及其社会影响的报道。",
+    "reason": "Follow adoption and policy alongside inventions.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://www.technologyreview.com/feed/"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "lwn.headlines",
+    "domain": "research_ai",
+    "authority": "newsroom",
+    "category": "news",
+    "language": "en",
+    "title": "LWN headlines",
+    "title_zh": "LWN 开源动态",
+    "publisher": "LWN.net",
+    "description": "Linux kernel changes and free software reporting.",
+    "description_zh": "Linux 内核变化及自由软件报道。",
+    "reason": "Track infrastructure underlying research tools.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://lwn.net/headlines/rss"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "fed.monetary",
+    "domain": "finance_macro",
+    "authority": "primary",
+    "category": "news",
+    "language": "en",
+    "title": "Monetary policy decisions",
+    "title_zh": "美联储货币政策决定",
+    "publisher": "Federal Reserve Board",
+    "description": "Rate decisions, implementation notes and monetary policy statements.",
+    "description_zh": "利率决议、执行说明与货币政策声明。",
+    "reason": "Read decisions in the issuing central bank’s words.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://www.federalreserve.gov/feeds/press_monetary.xml"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "fed.press",
+    "domain": "finance_macro",
+    "authority": "primary",
+    "category": "news",
+    "language": "en",
+    "title": "Federal Reserve press releases",
+    "title_zh": "美联储新闻稿",
+    "publisher": "Federal Reserve Board",
+    "description": "Board announcements on policy, supervision and enforcement.",
+    "description_zh": "美联储发布的政策、监管和执法公告。",
+    "reason": "Track official action beyond rate decisions.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://www.federalreserve.gov/feeds/press_all.xml"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "fed.feds",
+    "domain": "finance_macro",
+    "authority": "primary",
+    "category": "papers",
+    "language": "en",
+    "title": "Finance and Economics Discussion Series",
+    "title_zh": "美联储金融与经济讨论论文",
+    "publisher": "Federal Reserve Board",
+    "description": "Staff research on economic activity and financial conditions.",
+    "description_zh": "美联储研究人员关于经济活动与金融状况的论文。",
+    "reason": "Inspect empirical work behind policy discussions.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://www.federalreserve.gov/feeds/feds.xml"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "bis.research",
+    "domain": "finance_macro",
+    "authority": "primary",
+    "category": "papers",
+    "language": "en",
+    "title": "Financial stability research",
+    "title_zh": "金融稳定研究",
+    "publisher": "Bank for International Settlements",
+    "description": "Research on regulation and financial sector supervision.",
+    "description_zh": "金融监管与金融机构监督研究。",
+    "reason": "Compare supervisory practices across jurisdictions.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://www.bis.org/doclist/bis_fsi_publs.rss"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "bis.working_papers",
+    "domain": "finance_macro",
+    "authority": "primary",
+    "category": "papers",
+    "language": "en",
+    "title": "BIS working papers",
+    "title_zh": "国际清算银行工作论文",
+    "publisher": "Bank for International Settlements",
+    "description": "Economic research on monetary transmission, banking and markets.",
+    "description_zh": "货币政策传导、银行业与金融市场研究。",
+    "reason": "Read cross-country evidence on financial conditions.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://www.bis.org/doclist/wppubls.rss"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "ecb.press",
+    "domain": "finance_macro",
+    "authority": "primary",
+    "category": "news",
+    "language": "en",
+    "title": "ECB press releases",
+    "title_zh": "欧洲央行新闻稿",
+    "publisher": "European Central Bank",
+    "description": "Euro area decisions, operations and statistical releases.",
+    "description_zh": "欧元区政策决定、市场操作与统计发布。",
+    "reason": "Trace official euro area monetary policy.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://www.ecb.europa.eu/rss/press.html"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "nber.new",
+    "domain": "finance_macro",
+    "authority": "index",
+    "category": "papers",
+    "language": "en",
+    "title": "New NBER working papers",
+    "title_zh": "美国国家经济研究局新论文",
+    "publisher": "National Bureau of Economic Research",
+    "description": "New working papers across economics and public policy.",
+    "description_zh": "经济学与公共政策领域的新工作论文。",
+    "reason": "See new studies before journal publication.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://back.nber.org/rss/new.xml"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "sec.press",
+    "domain": "finance_macro",
+    "authority": "primary",
+    "category": "news",
+    "language": "en",
+    "title": "SEC press releases",
+    "title_zh": "美国证交会新闻稿",
+    "publisher": "U.S. Securities and Exchange Commission",
+    "description": "Regulatory decisions, rule changes and enforcement announcements.",
+    "description_zh": "证券监管决定、规则修订与执法公告。",
+    "reason": "Check agency announcements against filing records.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://www.sec.gov/news/pressreleases.rss"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "sec.edgar.aapl",
+    "domain": "finance_macro",
+    "authority": "primary",
+    "category": "releases",
+    "language": "en",
+    "title": "Apple filings",
+    "title_zh": "苹果公司监管文件",
+    "publisher": "Apple Inc.",
+    "description": "Annual, quarterly and current reports submitted to EDGAR.",
+    "description_zh": "在 EDGAR 披露的年报、季报和重大事项报告。",
+    "reason": "Compare Apple disclosures using accession numbers.",
+    "expected_depth": "record",
+    "adapter": "sec_edgar",
+    "config": {
+      "cik": "0000320193",
+      "forms": [
+        "10-K",
+        "10-Q",
+        "8-K"
+      ]
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "sec.edgar.msft",
+    "domain": "finance_macro",
+    "authority": "primary",
+    "category": "releases",
+    "language": "en",
+    "title": "Microsoft filings",
+    "title_zh": "微软公司监管文件",
+    "publisher": "Microsoft Corporation",
+    "description": "Annual and quarterly reports plus material events filed with the SEC.",
+    "description_zh": "向美国证交会提交的年报、季报与重要事项披露。",
+    "reason": "Track Microsoft filings at the original archive.",
+    "expected_depth": "record",
+    "adapter": "sec_edgar",
+    "config": {
+      "cik": "0000789019",
+      "forms": [
+        "10-K",
+        "10-Q",
+        "8-K"
+      ]
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "sec.edgar.nvda",
+    "domain": "finance_macro",
+    "authority": "primary",
+    "category": "releases",
+    "language": "en",
+    "title": "NVIDIA filings",
+    "title_zh": "英伟达监管文件",
+    "publisher": "NVIDIA Corporation",
+    "description": "Financial reports and current disclosures filed through EDGAR.",
+    "description_zh": "通过 EDGAR 披露的财务报告和最新事项。",
+    "reason": "Inspect official filings for changes in reported risks.",
+    "expected_depth": "record",
+    "adapter": "sec_edgar",
+    "config": {
+      "cik": "0001045810",
+      "forms": [
+        "10-K",
+        "10-Q",
+        "8-K"
+      ]
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "economist.finance",
+    "domain": "finance_macro",
+    "authority": "newsroom",
+    "category": "news",
+    "language": "en",
+    "title": "Finance and economics",
+    "title_zh": "金融与经济",
+    "publisher": "The Economist",
+    "description": "Analysis of global markets, economic policy and institutions.",
+    "description_zh": "全球市场、经济政策和金融机构分析。",
+    "reason": "Read an editorial interpretation alongside primary releases.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://www.economist.com/finance-and-economics/rss.xml"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "wallstreetcn.news",
+    "domain": "chinese_finance_tech",
+    "authority": "newsroom",
+    "category": "news",
+    "language": "zh",
+    "title": "Wallstreetcn headlines",
+    "title_zh": "华尔街见闻快讯",
+    "publisher": "华尔街见闻",
+    "description": "Chinese-language updates on markets and the macroeconomy.",
+    "description_zh": "用中文跟踪市场行情和宏观经济动态。",
+    "reason": "Follow the market response to new data.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://dedicated.wallstreetcn.com/rss.xml"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "ftchinese.feed",
+    "domain": "chinese_finance_tech",
+    "authority": "newsroom",
+    "category": "news",
+    "language": "zh",
+    "title": "FT Chinese",
+    "title_zh": "FT中文网",
+    "publisher": "FT中文网",
+    "description": "Global business reporting and commentary in Chinese.",
+    "description_zh": "全球商业报道与中文评论。",
+    "reason": "Read international business coverage in Chinese.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://www.ftchinese.com/rss/feed"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "infoq.cn",
+    "domain": "chinese_finance_tech",
+    "authority": "newsroom",
+    "category": "news",
+    "language": "zh",
+    "title": "InfoQ China",
+    "title_zh": "InfoQ 中文",
+    "publisher": "InfoQ 中文",
+    "description": "Engineering practice, software architecture and AI infrastructure.",
+    "description_zh": "工程实践、软件架构与人工智能基础设施。",
+    "reason": "Compare technical choices from deployment reports.",
+    "expected_depth": "summary",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://www.infoq.cn/feed"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "ruanyifeng.weekly",
+    "domain": "chinese_finance_tech",
+    "authority": "primary",
+    "category": "articles",
+    "language": "zh",
+    "title": "Technology weekly",
+    "title_zh": "阮一峰科技周刊",
+    "publisher": "阮一峰",
+    "description": "A weekly digest of software, tools and technical reading.",
+    "description_zh": "每周整理的软件工具、技术文章与阅读线索。",
+    "reason": "Find primary technical references through curated links.",
+    "expected_depth": "body",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://www.ruanyifeng.com/blog/atom.xml"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "sspai.feed",
+    "domain": "chinese_finance_tech",
+    "authority": "newsroom",
+    "category": "news",
+    "language": "zh",
+    "title": "SSPAI",
+    "title_zh": "少数派",
+    "publisher": "少数派",
+    "description": "Chinese essays on technology, tools and personal workflows.",
+    "description_zh": "关于技术、工具和个人工作流的中文文章。",
+    "reason": "Read first-hand accounts of tool use.",
+    "expected_depth": "body",
+    "adapter": "rss_atom",
+    "config": {
+      "url": "https://sspai.com/feed"
+    },
+    "requires_bridge": false,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "rsshub.sina.finance",
+    "domain": "chinese_finance_tech",
+    "authority": "newsroom",
+    "category": "news",
+    "language": "zh",
+    "title": "Sina domestic finance",
+    "title_zh": "新浪财经国内频道",
+    "publisher": "新浪财经",
+    "description": "Business and domestic financial headlines through RSSHub.",
+    "description_zh": "通过 RSSHub 订阅国内财经报道。",
+    "reason": "Follow the domestic market news cycle.",
+    "expected_depth": "summary",
+    "adapter": "rsshub",
+    "config": {
+      "route": "sina/finance/china"
+    },
+    "requires_bridge": true,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "rsshub.pboc.news",
+    "domain": "chinese_finance_tech",
+    "authority": "primary",
+    "category": "news",
+    "language": "zh",
+    "title": "Central bank communications",
+    "title_zh": "中国人民银行沟通交流",
+    "publisher": "中国人民银行",
+    "description": "Official monetary policy communications via RSSHub.",
+    "description_zh": "通过 RSSHub 获取央行货币政策沟通原文。",
+    "reason": "Trace changes in official policy language.",
+    "expected_depth": "summary",
+    "adapter": "rsshub",
+    "config": {
+      "route": "gov/pbc/goutongjiaoliu"
+    },
+    "requires_bridge": true,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "rsshub.csrc.news",
+    "domain": "chinese_finance_tech",
+    "authority": "primary",
+    "category": "news",
+    "language": "zh",
+    "title": "Securities regulator news",
+    "title_zh": "中国证监会要闻",
+    "publisher": "中国证券监督管理委员会",
+    "description": "Official securities regulation announcements via RSSHub.",
+    "description_zh": "通过 RSSHub 跟踪证券市场监管公告。",
+    "reason": "Monitor regulatory actions at the source.",
+    "expected_depth": "summary",
+    "adapter": "rsshub",
+    "config": {
+      "route": "gov/csrc/news/c100028/common_xq_list.shtml"
+    },
+    "requires_bridge": true,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "rsshub.cls.depth",
+    "domain": "chinese_finance_tech",
+    "authority": "newsroom",
+    "category": "news",
+    "language": "zh",
+    "title": "Cailian Press in depth",
+    "title_zh": "财联社深度",
+    "publisher": "财联社",
+    "description": "Longer reports on industries, companies and financial markets via RSSHub.",
+    "description_zh": "通过 RSSHub 阅读行业、公司及金融市场的深度报道。",
+    "reason": "Follow company and sector developments in context.",
+    "expected_depth": "summary",
+    "adapter": "rsshub",
+    "config": {
+      "route": "cls/depth/1000"
+    },
+    "requires_bridge": true,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  },
+  {
+    "id": "rsshub.caixin.regulation",
+    "domain": "chinese_finance_tech",
+    "authority": "newsroom",
+    "category": "news",
+    "language": "zh",
+    "title": "Caixin financial regulation",
+    "title_zh": "财新金融监管",
+    "publisher": "财新",
+    "description": "Reporting on Chinese financial rules and oversight via RSSHub.",
+    "description_zh": "通过 RSSHub 关注中国金融规则与监管实践。",
+    "reason": "Track the application of financial policy.",
+    "expected_depth": "summary",
+    "adapter": "rsshub",
+    "config": {
+      "route": "caixin/finance/regulation"
+    },
+    "requires_bridge": true,
+    "verified_at": "2026-12-27",
+    "refresh_interval_minutes": 240
+  }
+]

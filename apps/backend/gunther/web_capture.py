@@ -18,6 +18,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from email.utils import format_datetime, parsedate_to_datetime
 from html.parser import HTMLParser
+from importlib.metadata import PackageNotFoundError, version
 from inspect import Parameter, signature
 from math import ceil
 from pathlib import Path
@@ -70,6 +71,18 @@ CONNECT_TIMEOUT_SECONDS = 5.0
 TOTAL_TIMEOUT_SECONDS = 15.0
 MAX_REDIRECTS = 5
 MAX_WEB_URL_LENGTH = 4_096
+
+try:
+    _APP_VERSION = version("gunther-backend")
+except PackageNotFoundError:
+    _APP_VERSION = "0.1.5"
+
+# The SEC fair-access policy requests an identifying User-Agent with a contact address.
+_SEC_AGENT = f"Gunther/{_APP_VERSION} (local-first research workspace; contact@gunther.app)"
+HOST_USER_AGENTS = {
+    "data.sec.gov": _SEC_AGENT,
+    "www.sec.gov": _SEC_AGENT,
+}
 MAX_WIRE_BYTES = 8 * 1024 * 1024
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 READ_CHUNK_BYTES = 64 * 1024
@@ -140,7 +153,7 @@ class WebCaptureConflictError(WebCaptureError):
 
 @dataclass(frozen=True, slots=True)
 class ResolvedWebTarget:
-    """One validated URL whose TCP destination can no longer be rebound."""
+    """One validated URL with its TCP destinations pinned in resolver order."""
 
     url: str
     scheme: str
@@ -153,6 +166,15 @@ class ResolvedWebTarget:
     stop_event: Event | None = None
     max_wire_bytes: int | None = None
     max_response_bytes: int | None = None
+    user_agent: str | None = None
+    addresses: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if self.user_agent is not None and (
+            not isinstance(self.user_agent, str)
+            or not self.user_agent.isascii() or not self.user_agent.isprintable()
+        ):
+            raise WebCaptureValidationError("Invalid User-Agent header value")
 
 
 @dataclass(frozen=True, slots=True)
@@ -393,6 +415,7 @@ class PublicWebUrlPolicy:
             host=normalized.host,
             port=normalized.port,
             address=addresses[0],
+            addresses=tuple(dict.fromkeys(addresses)),
             request_target=normalized.request_target,
             host_header=normalized.host_header,
         )
@@ -579,10 +602,37 @@ def _check_request_headers(accept: str | None, headers: Mapping[str, str] | None
 
 
 class PinnedHttpFetcher:
-    """Connect to the policy-approved IP while keeping Host and TLS SNI intact."""
+    """Connect to policy-approved IPs while keeping Host and TLS SNI intact."""
 
     def __init__(self, ssl_context: ssl.SSLContext | None = None) -> None:
         self.ssl_context = ssl_context or ssl.create_default_context()
+
+    def _connect(self, target: ResolvedWebTarget, deadline: float) -> http.client.HTTPConnection:
+        addresses = target.addresses or (target.address,)
+        for attempt, address in enumerate(addresses, start=1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if target.stop_event and target.stop_event.is_set():
+                raise WebCaptureFetchError("Web request stopped")
+            timeout = min(CONNECT_TIMEOUT_SECONDS, remaining)
+            connection: http.client.HTTPConnection
+            if target.scheme == "https":
+                connection = _PinnedHttpsConnection(
+                    replace(target, address=address), timeout=timeout, context=self.ssl_context,
+                )
+            else:
+                connection = http.client.HTTPConnection(address, target.port, timeout=timeout)
+            # Connect explicitly: HTTPConnection.request would otherwise perform
+            # the handshake and send the request within the same call.
+            try:
+                connection.connect()
+                return connection
+            except OSError:
+                connection.close()
+                if attempt == len(addresses):
+                    raise
+        raise WebCaptureTimeoutError("The web connection timed out")
 
     def fetch(
         self,
@@ -593,32 +643,27 @@ class PinnedHttpFetcher:
         headers: Mapping[str, str] | None = None,
     ) -> WebFetchResponse:
         deadline = time.monotonic() + timeout_seconds
-        connect_timeout = min(CONNECT_TIMEOUT_SECONDS, timeout_seconds)
         _check_request_headers(accept, headers)
         if accept is None:
             accept = "text/html, application/xhtml+xml, text/plain;q=0.9"
             if target.allow_pdf:
                 accept += f", {PDF_MEDIA_TYPE}"
-        connection: http.client.HTTPConnection
-        if target.scheme == "https":
-            connection = _PinnedHttpsConnection(
-                target,
-                timeout=connect_timeout,
-                context=self.ssl_context,
-            )
-        else:
-            connection = http.client.HTTPConnection(
-                target.address,
-                target.port,
-                timeout=connect_timeout,
-            )
+        connection = None
         try:
+            connection = self._connect(target, deadline)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise WebCaptureTimeoutError("The web connection timed out")
+            if target.stop_event and target.stop_event.is_set():
+                raise WebCaptureFetchError("Web request stopped")
+            if connection.sock is not None:
+                connection.sock.settimeout(min(CONNECT_TIMEOUT_SECONDS, remaining))
             connection.request(
                 "GET",
                 target.request_target,
                 headers={
                     "Host": target.host_header,
-                    "User-Agent": "Gunther-WebCapture/1.0",
+                    "User-Agent": target.user_agent or "Gunther-WebCapture/1.0",
                     "Accept": accept,
                     "Accept-Encoding": "gzip, deflate",
                     "Connection": "close",
@@ -650,7 +695,8 @@ class PinnedHttpFetcher:
         except (http.client.HTTPException, OSError, ssl.SSLError, zlib.error) as error:
             raise WebCaptureFetchError("The web page could not be fetched") from error
         finally:
-            connection.close()
+            if connection is not None:
+                connection.close()
 
 
 class _HtmlMetadata(HTMLParser):
@@ -773,6 +819,7 @@ def _fetch_response(
     max_response_bytes: int | None = None,
     allow_downgrade: bool = True,
     request_slot: _RequestSlot | None = None,
+    user_agent: str | None = None,
 ) -> tuple[ResolvedWebTarget, WebFetchResponse]:
     _check_request_headers(accept, headers)
     options = {}
@@ -789,9 +836,12 @@ def _fetch_response(
     for redirect_count in range(MAX_REDIRECTS + 1):
         if time.monotonic() >= deadline:
             raise WebCaptureTimeoutError("The web page timed out")
+        target = policy.resolve(url)
+        contact = HOST_USER_AGENTS.get(target.host) if target.scheme == "https" else None
         target = replace(
-            policy.resolve(url), allow_pdf=allow_pdf, stop_event=stop_event,
+            target, allow_pdf=allow_pdf, stop_event=stop_event,
             max_wire_bytes=max_wire_bytes, max_response_bytes=max_response_bytes,
+            user_agent=contact or user_agent,
         )
         if stop_event and stop_event.is_set():
             raise WebCaptureFetchError("Web request stopped")
@@ -829,6 +879,11 @@ def _fetch_response(
                 and normalize_web_url(redirected).scheme != "https"
             ):
                 raise WebCaptureValidationError("A feed cannot redirect from HTTPS to HTTP")
+            # A caller override belongs to its origin. The next hop gets its own policy.
+            if user_agent:
+                next_url = normalize_web_url(redirected)
+                if (next_url.scheme, next_url.host) != (target.scheme, target.host):
+                    user_agent = None
             # Validators belong exclusively to the first URL, even on the same host.
             if "headers" in options:
                 options["headers"] = {}
@@ -893,6 +948,7 @@ def fetch_feed_url(
     max_response_bytes: int = 4 * 1024 * 1024,
     request_slot: _RequestSlot | None = None,
     deadline: float | None = None,
+    user_agent: str | None = None,
 ) -> tuple[WebFetchResponse | None, list[str]]:
     """Fetch one bounded feed representation and its validated redirect chain."""
     if max_wire_bytes <= 0 or max_response_bytes <= 0:
@@ -910,6 +966,7 @@ def fetch_feed_url(
     pending = _feed_fetches.submit(
         _fetch_response, url, policy, fetcher, deadline=deadline, chain=chain, stop_event=stop,
         accept=accept, headers=headers, allow_downgrade=False, request_slot=request_slot,
+        user_agent=user_agent,
         max_wire_bytes=max_wire_bytes, max_response_bytes=max_response_bytes,
     )
     try:

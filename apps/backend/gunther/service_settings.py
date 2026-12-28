@@ -39,6 +39,7 @@ from gunther.config import Settings
 from gunther.mobile_gateway_pki import normalize_public_https_origin
 from gunther.model_registry import LEGACY_KEYS, RegistryError, clean_provider, clean_roles
 from gunther.online_search import check_key as check_tavily_key
+from gunther.schemas import FeedPreferencesOut
 from gunther.web_capture import WebCaptureValidationError, _public_address, is_blocked_ipv6
 
 logger = logging.getLogger(__name__)
@@ -528,6 +529,7 @@ class ServiceSettingsStore:
         # Read-aloud settings (see tts_service); None until someone saves them.
         self._tts: dict[str, Any] | None = None
         self._developer = {"traces": False}
+        self._feeds = FeedPreferencesOut().model_dump()
         self._relay: dict[str, str | None] | None = None
         self._relay_error: str | None = None
         self._invalid_relay: object = None
@@ -580,6 +582,13 @@ class ServiceSettingsStore:
         developer = payload.get("developer")
         if isinstance(developer, dict) and isinstance(developer.get("traces"), bool):
             self._developer["traces"] = developer["traces"]
+        feeds = payload.get("feeds")
+        if isinstance(feeds, dict):
+            # A retired preference must not discard the other saved fields.
+            for key in self._feeds.keys() & feeds.keys():
+                with suppress(ValidationError):
+                    saved = FeedPreferencesOut.model_validate({key: feeds[key]}, strict=True)
+                    self._feeds.update(saved.model_dump(exclude_unset=True))
         relay = payload.get("relay")
         if relay is not None:
             if isinstance(relay, dict):
@@ -639,6 +648,7 @@ class ServiceSettingsStore:
             "speechRoles": changes.get("_speech_roles", self._speech_roles),
             "tts": changes.get("_tts", self._tts),
             "developer": changes.get("_developer", self._developer),
+            "feeds": changes.get("_feeds", self._feeds),
             "relay": changes.get(
                 "_relay", self._invalid_relay if self._relay_error is not None else self._relay
             ),
@@ -810,6 +820,35 @@ class ServiceSettingsStore:
             listeners = self._commit_settings({"_developer": {"traces": bool(traces)}})
         for listener in listeners:
             listener()
+
+    def feeds_preferences(self) -> dict[str, str | None]:
+        with self._lock:
+            return self._feeds.copy()
+
+    def save_feeds_preferences(
+        self, *, reading_language: str | None = None, display_mode: str | None = None,
+        clear_reading_language: bool = False,
+    ) -> dict[str, str | None]:
+        """Apply a partial update. Only an explicit clear resets the reading language."""
+        if not isinstance(clear_reading_language, bool):
+            raise ServiceSettingsError("clear_reading_language", "Expected a boolean.")
+        if clear_reading_language and reading_language is not None:
+            raise ServiceSettingsError("reading_language", "Choose a language or clear it.")
+        with self._lock:
+            candidate = self._feeds.copy()
+            if reading_language is not None or clear_reading_language:
+                candidate["reading_language"] = reading_language
+            if display_mode is not None:
+                candidate["display_mode"] = display_mode
+            try:
+                FeedPreferencesOut.model_validate(candidate, strict=True)
+            except ValidationError as error:
+                field = error.errors()[0]["loc"][0]
+                raise ServiceSettingsError(str(field), "Choose a supported option.") from None
+            listeners = self._commit_settings({"_feeds": candidate}, reconnect_models=False)
+        for listener in listeners:
+            listener()
+        return candidate.copy()
 
     def record_provider_check(
         self,

@@ -22,6 +22,7 @@ from pydantic import (
 from pydantic.json_schema import SkipJsonSchema
 
 from gunther.brief import BriefChange, SettledItem
+from gunther.feed_language import FeedLanguage as FeedLanguage
 from gunther.model_profiles import Effort
 from gunther.output_shapes import OutputExport
 from gunther.output_types import (
@@ -2251,11 +2252,20 @@ class HomeSearchResponseOut(ApiModel):
 
 
 FeedAdapterKind = Literal[
-    "rss_atom", "page_links", "sitemap", "rsshub", "arxiv", "pubmed", "web_watch"
+    "rss_atom", "page_links", "sitemap", "rsshub", "arxiv", "pubmed", "web_watch",
+    "europe_pmc", "openalex", "sec_edgar",
 ]
 FeedPreviewAdapterKind = Literal["auto", FeedAdapterKind]
 FeedCategory = Literal["articles", "news", "papers", "media", "discussions", "releases"]
 FeedItemState = Literal["unread", "read", "dismissed"]
+FeedTargetLanguage = Literal["zh", "en"]
+FeedDisplayMode = Literal["original", "bilingual", "translated"]
+FeedDepth = Literal["unknown", "link", "snippet", "summary", "abstract", "body", "record"]
+FeedReaderCapability = Literal["none", "web", "arxiv_html", "pmc_jats"]
+FeedReaderPolicy = Literal["manual", "on_open"]
+FeedDomain = Literal["medicine", "research_ai", "finance_macro", "chinese_finance_tech"]
+FeedAuthority = Literal["primary", "journal", "index", "newsroom"]
+FeedRunMark = Literal["strong", "em", "code", "sub", "sup"]
 
 
 class FeedInlineLinkOut(ApiModel):
@@ -2263,14 +2273,119 @@ class FeedInlineLinkOut(ApiModel):
     url: str
 
 
+class FeedInlineRunOut(ApiModel):
+    """Half-open Unicode code point offsets in the containing text or list item."""
+
+    start: int = Field(ge=0)
+    end: int = Field(ge=0)
+    marks: list[FeedRunMark] = Field(default_factory=list)
+    href: str | None = None
+
+
 class FeedContentBlockOut(ApiModel):
-    kind: Literal["heading", "paragraph", "quote", "list", "code", "image"]
+    kind: Literal["heading", "paragraph", "quote", "list", "code", "image", "table"]
     text: str = ""
     level: int | None = None
     items: list[str] = Field(default_factory=list)
+    ordered: bool = False
+    runs: list[FeedInlineRunOut] = Field(default_factory=list)
+    item_runs: list[list[FeedInlineRunOut]] = Field(default_factory=list)
+    caption: str | None = None
+    headers: list[str] = Field(default_factory=list)
+    rows: list[list[str]] = Field(default_factory=list)
     url: str | None = None
     alt: str | None = None
     links: list[FeedInlineLinkOut] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_run_offsets(self) -> "FeedContentBlockOut":
+        if len(self.item_runs) > len(self.items):
+            raise ValueError("Inline runs must refer to an existing list item")
+        for value, runs in [(self.text, self.runs), *zip(self.items, self.item_runs, strict=False)]:
+            previous_end = 0
+            for run in runs:
+                if not previous_end <= run.start < run.end <= len(value):
+                    raise ValueError("Inline runs must be ordered, disjoint and within their text")
+                previous_end = run.end
+        return self
+
+
+class FeedTranslatedBlockOut(ApiModel):
+    index: int = Field(ge=0)
+    text: str | None = None
+    items: list[str] | None = None
+    caption: str | None = None
+    headers: list[str] | None = None
+    rows: list[list[str]] | None = None
+
+
+class FeedTranslationOut(ApiModel):
+    item_id: str
+    source_digest: str | None = None
+    scope: Literal["card", "article"]
+    target_language: FeedTargetLanguage
+    source_language: FeedLanguage | None = None
+    title: str | None = None
+    summary: str | None = None
+    blocks: list[FeedTranslatedBlockOut] = Field(default_factory=list)
+    model: str
+    truncated: bool = False
+    cached: bool = False
+    created_at: datetime
+
+
+class FeedCardTranslationBatchInput(ApiModel):
+    item_ids: list[str] = Field(min_length=1, max_length=40)
+    target_language: FeedTargetLanguage
+    expected_digests: dict[str, str] = Field(default_factory=dict)
+
+
+class FeedCardTranslationBatchOut(ApiModel):
+    translations: list[FeedTranslationOut] = Field(default_factory=list)
+    skipped_ids: list[str] = Field(default_factory=list)
+
+
+class FeedArticleTranslationInput(ApiModel):
+    source: Literal["feed", "reader"] = "feed"
+    target_language: FeedTargetLanguage
+    expected_version: str | None = None
+    expected_content_digest: str | None = None
+
+
+class FeedPreferencesOut(ApiModel):
+    reading_language: FeedTargetLanguage | None = None
+    display_mode: FeedDisplayMode = "original"
+
+
+class FeedPreferencesInput(ApiModel):
+    reading_language: FeedTargetLanguage | None = None
+    display_mode: FeedDisplayMode | None = None
+    clear_reading_language: bool = False
+
+
+class FeedCatalogEntryOut(ApiModel):
+    id: str
+    domain: FeedDomain
+    authority: FeedAuthority
+    category: FeedCategory
+    language: FeedLanguage
+    title: str
+    title_zh: str
+    publisher: str
+    description: str
+    description_zh: str
+    reason: str
+    expected_depth: FeedDepth = "summary"
+    adapter: FeedAdapterKind
+    config: dict[str, Any]
+    requires_bridge: bool = False
+    verified_at: str | None = None
+    refresh_interval_minutes: int = 240
+
+
+class FeedCatalogOut(ApiModel):
+    entries: list[FeedCatalogEntryOut] = Field(default_factory=list)
+    bridge_configured: bool = False
 
 
 class FeedMediaOut(ApiModel):
@@ -2298,6 +2413,9 @@ class FeedPreviewInput(ApiModel):
 class FeedSubscriptionInput(ApiModel):
     adapter: FeedAdapterKind
     config: dict[str, Any]
+    catalog_id: str | None = Field(default=None, max_length=120)
+    domain: FeedDomain | None = None
+    reader_policy: FeedReaderPolicy = "manual"
     title: str | None = None
     category: FeedCategory | None = None
     knowledge_base_id: str | None = Field(default=None, max_length=160)
@@ -2306,6 +2424,7 @@ class FeedSubscriptionInput(ApiModel):
 
 class FeedSubscriptionUpdateInput(ApiModel):
     title: str | None = None
+    reader_policy: FeedReaderPolicy | None = None
     category: FeedCategory | None = None
     knowledge_base_id: str | None = Field(default=None, max_length=160)
     clear_knowledge_base: bool = False
@@ -2317,6 +2436,10 @@ class FeedSubscriptionOut(ApiModel):
     id: str
     adapter: FeedAdapterKind
     category: FeedCategory = "articles"
+    catalog_id: str | None = None
+    domain: FeedDomain | None = None
+    language: FeedLanguage | None = None
+    reader_policy: FeedReaderPolicy = "manual"
     title: str
     config: dict[str, Any]
     site_url: str | None = None
@@ -2349,6 +2472,8 @@ class FeedDiscoveredLinkOut(ApiModel):
 class FeedPreviewEntryOut(ApiModel):
     title: str
     url: str
+    language: FeedLanguage | None = None
+    depth: FeedDepth = "unknown"
     authors: list[str] = Field(default_factory=list)
     venue: str | None = None
     summary: str
@@ -2396,6 +2521,10 @@ class FeedItemOut(FeedPreviewEntryOut):
     blocks: list[FeedContentBlockOut] = Field(default_factory=list)
     images: list[FeedContentBlockOut] = Field(default_factory=list)
     has_reader_cache: bool = False
+    reader_capability: FeedReaderCapability = "none"
+    auto_reader_eligible: bool = False
+    auto_reader_subscription_id: str | None = None
+    translation: FeedTranslationOut | None = None
     library_matches: list[FeedLibraryMatchOut] = Field(default_factory=list)
     extra: dict[str, Any] = Field(default_factory=dict)
 
@@ -2411,6 +2540,7 @@ class FeedItemsPageOut(ApiModel):
     items: list[FeedItemOut]
     next_cursor: str | None = None
     counts: FeedCountsOut
+    has_model: bool = False
 
 
 class FeedRefreshResultOut(ApiModel):
@@ -2435,10 +2565,15 @@ class FeedRefreshOut(ApiModel):
 
 class FeedReaderInput(ApiModel):
     expected_version: str | None = None
+    mode: Literal["manual", "cache_only", "on_open"] = "manual"
+    subscription_id: str | None = None
 
 
 class FeedReaderOut(ApiModel):
     item_id: str
+    content_digest: str | None = None
+    source_kind: Literal["web", "arxiv_html", "pmc_jats"] = "web"
+    language: FeedLanguage | None = None
     url: str
     final_url: str
     host: str

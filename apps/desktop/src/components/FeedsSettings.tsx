@@ -1,4 +1,6 @@
-import type { FeedBridgeSettingsInput, FeedBridgeSettingsOut } from "@gunther/contracts";
+import type {
+  FeedBridgeSettingsInput, FeedBridgeSettingsOut, FeedDisplayMode, FeedPreferencesOut, FeedTargetLanguage,
+} from "@gunther/contracts";
 import { BookOpen, Copy, ExternalLink, Rss } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { feedsApi } from "../feedsApi";
@@ -205,6 +207,86 @@ function BridgeEditor({ workspaceId, onNotify }: Props) {
   </form>;
 }
 
+export const READING_MODES: Record<FeedDisplayMode, { short: string; label: string }> = {
+  original: { short: "原文", label: "Original" },
+  bilingual: { short: "双语", label: "Bilingual" },
+  translated: { short: "译文", label: "Translated" },
+};
+
+function ReadingPreferences({ workspaceId, onNotify }: Props) {
+  const id = useId();
+  const [prefs, setPrefs] = useState<FeedPreferencesOut | null>(null);
+  const [reload, setReload] = useState(0);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const revision = useRef(0);
+  useEffect(() => {
+    if (workspaceId === null) return;
+    const request = ++revision.current;
+    void feedsApi.getPreferences(workspaceId).then((value) => {
+      if (revision.current === request) setPrefs(value);
+    }).catch(() => {
+      if (revision.current === request) setError("Couldn’t load reading preferences.");
+    });
+    return () => { revision.current++; };
+  }, [workspaceId, reload]);
+
+  async function save() {
+    if (!prefs || saving || workspaceId === null) return;
+    const request = ++revision.current;
+    setError("");
+    setSaving(true);
+    try {
+      const next = await feedsApi.savePreferences({
+        ...prefs, readingLanguage: prefs.readingLanguage ?? "zh",
+      }, workspaceId);
+      if (request !== revision.current) return;
+      setPrefs(next);
+      onNotify("Reading preferences saved.");
+    } catch {
+      if (request === revision.current) setError("Couldn’t save reading preferences. Try again.");
+    } finally {
+      if (request === revision.current) setSaving(false);
+    }
+  }
+
+  return <section aria-label="Reading language & bilingual mode">
+    <div className="setting-heading"><BookOpen size={16} aria-hidden="true" /><span>
+      <strong>Reading language &amp; bilingual mode</strong>
+      <small>In Bilingual and Translated modes your Analysis model receives visible headlines, summaries and the article you open.</small>
+    </span></div>
+    {prefs ? <form className="service-editor" style={{ paddingInlineStart: 17 }}
+      onSubmit={(event) => { event.preventDefault(); void save(); }}>
+      <div className="service-fields">
+        <div className="service-field">
+          <label htmlFor={`${id}-mode`}>Default mode</label>
+          <div className="service-control"><select id={`${id}-mode`} disabled={saving} value={prefs.displayMode}
+            onChange={(event) => setPrefs({ ...prefs, displayMode: event.target.value as FeedDisplayMode })}>
+            {Object.entries(READING_MODES).map(([mode, option]) =>
+              <option key={mode} value={mode}>{option.label}</option>)}
+          </select></div>
+        </div>
+        <div className="service-field">
+          <label htmlFor={`${id}-language`}>Target language</label>
+          <div className="service-control"><select id={`${id}-language`} disabled={saving} value={prefs.readingLanguage ?? "zh"}
+            onChange={(event) => setPrefs({ ...prefs, readingLanguage: event.target.value as FeedTargetLanguage })}>
+            <option value="zh" lang="zh">中文</option><option value="en">English</option>
+          </select></div>
+        </div>
+      </div>
+      <footer className="service-editor-footer">
+        {error && <small role="alert">{error}</small>}
+        <button className={primary} disabled={saving}>{saving ? "Saving…" : "Save reading preferences"}</button>
+      </footer>
+    </form> : <div className="setting-row">
+      {workspaceId === null ? <small>Connect to a workspace to set reading preferences.</small>
+        : error ? <><small role="alert">{error}</small>
+          <button className={quiet} type="button" onClick={() => { setError(""); setReload(reload + 1); }}>Retry</button></>
+        : <small role="status">Loading reading preferences…</small>}
+    </div>}
+  </section>;
+}
+
 export function FeedsSettings({ workspaceId, onNotify, copyText = (value) => navigator.clipboard.writeText(value) }: Props) {
   async function copyCommand() {
     try {
@@ -216,6 +298,7 @@ export function FeedsSettings({ workspaceId, onNotify, copyText = (value) => nav
   }
 
   return <>
+    <ReadingPreferences key={workspaceId} workspaceId={workspaceId} onNotify={onNotify} />
     <section aria-label="RSSHub feed bridge">
       <div className="setting-heading"><Rss size={16} aria-hidden="true" /><span>
         <strong>RSSHub feed bridge (optional)</strong>

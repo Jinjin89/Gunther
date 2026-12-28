@@ -18,19 +18,28 @@ from gunther.feed_adapters import (
     export_opml,
 )
 from gunther.feeds import FeedConflict, FeedService
+from gunther.llm import AnalysisNeedsModel, ModelError
 from gunther.schemas import (
+    FeedArticleTranslationInput,
     FeedBridgeSettingsInput,
     FeedBridgeSettingsOut,
     FeedBridgeTestOut,
+    FeedCardTranslationBatchInput,
+    FeedCardTranslationBatchOut,
+    FeedCatalogOut,
     FeedCategory,
+    FeedDomain,
     FeedItemImportInput,
     FeedItemImportOut,
     FeedItemsAskInput,
     FeedItemsAskOut,
     FeedItemsPageOut,
     FeedItemStateInput,
+    FeedLanguage,
     FeedOpmlImportInput,
     FeedOpmlImportOut,
+    FeedPreferencesInput,
+    FeedPreferencesOut,
     FeedPreviewInput,
     FeedPreviewOut,
     FeedReaderInput,
@@ -39,6 +48,8 @@ from gunther.schemas import (
     FeedSubscriptionInput,
     FeedSubscriptionOut,
     FeedSubscriptionUpdateInput,
+    FeedTargetLanguage,
+    FeedTranslationOut,
 )
 from gunther.service_settings import normalize_feed_bridge_url, secret_hint
 from gunther.settings_api_common import service_settings
@@ -82,9 +93,12 @@ def _feeds(request: Request) -> Iterator[FeedService]:
         yield FeedService(
             _service(request), captures, http, workspace_root=workspace_root,
             bridge_provider=lambda: _active_bridge(state.settings),
+            models=getattr(state, "models", None), settings_store=service_settings(request),
         )
-    except (FeedConflict, WebCaptureConflictError) as exc:
+    except (AnalysisNeedsModel, FeedConflict, WebCaptureConflictError) as exc:
         raise HTTPException(409, str(exc)) from exc
+    except ModelError as exc:
+        raise HTTPException(502, str(exc)) from exc
     except WebCaptureTooLargeError as exc:
         raise HTTPException(413, str(exc)) from exc
     except FeedRateLimitError as exc:
@@ -112,6 +126,22 @@ def _desktop(request: Request, feeds: Reader) -> FeedService:
 
 Desktop = Annotated[FeedService, Depends(_desktop)]
 SubscriptionId = Annotated[str | None, Query(alias="subscriptionId", min_length=1, max_length=40)]
+TargetLanguage = Annotated[FeedTargetLanguage, Query(alias="targetLanguage")]
+
+
+@router.get("/catalog")
+def catalog(feeds: Desktop) -> FeedCatalogOut:
+    return feeds.get_catalog()
+
+
+@router.get("/preferences")
+def preferences(feeds: Reader) -> FeedPreferencesOut:
+    return feeds.get_preferences()
+
+
+@router.put("/preferences")
+def save_preferences(payload: FeedPreferencesInput, feeds: Desktop) -> FeedPreferencesOut:
+    return feeds.save_preferences(payload)
 
 
 @router.get("")
@@ -251,6 +281,9 @@ def items(
     tab: Literal["unread", "saved", "all"] = "unread",
     subscription_id: SubscriptionId = None,
     category: FeedCategory | None = None,
+    language: FeedLanguage | None = None,
+    domain: FeedDomain | None = None,
+    target_language: Annotated[FeedTargetLanguage | None, Query(alias="targetLanguage")] = None,
     knowledge_base_id: Annotated[str | None, Query(alias="knowledgeBaseId", max_length=160)] = None,
     q: Annotated[str | None, Query(max_length=500)] = None,
     cursor: Annotated[str | None, Query(max_length=128)] = None,
@@ -260,6 +293,7 @@ def items(
     page = feeds.list_items(
         tab=tab, subscription_id=subscription_id, knowledge_base_id=knowledge_base_id,
         category=category, q=q, cursor=cursor, limit=limit, paired_device=paired_device,
+        language=language, domain=domain, target_language=target_language,
     )
     if paired_device:
         for item in page.items:
@@ -273,12 +307,47 @@ def update_state(payload: FeedItemStateInput, feeds: Desktop) -> dict[str, int]:
     return feeds.update_state(payload)
 
 
+@router.post("/items/translations")
+def translate_cards(
+    payload: FeedCardTranslationBatchInput, feeds: Desktop, response: Response,
+) -> FeedCardTranslationBatchOut:
+    response.headers["Cache-Control"] = "no-store"
+    return feeds.translate_cards(
+        payload.item_ids, payload.target_language, expected_digests=payload.expected_digests,
+    )
+
+
+@router.post("/items/{item_id}/translation")
+async def translate_article(
+    item_id: str, payload: FeedArticleTranslationInput, feeds: Desktop, response: Response,
+) -> FeedTranslationOut:
+    response.headers["Cache-Control"] = "no-store"
+    return await feeds.translate_article(item_id, payload)
+
+
+@router.get("/items/{item_id}/translation")
+def cached_translation(
+    item_id: str, request: Request, feeds: Reader, response: Response,
+    scope: Literal["card", "article"], target_language: TargetLanguage,
+    source: Literal["feed", "reader"] = "feed",
+) -> FeedTranslationOut:
+    response.headers["Cache-Control"] = "no-store"
+    return feeds.get_cached_translation(
+        item_id, scope=scope, target_language=target_language, source=source,
+        paired_device=_principal(request).kind == "device",
+    )
+
+
 @router.post("/items/{item_id}/reader")
 async def read_item(
     item_id: str, feeds: Desktop, response: Response, payload: FeedReaderInput | None = None,
 ) -> FeedReaderOut:
     response.headers["Cache-Control"] = "no-store"
-    return await feeds.load_reader(item_id, payload.expected_version if payload else None)
+    payload = payload or FeedReaderInput()
+    return await feeds.load_reader(
+        item_id, payload.expected_version, mode=payload.mode,
+        subscription_id=payload.subscription_id,
+    )
 
 
 @router.post("/items/{item_id}/image")

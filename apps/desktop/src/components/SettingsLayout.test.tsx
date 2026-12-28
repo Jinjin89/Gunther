@@ -12,7 +12,13 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("../api", () => ({ knowledgeApi: api }));
 vi.mock("../feedsApi", () => ({
-  feedsApi: { getBridgeSettings: vi.fn(), testBridgeSettings: vi.fn(), saveBridgeSettings: vi.fn() },
+  feedsApi: {
+    getPreferences: vi.fn(),
+    savePreferences: vi.fn(),
+    getBridgeSettings: vi.fn(),
+    testBridgeSettings: vi.fn(),
+    saveBridgeSettings: vi.fn(),
+  },
 }));
 
 function Harness() {
@@ -74,9 +80,28 @@ describe("Feeds settings", () => {
   const saved = { url: "http://127.0.0.1:1200", hasAccessKey: true, accessKeyHint: "6789", radarEnabled: true };
 
   beforeEach(() => {
+    vi.mocked(feedsApi.getPreferences).mockResolvedValue({ displayMode: "original", readingLanguage: "zh" });
+    vi.mocked(feedsApi.savePreferences).mockReset();
     bridge.getBridgeSettings.mockResolvedValue(saved);
     bridge.saveBridgeSettings.mockReset();
     bridge.testBridgeSettings.mockReset();
+  });
+
+  it("saves bilingual mode and the target language for the active workspace", async () => {
+    const user = userEvent.setup();
+    const onNotify = vi.fn();
+    const preferences = { displayMode: "bilingual", readingLanguage: "en" } as const;
+    vi.mocked(feedsApi.savePreferences).mockResolvedValue(preferences);
+    render(<FeedsSettings workspaceId="desk" onNotify={onNotify} />);
+
+    const mode = await screen.findByLabelText("Default mode");
+    expect(feedsApi.getPreferences).toHaveBeenCalledWith("desk");
+    await user.selectOptions(mode, "Bilingual");
+    await user.selectOptions(screen.getByLabelText("Target language"), "English");
+    await user.click(screen.getByRole("button", { name: "Save reading preferences" }));
+
+    expect(feedsApi.savePreferences).toHaveBeenCalledWith(preferences, "desk");
+    expect(onNotify).toHaveBeenCalledWith("Reading preferences saved.");
   });
 
   it("tests an edited address without saving or reusing the previous access key", async () => {

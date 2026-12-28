@@ -206,8 +206,9 @@ class FeedSubscription(Base):
     __table_args__ = (
         CheckConstraint(
             "adapter IN ('rss_atom', 'page_links', 'sitemap', 'rsshub', "
-            "'arxiv', 'pubmed', 'web_watch')"
+            "'arxiv', 'pubmed', 'web_watch', 'europe_pmc', 'openalex', 'sec_edgar')"
         ),
+        CheckConstraint("reader_policy IN ('manual', 'on_open')"),
         CheckConstraint(
             "category IN ('articles', 'news', 'papers', 'media', 'discussions', 'releases')"
         ),
@@ -217,6 +218,11 @@ class FeedSubscription(Base):
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
     adapter: Mapped[str] = mapped_column(String(24))
     category: Mapped[str] = mapped_column(String(24), default="articles")
+    catalog_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    domain: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    reader_policy: Mapped[str] = mapped_column(
+        String(16), default="manual", server_default="manual",
+    )
     title: Mapped[str] = mapped_column(Text)
     config_json: Mapped[str] = mapped_column(Text)
     config_fingerprint: Mapped[str] = mapped_column(String(64), unique=True)
@@ -250,6 +256,8 @@ class FeedItem(Base):
     pdf_url: Mapped[str | None] = mapped_column(Text)
     title: Mapped[str] = mapped_column(Text)
     summary: Mapped[str] = mapped_column(Text, default="")
+    language: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    depth: Mapped[str] = mapped_column(String(16), default="unknown", server_default="unknown")
     authors_json: Mapped[str] = mapped_column(Text, default="[]")
     venue: Mapped[str | None] = mapped_column(Text)
     identifiers_json: Mapped[str] = mapped_column(Text, default="[]")
@@ -264,9 +272,36 @@ class FeedItem(Base):
 
     __table_args__ = (
         CheckConstraint("state IN ('unread', 'read', 'dismissed')"),
+        CheckConstraint(
+            "depth IN ('unknown', 'link', 'snippet', 'summary', 'abstract', 'body', 'record')"
+        ),
         Index("ix_feed_items_stream", "state", first_seen_at.desc()),
         Index("ix_feed_items_bookmarked", "bookmarked", first_seen_at.desc()),
+        Index("ix_feed_items_language_stream", "language", "state", first_seen_at.desc()),
     )
+
+
+class FeedItemTranslation(Base):
+    """A translation of one source version, independent of the original listing."""
+
+    __tablename__ = "feed_item_translations"
+    __table_args__ = (
+        CheckConstraint("scope IN ('card', 'article')"),
+        CheckConstraint("target_language IN ('zh', 'en')"),
+        Index("ix_feed_item_translations_lookup", "item_id", "scope", "target_language"),
+    )
+
+    item_id: Mapped[str] = mapped_column(
+        ForeignKey("feed_items.id", ondelete="CASCADE"), primary_key=True
+    )
+    source_digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    scope: Mapped[str] = mapped_column(String(16), primary_key=True)
+    target_language: Mapped[str] = mapped_column(String(8), primary_key=True)
+    source_language: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    body_json: Mapped[str] = mapped_column(Text)
+    model: Mapped[str] = mapped_column(String(120))
+    truncated: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("0"))
+    created_at: Mapped[datetime] = mapped_column(default=utc_now)
 
 
 class FeedEntry(Base):

@@ -15,6 +15,7 @@ migration then runs in version order.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import secrets
 from collections.abc import Callable, Iterator, Sequence
@@ -27,6 +28,7 @@ from sqlalchemy.engine import Connection
 
 from gunther.content import search_tokens
 from gunther.database import connection_transaction
+from gunther.feed_language import block_text, item_language, normalize_language_code
 from gunther.source_identity import source_fingerprint
 
 logger = logging.getLogger(__name__)
@@ -891,15 +893,21 @@ def _tool_run_save_origin(connection: Connection, metadata: MetaData) -> None:
 _FEED_TABLES = ("feed_subscriptions", "feed_items", "feed_entries", "feed_item_keys")
 
 
+def _ensure_feed_table(connection: Connection, table: Table) -> None:
+    table.create(bind=connection, checkfirst=True)
+    # The model includes indexes added after v38. An adopted table can still
+    # lack their columns until a later migration runs.
+    stored = {column["name"] for column in inspect(connection).get_columns(table.name)}
+    for index in table.indexes:
+        if stored.issuperset(index.columns.keys()):
+            index.create(bind=connection, checkfirst=True)
+
+
 def _create_knowledge_feeds(connection: Connection, metadata: MetaData) -> None:
     for name in _FEED_TABLES:
         table = metadata.tables.get(name)
-        if table is None:
-            continue
-        table.create(bind=connection, checkfirst=True)
-        # create(checkfirst=True) skips indexes on an existing table.
-        for index in table.indexes:
-            index.create(bind=connection, checkfirst=True)
+        if table is not None:
+            _ensure_feed_table(connection, table)
 
     snapshots = metadata.tables.get("web_snapshots")
     if snapshots is not None and inspect(connection).has_table(snapshots.name):
@@ -920,23 +928,32 @@ def _create_knowledge_feeds(connection: Connection, metadata: MetaData) -> None:
 
 def _upgrade_feeds_v2(connection: Connection, metadata: MetaData) -> None:
     """Widen the adapter CHECK and keep each entry linked to its original subscription."""
-    table = metadata.tables.get("feed_subscriptions")
-    if connection.dialect.name != "sqlite" or table is None:
+    if connection.dialect.name != "sqlite" or "feed_subscriptions" not in metadata.tables:
         return
+    _ensure_feed_subscriptions(connection, metadata)
+    _check_feed_references(connection, _FEED_TABLES)
+
+
+def _feed_checks_match(connection: Connection, table: Table) -> bool:
+    stored = {c["sqltext"] for c in inspect(connection).get_check_constraints(table.name)}
+    expected = {
+        str(check.sqltext) for check in table.constraints if isinstance(check, CheckConstraint)
+    }
+    return stored == expected
+
+
+def _ensure_feed_subscriptions(connection: Connection, metadata: MetaData) -> None:
+    table = metadata.tables["feed_subscriptions"]
     inspector = inspect(connection)
     if not set(_FEED_TABLES).issubset(inspector.get_table_names()):
         _create_knowledge_feeds(connection, metadata)
     columns = {column["name"]: column for column in inspector.get_columns(table.name)}
-    checks = {check["sqltext"] for check in inspector.get_check_constraints(table.name)}
-    expected_checks = {
-        str(check.sqltext) for check in table.constraints if isinstance(check, CheckConstraint)
-    }
     current = (
-        checks == expected_checks
-        and "category" in columns
-        and not columns["category"]["nullable"]
-        and "retry_after" in columns
-        and columns["retry_after"]["nullable"]
+        _feed_checks_match(connection, table)
+        and set(columns) == set(table.columns.keys())
+        and all(columns[col.name]["nullable"] == col.nullable for col in table.columns)
+        and "reader_policy" in columns
+        and columns["reader_policy"]["default"] == "'manual'"
         and connection.exec_driver_sql(
             "SELECT 1 FROM feed_subscriptions WHERE category IS NULL LIMIT 1"
         ).first() is None
@@ -944,10 +961,12 @@ def _upgrade_feeds_v2(connection: Connection, metadata: MetaData) -> None:
     if not current:
         _rebuild_feed_subscriptions(connection, table, set(columns))
 
-    # FK enforcement is suspended for the transaction, even for an existing v2 schema.
+
+def _check_feed_references(connection: Connection, names: Sequence[str]) -> None:
+    """Validate the feed graph before committing a rebuild with SQLite cascades disabled."""
     inspector = inspect(connection)
     invalid = [
-        name for name in ("feed_subscriptions", "feed_entries", "feed_item_keys")
+        name for name in names
         if inspector.has_table(name)
         and connection.exec_driver_sql(f"PRAGMA foreign_key_check({name})").first() is not None
     ]
@@ -955,15 +974,23 @@ def _upgrade_feeds_v2(connection: Connection, metadata: MetaData) -> None:
         raise MigrationError(f"Invalid foreign key references in {', '.join(invalid)}")
 
 
-def _rebuild_feed_subscriptions(connection: Connection, table: Table, stored: set[str]) -> None:
+@contextmanager
+def _replace_feed_table(connection: Connection, table: Table) -> Iterator[str]:
+    """Create the replacement, keeping child FKs on its name until the copy is complete."""
     # A direct upgrade outside the runner must never cascade-delete the entries.
     if connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() or not (
         connection.exec_driver_sql("PRAGMA legacy_alter_table").scalar_one()
     ):
-        raise MigrationError("Rebuilding feed subscriptions requires a parent table transaction")
+        raise MigrationError(f"Rebuilding {table.name} requires a parent table transaction")
 
-    legacy = _set_aside_as_legacy(connection, table.name, name="_feed_subscriptions_legacy_v38")
+    legacy = _set_aside_as_legacy(connection, table.name)
     table.create(bind=connection)
+    quoted = connection.dialect.identifier_preparer.quote(legacy)
+    yield quoted
+    connection.exec_driver_sql(f"DROP TABLE {quoted}")
+
+
+def _rebuild_feed_subscriptions(connection: Connection, table: Table, stored: set[str]) -> None:
     quote = connection.dialect.identifier_preparer.quote
     expressions = {col.name: quote(col.name) for col in table.columns if col.name in stored}
     # A partial upgrade may have allowed NULL or unknown categories.
@@ -975,12 +1002,16 @@ def _rebuild_feed_subscriptions(connection: Connection, table: Table, stored: se
         "WHEN adapter = 'web_watch' THEN 'news' ELSE 'articles' END"
     )
     expressions.setdefault("retry_after", "NULL")
+    if "reader_policy" in stored:
+        expressions["reader_policy"] = (
+            "CASE WHEN reader_policy = 'on_open' THEN 'on_open' ELSE 'manual' END"
+        )
     columns = ", ".join(quote(name) for name in expressions)
     values = ", ".join(expressions.values())
-    connection.exec_driver_sql(
-        f"INSERT INTO feed_subscriptions ({columns}) SELECT {values} FROM {quote(legacy)}"
-    )
-    connection.exec_driver_sql(f"DROP TABLE {quote(legacy)}")
+    with _replace_feed_table(connection, table) as legacy:
+        connection.exec_driver_sql(
+            f"INSERT INTO feed_subscriptions ({columns}) SELECT {values} FROM {legacy}"
+        )
 
 
 def _add_feed_entry_absence_tracking(connection: Connection, metadata: MetaData) -> None:
@@ -994,6 +1025,179 @@ def _add_feed_entry_absence_tracking(connection: Connection, metadata: MetaData)
         "DELETE FROM feed_items WHERE bookmarked = 0 AND NOT EXISTS "
         "(SELECT 1 FROM feed_entries WHERE item_id = feed_items.id)"
     )
+
+
+_FEED_DEPTH_CHECK = (
+    "depth IN ('unknown', 'link', 'snippet', 'summary', 'abstract', 'body', 'record')"
+)
+
+
+def _ensure_feed_item_columns(connection: Connection, items: Table) -> None:
+    add_column_if_missing(connection, items.name, "language", "VARCHAR(16)")
+    stored = {col.name: col for col in connection.exec_driver_sql("PRAGMA table_info(feed_items)")}
+    depth = stored.get("depth")
+    # Short listings can legitimately lack a language after normalization.
+    nullable_language = not stored["language"].notnull
+    if depth is None and nullable_language:
+        add_column_if_missing(
+            connection, items.name, "depth",
+            f"VARCHAR(16) NOT NULL DEFAULT 'unknown' CHECK ({_FEED_DEPTH_CHECK})",
+        )
+        return
+    # table_info reports the default and nullability, but only the DDL contains CHECKs.
+    ddl = connection.exec_driver_sql(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'feed_items'"
+    ).scalar_one()
+    if (
+        nullable_language and depth is not None and depth.notnull
+        and depth.dflt_value == "'unknown'"
+        and f"CHECK ({_FEED_DEPTH_CHECK})" in ddl
+    ):
+        # A workspace imported with CHECK enforcement suspended may still contain bad rows.
+        connection.exec_driver_sql(
+            f"UPDATE feed_items SET depth = 'unknown' WHERE NOT ({_FEED_DEPTH_CHECK})"
+        )
+        return
+
+    quote = connection.dialect.identifier_preparer.quote
+    fields = {col.name: quote(col.name) for col in items.columns if col.name in stored}
+    if depth is not None:
+        fields["depth"] = f"CASE WHEN {_FEED_DEPTH_CHECK} THEN depth ELSE 'unknown' END"
+    columns = ", ".join(quote(name) for name in fields)
+    with _replace_feed_table(connection, items) as legacy:
+        connection.exec_driver_sql(
+            f"INSERT INTO feed_items ({columns}) SELECT {', '.join(fields.values())} FROM {legacy}"
+        )
+
+
+def _legacy_feed_depth(adapter: str | None, blocks: list[dict], summary: str) -> str:
+    """Use protocol semantics first, then visible evidence for syndicated listings."""
+    if adapter == "web_watch":
+        return "snippet"
+    if adapter in ("arxiv", "pubmed", "europe_pmc", "openalex"):
+        return "abstract"
+    if adapter == "sec_edgar":
+        return "record"
+    if adapter in ("sitemap", "page_links"):
+        return "link"
+    # Two distinct blocks or a full passage provide more evidence than a short teaser.
+    if len(blocks) >= 2 or sum(map(len, block_text(blocks))) >= 600:
+        return "body"
+    return "summary" if summary.strip() else "link"
+
+
+def _stored_feed_blocks(extra_json: str) -> list[dict]:
+    try:
+        extra = json.loads(extra_json)
+    except (TypeError, ValueError, RecursionError):
+        return []
+    blocks = extra.get("_blocks") if isinstance(extra, dict) else None
+    if not isinstance(blocks, list):
+        return []
+    return [block for block in blocks if isinstance(block, dict)]
+
+
+def _backfill_feed_items(connection: Connection, metadata: MetaData) -> None:
+    items = metadata.tables["feed_items"]
+    entries = metadata.tables["feed_entries"]
+    subscriptions = metadata.tables["feed_subscriptions"]
+    # Ingestion assigns the listing to its earliest surviving subscription.
+    adapter = (
+        select(subscriptions.c.adapter).select_from(entries.join(subscriptions))
+        .where(entries.c.item_id == items.c.id)
+        .order_by(entries.c.first_seen_at, entries.c.subscription_id)
+        .limit(1).scalar_subquery()
+    )
+    # Page by immutable ID to bound memory for cached articles, including short
+    # listings that still have NULL language after sampling.
+    fields = items.c
+    page = (
+        select(
+            fields.id, fields.title, fields.summary, fields.extra_json,
+            fields.language, fields.depth, adapter,
+        ).order_by(fields.id).limit(100)
+    )
+    query = page
+    while rows := connection.execute(query).all():
+        updates = []
+        for item_id, title, summary, extra_json, language, depth, adapter_name in rows:
+            normalized = normalize_language_code(language)
+            inferred = depth
+            if depth == "unknown" or normalized is None:
+                blocks = _stored_feed_blocks(extra_json)
+                normalized = normalized or item_language(title, summary, blocks)
+                if depth == "unknown":
+                    inferred = _legacy_feed_depth(adapter_name, blocks, summary)
+            if (normalized, inferred) != (language, depth):
+                updates.append((normalized, inferred, item_id))
+        if updates:
+            connection.exec_driver_sql(
+                "UPDATE feed_items SET language = ?, depth = ? WHERE id = ?", updates,
+            )
+        query = page.where(fields.id > rows[-1].id)
+
+
+def _ensure_feed_translations(connection: Connection, table: Table) -> None:
+    """Verify the cache identity and its deletion boundary before trusting existing rows."""
+    columns = connection.exec_driver_sql("PRAGMA table_info(feed_item_translations)").all()
+    if not columns:
+        _ensure_feed_table(connection, table)
+        return
+    stored = {column.name: column for column in columns}
+    primary = [col.name for col in sorted(columns, key=lambda col: col.pk) if col.pk]
+    references = connection.exec_driver_sql(
+        "PRAGMA foreign_key_list(feed_item_translations)"
+    ).mappings().all()
+    current = (
+        set(table.columns.keys()) == set(stored)
+        and all(col.nullable == (not stored[col.name].notnull) for col in table.columns)
+        and primary == table.primary_key.columns.keys()
+        and len(references) == 1
+        and references[0]["from"] == "item_id"
+        and references[0]["table"] == "feed_items"
+        and references[0]["to"] == "id"
+        and references[0]["on_delete"] == "CASCADE"
+        and _feed_checks_match(connection, table)
+    )
+    if current:
+        _ensure_feed_table(connection, table)
+        return
+
+    # Never fabricate missing source identity, provenance or translated content.
+    required = {
+        column.name for column in table.columns
+        if not column.nullable and column.server_default is None
+    }
+    with _replace_feed_table(connection, table) as legacy:
+        if not required.issubset(stored):
+            return
+        quote = connection.dialect.identifier_preparer.quote
+        fields = {col.name: quote(col.name) for col in table.columns if col.name in stored}
+        if "truncated" in stored:
+            fields["truncated"] = "COALESCE(truncated, 0)"
+        columns = ", ".join(quote(name) for name in fields)
+        # The replacement constraints filter invalid keys. On duplicate identities
+        # keep the newest complete translation belonging to a live listing.
+        connection.exec_driver_sql(
+            f"INSERT OR IGNORE INTO feed_item_translations ({columns}) "
+            f"SELECT {', '.join(fields.values())} FROM {legacy} "
+            "WHERE item_id IN (SELECT id FROM feed_items) AND json_valid(body_json) "
+            "ORDER BY created_at DESC"
+        )
+
+
+def _upgrade_feeds_pro(connection: Connection, metadata: MetaData) -> None:
+    """Upgrade already-versioned workspaces and finish any partial feed schema."""
+    if connection.dialect.name != "sqlite" or "feed_subscriptions" not in metadata.tables:
+        return
+    _ensure_feed_subscriptions(connection, metadata)
+    items = metadata.tables["feed_items"]
+    _ensure_feed_item_columns(connection, items)
+    _backfill_feed_items(connection, metadata)
+    _ensure_feed_table(connection, items)
+    translations = metadata.tables["feed_item_translations"]
+    _ensure_feed_translations(connection, translations)
+    _check_feed_references(connection, (*_FEED_TABLES, translations.name))
 
 
 MIGRATIONS: tuple[Migration, ...] = (
@@ -1037,6 +1241,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(38, "knowledge_feeds", _create_knowledge_feeds),
     Migration(39, "feeds_v2_structured_and_bridge", _upgrade_feeds_v2, rebuilds_parent=True),
     Migration(40, "feed_entry_absence_tracking", _add_feed_entry_absence_tracking),
+    Migration(41, "feeds_pro", _upgrade_feeds_pro, rebuilds_parent=True),
 )
 
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1].version

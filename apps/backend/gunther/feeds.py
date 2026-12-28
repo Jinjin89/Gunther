@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager, suppress
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from email.message import Message
 from hashlib import sha256
 from itertools import chain
 from threading import Lock
-from typing import TYPE_CHECKING, get_args
+from typing import TYPE_CHECKING, Literal, get_args
 from urllib.parse import urlsplit
 
 from sqlalchemy import (
@@ -31,14 +32,15 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session, aliased
+from sqlalchemy.orm import Session, aliased, load_only
 
 from gunther import feed_adapters
 from gunther.asset_service import _decode_text
 from gunther.database import session_scope
 from gunther.feed_adapters import (
     ADAPTERS,
-    MAX_CONTENT,
+    MAX_READER_BLOCKS,
+    MAX_READER_CONTENT,
     MAX_SUMMARY,
     MAX_TITLE,
     FeedBridgeConfig,
@@ -46,23 +48,48 @@ from gunther.feed_adapters import (
     FeedHttp,
     FeedRateLimitError,
     FetchResult,
+    arxiv_html_url,
     discover_and_preview,
+    extract_html_lang,
+    extract_jats_document,
     extract_structured_blocks_ex,
+    filter_block_resources,
     infer_category,
     parse_opml,
+    pmc_fulltext_url,
+    reader_capability_for,
 )
-from gunther.library_lookup import batch_library_matches, normalize_feed_identifiers
+from gunther.feed_catalog import catalog_by_id, load_catalog
+from gunther.feed_language import detect_language_with_origin, item_language
+from gunther.feed_translate import (
+    FeedTranslator,
+    article_source_digest,
+    card_source_digest,
+    has_article_text,
+)
+from gunther.library_lookup import (
+    ARXIV_NUMBER,
+    arxiv_resolver_number,
+    batch_library_matches,
+    normalize_feed_identifiers,
+)
+from gunther.llm import ModelGateway
 from gunther.models import FeedEntry as Entry
 from gunther.models import (
     FeedItem,
     FeedItemKey,
+    FeedItemTranslation,
     FeedSubscription,
     KnowledgeBaseRecord,
     utc_now,
 )
 from gunther.schemas import (
+    FeedArticleTranslationInput,
+    FeedCardTranslationBatchOut,
+    FeedCatalogOut,
     FeedCategory,
     FeedDiscoveredLinkOut,
+    FeedDomain,
     FeedItemImportInput,
     FeedItemImportOut,
     FeedItemOut,
@@ -70,8 +97,11 @@ from gunther.schemas import (
     FeedItemsAskOut,
     FeedItemsPageOut,
     FeedItemStateInput,
+    FeedLanguage,
     FeedOpmlImportInput,
     FeedOpmlImportOut,
+    FeedPreferencesInput,
+    FeedPreferencesOut,
     FeedPreviewEntryOut,
     FeedPreviewInput,
     FeedPreviewOut,
@@ -81,11 +111,13 @@ from gunther.schemas import (
     FeedSubscriptionInput,
     FeedSubscriptionOut,
     FeedSubscriptionUpdateInput,
+    FeedTargetLanguage,
+    FeedTranslationOut,
     FileSourceInput,
     WebCaptureInput,
 )
 from gunther.service_records import HOME_SCOPE, _id
-from gunther.service_settings import normalize_feed_bridge_url
+from gunther.service_settings import ServiceSettingsStore, normalize_feed_bridge_url
 from gunther.web_capture import (
     PDF_FALLBACK_NOTE,
     WebCaptureError,
@@ -95,6 +127,7 @@ from gunther.web_capture import (
     WebCaptureValidationError,
     _checked_response_type,
     _HtmlMetadata,
+    normalize_web_url,
 )
 
 if TYPE_CHECKING:
@@ -110,6 +143,11 @@ _RICH_CONTENT_PATHS = ("$._reader", "$._blocks", "$._images", "$._media")
 _POLL_ERROR = "Could not refresh this feed. Try again later."
 _poll_lock = Lock()
 _inflight_polls: dict[tuple[str, str], tuple[tuple, Future]] = {}
+_translation_lock = Lock()
+_inflight_translations: dict[tuple, Future[FeedTranslationOut]] = {}
+_reader_lock = Lock()
+_inflight_readers: dict[tuple, Future[FeedReaderOut]] = {}
+_SHALLOW_DEPTHS = {"unknown", "link", "snippet", "summary"}
 
 
 class FeedConflict(ValueError):
@@ -141,7 +179,25 @@ def feeds_home_counts(session: Session) -> tuple[int, int]:
     return unread, subscribed
 
 
+def _subscription_config(row):
+    config = json.loads(row.config_json)
+    config.pop("_previous_final_url", None)
+    return config
+
+
 def _subscriptions(session, subscription_id=None):
+    frequencies = (
+        select(Entry.subscription_id, FeedItem.language)
+        .join(FeedItem, FeedItem.id == Entry.item_id)
+        .where(FeedItem.language.is_not(None))
+        .group_by(Entry.subscription_id, FeedItem.language)
+        .order_by(func.count(Entry.item_id.distinct()).desc(), FeedItem.language)
+    )
+    if subscription_id:
+        frequencies = frequencies.where(Entry.subscription_id == subscription_id)
+    languages = {}
+    for key, language in session.execute(frequencies):
+        languages.setdefault(key, language)
     unread = (
         select(Entry.subscription_id, func.count(Entry.item_id.distinct()).label("unread"))
         .join(FeedItem, FeedItem.id == Entry.item_id)
@@ -163,7 +219,9 @@ def _subscriptions(session, subscription_id=None):
     return [
         FeedSubscriptionOut(
             id=row.id, adapter=row.adapter, category=row.category, title=row.title,
-            config=json.loads(row.config_json), retry_after=_utc(row.retry_after),
+            catalog_id=row.catalog_id, domain=row.domain, language=languages.get(row.id),
+            reader_policy=row.reader_policy,
+            config=_subscription_config(row), retry_after=_utc(row.retry_after),
             site_url=row.site_url, final_url=row.final_url, knowledge_base_id=row.knowledge_base_id,
             library_title=title, refresh_interval_minutes=row.refresh_interval_minutes,
             last_fetched_at=_utc(row.last_fetched_at), last_status=row.last_status,
@@ -209,8 +267,11 @@ def _config(payload, bridge: FeedBridgeConfig | None = None):
 
 
 def _new_subscription(payload, config, fingerprint, title, category=None):
+    preset = catalog_by_id(payload.catalog_id) if payload.catalog_id is not None else None
     return FeedSubscription(
         id=_id("feed"), adapter=payload.adapter, title=(payload.title or "").strip() or title,
+        catalog_id=payload.catalog_id, domain=payload.domain or (preset.domain if preset else None),
+        reader_policy=payload.reader_policy,
         category=payload.category or category or infer_category(
             payload.adapter, url=config.get("url", ""), route=config.get("route", ""),
         ),
@@ -240,7 +301,7 @@ def _identity(entry: FeedEntry) -> tuple[str, ...]:
             normalize_feed_identifiers([entry.url], ()),
         )
     for key in entry.identifiers:
-        if key not in enclosure_only and key.startswith(("doi:", "arxiv:", "pmid:")):
+        if key not in enclosure_only and key.startswith(("doi:", "arxiv:", "pmid:", "pmcid:")):
             keys[key] = None
         if len(keys) == MAX_ALIASES:
             break
@@ -249,7 +310,7 @@ def _identity(entry: FeedEntry) -> tuple[str, ...]:
 
 def _compatible(known, incoming):
     """Two observations must agree in every strong namespace they have in common."""
-    for prefix in ("doi:", "arxiv:", "pmid:"):
+    for prefix in ("doi:", "arxiv:", "pmid:", "pmcid:"):
         left = {key for key in known if key.startswith(prefix)}
         right = {key for key in incoming if key.startswith(prefix)}
         if left and right and left != right:
@@ -264,7 +325,39 @@ def _publisher_extra(extra: dict) -> dict:
 
 
 def _polling_urls(*urls: str | None) -> set[str]:
-    return {url.partition("#")[0] for url in urls if url}
+    endpoints = {base for url in urls if url and (base := url.partition("#")[0])}
+    for url in tuple(endpoints):
+        with suppress(WebCaptureValidationError):
+            endpoints.add(normalize_web_url(url).url)
+    return endpoints
+
+
+def _workspace_polling_urls(session) -> set[str]:
+    endpoints = set()
+    for requested, final, previous in session.execute(select(
+        func.json_extract(FeedSubscription.config_json, "$.url"), FeedSubscription.final_url,
+        func.json_extract(FeedSubscription.config_json, "$._previous_final_url"),
+    )):
+        endpoints.update(_polling_urls(requested, final, previous))
+    return endpoints
+
+
+def _redact_endpoints(data, endpoints):
+    """Mask exact endpoint strings in outbound fields, preserving inline text offsets."""
+    if not endpoints:
+        return data
+    pattern = re.compile("|".join(map(re.escape, sorted(endpoints, key=len, reverse=True))))
+
+    def scrub(value):
+        if isinstance(value, str):
+            return pattern.sub(lambda match: "█" * len(match[0]), value)
+        if isinstance(value, dict):
+            return {scrub(key): scrub(field) for key, field in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [scrub(field) for field in value]
+        return value
+
+    return scrub(data)
 
 
 def _strip_polling_urls(extra: dict, polling_urls: set[str]) -> None:
@@ -275,25 +368,30 @@ def _strip_polling_urls(extra: dict, polling_urls: set[str]) -> None:
     def allowed(resource):
         return (resource.get("url") or "").partition("#")[0] not in polling_urls
 
-    for key in ("_blocks", "_images", "_media"):
+    if "_blocks" in extra:
+        extra["_blocks"] = filter_block_resources(extra["_blocks"], allowed)
+    for key in ("_images", "_media"):
         if key in extra:
-            extra[key] = [
-                {**resource, "links": list(filter(allowed, resource["links"]))}
-                if resource.get("links") else resource
-                for resource in extra[key] if allowed(resource)
-            ]
+            extra[key] = list(filter(allowed, extra[key]))
 
 
-def _apply_fields(entry: FeedEntry, item: FeedItem, identifiers, polling_urls):
+def _apply_fields(entry: FeedEntry, item: FeedItem, identifiers, polling_urls, subscription_id):
     previous = json.loads(item.extra_json or "{}")
     extra = _publisher_extra(entry.extra or previous)
     for name in ("blocks", "images", "media", "reading_minutes"):
         if value := getattr(entry, name):
             extra["_" + name] = value
     _strip_polling_urls(extra, polling_urls)
+    summary = entry.summary or item.summary or ""
+    language, explicit = detect_language_with_origin(
+        entry.title, summary, entry.blocks, explicit=entry.language,
+    )
+    extra["_language_explicit"] = explicit
     fields = {
         "url": entry.url, "canonical_url": entry.url, "title": entry.title,
-        "pdf_url": entry.pdf_url, "summary": entry.summary or item.summary or "",
+        "language": language,
+        "depth": entry.depth or "unknown",
+        "pdf_url": entry.pdf_url, "summary": summary,
         "venue": entry.venue or item.venue,
         "authors_json": _dump(entry.authors) if entry.authors else item.authors_json or "[]",
         "identifiers_json": _dump(identifiers),
@@ -309,8 +407,12 @@ def _apply_fields(entry: FeedEntry, item: FeedItem, identifiers, polling_urls):
     # it on the next eligible observation, retaining local capture receipts.
     if fields["version_digest"] == item.version_digest and not previous.get("_compacted"):
         return
-    if receipts := previous.get("_captures"):
-        fields["extra_json"] = _dump({**extra, "_captures": receipts})
+    for key in ("_captures", "_cache_gen", "_url_owner"):
+        if key in previous:
+            extra[key] = previous[key]
+    if not item.version_digest or item.url != entry.url:
+        extra["_url_owner"] = subscription_id
+    fields["extra_json"] = _dump(extra)
     for name, value in fields.items():
         setattr(item, name, value)
 
@@ -321,6 +423,11 @@ def _json_values(values):
     return select(rows.c.value)
 
 
+def _invalidate_cache(extra):
+    generation = func.coalesce(func.json_extract(FeedItem.extra_json, "$._cache_gen"), 0)
+    return func.json_set(extra, "$._cache_gen", generation + 1)
+
+
 def _drop_orphans(session, candidates, *, clear_reader=False):
     ids = _json_values(candidates)
     session.execute(delete(FeedItem).where(
@@ -328,27 +435,34 @@ def _drop_orphans(session, candidates, *, clear_reader=False):
         ~select(Entry.item_id).where(Entry.item_id == FeedItem.id).exists(),
     ).execution_options(synchronize_session=False))
     if clear_reader:
+        session.execute(delete(FeedItemTranslation).where(
+            FeedItemTranslation.item_id.in_(ids), FeedItemTranslation.scope == "article",
+        ).execution_options(synchronize_session=False))
         # A retained article may still be linked from another subscription.
         session.execute(update(FeedItem).where(
-            FeedItem.id.in_(ids), func.json_type(FeedItem.extra_json, "$._reader").is_not(None),
+            FeedItem.id.in_(ids),
         ).values(
-            extra_json=func.json_remove(FeedItem.extra_json, "$._reader"),
+            extra_json=_invalidate_cache(func.json_remove(FeedItem.extra_json, "$._reader")),
         ).execution_options(synchronize_session=False))
 
 
 def _compact_dismissed(session, subscription_id, now):
     members = select(Entry.item_id).where(Entry.subscription_id == subscription_id)
-    session.execute(update(FeedItem).where(
+    eligible = (
         FeedItem.id.in_(members), FeedItem.state == "dismissed", ~FeedItem.bookmarked,
         FeedItem.first_seen_at <= now - TOMBSTONE_AGE,
-        or_(FeedItem.summary != "", *(
-            func.json_type(FeedItem.extra_json, path).is_not(None) for path in _RICH_CONTENT_PATHS
-        )),
+    )
+    session.execute(delete(FeedItemTranslation).where(
+        FeedItemTranslation.item_id.in_(select(FeedItem.id).where(*eligible)),
+    ).execution_options(synchronize_session=False))
+    session.execute(update(FeedItem).where(
+        *eligible,
+        func.json_type(FeedItem.extra_json, "$._compacted").is_(None),
     ).values(
-        summary="", extra_json=func.json_set(
+        summary="", extra_json=_invalidate_cache(func.json_set(
             func.json_remove(FeedItem.extra_json, *_RICH_CONTENT_PATHS),
             "$._compacted", func.json("true"),
-        ),
+        )),
     ).execution_options(synchronize_session=False))
 
 
@@ -356,7 +470,7 @@ def _needs_rehydration(session, subscription_id):
     return session.scalar(
         select(Entry.item_id).join(FeedItem).where(
             Entry.subscription_id == subscription_id, Entry.absent_since.is_(None),
-            FeedItem.state != "dismissed",
+            or_(FeedItem.state != "dismissed", FeedItem.bookmarked),
             func.json_type(FeedItem.extra_json, "$._compacted") == "true",
         ).limit(1)
     ) is not None
@@ -499,13 +613,16 @@ def _ingest(
             identifiers[item_id] = list(dict.fromkeys(
                 [*identity[1:], *identifiers[item_id]]
             ))[:MAX_ALIASES - 1]
-            _apply_fields(entry, item, identifiers[item_id], polling_urls)
+            _apply_fields(entry, item, identifiers[item_id], polling_urls, subscription_id)
         item.last_seen_at = now
         links[entry.guid] = item_id
 
     new = items.keys() - versions.keys()
     session.add_all(items[key] for key in new)
     session.flush()
+    _prune_translations(session, {
+        key: items[key] for key, version in versions.items() if items[key].version_digest != version
+    })
     if additions := [
         {"key": key, "item_id": item_id} for key, item_id in keys.items() if key not in known_keys
     ]:
@@ -549,8 +666,12 @@ def _publish(session, row, result: FetchResult):
         entries = sorted(entries, key=lambda e: e.published_at or datetime.min, reverse=True)
     row.last_fetched_at, row.last_status, row.last_error = now, "ok", None
     row.retry_after = None
+    config = json.loads(row.config_json)
+    if row.final_url and row.final_url != result.final_url:
+        config["_previous_final_url"] = row.final_url
+        row.config_json = _dump(config)
     polling_urls = _polling_urls(
-        json.loads(row.config_json).get("url"), row.final_url, result.final_url,
+        config.get("url"), config.get("_previous_final_url"), result.final_url,
     )
     row.site_url, row.final_url = result.site_url, result.final_url
     row.etag, row.last_modified = result.etag, result.last_modified
@@ -563,13 +684,17 @@ def _publish(session, row, result: FetchResult):
     )
 
 
-def _page_filters(subscription_id, knowledge_base_id, category, q):
-    if subscription_id or knowledge_base_id or category:
+def _page_filters(subscription_id, knowledge_base_id, category, q, language=None, domain=None):
+    if language:
+        yield FeedItem.language == language
+    if subscription_id or knowledge_base_id or category or domain:
         members = select(Entry.item_id)
         if subscription_id:
             members = members.where(Entry.subscription_id == subscription_id)
-        if knowledge_base_id or category:
+        if knowledge_base_id or category or domain:
             members = members.join(FeedSubscription)
+        if domain:
+            members = members.where(FeedSubscription.domain == domain)
         if knowledge_base_id:
             members = members.where(FeedSubscription.knowledge_base_id == knowledge_base_id)
         if category:
@@ -595,7 +720,15 @@ def _sort_columns(item):
     return func.coalesce(item.published_at, item.first_seen_at), item.first_seen_at, item.id
 
 
-def _page(session, tab, filters, cursor, limit):
+def _page(session, tab, filters, cursor, limit, polling_urls):
+    visibility = []
+    if polling_urls:
+        endpoints = _json_values(polling_urls)
+        for field in (FeedItem.url, FeedItem.canonical_url):
+            # Older rows may still include a fragment. Filter before counting or seeking.
+            without_fragment = func.substr(field, 1, func.instr(field + "#", "#") - 1)
+            visibility.append(without_fragment.not_in(endpoints))
+    filters = [*visibility, *filters]
     # The category navigation always shows workspace totals. Tab counts follow
     # the current filters. Both come back with the page, including an empty page.
     grouped = (
@@ -603,7 +736,7 @@ def _page(session, tab, filters, cursor, limit):
         .select_from(FeedSubscription)
         .join(Entry, Entry.subscription_id == FeedSubscription.id)
         .join(FeedItem, FeedItem.id == Entry.item_id)
-        .where(_TABS["unread"])
+        .where(_TABS["unread"], *visibility)
         .group_by(FeedSubscription.category)
         .subquery()
     )
@@ -641,40 +774,59 @@ def _page(session, tab, filters, cursor, limit):
     return items, next_cursor, totals
 
 
-def _enrich(session, items, *, paired_device):
+def _auto_reader_owner(item, extra, capability):
+    if item.depth in _SHALLOW_DEPTHS and capability != "none":
+        return extra.get("_url_owner")
+    return None
+
+
+def _enrich(session, items, *, polling_urls, target_language=None):
     ids = [item.id for item in items]
     if not ids:
         return []
-    # A shared item can outlive its original stream. Check every current endpoint
-    # in the same read snapshot, regardless of the page's subscription filter.
-    polling_urls = set()
-    if paired_device:
-        for requested, final in session.execute(select(
-            func.json_extract(FeedSubscription.config_json, "$.url"), FeedSubscription.final_url,
-        )):
-            polling_urls.update(_polling_urls(requested, final))
     sources = defaultdict(list)
+    automatic = set()
     rows = select(
         Entry.item_id, FeedSubscription.id, FeedSubscription.title, FeedSubscription.adapter,
-        FeedSubscription.knowledge_base_id, FeedSubscription.category,
+        FeedSubscription.knowledge_base_id, FeedSubscription.category, FeedSubscription.enabled,
+        FeedSubscription.reader_policy,
     ).join(FeedSubscription).where(Entry.item_id.in_(ids)).distinct()
-    for item_id, sub_id, title, adapter, target, category in session.execute(rows):
+    for item_id, sub_id, title, adapter, target, category, enabled, policy in session.execute(rows):
+        if enabled and policy == "on_open":
+            automatic.add((item_id, sub_id))
         sources[item_id].append({
             "subscription_id": sub_id, "title": title, "adapter": adapter,
             "knowledge_base_id": target, "category": category,
         })
     extras = {item.id: json.loads(item.extra_json) for item in items}
     matches = _matches(session, items, extras)
+    translations = {}
+    if target_language:
+        translations = _cached_translations(
+            session, [_TranslationSource.card(item, extras[item.id]) for item in items],
+            "card", target_language,
+        )
     results = []
     for item in items:
         refs = sorted(sources[item.id], key=lambda s: (s["title"], s["subscription_id"]))
         extra = extras[item.id]
         _strip_polling_urls(extra, polling_urls)
+        identifiers = json.loads(item.identifiers_json)
+        capability = reader_capability_for(item.url, identifiers, extra)
+        owner = _auto_reader_owner(item, extra, capability)
+        eligible = (item.id, owner) in automatic
+        pdf_url = item.pdf_url
+        if pdf_url and pdf_url.partition("#")[0] in polling_urls:
+            pdf_url = None
         results.append(FeedItemOut(
             id=item.id, url=item.url, canonical_url=item.canonical_url,
-            host=urlsplit(item.url).hostname or "", pdf_url=item.pdf_url, title=item.title,
+            host=urlsplit(item.url).hostname or "", pdf_url=pdf_url, title=item.title,
             summary=item.summary, authors=json.loads(item.authors_json), venue=item.venue,
-            identifiers=json.loads(item.identifiers_json), published_at=_utc(item.published_at),
+            identifiers=identifiers, published_at=_utc(item.published_at),
+            language=item.language, depth=item.depth,
+            reader_capability=capability, auto_reader_eligible=eligible,
+            auto_reader_subscription_id=owner if eligible else None,
+            translation=translations.get(item.id),
             published_text=item.published_text, first_seen_at=_utc(item.first_seen_at),
             state=item.state, bookmarked=item.bookmarked, version_digest=item.version_digest,
             subscription_ids=[ref["subscription_id"] for ref in refs], sources=refs,
@@ -684,6 +836,9 @@ def _enrich(session, items, *, paired_device):
             has_reader_cache="_reader" in extra,
             library_matches=matches.get(item.id, []), extra=_publisher_extra(extra),
         ))
+    if polling_urls:
+        data = _redact_endpoints([item.model_dump() for item in results], polling_urls)
+        return [FeedItemOut.model_validate(item) for item in data]
     return results
 
 
@@ -713,6 +868,141 @@ def _matches(session, items, extras=None):
     return matches
 
 
+def _reader_digest(title, blocks):
+    """Bind reader output to the whole stored document, including non-text blocks."""
+    return _digest(_dump({"title": title, "blocks": blocks}))
+
+
+@dataclass(frozen=True)
+class _TranslationSource:
+    item_id: str
+    version: str
+    digest: str
+    language: FeedLanguage | None
+    title: str
+    generation: int
+    explicit: bool
+    summary: str = ""
+    blocks: tuple[dict, ...] = ()
+    truncated: bool = False
+    summary_only: bool = False
+
+    def already_in(self, target):
+        return self.language == target and (target == "zh" or self.explicit)
+
+    @classmethod
+    def card(cls, item: FeedItem, extra=None):
+        if extra is None:
+            extra = json.loads(item.extra_json)
+        return cls(
+            item.id, item.version_digest, card_source_digest(item.title, item.summary),
+            item.language, item.title, extra.get("_cache_gen", 0),
+            extra.get("_language_explicit", False), summary=item.summary,
+        )
+
+    @classmethod
+    def article(cls, item: FeedItem, source, extra=None):
+        if extra is None:
+            extra = json.loads(item.extra_json)
+        summary_only = False
+        if source == "reader":
+            reader = extra.get("_reader")
+            if not reader:
+                raise LookupError("Reader preview is not cached yet.")
+            title = reader.get("title") or item.title
+            blocks = reader.get("blocks", [])
+            digest = _reader_digest(title, blocks)
+            language = reader.get("language") or item_language(title, "", blocks)
+            explicit = reader.get("_language_explicit", False)
+            truncated = reader.get("truncated", False)
+        else:
+            title = item.title
+            blocks = extra.get("_blocks", [])
+            if not has_article_text(blocks) and item.summary.strip():
+                summary_only = True
+                blocks = [{"kind": "paragraph", "text": item.summary}]
+            digest = article_source_digest(blocks, title=title)
+            language = item.language
+            explicit = extra.get("_language_explicit", False)
+            truncated = extra.get("truncated", False)
+        return cls(
+            item.id, item.version_digest, digest,
+            language, title, extra.get("_cache_gen", 0), explicit, blocks=tuple(blocks),
+            truncated=truncated, summary_only=summary_only,
+        )
+
+
+def _prune_translations(session, items):
+    if not items:
+        return
+    live = {}
+    rows = select(FeedItemTranslation).options(load_only(
+        FeedItemTranslation.item_id, FeedItemTranslation.scope, FeedItemTranslation.source_digest,
+    )).where(
+        FeedItemTranslation.item_id.in_(_json_values(items)),
+    )
+    for row in session.scalars(rows):
+        if row.item_id not in live:
+            item = items[row.item_id]
+            extra = json.loads(item.extra_json)
+            articles = {_TranslationSource.article(item, "feed", extra).digest}
+            if extra.get("_reader"):
+                articles.add(_TranslationSource.article(item, "reader", extra).digest)
+            live[item.id] = {
+                "card": {_TranslationSource.card(item, extra).digest}, "article": articles,
+            }
+        if row.source_digest not in live[row.item_id][row.scope]:
+            session.delete(row)
+
+
+def _translation_output(row: FeedItemTranslation, *, cached: bool) -> FeedTranslationOut:
+    return FeedTranslationOut(
+        item_id=row.item_id, scope=row.scope, target_language=row.target_language,
+        source_digest=row.source_digest,
+        source_language=row.source_language, cached=cached, model=row.model,
+        created_at=_utc(row.created_at), truncated=row.truncated, **json.loads(row.body_json),
+    )
+
+
+def _cached_translations(session, sources, scope, target_language):
+    if not sources:
+        return {}
+    keys = [(source.item_id, source.digest) for source in sources]
+    rows = session.scalars(select(FeedItemTranslation).where(
+        FeedItemTranslation.scope == scope, FeedItemTranslation.target_language == target_language,
+        tuple_(FeedItemTranslation.item_id, FeedItemTranslation.source_digest).in_(keys),
+    ))
+    return {row.item_id: _translation_output(row, cached=True) for row in rows}
+
+
+@contextmanager
+def _claim_translations(session_id, sources, scope, target_language):
+    """Reserve a batch atomically. Each caller finishes its own work before waiting for peers."""
+    pending, claimed = {}, {}
+    with _translation_lock:
+        for source in sources:
+            key = (
+                session_id, source.item_id, source.version, source.generation,
+                source.digest, scope, target_language,
+            )
+            if key not in _inflight_translations:
+                _inflight_translations[key] = Future()
+                claimed[key] = source
+            pending[source.item_id] = _inflight_translations[key]
+    try:
+        yield pending, list(claimed.values())
+    except BaseException as exc:
+        for source in claimed.values():
+            future = pending[source.item_id]
+            if not future.done():
+                future.set_exception(exc)
+        raise
+    finally:
+        with _translation_lock:
+            for key in claimed:
+                del _inflight_translations[key]
+
+
 class _ReaderMetadata(_HtmlMetadata):
     byline: str | None = None
 
@@ -724,9 +1014,9 @@ class _ReaderMetadata(_HtmlMetadata):
                 self.byline = " ".join((attributes.get("content") or "").split())[:MAX_TITLE]
 
 
-def _fetch_reader(http: FeedHttp, item: FeedItem) -> FeedReaderOut:
+def _read_html(http: FeedHttp, url: str):
     unreadable = "This link is not a readable web page. Open the original or keep it in a library."
-    response, final_url = http.get(item.url, accept="text/html, application/xhtml+xml")
+    response, final_url = http.get(url, accept="text/html, application/xhtml+xml")
     if response is None:
         raise ValueError(unreadable)
     content_type, media_type = _checked_response_type(response)
@@ -737,22 +1027,119 @@ def _fetch_reader(http: FeedHttp, item: FeedItem) -> FeedReaderOut:
     html, _ = _decode_text(response.body, declared_encoding=headers.get_content_charset())
     if "\x00" in html:
         raise ValueError(unreadable)
-    blocks, images, text, minutes, truncated = extract_structured_blocks_ex(html, final_url)
-    if not text:
+    reading = extract_structured_blocks_ex(
+        html, final_url, max_chars=MAX_READER_CONTENT, max_blocks=MAX_READER_BLOCKS,
+    )
+    if not reading[2].strip():
         raise ValueError(unreadable)
     metadata = _ReaderMetadata()
     # Match the adapter's bounded markup allowance even on very large pages.
-    markup_limit = MAX_CONTENT * 8
+    markup_limit = MAX_READER_CONTENT * 8
     with suppress(AssertionError, ValueError):
         metadata.feed(html[:markup_limit])
         metadata.close()
-    return FeedReaderOut(
+    return (
+        final_url, reading, metadata.title()[:MAX_TITLE], metadata.byline, extract_html_lang(html),
+    )
+
+
+def _verify_arxiv_html(requested: str, final_url: str):
+    final = urlsplit(final_url)
+    expected, actual = arxiv_resolver_number(requested), arxiv_resolver_number(final_url)
+    if (
+        final.scheme != "https" or final.hostname != "arxiv.org" or final.port not in (None, 443)
+        or not final.path.startswith("/html/") or not expected or not actual
+    ):
+        raise ValueError("The redirect did not resolve to an arXiv HTML article.")
+    work = ARXIV_NUMBER.fullmatch(expected)["work"]
+    if (
+        work.casefold() != ARXIV_NUMBER.fullmatch(actual)["work"].casefold()
+        or (expected != work and expected.casefold() != actual.casefold())
+    ):
+        raise ValueError("The returned paper or version differs from the requested article.")
+
+
+def _fetch_reader(http: FeedHttp, item: FeedItem) -> tuple[FeedReaderOut, bool]:
+    ids, extra = json.loads(item.identifiers_json), json.loads(item.extra_json)
+    kind = reader_capability_for(item.url, ids, extra)
+    if kind == "none":
+        raise ValueError("This entry has no readable public link.")
+    if kind == "pmc_jats":
+        xml_url = pmc_fulltext_url(ids, extra)
+        try:
+            response, final_url = http.get(xml_url, accept="application/xml, text/xml")
+        except FeedRateLimitError:
+            raise
+        except WebCaptureFetchError as exc:
+            if exc.status not in {204, 404, 410}:
+                raise
+            response = None
+        if response is None:
+            kind = "web"
+        else:
+            document = extract_jats_document(
+                response.body, final_url,
+                max_chars=MAX_READER_CONTENT, max_blocks=MAX_READER_BLOCKS,
+            )
+            if document.pmcid != urlsplit(xml_url).path.split("/")[-2]:
+                raise ValueError("The full text does not identify the requested PMC article.")
+            if not document.has_body:
+                raise ValueError("The PMC article has no readable full-text body.")
+            blocks, images, text = document.blocks, document.images, document.text
+            minutes, truncated = document.reading_minutes, document.truncated
+            title, declared = document.title, document.language
+            byline = ", ".join(document.authors)[:MAX_TITLE]
+    if kind != "pmc_jats":
+        url = arxiv_html_url(ids, extra) if kind == "arxiv_html" else item.url
+        try:
+            final_url, reading, title, byline, declared = _read_html(http, url)
+            if kind == "arxiv_html":
+                _verify_arxiv_html(url, final_url)
+        except (WebCaptureError, ValueError) as exc:
+            if kind != "arxiv_html" or isinstance(exc, FeedRateLimitError):
+                raise
+            raise ValueError(
+                "HTML version is unavailable for this arXiv paper. "
+                "Open the PDF or keep it in a library."
+            ) from exc
+        blocks, images, text, minutes, truncated = reading
+    title = title or item.title
+    language, explicit = detect_language_with_origin(title, "", blocks, explicit=declared)
+    reader = FeedReaderOut(
         item_id=item.id, url=item.url, final_url=final_url, host=urlsplit(final_url).hostname or "",
-        title=metadata.title()[:MAX_TITLE] or item.title,
-        byline=metadata.byline or ", ".join(json.loads(item.authors_json))[:MAX_TITLE] or None,
+        title=title, source_kind=kind, language=language,
+        byline=byline or ", ".join(json.loads(item.authors_json))[:MAX_TITLE] or None,
         blocks=list(blocks), images=list(images), word_count=len(text.split()),
         reading_minutes=minutes or 1, truncated=truncated,
     )
+    fields = reader.model_dump(mode="json", exclude_defaults=True, include={"title", "blocks"})
+    reader.content_digest = _reader_digest(title, fields.get("blocks", []))
+    return reader, explicit
+
+
+def _cached_reader(data):
+    fields = {key: value for key, value in data.items() if not key.startswith("_")}
+    fields["content_digest"] = _reader_digest(data.get("title"), data.get("blocks", []))
+    return FeedReaderOut.model_validate({**fields, "cached": True})
+
+
+@contextmanager
+def _claim_reader(key):
+    with _reader_lock:
+        pending = _inflight_readers.get(key)
+        owned = pending is None
+        if owned:
+            pending = _inflight_readers[key] = Future()
+    try:
+        yield pending, owned
+    except BaseException as exc:
+        if owned:
+            pending.set_exception(exc)
+        raise
+    finally:
+        if owned:
+            with _reader_lock:
+                del _inflight_readers[key]
 
 
 class FeedService:
@@ -760,12 +1147,15 @@ class FeedService:
         self, knowledge: KnowledgeService, captures: WebCaptureService, http: FeedHttp,
         *, workspace_root: str | None = None,
         bridge_provider: Callable[[], FeedBridgeConfig | None] | None = None,
+        models: ModelGateway | None = None, settings_store: ServiceSettingsStore | None = None,
     ):
         self.knowledge = knowledge
         self.sessions = knowledge.sessions
         self.workspace_root = str(workspace_root or id(self.sessions))
         self.captures = captures
         self.http = http
+        self.translator = FeedTranslator(models)
+        self.settings_store = settings_store
         self._bridge_provider = bridge_provider or (lambda: self.http.bridge)
 
     def _current_http(self, **validators) -> FeedHttp:
@@ -779,6 +1169,24 @@ class FeedService:
             if session.get_bind().dialect.name == "sqlite":
                 session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             yield session
+
+    def get_catalog(self) -> FeedCatalogOut:
+        bridge = self._bridge_provider()
+        return FeedCatalogOut(
+            entries=list(load_catalog()), bridge_configured=bool(bridge and bridge.url),
+        )
+
+    def get_preferences(self) -> FeedPreferencesOut:
+        if self.settings_store is None:
+            return FeedPreferencesOut()
+        return FeedPreferencesOut(**self.settings_store.feeds_preferences())
+
+    def save_preferences(self, payload: FeedPreferencesInput) -> FeedPreferencesOut:
+        if self.settings_store is None:
+            raise ValueError("Feed preferences are unavailable in this workspace.")
+        return FeedPreferencesOut(**self.settings_store.save_feeds_preferences(
+            **payload.model_dump(exclude_none=True),
+        ))
 
     def list_subscriptions(self) -> list[FeedSubscriptionOut]:
         with self.sessions() as session:
@@ -812,14 +1220,24 @@ class FeedService:
             ],
             skipped_count=result.skipped_count,
             entries=[
-                FeedPreviewEntryOut.model_validate(
-                    replace(entry, published_at=_utc(entry.published_at))
-                ) for entry in result.entries[:5]
+                FeedPreviewEntryOut.model_validate(replace(
+                    entry, published_at=_utc(entry.published_at),
+                    language=item_language(
+                        entry.title, entry.summary, entry.blocks, explicit=entry.language,
+                    ),
+                )) for entry in result.entries[:5]
             ],
         )
 
     def create_subscription(self, payload: FeedSubscriptionInput) -> FeedSubscriptionOut:
         config, fingerprint = _config(payload, self._bridge_provider())
+        if payload.catalog_id is not None:
+            preset = catalog_by_id(payload.catalog_id)
+            field = {"rss_atom": "url", "rsshub": "route"}.get(payload.adapter)
+            if not preset or preset.adapter != payload.adapter or (
+                field and ADAPTERS[preset.adapter].normalize(preset.config)[field] != config[field]
+            ):
+                payload = payload.model_copy(update={"catalog_id": None})
         with self.sessions() as session:
             _validate_target(session, payload.knowledge_base_id)
             _check_duplicate(session, fingerprint, config)
@@ -850,6 +1268,8 @@ class FeedService:
                 row.title = payload.title.strip()
             if payload.category is not None:
                 row.category = payload.category
+            if payload.reader_policy is not None:
+                row.reader_policy = payload.reader_policy
             if payload.clear_knowledge_base:
                 row.knowledge_base_id = None
             elif payload.knowledge_base_id is not None:
@@ -937,7 +1357,7 @@ class FeedService:
                     if (etag or last_modified) and _needs_rehydration(session, row.id):
                         # Keep the saved validators intact until a full response succeeds.
                         etag = last_modified = None
-                config = json.loads(before.config_json)
+                config = _subscription_config(before)
                 http = self._current_http(
                     final_url=before.final_url, etag=etag, last_modified=last_modified,
                 )
@@ -1032,17 +1452,189 @@ class FeedService:
     def list_items(
         self, *, tab="unread", subscription_id=None, knowledge_base_id=None, q=None,
         category: str | None = None, cursor=None, limit=40, paired_device: bool = False,
+        language: FeedLanguage | None = None, domain: FeedDomain | None = None,
+        target_language: FeedTargetLanguage | None = None,
     ) -> FeedItemsPageOut:
         if tab not in _TABS or not 1 <= limit <= 100:
             raise ValueError("Invalid feed tab or page size.")
         with self.sessions() as session:
             session.connection().exec_driver_sql("BEGIN")
-            filters = list(_page_filters(subscription_id, knowledge_base_id, category, q))
-            items, next_cursor, counts = _page(session, tab, filters, cursor, limit)
+            filters = list(_page_filters(
+                subscription_id, knowledge_base_id, category, q, language, domain,
+            ))
+            endpoints = _workspace_polling_urls(session) if paired_device else set()
+            items, next_cursor, counts = _page(session, tab, filters, cursor, limit, endpoints)
             return FeedItemsPageOut(
-                items=_enrich(session, items, paired_device=paired_device),
-                next_cursor=next_cursor, counts=counts,
+                items=_enrich(
+                    session, items, polling_urls=endpoints, target_language=target_language,
+                ),
+                next_cursor=next_cursor, counts=counts, has_model=self.translator.has_model,
             )
+
+    def _store_translations(self, sources, scope, target_language, bodies, model, source):
+        """Recheck eligibility and publish all translated fields in one short transaction."""
+        with self._write() as session:
+            items = {item.id: item for item in session.scalars(select(FeedItem).where(
+                FeedItem.id.in_([s.item_id for s in sources]),
+            ))}
+            rows = []
+            for original in sources:
+                item = items.get(original.item_id)
+                if not item:
+                    raise FeedConflict("This entry was removed during translation.")
+                extra = json.loads(item.extra_json)
+                if extra.get("_cache_gen", 0) != original.generation:
+                    raise FeedConflict("This entry's cache was cleared during translation.")
+                if scope == "card":
+                    valid = card_source_digest(item.title, item.summary) == original.digest
+                else:
+                    if source == "reader" and not extra.get("_reader"):
+                        raise FeedConflict("The reader preview expired during translation.")
+                    current = _TranslationSource.article(item, source, extra)
+                    valid = (
+                        current.version == original.version and current.digest == original.digest
+                    )
+                if not valid or (
+                    item.state == "dismissed" and not item.bookmarked
+                    and item.first_seen_at <= utc_now() - TOMBSTONE_AGE
+                ):
+                    raise FeedConflict("This entry changed. Review it again before translating.")
+                rows.append(FeedItemTranslation(
+                    item_id=item.id, scope=scope, source_digest=original.digest,
+                    target_language=target_language, source_language=original.language,
+                    body_json=_dump(bodies[item.id]), model=model, truncated=original.truncated,
+                    created_at=utc_now(),
+                ))
+            _prune_translations(session, items)
+            # BEGIN IMMEDIATE protects the final cache check from other workspace processes.
+            saved = _cached_translations(session, sources, scope, target_language)
+            for row in rows:
+                if row.item_id not in saved:
+                    session.add(row)
+                    saved[row.item_id] = _translation_output(row, cached=False)
+        return saved
+
+    def _translate(self, sources, scope, target_language, *, source="feed"):
+        with _claim_translations(
+            id(self.sessions), sources, scope, target_language,
+        ) as (pending, claimed):
+            # Check after reserving so a just-finished batch also satisfies late arrivals.
+            with self.sessions() as session:
+                cached = _cached_translations(session, claimed, scope, target_language)
+                missing = [s for s in claimed if s.item_id not in cached]
+                endpoints = _workspace_polling_urls(session) if missing else set()
+            for key, result in cached.items():
+                pending[key].set_result(result)
+            if missing:
+                if scope == "card":
+                    cards, model = self.translator.translate_cards(
+                        _redact_endpoints(
+                            [(s.item_id, s.title, s.summary) for s in missing], endpoints,
+                        ), target_language,
+                    )
+                    bodies = {
+                        key: {"title": title, "summary": summary}
+                        for key, (title, summary) in cards.items()
+                    }
+                else:
+                    article, = missing
+                    safe_title, safe_blocks = _redact_endpoints(
+                        (article.title, article.blocks), endpoints,
+                    )
+                    title, blocks, model = self.translator.translate_article(
+                        safe_blocks, target_language, title=safe_title, ref=article.item_id,
+                    )
+                    body = {"title": title, "blocks": blocks}
+                    if article.summary_only:
+                        body["summary"] = "\n".join(block["text"] for block in blocks)
+                    bodies = {article.item_id: body}
+                saved = self._store_translations(
+                    missing, scope, target_language, bodies, model, source,
+                )
+                for key, result in saved.items():
+                    pending[key].set_result(result)
+            return [future.result() for future in pending.values()]
+
+    def translate_cards(
+        self, item_ids: list[str], target_language: FeedTargetLanguage,
+        expected_digests: dict[str, str] | None = None,
+    ) -> FeedCardTranslationBatchOut:
+        ids = list(dict.fromkeys(item_ids))
+        with self.sessions() as session:
+            items = {item.id: item for item in session.scalars(
+                select(FeedItem).where(FeedItem.id.in_(_json_values(ids))),
+            )}
+        skipped = []
+        sources = []
+        for key in ids:
+            item = items.get(key)
+            source = _TranslationSource.card(item) if item else None
+            if (
+                not source or source.already_in(target_language)
+                or (expected_digests and expected_digests.get(key) != source.digest)
+                or not (source.title.strip() or source.summary.strip())
+            ):
+                skipped.append(key)
+            else:
+                sources.append(source)
+        return FeedCardTranslationBatchOut(
+            translations=self._translate(sources, "card", target_language), skipped_ids=skipped,
+        )
+
+    async def translate_article(
+        self, item_id: str, payload: FeedArticleTranslationInput,
+    ) -> FeedTranslationOut:
+        if payload.source == "reader" and payload.expected_content_digest is None:
+            await self.load_reader(item_id, payload.expected_version)
+
+        def translate():
+            with self.sessions() as session:
+                item = session.get(FeedItem, item_id)
+                if not item:
+                    raise LookupError("Feed item not found.")
+                if payload.expected_version is not None and (
+                    item.version_digest != payload.expected_version
+                ):
+                    raise FeedConflict("This entry changed. Review it again before translating.")
+                extra = json.loads(item.extra_json)
+                if payload.source == "reader" and not extra.get("_reader"):
+                    raise FeedConflict("This preview expired. Open the reader again.")
+                article = _TranslationSource.article(item, payload.source, extra)
+                if payload.expected_content_digest is not None and (
+                    article.digest != payload.expected_content_digest
+                ):
+                    raise FeedConflict("This text changed. Review it again before translating.")
+            if article.already_in(payload.target_language):
+                raise ValueError("This entry is already in the selected language.")
+            translated, = self._translate(
+                [article], "article", payload.target_language, source=payload.source,
+            )
+            return translated
+
+        return await asyncio.to_thread(translate)
+
+    def get_cached_translation(
+        self, item_id: str, *, scope: Literal["card", "article"],
+        target_language: FeedTargetLanguage, source: Literal["feed", "reader"] = "feed",
+        paired_device: bool = False,
+    ) -> FeedTranslationOut:
+        with self.sessions() as session:
+            session.connection().exec_driver_sql("BEGIN")
+            item = session.get(FeedItem, item_id)
+            if not item:
+                raise LookupError("Feed item not found.")
+            if scope == "card":
+                original = _TranslationSource.card(item)
+            else:
+                original = _TranslationSource.article(item, source)
+            hit = _cached_translations(session, [original], scope, target_language).get(item_id)
+            if not hit:
+                raise LookupError("Translation is not cached yet.")
+            if paired_device:
+                return FeedTranslationOut.model_validate(
+                    _redact_endpoints(hit.model_dump(), _workspace_polling_urls(session)),
+                )
+            return hit
 
     def update_state(self, payload: FeedItemStateInput) -> dict[str, int]:
         fields = payload.model_dump(exclude={"item_ids"}, exclude_none=True)
@@ -1057,7 +1649,9 @@ class FeedService:
             return {"updated": changed.rowcount}
 
     async def load_reader(
-        self, item_id: str, expected_version: str | None = None,
+        self, item_id: str, expected_version: str | None = None, *,
+        mode: Literal["manual", "cache_only", "on_open"] = "manual",
+        subscription_id: str | None = None,
     ) -> FeedReaderOut:
         conflict = "This item changed. Review it again before reading."
 
@@ -1068,31 +1662,73 @@ class FeedService:
                     raise LookupError("Feed item not found.")
                 if expected_version is not None and expected_version != item.version_digest:
                     raise FeedConflict(conflict)
-                return item, json.loads(item.extra_json).get("_reader")
+                extra = json.loads(item.extra_json)
+                cached = extra.get("_reader")
+                if not cached and mode == "cache_only":
+                    raise LookupError("Reader preview is not cached yet.")
+                capability = reader_capability_for(
+                    item.url, json.loads(item.identifiers_json), extra,
+                )
+                if mode == "on_open":
+                    permitted = select(Entry.item_id).join(FeedSubscription).where(
+                        Entry.item_id == item_id, Entry.subscription_id == subscription_id,
+                        FeedSubscription.reader_policy == "on_open", FeedSubscription.enabled,
+                    ).limit(1)
+                    if (
+                        not subscription_id
+                        or subscription_id != _auto_reader_owner(item, extra, capability)
+                        or not session.scalar(permitted)
+                    ):
+                        raise LookupError("Automatic reading is unavailable for this entry.")
+                key = (
+                    id(self.sessions), item_id, item.version_digest, capability,
+                    extra.get("_cache_gen", 0),
+                )
+                return item, cached, key
 
-        item, cached = await asyncio.to_thread(read_item)
-        if cached:
-            return FeedReaderOut.model_validate({**cached, "cached": True})
-        reader = await asyncio.to_thread(_fetch_reader, self.http, item)
-
-        def cache_reader():
+        def fetch_and_store(item, generation):
+            reader, explicit = _fetch_reader(self.http, item)
             with self._write() as session:
                 current = session.get(FeedItem, item_id)
                 if not current:
-                    return
-                if current.version_digest != item.version_digest:
+                    return reader
+                extra = json.loads(current.extra_json)
+                if (
+                    current.version_digest != item.version_digest
+                    or generation != extra.get("_cache_gen", 0)
+                ):
                     raise FeedConflict(conflict)
+                if cached := extra.get("_reader"):
+                    return _cached_reader(cached)
                 if (
                     current.state == "dismissed" and not current.bookmarked
                     and current.first_seen_at <= utc_now() - TOMBSTONE_AGE
                 ):
-                    return
-                extra = json.loads(current.extra_json)
-                extra["_reader"] = reader.model_dump(mode="json", exclude_defaults=True)
+                    return reader
+                extra["_reader"] = {
+                    **reader.model_dump(mode="json", exclude_defaults=True),
+                    "_language_explicit": explicit,
+                }
                 current.extra_json = _dump(extra)
+                _prune_translations(session, {current.id: current})
+            return reader
 
-        await asyncio.to_thread(cache_reader)
-        return reader
+        def load():
+            _, cached, key = read_item()
+            if cached:
+                return _cached_reader(cached)
+            with _claim_reader(key) as (pending, owned):
+                if not owned:
+                    return pending.result()
+                # A previous owner may have published between the cold read and reservation.
+                current, cached, revision = read_item()
+                if key != revision:
+                    raise FeedConflict(conflict)
+                result = _cached_reader(cached) if cached else fetch_and_store(current, key[-1])
+                pending.set_result(result)
+                return result
+
+        return await asyncio.to_thread(load)
 
     def load_image(self, item_id: str, url: str) -> tuple[bytes, str]:
         with self.sessions() as session:
@@ -1100,7 +1736,12 @@ class FeedService:
         if raw is None:
             raise LookupError("Feed item not found.")
         extra = json.loads(raw)
-        images = [*extra.get("_images", ()), *extra.get("_reader", {}).get("images", ())]
+        reader = extra.get("_reader", {})
+        images = chain(
+            extra.get("_images", ()), reader.get("images", ()),
+            (block for block in chain(extra.get("_blocks", ()), reader.get("blocks", ()))
+             if block.get("kind") == "image"),
+        )
         if not any(image.get("url") == url for image in images):
             raise LookupError("Image not found in this feed item.")
         return feed_adapters.fetch_public_image(url, self.http)

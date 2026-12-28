@@ -198,16 +198,25 @@ def test_inert_html_blocks_keep_text_and_only_safe_opt_in_links():
     <aside>bad()</aside><nav>bad()</nav><footer>bad()</footer><object>bad()</object>
     <svg>bad()</svg><form>bad()</form><iframe>bad()</iframe><template>bad()</template>
     <embed src="https://tracker.example.org"><code>finish()</code>"""
-    blocks, images, text, _ = extract_structured_blocks(html, SITE + "/dir/index")
+    blocks, images, text, minutes = extract_structured_blocks(html, SITE + "/dir/index")
     assert [block["kind"] for block in blocks] == [
-        "heading", "paragraph", "quote", "list", "code", "code",
+        "heading", "paragraph", "quote", "list", "code", "image", "paragraph",
     ]
-    assert blocks[0] == {"kind": "heading", "level": 2, "text": "The title"}
+    assert blocks[0] == {
+        "kind": "heading", "level": 2, "text": "The title",
+        "runs": [{"start": 4, "end": 9, "marks": ["em"]}],
+    }
     assert blocks[1]["links"] == [{"text": "this source", "url": SITE + "/ref"}]
     assert blocks[2]["text"] == "First Second"
     assert blocks[3]["items"] == ["One", "Two"]
     assert blocks[4]["text"] == "if x:\n    run()"
+    assert blocks[-1]["text"] == "finish()"
+    assert blocks[-1]["runs"] == [{"start": 0, "end": len("finish()"), "marks": ["code"]}]
     assert images == ({"kind": "image", "url": SITE + "/figure.png", "alt": "Figure one"},)
+    assert blocks[5] == images[0]
+    assert extract_structured_blocks_ex(html, SITE + "/dir/index")[:4] == (
+        blocks, images, text, minutes,
+    )
     assert text.count("this source") == 1 and "Figure one" not in text
     serialized = json.dumps([blocks, images, text])
     for value in ("Menu", "bad()", "javascript:", "data:", "<img", "tracker", "pixel", "127."):

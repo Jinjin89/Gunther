@@ -4,6 +4,7 @@ import hashlib
 import io
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from fake_models import FakeProvider, assertion_payload, gateway
@@ -1066,6 +1067,9 @@ def test_production_http_fetcher_uses_pinned_ip_and_original_host(monkeypatch) -
         def __init__(self, host: str, port: int, timeout: float) -> None:
             captured["connection"] = (host, port, timeout)
 
+        def connect(self) -> None:
+            pass
+
         def request(self, method: str, path: str, headers: dict[str, str]) -> None:
             captured["request"] = (method, path, headers)
 
@@ -1099,6 +1103,52 @@ def test_production_http_fetcher_uses_pinned_ip_and_original_host(monkeypatch) -
         "pinned", None,
     )
     assert "application/pdf" not in captured["request"][2]["Accept"]  # type: ignore[index]
+
+
+@pytest.mark.parametrize("failure", [OSError, TimeoutError])
+def test_https_falls_back_to_the_next_validated_ip_with_the_remaining_time(monkeypatch, failure):
+    ipv6 = "2606:4700:4700::1111"
+    resolver = FakeResolver({"example.com": [ipv6, ipv6, PUBLIC_IP]})
+    target = PublicWebUrlPolicy(resolver).resolve("https://example.com/feed")
+    assert target.address == ipv6 and target.addresses == (ipv6, PUBLIC_IP)
+
+    now = 100.0
+    attempts = []
+    raw = object()
+
+    def connect(endpoint, timeout, source_address):
+        nonlocal now
+        attempts.append((endpoint, timeout))
+        if endpoint[0] == ipv6:
+            now += 1.0
+            raise failure("IPv6 unavailable")
+        return raw
+
+    context = Mock()
+    tls = context.wrap_socket.return_value
+    tls.makefile.return_value = io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    monkeypatch.setattr(web_capture, "time", Mock(monotonic=lambda: now))
+    monkeypatch.setattr(web_capture.socket, "create_connection", connect)
+
+    response = PinnedHttpFetcher(context).fetch(target, timeout_seconds=2.0)
+    assert response.body == b"ok"
+    assert attempts == [((ipv6, 443), 2.0), ((PUBLIC_IP, 443), 1.0)]
+    assert resolver.calls == [("example.com", 443)]
+    context.wrap_socket.assert_called_once_with(raw, server_hostname="example.com")
+    tls.sendall.assert_called_once()
+    assert b"Host: example.com\r\n" in tls.sendall.call_args.args[0]
+
+
+def test_pinned_fetch_does_not_retry_after_request_bytes_may_have_been_sent(monkeypatch):
+    resolver = FakeResolver({"example.com": [PUBLIC_IP, "1.1.1.1"]})
+    target = PublicWebUrlPolicy(resolver).resolve("https://example.com/feed")
+    context = Mock()
+    context.wrap_socket.return_value.sendall.side_effect = ConnectionResetError()
+    connect = Mock()
+    monkeypatch.setattr(web_capture.socket, "create_connection", connect)
+    with pytest.raises(WebCaptureFetchError):
+        PinnedHttpFetcher(context).fetch(target, timeout_seconds=2.0)
+    connect.assert_called_once()
 
 
 def test_https_connection_pins_tcp_ip_but_uses_hostname_for_tls(monkeypatch) -> None:

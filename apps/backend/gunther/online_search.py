@@ -6,6 +6,7 @@ key the web is simply not offered; nothing pretends to search.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
@@ -33,6 +34,7 @@ class OnlineSearchProvider(Protocol):
         topic: Topic = "general",
         days: int | None = None,
         answer: bool = False,
+        include_domains: Sequence[str] | None = None,
     ) -> WebSearchOut: ...
 
 
@@ -51,8 +53,9 @@ class DisabledOnlineSearch:
         topic: Topic = "general",
         days: int | None = None,
         answer: bool = False,
+        include_domains: Sequence[str] | None = None,
     ) -> WebSearchOut:
-        del topic, days, answer
+        del topic, days, answer, include_domains
         return WebSearchOut(
             query=query,
             answer="",
@@ -103,6 +106,7 @@ class TavilySearch:
         topic: Topic = "general",
         days: int | None = None,
         answer: bool = False,
+        include_domains: Sequence[str] | None = None,
     ) -> WebSearchOut:
         body: dict[str, Any] = {
             "query": query[:400],
@@ -111,6 +115,8 @@ class TavilySearch:
             "topic": topic,
             "include_answer": "basic" if answer else False,
         }
+        if include_domains:
+            body["include_domains"] = list(include_domains)[:10]
         if days and topic == "news":
             body["days"] = days
         elif days:

@@ -1165,7 +1165,7 @@ def test_dismissal_compacts_each_rich_field_even_without_a_summary(client, uncha
         assert len(items) == len(payloads)
         for item in items:
             assert item.summary == ""
-            assert json.loads(item.extra_json) == {**retained, "_compacted": True}
+            assert json.loads(item.extra_json) == {**retained, "_compacted": True, "_cache_gen": 1}
 
 
 def test_restoring_dismissed_item_rehydrates_unchanged_publisher_content(client):
@@ -1306,8 +1306,9 @@ def test_reader_is_ephemeral_cached_and_version_checked(client):
     assert data["itemId"] == item["id"] and not data["cached"]
     assert data["url"] == PAPER and data["finalUrl"] == final
     assert data["title"] == "The full story" and data["byline"] == "A. Writer"
-    assert [b["kind"] for b in data["blocks"]] == ["heading", "paragraph", "quote"]
+    assert [b["kind"] for b in data["blocks"]] == ["heading", "paragraph", "quote", "image"]
     assert data["wordCount"] == 8 and data["readingMinutes"] == 1
+    assert data["blocks"][-1] == data["images"][0]
     assert data["images"][0]["url"] == "https://journal.example.com/photo"
     assert "tracking" not in first.text
     assert [call[0] for call in http.calls] == [FEED, PAPER, final]
@@ -1334,11 +1335,11 @@ def test_reader_reports_truncation_when_block_budget_is_reached(client):
     http.responses[FEED] = response(rss())
     subscribe(client)
     item, = page(client)["items"]
-    paragraphs = b"<p>Short paragraph</p>" * (feed_adapters.MAX_BLOCKS + 1)
+    paragraphs = b"<p>Short paragraph</p>" * (feed_adapters.MAX_READER_BLOCKS + 1)
     http.responses[PAPER] = html_response(b"<html><main>" + paragraphs + b"</main></html>")
     result = client.post(f"/api/feeds/items/{item['id']}/reader", json={}).raise_for_status()
     assert result.json()["truncated"]
-    assert len(result.json()["blocks"]) == feed_adapters.MAX_BLOCKS
+    assert len(result.json()["blocks"]) == feed_adapters.MAX_READER_BLOCKS
 
 
 def test_reader_rejects_binary_and_private_redirects_without_caching(client):
@@ -1566,9 +1567,11 @@ def test_paired_readers_never_receive_polling_urls_in_new_or_stored_items(client
     assert len(items) == 2
     assert "token=" not in json.dumps(items)
     for item in items:
-        block, = item["blocks"]
-        assert block["text"] == "Note More"
-        assert block["links"] == [{"text": "More", "url": public}]
+        paragraph, *inline_images = item["blocks"]
+        assert paragraph["kind"] == "paragraph" and paragraph["text"] == "Note More"
+        assert paragraph["links"] == [{"text": "More", "url": public}]
+        # Legacy rows stored images separately. New rows also retain their inline position.
+        assert inline_images == ([] if item["id"] == old_id else item["images"])
         assert [image["url"] for image in item["images"]] == [PAPER + "/cover"]
         assert [media["url"] for media in item["media"]] == [PAPER + "/recording"]
     with sessions(client)() as db:

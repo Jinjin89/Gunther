@@ -1,4 +1,5 @@
 import type {
+  FeedDisplayMode, FeedInlineRunOut, FeedPreferencesOut, FeedTargetLanguage, FeedTranslatedBlockOut, FeedTranslationOut,
   FeedCategory, FeedContentBlockOut, FeedItemImportOut, FeedItemOut, FeedItemsAskOut,
   FeedItemsPageOut, FeedLibraryMatchOut, FeedMediaOut, FeedPreviewAdapterKind, FeedReaderOut,
   FeedSubscriptionOut, FeedSubscriptionUpdateInput,
@@ -10,11 +11,13 @@ import {
   Maximize2, MessageSquare, Minimize2, MoreHorizontal, Newspaper, Pause, Play, Plus,
   RefreshCw, Search, Settings2, Sparkles, Star, Tag, Trash2, X,
 } from "lucide-react";
-import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, type ReactNode, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KnowledgeBase } from "../atlas";
 import {
-  CategorySelect, FEED_CATEGORIES, RefreshInterval, SubscribeSheet,
+  CategorySelect, FEED_CATEGORIES, FEED_DEPTH, ReaderPolicy, RefreshInterval, SubscribeSheet,
 } from "../components/feeds/SubscribeSheet";
+import { READING_MODES } from "../components/FeedsSettings";
+import { openSettings } from "../components/SettingsLayout";
 import { LibraryGlyph } from "../design/LibraryGlyph";
 import { announceFeeds, feedsApi, isFeedWorkspaceConflict } from "../feedsApi";
 import type { ItemRef } from "../items/itemRef";
@@ -51,7 +54,9 @@ const CATEGORY_ICONS: Record<FeedCategory, typeof BookOpen> = {
   discussions: MessageSquare,
   releases: Tag,
 };
+type IntakeAdapter = FeedPreviewAdapterKind | "discover";
 const STARTERS = [
+  { adapter: "discover" as IntakeAdapter, title: "Professional catalog", icon: BookOpen },
   { adapter: "auto" as FeedPreviewAdapterKind, title: "Website or feed", icon: Globe },
   { adapter: "web_watch" as FeedPreviewAdapterKind, title: "Topic watch", icon: Search },
   { adapter: "arxiv" as FeedPreviewAdapterKind, title: "Literature", icon: GraduationCap },
@@ -146,7 +151,7 @@ function primaryCategory(item: FeedItemOut, activeCategory?: FeedCategory | "", 
 }
 
 
-function Welcome({ subscribe }: { subscribe: (adapter: FeedPreviewAdapterKind) => void }) {
+function Welcome({ subscribe }: { subscribe: (adapter: IntakeAdapter) => void }) {
   return <div className="feed-welcome">
     <section>
       <svg className="feed-sunrise" viewBox="0 0 172 86" fill="none" stroke="currentColor" strokeLinecap="round" aria-hidden="true">
@@ -161,7 +166,7 @@ function Welcome({ subscribe }: { subscribe: (adapter: FeedPreviewAdapterKind) =
       </svg>
       <h2>Your reading desk</h2>
       <p>Follow websites, blogs, releases, podcasts, papers and news in one temporary browsing space. Nothing enters Inbox or a library until you choose Keep.</p>
-      <button className="gx-btn gx-btn-primary" onClick={() => subscribe("auto")}><Plus size={16} />Follow your first source</button>
+      <button className="gx-btn gx-btn-primary" onClick={() => subscribe("discover")}><Plus size={16} />Browse professional sources</button>
       <div className="feed-starters">
         {STARTERS.map(({ adapter, title, icon: Icon }) => <button key={adapter} className={compact}
           onClick={() => subscribe(adapter)}><Icon size={14} />{title}</button>)}
@@ -181,7 +186,9 @@ function StreamSettings({ stream, bases, busy, onSave, onCancel }: {
   const [category, setCategory] = useState<FeedCategory>(stream.category ?? "articles");
   const [library, setLibrary] = useState(stream.knowledgeBaseId ?? "");
   const [interval, setIntervalMinutes] = useState(stream.refreshIntervalMinutes);
+  const [policy, setPolicy] = useState(stream.readerPolicy);
   const changes: FeedSubscriptionUpdateInput = {};
+  if (policy !== stream.readerPolicy) changes.readerPolicy = policy;
   if (title.trim() !== stream.title) changes.title = title.trim();
   if (category !== (stream.category ?? "articles")) changes.category = category;
   if (library !== (stream.knowledgeBaseId ?? "")) {
@@ -202,6 +209,8 @@ function StreamSettings({ stream, bases, busy, onSave, onCancel }: {
       <CategorySelect value={category} onChange={setCategory} disabled={busy} />
       <RefreshInterval value={interval} onChange={setIntervalMinutes} disabled={busy} />
     </div>
+    {(policy === "on_open" || (category !== "papers" && stream.adapter !== "sec_edgar")) &&
+      <ReaderPolicy value={policy} onChange={setPolicy} disabled={busy} />}
     <details className="feed-stream-advanced">
       <summary>Suggest destination when keeping (optional)</summary>
       <div className="gx-subscribe-field" style={{ marginTop: 8 }}>
@@ -386,8 +395,13 @@ function originalPage(url: string) {
   return null;
 }
 
-function StreamEntry({ item, active, checked, magazine, activeCategory, activeStreamId, now, onFocus, onOpen, onToggle }: {
+function langFor(code: string | null | undefined) {
+  return code === "zh" || code === "en" ? code : undefined;
+}
+
+function StreamEntry({ reading, item, active, checked, magazine, activeCategory, activeStreamId, now, onFocus, onOpen, onToggle }: {
   item: FeedItemOut;
+  reading: Reading;
   active: boolean;
   checked: boolean;
   magazine: boolean;
@@ -406,7 +420,12 @@ function StreamEntry({ item, active, checked, magazine, activeCategory, activeSt
   const match = item.libraryMatches[0];
   const cat = primaryCategory(item, activeCategory, activeStreamId);
   const streams = item.sources.map((source) => source.title).join(" · ") || item.host;
-  const summary = item.summary.replace(/^####[ \t]+.*$/gm, "").trim();
+  const { lang, translation, mode } = reading;
+  const sourceLang = langFor(item.language);
+  const translatedTitle = translation?.title?.trim();
+  const headline = translatedTitle || item.title;
+  const translatedSummary = translation?.summary?.trim();
+  const summary = (translatedSummary || item.summary).replace(/^####[ \t]+.*$/gm, "").trim();
   const byline = item.authors.length > 2 ? `${item.authors[0]} et al.` : item.authors.join(", ");
   const deck = [cat === "papers" || cat === "discussions" ? byline : "", summary].filter(Boolean).join(" — ");
   const firstMedia = item.media[0];
@@ -419,7 +438,7 @@ function StreamEntry({ item, active, checked, magazine, activeCategory, activeSt
   return <div className="feed-entry" data-active={active} data-unread={item.state === "unread"}
     data-selected={checked} data-magazine={magazine} data-category={cat}>
     <button className="feed-entry-open" aria-current={active || undefined} onFocus={onFocus} onClick={onOpen}
-      aria-label={item.title} title={item.host} aria-describedby={`feed-meta-${item.id}`}>
+      aria-label={headline} title={item.host} aria-describedby={`feed-meta-${item.id}`}>
       <span className="gx-sr-only" id={`feed-meta-${item.id}`}>
         {item.state === "unread" && "Unread. "}{FEED_CATEGORIES[cat]}. {streams}. {dateLabel}. {item.bookmarked && "Starred. "}{match && `In ${matchLabel(match)}.`}
       </span>
@@ -431,12 +450,16 @@ function StreamEntry({ item, active, checked, magazine, activeCategory, activeSt
           ? <time className="feed-entry-date" dateTime={item.publishedAt} title={dateLabel}>{date}</time>
           : date ? <span className="feed-entry-date" title={dateLabel} dir="auto">{date}</span>
           : <time className="feed-entry-date" dateTime={item.firstSeenAt} title={dateLabel}>Fetched {arrival}</time>}
+        {depthLabel(item) && <span className="feed-depth">{depthLabel(item)}</span>}
+        {translation && <span className="feed-depth">{lang === "zh" ? "中" : "EN"} · {READING_MODES[mode].short}</span>}
         {formatCue && <span className="feed-format-cue">{formatCue}</span>}
         {match && <span className="feed-match feed-truncate" title={item.libraryMatches.map(matchLabel).join(" · ")}>In {matchLabel(match)}</span>}
         {item.bookmarked && <Star size={12} fill="currentColor" className="feed-star" />}
       </span>
-      <span className="feed-headline"><bdi>{item.title}</bdi></span>
-      {deck && <span className="feed-deck" dir="auto">{deck}</span>}
+      <span className="feed-headline" lang={translatedTitle ? lang : sourceLang}><bdi>{headline}</bdi></span>
+      {translatedTitle && mode === "bilingual" && translatedTitle !== item.title &&
+        <span className="feed-source-title" dir="auto" lang={sourceLang}>{item.title}</span>}
+      {deck && <span className="feed-deck" dir="auto" lang={translatedSummary ? lang : sourceLang}>{deck}</span>}
     </button>
     <label className="feed-select">
       <input type="checkbox" checked={checked} onChange={onToggle} aria-label={`Select ${item.title}`} />
@@ -444,7 +467,7 @@ function StreamEntry({ item, active, checked, magazine, activeCategory, activeSt
   </div>;
 }
 
-const IDENTIFIER_LABELS: Record<string, string> = { doi: "DOI", arxiv: "arXiv", pmid: "PMID" };
+const IDENTIFIER_LABELS: Record<string, string> = { doi: "DOI", arxiv: "arXiv", pmid: "PMID", pmcid: "PMCID" };
 
 function Identifier({ value, onNotify }: { value: string; onNotify: FeedsPageProps["onNotify"] }) {
   const [kind, ...rest] = value.split(":");
@@ -508,12 +531,13 @@ function OptInImage({ workspaceId, itemId, block }: { workspaceId: string; itemI
         {loading ? <LoaderCircle size={14} className="spin" /> : <ImageIcon size={14} aria-hidden="true" />}
         <span>{loading ? `Loading image from ${safe.host}…` : `Show image from ${safe.host}${block.alt ? ` — ${block.alt}` : ""}`}</span>
       </button>
+      {block.caption && <small dir="auto">{block.caption}</small>}
       {failed && <small className="feed-image-error" role="alert">{failed}</small>}
     </div>;
   }
   return <figure className="feed-figure">
     <img src={blobUrl} alt={block.alt ?? ""} loading="lazy" />
-    {block.alt && <figcaption>{block.alt}</figcaption>}
+    {(block.caption || block.alt) && <figcaption dir="auto">{block.caption || block.alt}</figcaption>}
   </figure>;
 }
 
@@ -554,40 +578,162 @@ function InlineLinks({ links }: { links?: FeedContentBlockOut["links"] }) {
   </span>;
 }
 
-function StructuredBlocks({ workspaceId, itemId, blocks, images }: {
-  workspaceId: string; itemId: string; blocks: FeedContentBlockOut[]; images: FeedContentBlockOut[];
+function RichText({ text, runs }: { text: string; runs?: FeedInlineRunOut[] | undefined }) {
+  if (!runs?.length) return <>{text}</>;
+  // The wire format counts Unicode scalars, while JS string indices count UTF-16 units.
+  const points = Array.from(text);
+  const children: ReactNode[] = [];
+  let offset = 0;
+  for (const { start, end, marks, href } of runs) {
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < offset || end <= start || end > points.length) {
+      return <>{text}</>;
+    }
+    const link = href == null ? null : originalPage(href);
+    if (href != null && !link) return <>{text}</>;
+    if (start > offset) children.push(points.slice(offset, start).join(""));
+    let node: ReactNode = points.slice(start, end).join("");
+    for (const mark of [...marks].reverse()) {
+      switch (mark) {
+        case "strong": node = <strong>{node}</strong>; break;
+        case "em": node = <em>{node}</em>; break;
+        case "code": node = <code>{node}</code>; break;
+        case "sub": node = <sub>{node}</sub>; break;
+        case "sup": node = <sup>{node}</sup>; break;
+      }
+    }
+    children.push(link
+      ? <a key={start} href={link.href} target="_blank" rel="noopener noreferrer">{node}</a>
+      : <Fragment key={start}>{node}</Fragment>);
+    offset = end;
+  }
+  return <>{children}{points.slice(offset).join("")}</>;
+}
+
+interface TextDisplay {
+  mode: FeedDisplayMode;
+  lang: FeedTargetLanguage;
+  sourceLang?: string | null;
+}
+
+function PairedText({ text, runs, translated, mode, lang, sourceLang }: TextDisplay & {
+  text: string; runs?: FeedInlineRunOut[] | undefined; translated?: string | null | undefined;
 }) {
+  const original = <span dir="auto" lang={langFor(sourceLang)}><RichText text={text} runs={runs} /></span>;
+  if (!translated?.trim() || mode === "original" || text === translated) return original;
+  if (mode === "translated") return <span dir="auto" lang={lang}>{translated}</span>;
+  return <>{original}
+    <span className="feed-bi-trans" dir="auto" lang={lang}>{translated}</span>
+  </>;
+}
+
+function CopyText({ value, label, onNotify }: {
+  value: string; label: string; onNotify: FeedsPageProps["onNotify"];
+}) {
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(value);
+      onNotify(label + " copied.");
+    } catch {
+      onNotify("Couldn’t copy " + label + ". Select the text and copy it manually.");
+    }
+  }
+  return <button type="button" className={compact} onClick={() => void copy()}>
+    <Copy size={13} aria-hidden="true" />Copy {label}
+  </button>;
+}
+
+interface Reading extends TextDisplay {
+  translation: FeedTranslationOut | null;
+}
+
+function ReaderTable({ block, translated, ...display }: TextDisplay & {
+  block: FeedContentBlockOut; translated?: FeedTranslatedBlockOut | undefined;
+}) {
+  const headers = block.headers ?? [];
+  const rows = block.rows ?? [];
+  if (!headers.length && !rows.length) return null;
+  return <figure className="feed-table-fig">
+    <div className="feed-table-wrap" tabIndex={0} role="region" aria-label={block.caption || "Data table"}>
+      <table>
+        {block.caption && <caption><PairedText text={block.caption} translated={translated?.caption} {...display} /></caption>}
+        {!!headers.length && <thead><tr>{headers.map((value, column) =>
+          <th scope="col" key={column} dir="auto"><PairedText text={value} translated={translated?.headers?.[column]} {...display} /></th>)}</tr></thead>}
+        <tbody>{rows.map((row, rowIndex) => <tr key={rowIndex}>{row.map((value, column) =>
+          <td key={column} dir="auto"><PairedText text={value} translated={translated?.rows?.[rowIndex]?.[column]} {...display} /></td>)}</tr>)}</tbody>
+      </table>
+    </div>
+  </figure>;
+}
+
+function StructuredBlocks({ workspaceId, itemId, blocks, images, onNotify, reading }: {
+  workspaceId: string; itemId: string; blocks: FeedContentBlockOut[]; images: FeedContentBlockOut[];
+  onNotify: FeedsPageProps["onNotify"]; reading: Reading;
+}) {
+  const { translation, ...display } = reading;
+  const translated = new Map(translation?.blocks.map((part) => [part.index, part]));
+  const illustrated = new Set(blocks.filter((block) => block.kind === "image").map((block) => block.url));
+  const remaining = images.filter((block) => block.url && !illustrated.has(block.url));
+  const headings = blocks.flatMap((block, index) => block.kind === "heading" ? [{ block, index }] : []);
+
+  function jump(index: number) {
+    const heading = document.getElementById("feed-sec-" + index);
+    heading?.focus({ preventScroll: true });
+    heading?.scrollIntoView?.({
+      behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ? "instant" : "smooth",
+      block: "start",
+    });
+  }
+
   return <>
+    {headings.length >= 3 && <details className="feed-toc">
+      <summary>Contents · {headings.length} sections</summary>
+      <nav aria-label="Article sections">
+        {headings.map(({ block, index }) => <button type="button" key={index}
+          className={compact} dir="auto" onClick={() => jump(index)}
+          lang={langFor(display.mode === "translated" && translated.get(index)?.text ? display.lang : display.sourceLang)}>
+          {display.mode === "translated" ? translated.get(index)?.text || block.text : block.text}
+        </button>)}
+      </nav>
+    </details>}
     {blocks.map((block, index) => {
-      if (block.kind === "heading") {
-        const level = block.level && block.level <= 2 ? "h3" : "h4";
-        return level === "h3"
-          ? <h3 key={index} className="feed-block-h3" dir="auto">{block.text}</h3>
-          : <h4 key={index} className="gx-md-h4" dir="auto">{block.text}</h4>;
+      const part = translated.get(index);
+      const prose = <PairedText text={block.text} runs={block.runs} {...display} translated={part?.text} />;
+      const legacy = !block.runs?.length && !block.itemRuns?.some((runs) => runs.length)
+        ? <InlineLinks links={block.links} /> : null;
+      switch (block.kind) {
+        case "heading": {
+          const Tag = block.level && block.level <= 2 ? "h3" : "h4";
+          return <Tag id={`feed-sec-${index}`} tabIndex={-1} key={index} dir="auto"
+            className={Tag === "h3" ? "feed-block-h3" : "gx-md-h4"}>{prose}{legacy}</Tag>;
+        }
+        case "quote":
+          return <blockquote key={index} className="feed-block-quote" dir="auto">{prose}{legacy}</blockquote>;
+        case "list": {
+          const List = block.ordered ? "ol" : "ul";
+          return <div key={index} className="feed-block-list-wrap">
+            <List className="feed-block-list">
+              {block.items.map((entry, i) => <li key={i} dir="auto">
+                <PairedText text={entry} runs={block.itemRuns?.[i]} translated={part?.items?.[i]} {...display} />
+              </li>)}
+            </List>
+            {legacy}
+          </div>;
+        }
+        case "code":
+          return <div className="feed-code-wrap" key={index}>
+            <CopyText value={block.text} label="code" onNotify={onNotify} />
+            <pre className="feed-block-code" dir="ltr"><code>{block.text}</code></pre>
+          </div>;
+        case "image":
+          return <OptInImage key={JSON.stringify([itemId, block.url, index])} workspaceId={workspaceId} itemId={itemId} block={block} />;
+        case "table":
+          return <ReaderTable key={index} block={block} translated={part} {...display} />;
+        default:
+          return <p key={index} dir="auto">{prose}{legacy}</p>;
       }
-      if (block.kind === "quote") {
-        return <blockquote key={index} className="feed-block-quote" dir="auto">
-          {block.text}<InlineLinks links={block.links} />
-        </blockquote>;
-      }
-      if (block.kind === "code") {
-        return <pre key={index} className="feed-block-code"><code>{block.text}</code></pre>;
-      }
-      if (block.kind === "list") {
-        return <div key={index} className="feed-block-list-wrap">
-          <ul className="feed-block-list">
-            {block.items.map((entry, i) => <li key={i} dir="auto">{entry}</li>)}
-          </ul>
-          <InlineLinks links={block.links} />
-        </div>;
-      }
-      if (block.kind === "image") {
-        return <OptInImage key={`${block.url ?? index}-${index}`} workspaceId={workspaceId} itemId={itemId} block={block} />;
-      }
-      return <p key={index} dir="auto">{block.text}<InlineLinks links={block.links} /></p>;
     })}
-    {images.length > 0 && <div className="feed-optin-images">
-      {images.map((img, i) => <OptInImage key={`${img.url ?? i}-${i}`} workspaceId={workspaceId} itemId={itemId} block={img} />)}
+    {!!remaining.length && <div className="feed-optin-images">
+      {remaining.map((block, index) => <OptInImage key={JSON.stringify([itemId, block.url, index])} workspaceId={workspaceId} itemId={itemId} block={block} />)}
     </div>}
   </>;
 }
@@ -700,14 +846,71 @@ function KeepSplitButton({
   </div>;
 }
 
+function citation(item: FeedItemOut) {
+  // Escape literal text from publishers before putting it in a BibTeX field.
+  const escape = (text: string) => text.replace(/\s+/g, " ").replace(/[\\{}%#&_@$~^]/g, (char) =>
+    char === "\\" ? "\\textbackslash{}" : char === "~" ? "\\textasciitilde{}"
+      : char === "^" ? "\\textasciicircum{}" : "\\" + char);
+  const ids = new Map(item.identifiers.map((value) => {
+    const [type, ...parts] = value.split(":");
+    return [type?.toLowerCase(), parts.join(":")];
+  }));
+  const year = publishedDate(item)?.getUTCFullYear();
+  const arxiv = ids.get("arxiv");
+  const fields = {
+    title: "{" + escape(item.title) + "}",
+    author: item.authors.map(escape).join(" and "),
+    journal: item.venue && escape(item.venue),
+    year,
+    doi: ids.get("doi") && escape(ids.get("doi")!),
+    archivePrefix: arxiv && "arXiv",
+    eprint: arxiv && escape(arxiv),
+    url: originalPage(item.url)?.href,
+  };
+  const key = item.id.replace(/[^a-zA-Z0-9_-]/g, "");
+  const parts = Object.entries(fields).filter(([, value]) => value)
+    .map(([key, value]) => `  ${key} = {${value}}`);
+  return `@${item.venue ? "article" : "misc"}{feed-${key},\n${parts.join(",\n")}\n}`;
+}
+
+function FilingStrip({ item }: { item: FeedItemOut }) {
+  const filing = item.extra.filing;
+  if (item.depth !== "record" || !filing || typeof filing !== "object") return null;
+  return <dl className="feed-filing">
+    {Object.entries({ issuer: "Issuer", form: "Form", filingDate: "Filed", reportDate: "Period", accessionNumber: "Accession" })
+      .map(([field, name]) => {
+        const value: unknown = Reflect.get(filing, field);
+        return <div key={field}><dt>{name}</dt><dd dir="auto">{typeof value === "string" && value || "—"}</dd></div>;
+      })}
+  </dl>;
+}
+
+function depthLabel(item: FeedItemOut) {
+  if (item.depth === "record" && item.extra.filing) return "Filing";
+  if (isExcerpt(item)) return "Excerpt";
+  return item.depth === "unknown" ? "" : FEED_DEPTH[item.depth];
+}
+
+function hasArticleText(block: FeedContentBlockOut) {
+  if (block.kind === "image") return false;
+  if (block.kind === "list") return block.items.some((entry) => entry.trim());
+  if (block.kind === "table") {
+    return !!block.caption?.trim() || block.headers.some((cell) => cell.trim())
+      || block.rows.some((row) => row.some((cell) => cell.trim()));
+  }
+  return !!block.text.trim();
+}
+
 function Article({
-  workspaceId, item, activeCategory, activeStreamId, readerData, loadingReader, fontScale, now, onLoadReader, onNotify,
+  workspaceId, item, activeCategory, activeStreamId, reading, showOriginal, readerData, loadingReader, fontScale, now, onLoadReader, onNotify,
 }: {
   workspaceId: string;
   item: FeedItemOut;
   activeCategory: FeedCategory | "";
   activeStreamId: string;
   readerData: FeedReaderOut | null;
+  reading: Reading;
+  showOriginal: () => void;
   loadingReader: boolean;
   fontScale: FontScale;
   now: Date;
@@ -719,13 +922,18 @@ function Article({
   const published = publishedDate(item);
   const date = published ? publication.format(published) : item.publishedText?.trim();
   const cat = primaryCategory(item, activeCategory, activeStreamId);
-  const isPaper = cat === "papers" || item.identifiers.length > 0 || !!item.pdfUrl;
+  const isPaper = cat === "papers" || item.depth === "abstract" || !!item.pdfUrl
+    || item.readerCapability === "arxiv_html" || item.readerCapability === "pmc_jats";
+  const { translation, ...display } = reading;
+  const { mode, sourceLang } = display;
   const activeBlocks = readerData?.blocks.length ? readerData.blocks : item.blocks;
   const activeImages = readerData?.images.length ? readerData.images : item.images;
-  const lines = item.summary.split(/\n+/).map((line) => line.trim()).filter(Boolean);
+  const summary = item.summary.trim();
+  const showSummary = !!summary && !activeBlocks.some(hasArticleText);
+  const translatedSummary = translation?.summary ?? translation?.blocks.find((block) => block.text)?.text;
   const readingMins = readerData?.readingMinutes ?? item.readingMinutes;
   const safeOriginal = originalPage(item.url);
-  const showLoadPrompt = !readerData && !!safeOriginal && cat !== "media" && !item.pdfUrl;
+  const showLoadPrompt = !readerData && item.readerCapability !== "none";
   const distinctVenue = item.venue && !item.sources.some((s) => s.title.trim().toLowerCase() === item.venue!.trim().toLowerCase())
     ? item.venue : null;
 
@@ -736,9 +944,18 @@ function Article({
       {distinctVenue && <span>{distinctVenue}</span>}
       {!distinctVenue && !item.sources.length && item.host && <span className="feed-host-pill">{item.host}</span>}
       {isPaper && item.identifiers.map((value) => <Identifier key={value} value={value} onNotify={onNotify} />)}
+      {isPaper && <CopyText label="BibTeX" value={citation(item)} onNotify={onNotify} />}
+      {isPaper && (item.extra.openAccess === true || item.extra.isOpenAccess === true) && <span className="feed-pdf">Open Access</span>}
+      {!readerData && depthLabel(item) && <span className="feed-depth">{depthLabel(item)}</span>}
       {isPaper && item.pdfUrl && <span className="feed-pdf"><FileText size={12} />PDF available</span>}
     </div>
-    <h2 id="feed-title" dir="auto">{readerData?.title || item.title}</h2>
+    <h2 id="feed-title" dir="auto" lang={langFor(sourceLang)}>
+      <PairedText text={readerData?.title || item.title} translated={translation?.title} {...display} />
+    </h2>
+    {translation && <div className="feed-translation-note">
+      <span>{mode === "translated" ? "Translated" : "Bilingual"} · {translation.model}{translation.truncated ? " · Partial" : ""}</span>
+      <button type="button" className={compact} onClick={showOriginal}>Show original</button>
+    </div>}
     {(readerData?.byline || item.authors.length > 0) && (
       <p className="feed-authors" dir="auto">{readerData?.byline || item.authors.join(", ")}</p>
     )}
@@ -748,21 +965,25 @@ function Article({
       {readingMins && <><span aria-hidden="true">·</span><span>{readingMins} min read</span></>}
       {readerData && <><span aria-hidden="true">·</span><span className="feed-reader-pill">Full article preview (temporary)</span></>}
     </p>
+    <FilingStrip item={item} />
     <MediaCard media={item.media} fallbackUrl={safeOriginal} />
     <div className="gx-prose feed-abstract">
-      {activeBlocks.length > 0 ? <StructuredBlocks workspaceId={workspaceId} itemId={item.id} blocks={activeBlocks} images={activeImages} />
-        : <>
-          {lines.length ? lines.map((line, index) => line.startsWith("#### ")
-            ? <h3 key={index} className="gx-md-h4" dir="auto">{line.slice(5)}</h3>
-            : <p key={index} dir="auto">{line}</p>)
-            : !activeImages.length && <p className="feed-no-abstract">
-              {cat === "media" ? "Open the publisher link above to play or watch."
-                : "This stream provided a headline only — load the full article here or open the original page."}
-            </p>}
-          {activeImages.length > 0 && <div className="feed-optin-images">
-            {activeImages.map((img, i) => <OptInImage key={`${img.url ?? i}-${i}`} workspaceId={workspaceId} itemId={item.id} block={img} />)}
-          </div>}
-        </>}
+      {showSummary && (translatedSummary?.trim() && mode !== "original"
+        ? <p className="feed-summary" dir="auto" lang={langFor(sourceLang)}>
+          <PairedText text={summary} translated={translatedSummary} {...display} />
+        </p>
+        : summary.split(/\n+/).map((line, index) => {
+          // Abstract section labels in feed summaries use a level-four heading.
+          const heading = /^####[ \t]+(.+)$/.exec(line.trim());
+          return heading ? <h4 key={index} className="feed-block-h3" dir="auto" lang={langFor(sourceLang)}>{heading[1]}</h4>
+            : <p key={index} dir="auto" lang={langFor(sourceLang)}>{line}</p>;
+        }))}
+      {!summary && !activeBlocks.length && !activeImages.length && <p className="feed-no-abstract">
+        {cat === "media" ? "Open the publisher link above to play or watch."
+          : "This stream provided a headline only. Open the publisher’s page for the full story."}
+      </p>}
+      <StructuredBlocks workspaceId={workspaceId} itemId={item.id} blocks={activeBlocks} images={activeImages}
+        reading={reading} onNotify={onNotify} />
     </div>
     {readerData?.truncated && <p className="feed-reader-note">
       Preview trimmed to keep Feeds light. Open the original link or choose Keep for a permanent full capture.
@@ -770,7 +991,7 @@ function Article({
     {showLoadPrompt && <div className="feed-reader-cta">
       <button type="button" className={quiet} disabled={loadingReader} onClick={onLoadReader}>
         {loadingReader ? <LoaderCircle size={14} className="spin" /> : <BookOpen size={14} />}
-        <span>{loadingReader ? "Loading full article…" : "Read full article here (temporary · L)"}</span>
+        <span>{loadingReader ? "Loading full article…" : isPaper ? "Read full paper" : "Read full article here (temporary · L)"}</span>
       </button>
     </div>}
     <details className="feed-details-fold">
@@ -782,6 +1003,40 @@ function Article({
       </dl>
     </details>
   </article>;
+}
+
+const displayModes = Object.keys(READING_MODES) as FeedDisplayMode[];
+const defaultPrefs: FeedPreferencesOut = { displayMode: "original", readingLanguage: null };
+
+function ReadingControls({ prefs, ready, change, placement }: {
+  prefs: FeedPreferencesOut; ready: boolean; change: (next: FeedPreferencesOut) => void; placement: string;
+}) {
+  const language = prefs.readingLanguage ?? "zh";
+  return <div className="feed-reading-controls">
+    <div className="gx-tabs" role="group" aria-label={placement + " display mode"}>
+      {displayModes.map((displayMode) => <button type="button" key={displayMode} disabled={!ready}
+        aria-pressed={prefs.displayMode === displayMode} className={prefs.displayMode === displayMode ? "is-active" : ""}
+        title={withShortcut(READING_MODES[displayMode].label, "feed-translate")}
+        onClick={() => change({ displayMode, readingLanguage: language })}>{READING_MODES[displayMode].short}</button>)}
+    </div>
+    <button type="button" className={compact + " feed-target"} aria-label="Translation language" disabled={!ready}
+      title={language === "zh" ? "Translate into English" : "Translate into Chinese"}
+      onClick={() => change({ ...prefs, readingLanguage: language === "zh" ? "en" : "zh" })}>
+      {language === "zh" ? "中" : "EN"}
+    </button>
+  </div>;
+}
+
+function LanguageFilter({ value, onChange }: { value: FeedTargetLanguage | ""; onChange: (code: FeedTargetLanguage | "") => void }) {
+  return <div className="feed-language-filter">
+    <span className="feed-rail-label">Language</span>
+    <div role="group" className="gx-tabs" aria-label="Language filter">
+      {(["", "zh", "en"] as const).map((code) => <button type="button" key={code}
+        aria-pressed={value === code} className={value === code ? "is-active" : ""} onClick={() => onChange(code)}>
+        {code === "zh" ? "中文" : code === "en" ? "EN" : "All"}
+      </button>)}
+    </div>
+  </div>;
 }
 
 function useFeedShortcut(id: ShortcutId, fn: () => void, enabled: boolean) {
@@ -830,6 +1085,169 @@ export function FeedsPage(props: FeedsPageProps) {
   }} />;
 }
 
+const readerKeyFor = (item: FeedItemOut) => `${item.id}:${item.versionDigest}`;
+const isExcerpt = (item: FeedItemOut) => item.depth === "link" || item.depth === "snippet" || item.depth === "summary";
+const canReadFull = (item: FeedItemOut) => !!item.readerCapability && item.readerCapability !== "none";
+
+function useReadingPreferences(workspaceId: string, notify: FeedsPageProps["onNotify"], onConflict: () => void) {
+  const [prefs, setPrefs] = useState<FeedPreferencesOut | null>(null);
+  const revision = useRef(0);
+  const conflict = useEffectEvent(onConflict);
+  useEffect(() => {
+    const request = ++revision.current;
+    void feedsApi.getPreferences(workspaceId).then((result) => {
+      if (request === revision.current) setPrefs(result);
+    }).catch((reason) => {
+      if (request !== revision.current) return;
+      if (isFeedWorkspaceConflict(reason)) conflict();
+      else setPrefs(defaultPrefs);
+    });
+    return () => { revision.current++; };
+  }, [workspaceId]);
+
+  function change(value: FeedPreferencesOut) {
+    if (!prefs) return;
+    const request = ++revision.current;
+    const next: FeedPreferencesOut = { ...value, readingLanguage: value.readingLanguage ?? "zh" };
+    setPrefs(next);
+    void feedsApi.savePreferences(next, workspaceId).then((saved) => {
+      if (request === revision.current) setPrefs(saved);
+    }).catch((reason) => {
+      if (request !== revision.current) return;
+      if (isFeedWorkspaceConflict(reason)) onConflict();
+      else notify("Couldn’t save this reading mode. It applies to this visit.");
+    });
+  }
+  return { prefs: prefs ?? defaultPrefs, ready: prefs !== null, change };
+}
+
+type TranslationStore = Map<string, FeedTranslationOut | null>;
+
+// Match card_source_digest on the server. The item version also covers fields
+// outside the title and summary, so it cannot stand in for the card digest.
+async function cardDigest({ id, title, summary }: FeedItemOut) {
+  const bytes = new TextEncoder().encode(JSON.stringify({ summary, title }));
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  const hex = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return [id, hex] as const;
+}
+
+function useCardTranslations(workspaceId: string, page: FeedItemsPageOut | null,
+  target: FeedTargetLanguage | null, loading: boolean, view: object, onConflict: () => void) {
+  const [cards, setCards] = useState<TranslationStore>(new Map());
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const inFlight = useRef(new Set<string>());
+  const generation = useRef(0);
+  const conflict = useEffectEvent(onConflict);
+
+  useEffect(() => {
+    const pending = inFlight.current;
+    setCards(new Map());
+    setFailed(false);
+    return () => {
+      generation.current++;
+      pending.clear();
+    };
+  }, [workspaceId, view, target, retry]);
+
+  useEffect(() => {
+    if (!page || !target || loading || !page.hasModel || failed) return;
+    const candidates = page.items.filter((item) => {
+      const key = readerKeyFor(item);
+      return item.language !== target && item.translation?.targetLanguage !== target
+        && !cards.has(key) && !inFlight.current.has(key);
+    });
+    if (!candidates.length) return;
+    const gen = generation.current;
+    // Let quick navigation settle. The cards endpoint accepts at most 40 IDs per call.
+    const timer = window.setTimeout(() => {
+      const batch = candidates.slice(0, 40);
+      const keys = batch.map(readerKeyFor);
+      for (const key of keys) inFlight.current.add(key);
+      void Promise.all(batch.map(cardDigest)).then(async (digests) => {
+        if (gen !== generation.current) return;
+        const expectedDigests = Object.fromEntries(digests);
+        const result = await feedsApi.translateCards(workspaceId, {
+          itemIds: batch.map((item) => item.id), targetLanguage: target, expectedDigests,
+        });
+        if (gen !== generation.current) return;
+        const byId = new Map(result.translations.map((value) => [value.itemId, value]));
+        setCards((prior) => {
+          const next = new Map(prior);
+          for (const item of batch) {
+            const value = byId.get(item.id);
+            const matches = value?.scope === "card" && value.targetLanguage === target
+              && (value.sourceDigest == null || value.sourceDigest === expectedDigests[item.id]);
+            next.set(readerKeyFor(item), matches ? value : null);
+          }
+          return next;
+        });
+      }).catch((reason) => {
+        if (gen !== generation.current) return;
+        if (isFeedWorkspaceConflict(reason)) conflict();
+        else setFailed(true);
+      }).finally(() => {
+        if (gen === generation.current) for (const key of keys) inFlight.current.delete(key);
+      });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [workspaceId, target, loading, page, cards, failed, retry]);
+
+  function read(item: FeedItemOut) {
+    const translation = item.translation?.targetLanguage === target ? item.translation : cards.get(readerKeyFor(item));
+    return target && translation?.targetLanguage === target ? translation : null;
+  }
+  return { read, failed, retry: () => setRetry((count) => count + 1) };
+}
+
+function useArticleTranslation(workspaceId: string, item: FeedItemOut | undefined, reader: FeedReaderOut | null,
+  target: FeedTargetLanguage | null, hasModel: boolean, onConflict: () => void) {
+  const [translations, setTranslations] = useState<TranslationStore>(new Map());
+  const [error, setError] = useState("");
+  const [retry, setRetry] = useState(0);
+  const conflict = useEffectEvent(onConflict);
+  const source = reader ? "reader" : "feed";
+  const language = reader?.language ?? item?.language;
+  const enabled = !!target && target !== language;
+  const id = item?.id;
+  const expectedVersion = item?.versionDigest;
+  const contentDigest = reader?.contentDigest ?? "";
+  const key = enabled && item ? JSON.stringify([readerKeyFor(item), source, contentDigest, target]) : "";
+  const cached = translations.get(key);
+  const found = !!cached || (!hasModel && cached === null);
+  useEffect(() => {
+    if (!key || !id || !expectedVersion || !target || found) return;
+    let stale = false;
+    setError("");
+    async function translate(itemId: string, targetLanguage: FeedTargetLanguage, version: string) {
+      const input = {
+        source, targetLanguage, expectedVersion: version,
+        ...(contentDigest && { expectedContentDigest: contentDigest }),
+      } as const;
+      const result = hasModel
+        ? await feedsApi.translateArticle(workspaceId, itemId, input)
+        : await feedsApi.getCachedTranslation(workspaceId, itemId, { scope: "article", targetLanguage, source });
+      if (stale) return;
+      if (result.itemId !== itemId || result.targetLanguage !== targetLanguage || result.scope !== "article"
+        || (contentDigest && result.sourceDigest != null && result.sourceDigest !== contentDigest)) {
+        setError("Translation doesn’t match this article.");
+        return;
+      }
+      setTranslations((prior) => new Map(prior).set(key, result));
+    }
+    void translate(id, target, expectedVersion).catch((reason) => {
+      if (stale) return;
+      if (isFeedWorkspaceConflict(reason)) return conflict();
+      if (hasModel) setError(errorMessage(reason));
+      else setTranslations((prior) => new Map(prior).set(key, null));
+    });
+    return () => { stale = true; };
+  }, [workspaceId, key, id, expectedVersion, contentDigest, target, source, found, hasModel, retry]);
+  return { translation: cached ?? null, loading: !!key && !found && !error && hasModel,
+    error: key && !found ? error : "", retry: () => setRetry((count) => count + 1) };
+}
+
 function FeedDesk({
   workspaceId, onWorkspaceConflict, bases, onOpenBase, onOpenItem, onAskFromFeeds,
   onUnreadChange, onNotify, onOpenSearchSettings, onOpenFeedsSettings,
@@ -857,7 +1275,7 @@ function FeedDesk({
   const viewGen = useRef(0);
   const [now, setNow] = useState(() => new Date());
 
-  const [adapter, setAdapter] = useState<FeedPreviewAdapterKind | null>(null);
+  const [adapter, setAdapter] = useState<IntakeAdapter | null>(null);
   const [managing, setManaging] = useState(false);
   const [editStreamId, setEditStreamId] = useState<string | null>(null);
   const [manageError, setManageError] = useState("");
@@ -912,12 +1330,19 @@ function FeedDesk({
   const busy = !!pending || loading;
   const invalidate = useEffectEvent(onWorkspaceConflict);
 
+  const { prefs, ready: prefsReady, change } = useReadingPreferences(workspaceId, onNotify, onWorkspaceConflict);
+  const [language, setLanguage] = useState<FeedTargetLanguage | "">("");
+  const targetLanguage = prefs.displayMode === "original" ? null : prefs.readingLanguage ?? "zh";
   const params = useMemo(() => ({
     tab,
+    ...(language && { language }),
     ...(category && { category }),
     ...(filter && { subscriptionId: filter }),
     ...(query.trim() && { q: query.trim() }),
-  }), [tab, category, filter, query]);
+  }), [tab, category, filter, query, language]);
+  // Hydrate cached cards on real list requests. Switching reading modes must retain
+  // the open article, which may have already left the server's unread result set.
+  const listParams = useEffectEvent(() => targetLanguage ? { ...params, targetLanguage } : params);
 
   useLayoutEffect(() => {
     const root = desk.current!;
@@ -1047,7 +1472,7 @@ function FeedDesk({
     }
   });
 
-  const canAutoShow = tab === "unread" && !query.trim();
+  const canAutoShow = tab === "unread" && !query.trim() && !language;
   useEffect(() => {
     if (busy || (!needsReconcile && (!canAutoShow || !visibleArrivals || current))) return;
     setNeedsReconcile(false);
@@ -1056,15 +1481,16 @@ function FeedDesk({
   }, [busy, needsReconcile, canAutoShow, visibleArrivals, current]);
 
   useEffect(() => {
+    if (!prefsReady) return;
     let stale = false;
     const refresh = loadedVersion.current !== version;
-    const scoped = !!(params.subscriptionId || params.category || params.q);
+    const scoped = !!(params.subscriptionId || params.category || params.q || params.language);
     setLoading(true);
     setError("");
     const load = async () => {
       try {
         const [result, subscriptions, totals] = await Promise.all([
-          feedsApi.listItems(workspaceId, params),
+          feedsApi.listItems(workspaceId, listParams()),
           refresh ? feedsApi.listSubscriptions(workspaceId) : null,
           refresh && scoped ? feedsApi.listItems(workspaceId, { limit: 1 }) : null,
         ]);
@@ -1116,7 +1542,7 @@ function FeedDesk({
     const timer = params.q && !refresh ? window.setTimeout(load, 180) : undefined;
     if (timer === undefined) void load();
     return () => { stale = true; window.clearTimeout(timer); };
-  }, [params, version, workspaceId]);
+  }, [params, version, workspaceId, prefsReady]);
 
   const reload = (clearArrivals = true) => {
     if (clearArrivals) {
@@ -1129,9 +1555,9 @@ function FeedDesk({
     publishOnLoad.current = true;
     reload();
   };
-  const changeView = (nextTab: Tab, nextCategory: FeedCategory | "", nextFilter: string, text: string) => {
-    if (nextTab === tab && nextCategory === category && nextFilter === filter && text === query) return;
-    const onlyQuery = nextTab === tab && nextCategory === category && nextFilter === filter;
+  const changeView = (nextTab: Tab, nextCategory: FeedCategory | "", nextFilter: string, text: string, nextLanguage = language) => {
+    if (nextTab === tab && nextCategory === category && nextFilter === filter && text === query && nextLanguage === language) return;
+    const onlyQuery = nextTab === tab && nextCategory === category && nextFilter === filter && nextLanguage === language;
     viewGen.current++;
     setKeepMenuOpen(false);
     setMoreOpen(false);
@@ -1139,6 +1565,7 @@ function FeedDesk({
     setCategory(nextCategory);
     setFilter(nextFilter);
     setQuery(text);
+    setLanguage(nextLanguage);
     if (!onlyQuery) setPage(null);
     setActiveId("");
     setReading(false);
@@ -1149,6 +1576,13 @@ function FeedDesk({
     savedScrollTop.current = 0;
     if (list.current) list.current.scrollTop = 0;
   };
+
+  const filterLanguages = <LanguageFilter value={language}
+    onChange={(code) => changeView(tab, category, filter, query, code)} />;
+  const cardTranslations = useCardTranslations(workspaceId, page, targetLanguage, loading, params, onWorkspaceConflict);
+  const mode = prefs.displayMode;
+  const lang = prefs.readingLanguage ?? "zh";
+  const showOriginal = () => change({ ...prefs, displayMode: "original" });
 
   const run = async (label: string, task: () => Promise<void>) => {
     if (writing.current) return false;
@@ -1259,7 +1693,7 @@ function FeedDesk({
     if (!cursor || busy) return;
     const gen = viewGen.current;
     void run("more", async () => {
-      const next = await feedsApi.listItems(workspaceId, { ...params, cursor });
+      const next = await feedsApi.listItems(workspaceId, { ...params, ...(targetLanguage && { targetLanguage }), cursor });
       if (gen !== viewGen.current) return;
       const known = new Set(items.map((item) => item.id));
       const added = next.items.filter((item) => !known.has(item.id));
@@ -1277,6 +1711,7 @@ function FeedDesk({
       return;
     }
     setActiveId(next.id);
+    if (showingReader) autoRead(next);
     if (!showingReader || isSplit) positionRow(index + step);
   };
   const toggleSelection = (id: string) => {
@@ -1303,11 +1738,12 @@ function FeedDesk({
   const commonDestination = selected.every((item) => destinationFor(item) === firstDestination) ? firstDestination : "";
   const original = current && originalPage(current.url);
 
-  const readerKeyFor = (item: FeedItemOut) => `${item.id}:${item.versionDigest}`;
-  const toggleFullArticle = () => {
-    if (!current || !original || current.pdfUrl) return;
-    const key = readerKeyFor(current);
+  const opened = useRef(new Set<string>());
+  const toggleFullArticle = (item = current, subscriptionId?: string) => {
+    if (!item || !canReadFull(item)) return;
+    const key = readerKeyFor(item);
     if (readerCache[key]) {
+      if (subscriptionId) return;
       setHiddenReaderKeys((prev) => {
         const next = new Set(prev);
         if (next.has(key)) next.delete(key);
@@ -1317,12 +1753,15 @@ function FeedDesk({
       return;
     }
     if (loadingReaderKey === key) return;
-    const item = current;
     const req = ++readerReq.current;
     setLoadingReaderKey(key);
     const gen = viewGen.current;
-    void feedsApi.loadReader(workspaceId, item.id, item.versionDigest).then((data) => {
-      if (!desk.current || req !== readerReq.current || gen !== viewGen.current) return;
+    const request = subscriptionId
+      ? feedsApi.loadReader(workspaceId, item.id, item.versionDigest, { mode: "on_open", subscriptionId })
+      : feedsApi.loadReader(workspaceId, item.id, item.versionDigest);
+    if (subscriptionId) opened.current.add(key);
+    void request.then((data) => {
+      if (!desk.current || req !== readerReq.current || gen !== viewGen.current || data.itemId !== item.id) return;
       setReaderCache((cache) => ({ ...cache, [key]: data }));
       setHiddenReaderKeys((prev) => {
         if (!prev.has(key)) return prev;
@@ -1450,7 +1889,20 @@ function FeedDesk({
   useEffect(() => {
     if (showingReader && current && current.state === "unread") markRead(current);
   }, [showingReader, current?.id]);
+  function autoRead(item: FeedItemOut) {
+    const key = readerKeyFor(item);
+    const eligible = item.autoReaderEligible ?? (canReadFull(item) && isExcerpt(item));
+    if (!eligible || readerCache[key] || opened.current.has(key)) return;
+    // A null owner explicitly disables automatic loading. Older responses omit the field.
+    const subscriptionId = item.autoReaderSubscriptionId === undefined
+      ? streams.find((stream) => stream.enabled && stream.readerPolicy === "on_open"
+        && item.subscriptionIds.includes(stream.id) && (!filter || filter === stream.id))?.id
+      : item.autoReaderSubscriptionId;
+    if (subscriptionId) toggleFullArticle(item, subscriptionId);
+  }
+
   const open = (item: FeedItemOut) => {
+    autoRead(item);
     if (!isSplit) saveListScroll();
     setActiveId(item.id);
     if (!isSplit) setReading(true);
@@ -1540,7 +1992,11 @@ function FeedDesk({
   useFeedShortcut("feed-ask", ask, ready);
   useFeedShortcut("feed-select", () => current && toggleSelection(current.id), ready);
   useFeedShortcut("feed-refresh", () => refresh(filter || undefined), !busy && canRefresh && !managing && !adapter && !menuOpen);
-  useFeedShortcut("feed-reader", toggleFullArticle, ready && showingReader && !!original && !current?.pdfUrl);
+  useFeedShortcut("feed-reader", () => toggleFullArticle(), ready && showingReader && !!current && canReadFull(current));
+  useFeedShortcut("feed-translate", () => {
+    const next = displayModes[(displayModes.indexOf(mode) + 1) % displayModes.length] ?? "original";
+    change({ displayMode: next, readingLanguage: lang });
+  }, prefsReady && !managing && !adapter && !menuOpen && batchTarget === null);
   useFeedShortcut("feed-focus", () => {
     if (!current) return;
     if (focusMode) exitFocus();
@@ -1579,7 +2035,7 @@ function FeedDesk({
   const tabCounts = page?.counts ?? globalCounts;
   const shelfCounts = globalCounts?.byCategory ?? page?.counts.byCategory;
   const globalUnread = unread ?? globalCounts?.unread ?? page?.counts.unread ?? 0;
-  const hasDesk = streams.length > 0 || !!(globalCounts?.saved ?? page?.counts.saved) || !!(globalCounts?.all ?? page?.counts.all) || !!query || !!filter || !!category || tab !== "unread";
+  const hasDesk = streams.length > 0 || !!(globalCounts?.saved ?? page?.counts.saved) || !!(globalCounts?.all ?? page?.counts.all) || !!query || !!filter || !!category || !!language || tab !== "unread";
   const empty = page && !hasDesk;
   const keptForReading = tab === "unread" ? items.length - visibleUnread.length : 0;
   const position = page?.nextCursor ? page.counts[tab] + keptForReading : items.length;
@@ -1587,6 +2043,10 @@ function FeedDesk({
   const activeReaderKey = current ? readerKeyFor(current) : "";
   const activeReaderData = activeReaderKey && !hiddenReaderKeys.has(activeReaderKey)
     ? (readerCache[activeReaderKey] ?? null) : null;
+  const article = useArticleTranslation(workspaceId, showingReader && !loading && loadingReaderKey !== activeReaderKey
+    ? current : undefined, activeReaderData, targetLanguage, page?.hasModel ?? false, onWorkspaceConflict);
+  const readingControls = (placement: string) =>
+    <ReadingControls prefs={prefs} ready={prefsReady} change={change} placement={placement} />;
   const showArrivals = () => {
     clearScopedArrivals();
     if (tab !== "unread" || query) {
@@ -1667,6 +2127,7 @@ function FeedDesk({
           })}
         </div>
 
+        {filterLanguages}
         {streams.length > 0 && <div className="feed-rail-streams">
           <div className="feed-rail-streams-head">
             <button type="button" className="feed-rail-collapse" aria-expanded={streamsExpanded}
@@ -1717,6 +2178,7 @@ function FeedDesk({
             </div>
 
             {hasDesk && <div className="feed-controls">
+              {readingControls("Desk")}
               <div className="gx-filter feed-search">
                 <Search size={14} aria-hidden="true" />
                 <input ref={search} type="search" maxLength={500} aria-label="Filter titles & authors" placeholder="Filter titles & authors…"
@@ -1743,11 +2205,12 @@ function FeedDesk({
                 title={`Mark ${visibleUnread.length} loaded unread entries as read`} onClick={() => triage(visibleUnread, "read", true)}>
                 <CheckCheck size={15} /><span>Mark read</span>
               </button>}
-              <button className={primary} disabled={!!pending} onClick={() => setAdapter("auto")}><Plus size={14} />Follow</button>
+              <button className={primary} disabled={!!pending} onClick={() => setAdapter("discover")}><Plus size={14} />Follow</button>
             </div>}
           </div>
 
           {hasDesk && compactWidth && <div className="feed-compact-filters">
+            {filterLanguages}
             <nav className="gx-tabs feed-tabs" aria-label="Reading state">
               {(Object.keys(TABS) as Tab[]).map((id) => <button key={id} className={tab === id ? "is-active" : ""}
                 disabled={!!pending} aria-pressed={tab === id} onClick={() => changeView(id, category, filter, query)}>
@@ -1770,6 +2233,14 @@ function FeedDesk({
           </div>}
         </header>}
 
+        {targetLanguage && page && !page.hasModel && <div className="feed-trans-status">
+          <span>Set up an Analysis model in Settings → Models to enable bilingual reading.</span>
+          <button type="button" className={quiet} onClick={() => openSettings("models")}>Settings → Models</button>
+        </div>}
+        {targetLanguage && cardTranslations.failed && <div className="feed-trans-status">
+          <span>Couldn’t translate headlines. Originals are available.</span>
+          <button type="button" className={compact} onClick={cardTranslations.retry}>Retry translation</button>
+        </div>}
         {error && <div className="gx-banner is-error feed-error" role="alert">
           <CircleAlert size={15} /><span>{error}</span><button className={quiet} onClick={() => reload()}>Retry</button>
         </div>}
@@ -1788,7 +2259,8 @@ function FeedDesk({
             <div className={`feed-list${!isSplit ? " is-magazine" : ""}`} ref={list}>
               {groups.map(({ label, entries }, group) => <section key={group}>
                 <h2>{label}</h2>
-                {entries.map((item) => <StreamEntry key={item.id} item={item} active={item.id === current.id}
+                {entries.map((item) => <StreamEntry key={item.id} item={item}
+                  reading={{ mode, lang, translation: cardTranslations.read(item) }} active={item.id === current.id}
                   magazine={!isSplit} activeCategory={category} activeStreamId={filter} now={now} onFocus={() => setActiveId(item.id)}
                   checked={selectedIds.has(item.id)} onOpen={() => open(item)} onToggle={() => toggleSelection(item.id)} />)}
               </section>)}
@@ -1818,6 +2290,7 @@ function FeedDesk({
                 <button className="gx-icon-button" aria-label="Next entry" title={withShortcut("Next entry", "item-next")}
                   disabled={index === items.length - 1 && !page?.nextCursor} onClick={() => move(1)}><ArrowRight size={15} /></button>
               </div>
+              {!isSplit && readingControls("Reader")}
               <div className="feed-tools-end">
                 <button className={compact} aria-label="Star" aria-pressed={current.bookmarked}
                   title={withShortcut(current.bookmarked ? "Remove star" : "Star on desk", "feed-bookmark")}
@@ -1825,11 +2298,12 @@ function FeedDesk({
                   <Star size={14} fill={current.bookmarked ? "currentColor" : "none"} />
                   <span>{current.bookmarked ? "Starred" : "Star"}</span>
                 </button>
-                {original && !current.pdfUrl && <button className={compact}
-                  aria-label={activeReaderData ? "Show feed summary" : "Read full"}
+                {canReadFull(current) && <button className={compact}
+                  aria-label={activeReaderData ? "Show feed summary" : current.readerCapability === "arxiv_html"
+                    || current.readerCapability === "pmc_jats" ? "Read full paper" : "Read full"}
                   aria-pressed={!!activeReaderData}
                   title={withShortcut(activeReaderData ? "Show feed summary" : "Read full page temporarily", "feed-reader")}
-                  disabled={loadingReaderKey === activeReaderKey} onClick={toggleFullArticle}>
+                  disabled={loadingReaderKey === activeReaderKey} onClick={() => toggleFullArticle()}>
                   {loadingReaderKey === activeReaderKey ? <LoaderCircle size={14} className="spin" /> : <BookOpen size={14} />}
                   <span>{activeReaderData ? "Full article" : "Read full"}</span>
                 </button>}
@@ -1883,10 +2357,19 @@ function FeedDesk({
               </div>
             </div>
             <div className="feed-reading" tabIndex={0} ref={reader} aria-label="Article preview">
+              {article.loading && <div className="feed-trans-status" role="status">
+                <LoaderCircle size={13} className="spin" aria-hidden="true" />Translating…
+              </div>}
+              {article.error && <div className="feed-trans-status" role="status">
+                <span>{article.error}</span>
+                <button className={compact} onClick={article.retry}>Retry translation</button>
+              </div>}
               <Article workspaceId={workspaceId} item={current} activeCategory={category} activeStreamId={filter}
+                reading={{ mode, lang, sourceLang: activeReaderData?.language ?? current.language, translation: article.translation }}
+                showOriginal={showOriginal}
                 key={activeReaderKey} readerData={activeReaderData}
                 loadingReader={loadingReaderKey === activeReaderKey} fontScale={fontScale} now={now}
-                onLoadReader={toggleFullArticle} onNotify={onNotify} />
+                onLoadReader={() => toggleFullArticle()} onNotify={onNotify} />
             </div>
           </section>}
         </div>}

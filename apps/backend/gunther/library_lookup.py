@@ -1,5 +1,6 @@
 """Search provenance and live library matches for web evidence."""
 
+import re
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -19,7 +20,7 @@ from gunther.models import (
     Work,
 )
 from gunther.online_search import SNIPPET_LIMIT
-from gunther.papers import ARXIV, DOI, _clean_doi
+from gunther.papers import DOI, _clean_doi
 from gunther.schemas import ConversationCitationOut, SearchedHitOut, UsedKeyResultOut
 from gunther.service_records import HOME_SCOPE
 
@@ -27,7 +28,11 @@ MAX_SEARCHED = 20
 MAX_SEARCHED_WEB = 12
 # Only registered resolver routes can establish paper identity from a URL.
 _DOI_HOSTS = {"doi.org", "dx.doi.org"}  # Current and legacy DOI resolvers.
-_ARXIV_HOSTS = {"arxiv.org", "www.arxiv.org", "export.arxiv.org"}  # Abstract and PDF routes.
+_ARXIV_HOSTS = {"arxiv.org", "www.arxiv.org", "export.arxiv.org"}  # Work resolver routes.
+ARXIV_NUMBER = re.compile(
+    r"(?P<work>[0-9]{4}\.[0-9]{4,5}|[a-z-]+(?:\.[A-Z]{2})?/[0-9]{7})(?:v[0-9]+)?",
+    re.ASCII | re.IGNORECASE,
+)
 PUBMED_HOST = "pubmed.ncbi.nlm.nih.gov"  # The article path is the PMID.
 
 
@@ -50,10 +55,23 @@ def _paper_identifier(value: str) -> str | None:
     value = value.strip().casefold()
     if match := DOI.fullmatch(value.removeprefix("doi:").strip()):
         return f"doi:{_clean_doi(match[1])}"
-    if match := ARXIV.fullmatch(f"arxiv:{value.removeprefix('arxiv:')}"):
-        return f"arxiv:{match[1]}"
+    if match := ARXIV_NUMBER.fullmatch(value.removeprefix("arxiv:")):
+        return f"arxiv:{match['work']}"
     if value.startswith("pmid:"):
         return _pmid(value[5:].strip())
+    return None
+
+
+def arxiv_resolver_number(url: str) -> str | None:
+    """Keep the publisher's version and archive spelling for a validated resolver route."""
+    parsed = urlsplit(url)
+    if parsed.hostname not in _ARXIV_HOSTS:
+        return None
+    route, _, number = unquote(parsed.path.removeprefix("/")).removesuffix("/").partition("/")
+    if route == "pdf":
+        number = number.removesuffix(".pdf")
+    if route in {"abs", "pdf", "html"} and ARXIV_NUMBER.fullmatch(number):
+        return number
     return None
 
 
@@ -63,12 +81,8 @@ def _resolver_identifier(url: str) -> str | None:
     path = unquote(parsed.path.removeprefix("/"))
     if parsed.hostname in _DOI_HOSTS:
         return _paper_identifier(f"doi:{path}")
-    if parsed.hostname in _ARXIV_HOSTS:
-        route, _, number = path.removesuffix("/").partition("/")
-        if route in {"abs", "pdf"}:
-            if route == "pdf":
-                number = number.removesuffix(".pdf")
-            return _paper_identifier(f"arxiv:{number}")
+    if number := arxiv_resolver_number(url):
+        return _paper_identifier(f"arxiv:{number}")
     if parsed.hostname == PUBMED_HOST:
         return _pmid(path.removesuffix("/"))
     return None
