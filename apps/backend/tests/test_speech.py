@@ -395,3 +395,172 @@ def test_connection_honors_explicit_key_removal(
             "/api/settings/speech/providers/qwen/test", headers=SIDECAR, json={"apiKey": ""}
         ).json()
     assert not result["ok"] and keys == [None]
+
+
+def test_clean_vocabulary_normalizes_dedupes_and_enforces_limits() -> None:
+    assert speech_registry.clean_vocabulary(None) == []
+    assert speech_registry.clean_vocabulary("  Gunther, Qwen，e\u0301; é；\n\n  ") == [
+        "Gunther",
+        "Qwen",
+        "é",
+    ]
+    assert speech_registry.clean_vocabulary(["  A ", "B", "A", ""]) == ["A", "B"]
+
+    sixty = [f"term-{i}" for i in range(speech_registry.MAX_VOCABULARY_TERMS)]
+    assert len(speech_registry.clean_vocabulary([*sixty, "term-0"])) == 60
+
+    with pytest.raises(speech_registry.SpeechError):
+        speech_registry.clean_vocabulary([*sixty, "overflow"])
+    with pytest.raises(speech_registry.SpeechError):
+        speech_registry.clean_vocabulary(["x" * (speech_registry.MAX_TERM_CHARS + 1)])
+    with pytest.raises(speech_registry.SpeechError):
+        speech_registry.clean_vocabulary({"bad": "type"})
+    with pytest.raises(speech_registry.SpeechError):
+        speech_registry.clean_vocabulary(["ok", 123])
+
+
+def test_vocabulary_persists_preserves_clears_and_check_again_defaults_off(tmp_path: Path) -> None:
+    with TestClient(create_app(settings_for(tmp_path))) as client:
+        initial = overview(client)
+        assert initial["vocabulary"] == []
+        assert roles(client)["recording"]["checkAgain"] is False
+        assert speech_registry.check_again(client.app.state.speech_registry) is False
+        assert len(client.app.state.service_settings.speech()) == 2
+
+        saved = client.put(
+            "/api/settings/speech/roles",
+            headers=SIDECAR,
+            json={"vocabulary": ["  Gunther ", "Qwen", "Gunther"]},
+        )
+        assert saved.status_code == 200
+        assert saved.json()["vocabulary"] == ["Gunther", "Qwen"]
+
+        # Saving roles without vocabulary preserves it; check_again=True is honored.
+        updated = client.put(
+            "/api/settings/speech/roles",
+            headers=SIDECAR,
+            json={
+                "roles": {
+                    "recording": {
+                        "model": "sensevoice/sensevoice-small",
+                        "stream": True,
+                        "check_again": True,
+                    }
+                }
+            },
+        )
+        assert updated.status_code == 200
+        assert updated.json()["vocabulary"] == ["Gunther", "Qwen"]
+        assert roles(client)["recording"]["checkAgain"] is True
+        assert speech_registry.check_again(client.app.state.speech_registry) is True
+
+        # Reject invalid vocabulary cleanly with 422.
+        too_long = client.put(
+            "/api/settings/speech/roles",
+            headers=SIDECAR,
+            json={"vocabulary": ["x" * (speech_registry.MAX_TERM_CHARS + 1)]},
+        )
+        assert too_long.status_code == 422
+
+    # Persists across app restart via main.py wiring saved_vocabulary.
+    with TestClient(create_app(settings_for(tmp_path))) as client:
+        assert overview(client)["vocabulary"] == ["Gunther", "Qwen"]
+        assert client.app.state.speech_registry.vocabulary == ("Gunther", "Qwen")
+        assert roles(client)["recording"]["checkAgain"] is True
+
+        # Explicit empty list clears vocabulary without clearing check_again.
+        cleared = client.put(
+            "/api/settings/speech/roles",
+            headers=SIDECAR,
+            json={"vocabulary": []},
+        )
+        assert cleared.status_code == 200
+        assert cleared.json()["vocabulary"] == []
+        assert roles(client)["recording"]["checkAgain"] is True
+
+    saved_file = json.loads((tmp_path / "service-settings.json").read_text())
+    assert saved_file["speechVocabulary"] == []
+
+
+def test_vocabulary_only_save_does_not_persist_env_providers(tmp_path: Path) -> None:
+    env_v1 = settings_for(
+        tmp_path,
+        stt_provider="compatible",
+        stt_base_url="https://asr.example/v1",
+        stt_api_key="env-key-v1",
+        stt_model="whisper-1",
+    )
+    with TestClient(create_app(env_v1)) as client:
+        assert overview(client)["fromEnvironment"] is True
+        saved = client.put(
+            "/api/settings/speech/roles",
+            headers=SIDECAR,
+            json={"vocabulary": ["Gunther", "Qwen"]},
+        )
+        assert saved.status_code == 200
+        assert saved.json()["fromEnvironment"] is True
+        assert saved.json()["vocabulary"] == ["Gunther", "Qwen"]
+
+    saved_file = json.loads((tmp_path / "service-settings.json").read_text())
+    assert saved_file["speechProviders"] is None
+    assert saved_file["speechRoles"] is None
+    assert saved_file["speechVocabulary"] == ["Gunther", "Qwen"]
+
+    # Rotating the env API key still takes effect on restart.
+    env_v2 = settings_for(
+        tmp_path,
+        stt_provider="compatible",
+        stt_base_url="https://asr.example/v1",
+        stt_api_key="env-key-v2",
+        stt_model="whisper-1",
+    )
+    with TestClient(create_app(env_v2)) as client:
+        choice, _ = speech_registry.resolve(client.app.state.speech_registry, "recording")
+        assert choice is not None and choice.api_key == "env-key-v2"
+        assert client.app.state.speech_registry.vocabulary == ("Gunther", "Qwen")
+        assert overview(client)["fromEnvironment"] is True
+
+
+def test_combined_roles_and_vocabulary_save_cannot_resurrect_deleted_provider(
+    tmp_path: Path,
+) -> None:
+    with TestClient(create_app(settings_for(tmp_path))) as client:
+        client.post(
+            "/api/settings/speech/providers",
+            headers=SIDECAR,
+            json={"kind": "openai", "apiKey": KEY},
+        )
+        store = client.app.state.service_settings
+        stale_registry = client.app.state.speech_registry
+        assert any(p["id"] == "openai" for p in stale_registry.providers)
+
+        # Simulate a concurrent provider deletion completing before save_speech_roles locks.
+        remaining = [p for p in stale_registry.providers if p["id"] != "openai"]
+        store.save_speech(providers=remaining)
+
+        # Combined save referencing the deleted provider fails with SpeechError instead of
+        # resurrecting it.
+        with pytest.raises(speech_registry.SpeechError, match="not set up"):
+            store.save_speech_roles(
+                {"dictation": {"model": "openai/whisper-1", "stream": False, "language": ""}},
+                fallback_providers=[dict(p) for p in stale_registry.providers],
+                fallback_roles=stale_registry.roles,
+                vocabulary=["Gunther"],
+            )
+        assert all(p["id"] != "openai" for p in store.speech()[0])
+
+        # Combined save targeting a surviving provider keeps the live provider list (no openai).
+        store.save_speech_roles(
+            {
+                "dictation": {
+                    "model": "sensevoice/sensevoice-small",
+                    "stream": True,
+                    "language": "",
+                }
+            },
+            fallback_providers=[dict(p) for p in stale_registry.providers],
+            fallback_roles=stale_registry.roles,
+            vocabulary=["Gunther", "Qwen"],
+        )
+        assert all(p["id"] != "openai" for p in store.speech()[0])
+        assert store.speech_vocabulary() == ["Gunther", "Qwen"]

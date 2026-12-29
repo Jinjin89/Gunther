@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
+from pydantic import Field
 
 from gunther import speech_registry
 from gunther.provider_settings import (
@@ -37,7 +38,8 @@ class ProviderIn(ApiModel):
 
 
 class RolesIn(ApiModel):
-    roles: dict[str, dict[str, Any]]
+    roles: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    vocabulary: list[str] | None = None
 
 
 def _registry(request: Request) -> Registry:
@@ -124,6 +126,7 @@ def speech_overview(request: Request) -> dict[str, Any]:
         "fromEnvironment": registry.from_environment,
         "providers": [_provider_out(provider, request) for provider in registry.providers],
         "roles": _roles_out(request),
+        "vocabulary": list(registry.vocabulary),
         "presets": [
             {
                 "kind": kind,
@@ -138,9 +141,16 @@ def speech_overview(request: Request) -> dict[str, Any]:
     }
 
 
-def _save(request: Request, providers: list[dict[str, Any]] | None = None, roles=None) -> None:
+def _save(
+    request: Request,
+    providers: list[dict[str, Any]] | None = None,
+    roles=None,
+    vocabulary: list[str] | None = None,
+) -> None:
     try:
-        service_settings(request).save_speech(providers=providers, roles=roles)
+        service_settings(request).save_speech(
+            providers=providers, roles=roles, vocabulary=vocabulary
+        )
     except OSError as error:
         raise HTTPException(503, "The settings could not be saved to disk") from error
 
@@ -220,25 +230,30 @@ def delete_provider(provider_id: str, request: Request) -> dict[str, Any]:
 @router.put("/settings/speech/roles")
 def save_roles(payload: RolesIn, request: Request) -> dict[str, Any]:
     require_desktop_owner(request, OWNER_REQUIRED)
+    cleaned_vocab: list[str] | None = None
     try:
         changes = speech_registry.clean_roles(payload.roles)
+        if payload.vocabulary is not None:
+            cleaned_vocab = speech_registry.clean_vocabulary(payload.vocabulary)
     except SpeechError as error:
         raise HTTPException(422, str(error)) from error
+    if not changes:
+        # Vocabulary-only saves must not copy env-var providers to disk or clobber concurrent edits.
+        if payload.vocabulary is not None:
+            _save(request, vocabulary=cleaned_vocab)
+        return speech_overview(request)
     registry = _registry(request)
-    refs = {speech_registry.model_ref(p, m) for p in registry.providers for m in p["models"]}
-    for role_id, choice in changes.items():
-        if choice["model"] is not None and choice["model"] not in refs:
-            raise HTTPException(
-                422, f"{speech_registry.ROLE_BY_ID[role_id].label}: that model is not set up."
-            )
-    for role_id, choice in changes.items():
-        # A save that leaves the switch out keeps what was set.
-        previous = (registry.roles.get(role_id) or {}).get("check_again")
-        if role_id == "recording" and "check_again" not in choice and previous is not None:
-            choice["check_again"] = previous
-    roles = {**registry.roles, **changes}
-    # Saving jobs keeps the providers in use, even ones that came from the environment.
-    _save(request, providers=[dict(p) for p in registry.providers], roles=roles)
+    try:
+        service_settings(request).save_speech_roles(
+            changes,
+            fallback_providers=[dict(p) for p in registry.providers],
+            fallback_roles=registry.roles,
+            vocabulary=cleaned_vocab,
+        )
+    except SpeechError as error:
+        raise HTTPException(422, str(error)) from error
+    except OSError as error:
+        raise HTTPException(503, "The settings could not be saved to disk") from error
     return speech_overview(request)
 
 

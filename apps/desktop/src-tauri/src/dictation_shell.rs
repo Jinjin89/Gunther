@@ -247,7 +247,6 @@ pub(crate) mod native_window {
         runtime::{AnyClass, AnyObject, Bool},
     };
     use objc2_foundation::{NSPoint, NSRect};
-    use std::time::Duration;
     use tauri::WebviewWindow;
 
     fn from_ns_rect(rect: NSRect) -> Rect {
@@ -359,7 +358,7 @@ pub(crate) mod native_window {
         let native = window.ns_window().map_err(|error| error.to_string())?;
         let native = native.cast::<AnyObject>();
         let visible = window.is_visible().map_err(|error| error.to_string())?;
-        let seconds = if reduced_motion() { 0.0 } else { 0.12 };
+        let seconds = if reduced_motion() { 0.0 } else { 0.05 };
         unsafe {
             if reposition || !visible {
                 position(native)?;
@@ -389,17 +388,6 @@ pub(crate) mod native_window {
                 alpha(native.cast::<AnyObject>(), 1.0, 0.0);
             }
         }
-    }
-
-    pub fn close(window: &WebviewWindow) -> Result<Duration, String> {
-        let native = window.ns_window().map_err(|error| error.to_string())?;
-        if reduced_motion() {
-            return Ok(Duration::ZERO);
-        }
-        unsafe {
-            alpha(native.cast::<AnyObject>(), 0.0, 0.10);
-        }
-        Ok(Duration::from_millis(120))
     }
 }
 
@@ -585,7 +573,6 @@ impl StagedCompletion {
 }
 
 enum CompletionPresentation {
-    StartNext { revision: u64, copied: bool },
     Hide { revision: u64, copied: bool },
 }
 
@@ -615,6 +602,7 @@ enum Transition {
 enum Phase {
     #[default]
     Idle,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     Opening {
         take_id: u64,
         revision: u64,
@@ -630,13 +618,11 @@ enum Phase {
     Stopping {
         take_id: u64,
         revision: u64,
-        queued_start: bool,
         staged_completion: Option<StagedCompletion>,
         previous_outcome: Option<VisibleTake>,
     },
     Finishing {
         take_id: u64,
-        queued_start: bool,
         writing_clipboard: bool,
     },
     Outcome(VisibleTake),
@@ -654,9 +640,13 @@ struct Requests {
     phase: Phase,
     #[cfg(any(target_os = "macos", test))]
     pressed: bool,
+    #[cfg(any(target_os = "macos", test))]
+    last_pressed: Option<std::time::Instant>,
 }
 
 const MAX_CLIPBOARD_BYTES: usize = 200_000;
+#[cfg(any(target_os = "macos", test))]
+const STALE_PRESSED_RESET: std::time::Duration = std::time::Duration::from_millis(600);
 
 impl Requests {
     fn next_revision(&mut self) -> u64 {
@@ -679,18 +669,51 @@ impl Requests {
     }
 
     #[cfg(any(target_os = "macos", test))]
-    fn key(&mut self, state: ShortcutState) -> bool {
+    fn key_at(&mut self, state: ShortcutState, now: std::time::Instant) -> bool {
         match state {
-            ShortcutState::Pressed if !self.pressed => {
-                self.pressed = true;
-                true
+            ShortcutState::Pressed => {
+                let stale = self
+                    .last_pressed
+                    .is_some_and(|prev| now.saturating_duration_since(prev) >= STALE_PRESSED_RESET);
+                if !self.pressed || stale {
+                    self.pressed = true;
+                    self.last_pressed = Some(now);
+                    true
+                } else {
+                    self.last_pressed = Some(now);
+                    false
+                }
             }
             ShortcutState::Released => {
                 self.pressed = false;
+                self.last_pressed = None;
                 false
             }
-            _ => false,
         }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn key(&mut self, state: ShortcutState) -> bool {
+        self.key_at(state, std::time::Instant::now())
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn dismiss_stopping(&mut self) -> Option<Transition> {
+        let Phase::Stopping {
+            take_id,
+            staged_completion,
+            ..
+        } = std::mem::take(&mut self.phase)
+        else {
+            unreachable!();
+        };
+        if let Some(completion) = staged_completion {
+            completion.ignore(false);
+        }
+        Some(Transition::Dismiss {
+            revision: self.begin_close(take_id, false),
+            outcome: None,
+        })
     }
 
     #[cfg(any(target_os = "macos", test))]
@@ -703,10 +726,22 @@ impl Requests {
                 let take_id = *take_id;
                 Some(Transition::Stop(self.begin_stop(take_id)))
             }
-            Phase::Stopping { queued_start, .. } | Phase::Finishing { queued_start, .. } => {
-                *queued_start = !*queued_start;
-                None
+            Phase::Stopping { .. } => self.dismiss_stopping(),
+            Phase::Finishing {
+                take_id,
+                writing_clipboard: false,
+                ..
+            } => {
+                let take_id = *take_id;
+                Some(Transition::Dismiss {
+                    revision: self.begin_close(take_id, false),
+                    outcome: None,
+                })
             }
+            Phase::Finishing {
+                writing_clipboard: true,
+                ..
+            } => None,
         }
     }
 
@@ -726,15 +761,11 @@ impl Requests {
                     outcome: Some(visible.outcome),
                 })
             }
-            Phase::Stopping { queued_start, .. }
-            | Phase::Finishing {
-                queued_start,
+            Phase::Stopping { .. } => self.dismiss_stopping(),
+            Phase::Finishing {
                 writing_clipboard: true,
                 ..
-            } => {
-                *queued_start = false;
-                None
-            }
+            } => None,
             Phase::Finishing {
                 take_id,
                 writing_clipboard: false,
@@ -772,6 +803,7 @@ impl Requests {
         }
     }
 
+    #[cfg(any(target_os = "macos", test))]
     fn begin_start(&mut self) -> u64 {
         let revision = self.next_revision();
         let previous_outcome = match std::mem::take(&mut self.phase) {
@@ -788,6 +820,7 @@ impl Requests {
         revision
     }
 
+    #[cfg(any(target_os = "macos", test))]
     fn pending_start(&self, revision: u64) -> Option<DictationRequest> {
         match self.phase {
             Phase::Opening {
@@ -803,6 +836,7 @@ impl Requests {
         }
     }
 
+    #[cfg(any(target_os = "macos", test))]
     fn abort_start(&mut self, revision: u64) -> Option<DictationRequest> {
         let request = self.pending_start(revision)?;
         let Phase::Opening {
@@ -841,7 +875,6 @@ impl Requests {
         self.phase = Phase::Stopping {
             take_id,
             revision,
-            queued_start: false,
             staged_completion,
             previous_outcome,
         };
@@ -915,24 +948,10 @@ impl Requests {
         Some(self.show_outcome(take_id, outcome))
     }
 
-    fn finish_take(
-        &mut self,
-        take_id: u64,
-        queued_start: bool,
-        copied: bool,
-    ) -> CompletionPresentation {
-        if queued_start {
-            let revision = self.next_revision();
-            self.publish_idle(take_id, revision);
-            CompletionPresentation::StartNext {
-                revision: self.begin_start(),
-                copied,
-            }
-        } else {
-            CompletionPresentation::Hide {
-                revision: self.begin_close(take_id, copied),
-                copied,
-            }
+    fn finish_take(&mut self, take_id: u64, copied: bool) -> CompletionPresentation {
+        CompletionPresentation::Hide {
+            revision: self.begin_close(take_id, copied),
+            copied,
         }
     }
 
@@ -941,7 +960,7 @@ impl Requests {
         take_id: u64,
         completion: StagedCompletion,
     ) -> Option<CompletionWork> {
-        let queued_start = match &mut self.phase {
+        match &mut self.phase {
             Phase::Opening {
                 take_id: active,
                 delivering: true,
@@ -956,12 +975,11 @@ impl Requests {
                 *staged_completion = Some(completion);
                 return None;
             }
-            Phase::Listening { take_id: active } if *active == take_id => false,
+            Phase::Listening { take_id: active } if *active == take_id => {}
             Phase::Finishing {
                 take_id: active,
-                queued_start,
                 writing_clipboard: false,
-            } if *active == take_id => *queued_start,
+            } if *active == take_id => {}
             Phase::Outcome(visible)
                 if visible.take_id == take_id
                     && matches!(
@@ -974,10 +992,7 @@ impl Requests {
                             if visible.outcome.text.as_ref() == Some(text)
                                 && (visible.outcome.kind == VisibleOutcomeKind::CopyFailed
                                     || !text.trim().is_empty())
-                    ) =>
-            {
-                false
-            }
+                    ) => {}
             Phase::Outcome(visible) => {
                 completion.ignore(visible.take_id == take_id && visible.outcome.copied);
                 return None;
@@ -994,7 +1009,7 @@ impl Requests {
                 completion.ignore(false);
                 return None;
             }
-        };
+        }
 
         let StagedCompletion { outcome, reply } = completion;
         let step = match outcome {
@@ -1028,7 +1043,6 @@ impl Requests {
                     }
                     self.phase = Phase::Finishing {
                         take_id,
-                        queued_start,
                         writing_clipboard: true,
                     };
                     CompletionStep::Write(text)
@@ -1044,7 +1058,7 @@ impl Requests {
                 ))
             }
             DictationOutcome::NoSpeech | DictationOutcome::Cancelled => {
-                CompletionStep::Present(self.finish_take(take_id, queued_start, false))
+                CompletionStep::Present(self.finish_take(take_id, false))
             }
         };
         Some(CompletionWork {
@@ -1071,7 +1085,6 @@ impl Requests {
         result: Result<(), String>,
     ) -> Result<CompletionPresentation, CompleteResult> {
         let Phase::Finishing {
-            queued_start,
             writing_clipboard: true,
             ..
         } = self.phase
@@ -1079,7 +1092,7 @@ impl Requests {
             unreachable!("a clipboard reservation keeps its take in Finishing");
         };
         match result {
-            Ok(()) => Ok(self.finish_take(take_id, queued_start, true)),
+            Ok(()) => Ok(self.finish_take(take_id, true)),
             Err(_) => {
                 let outcome = VisibleOutcome::failure(
                     VisibleOutcomeKind::CopyFailed,
@@ -1145,7 +1158,6 @@ fn run_stop(
     let Phase::Stopping {
         take_id,
         revision,
-        queued_start,
         staged_completion,
         previous_outcome,
     } = &mut requests.phase
@@ -1155,7 +1167,7 @@ fn run_stop(
     if *revision != request.revision {
         return Ok(None);
     }
-    let (take_id, queued_start) = (*take_id, *queued_start);
+    let take_id = *take_id;
     let staged = staged_completion.take();
     let previous = previous_outcome.take();
     if let Err(error) = delivered {
@@ -1181,7 +1193,6 @@ fn run_stop(
     requests.published = request;
     requests.phase = Phase::Finishing {
         take_id,
-        queued_start,
         writing_clipboard: false,
     };
     // Settle a staged outcome in the same transition that commits Stop.
@@ -1206,7 +1217,6 @@ fn run_completion(
     shell: &DictationShell,
     work: CompletionWork,
     write_clipboard: impl FnOnce(&str) -> Result<(), String>,
-    start_next: impl FnOnce(u64) -> Result<(), String>,
     schedule_hide: impl FnOnce(u64) -> Result<(), String>,
     publish: impl FnOnce(&DictationRequest),
 ) {
@@ -1227,28 +1237,12 @@ fn run_completion(
             CompletionStep::Present(presentation) => presentation,
             CompletionStep::Settled(result) => return Ok(result),
         };
-        let (copied, presented) = match presentation {
-            CompletionPresentation::StartNext { revision, copied } => {
-                (copied, start_next(revision))
-            }
-            CompletionPresentation::Hide { revision, copied } => (copied, schedule_hide(revision)),
-        };
-        if presented.is_ok() {
+        let CompletionPresentation::Hide { revision, copied } = presentation;
+        if schedule_hide(revision).is_ok() {
             return Ok(CompleteResult::new(CompleteStatus::Applied, copied));
         }
 
-        let mut requests = shell.lock()?;
-        let restored = match presentation {
-            CompletionPresentation::StartNext { revision, .. } => {
-                requests.abort_start(revision).map(|_| {
-                    requests.show_outcome(
-                        take_id,
-                        VisibleOutcome::presentation_failed(copied, "could not start the next dictation"),
-                    )
-                })
-            }
-            CompletionPresentation::Hide { revision, .. } => requests.fail_close(revision, None),
-        };
+        let restored = shell.lock()?.fail_close(revision, None);
         Ok(CompleteResult::new(CompleteStatus::PresentationFailed, copied).with_request(restored))
     })();
     if let Ok(CompleteResult {
@@ -1338,41 +1332,8 @@ fn hide_panel(app: &tauri::AppHandle, revision: u64) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn schedule_close(app: &tauri::AppHandle, revision: u64, animate: bool) -> Result<(), String> {
-    on_main(app, move |app| {
-        let shell = app.state::<DictationShell>();
-        if !shell.lock()?.is_closing(revision) {
-            return Ok(());
-        }
-        if !animate {
-            return hide_panel(app, revision);
-        }
-        let window = voice_panel(app)?;
-        let delay = native_window::close(&window)?;
-        if delay.is_zero() {
-            return hide_panel(app, revision);
-        }
-        let handle = app.clone();
-        if let Err(error) = std::thread::Builder::new().spawn(move || {
-            std::thread::sleep(delay);
-            let result = on_main(&handle, move |app| hide_panel(app, revision));
-            if let Err(error) = result {
-                if let Err(error) = report_close_failure(
-                    &handle.state::<DictationShell>(),
-                    revision,
-                    None,
-                    |request| publish_panel_state(&handle, request.notification()),
-                ) {
-                    log::error!("Could not recover the voice-input panel: {error}");
-                }
-                log::error!("Could not hide the voice-input window: {error}");
-            }
-        }) {
-            native_window::restore_alpha(&window);
-            return Err(error.to_string());
-        }
-        Ok(())
-    })
+fn schedule_close(app: &tauri::AppHandle, revision: u64) -> Result<(), String> {
+    on_main(app, move |app| hide_panel(app, revision))
 }
 
 fn present_completion(app: &tauri::AppHandle, work: CompletionWork) {
@@ -1386,18 +1347,7 @@ fn present_completion(app: &tauri::AppHandle, work: CompletionWork) {
         },
         |revision| {
             #[cfg(target_os = "macos")]
-            return on_main(app, move |app| present_start(app, revision, false)).inspect_err(
-                |error| log::error!("Could not start the next voice-input take: {error}"),
-            );
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = revision;
-                Err("Voice input is unavailable.".into())
-            }
-        },
-        |revision| {
-            #[cfg(target_os = "macos")]
-            return schedule_close(app, revision, true).inspect_err(|error| {
+            return schedule_close(app, revision).inspect_err(|error| {
                 log::error!("Could not schedule the voice-input window to close: {error}")
             });
             #[cfg(not(target_os = "macos"))]
@@ -1440,7 +1390,7 @@ fn present_transition(app: &tauri::AppHandle, transition: Transition) -> Result<
             dispatch_completion(app, work);
         }
         Transition::Dismiss { revision, outcome } => {
-            if let Err(error) = schedule_close(app, revision, false) {
+            if let Err(error) = schedule_close(app, revision) {
                 report_close_failure(&shell, revision, outcome, |request| {
                     publish_panel_state(app, request.notification());
                 })?;
@@ -1667,12 +1617,11 @@ mod tests {
         take_id: u64,
         outcome: DictationOutcome,
         write: impl FnOnce(&str) -> Result<(), String>,
-        next: impl FnOnce(u64) -> Result<(), String>,
         hide: impl FnOnce(u64) -> Result<(), String>,
     ) -> CompleteResult {
         let (work, mut result) = submit(shell, take_id, outcome);
         if let Some(work) = work {
-            run_completion(shell, work, write, next, hide, |_| {});
+            run_completion(shell, work, write, hide, |_| {});
         }
         result.blocking_recv().unwrap().unwrap()
     }
@@ -1682,14 +1631,7 @@ mod tests {
         take_id: u64,
         outcome: DictationOutcome,
     ) -> CompleteResult {
-        complete(
-            shell,
-            take_id,
-            outcome,
-            no_write,
-            no_presentation,
-            no_presentation,
-        )
+        complete(shell, take_id, outcome, no_write, no_presentation)
     }
 
     fn completed(text: &str) -> DictationOutcome {
@@ -1721,6 +1663,89 @@ mod tests {
         };
         assert_eq!(outcome.kind, kind);
         outcome
+    }
+
+    #[test]
+    fn key_at_suppresses_repeats_and_recovers_after_dropped_release() {
+        let shell = DictationShell::default();
+        let mut requests = shell.lock().unwrap();
+        let t0 = std::time::Instant::now();
+        assert!(requests.key_at(ShortcutState::Pressed, t0));
+        // Key repeats arriving while held are suppressed and refresh the timestamp.
+        assert!(!requests.key_at(
+            ShortcutState::Pressed,
+            t0 + std::time::Duration::from_millis(100)
+        ));
+        assert!(!requests.key_at(
+            ShortcutState::Pressed,
+            t0 + std::time::Duration::from_millis(450)
+        ));
+        // After >= 600 ms without Released, treat as a fresh press instead of deadlocking.
+        assert!(requests.key_at(
+            ShortcutState::Pressed,
+            t0 + std::time::Duration::from_millis(1_050)
+        ));
+        assert!(!requests.key_at(
+            ShortcutState::Released,
+            t0 + std::time::Duration::from_millis(1_100)
+        ));
+        assert!(requests.key_at(
+            ShortcutState::Pressed,
+            t0 + std::time::Duration::from_millis(1_150)
+        ));
+    }
+
+    #[test]
+    fn toggle_and_stop_during_stopping_or_finishing_immediately_dismiss_and_ignore_staged() {
+        for use_shortcut in [true, false] {
+            for in_stopping in [true, false] {
+                let shell = DictationShell::default();
+                let first = start(&shell);
+                let mut staged_reply = None;
+                let transition = if in_stopping {
+                    let _ = stop_request(&shell, true);
+                    let (work, reply) = submit(&shell, first.take_id, completed("staged text"));
+                    assert!(work.is_none());
+                    staged_reply = Some(reply);
+                    let mut requests = shell.lock().unwrap();
+                    assert!(matches!(requests.phase, Phase::Stopping { .. }));
+                    if use_shortcut {
+                        requests.toggle()
+                    } else {
+                        requests.stop()
+                    }
+                } else {
+                    stop(&shell, true);
+                    let mut requests = shell.lock().unwrap();
+                    assert!(matches!(
+                        requests.phase,
+                        Phase::Finishing {
+                            writing_clipboard: false,
+                            ..
+                        }
+                    ));
+                    if use_shortcut {
+                        requests.toggle()
+                    } else {
+                        requests.stop()
+                    }
+                };
+                let Some(Transition::Dismiss { revision, outcome }) = transition else {
+                    panic!("expected immediate Dismiss");
+                };
+                assert!(outcome.is_none());
+                assert!(shell.lock().unwrap().is_closing(revision));
+                if let Some(mut reply) = staged_reply {
+                    assert_result(
+                        &reply.blocking_recv().unwrap().unwrap(),
+                        CompleteStatus::Ignored,
+                        false,
+                    );
+                }
+                assert!(shell.lock().unwrap().finish_close(revision).is_some());
+                assert_eq!(current(&shell).action, DictationAction::Idle);
+            }
+        }
     }
 
     #[test]
@@ -1822,7 +1847,6 @@ mod tests {
                     work,
                     no_write,
                     no_presentation,
-                    no_presentation,
                     |request| {
                         assert_eq!(*request, current(&shell));
                         published = Some(request.clone());
@@ -1881,7 +1905,6 @@ mod tests {
             stopped.take_id,
             DictationOutcome::Cancelled,
             no_write,
-            no_presentation,
             |revision| {
                 assert!(shell.lock().unwrap().finish_close(revision).is_some());
                 Ok(())
@@ -1921,7 +1944,6 @@ mod tests {
                 assert_eq!(current(&shell), request);
                 Ok(())
             },
-            no_presentation,
             |_| Ok(()),
             |_| {},
         );
@@ -1984,7 +2006,6 @@ mod tests {
                             written.recv().unwrap();
                             Ok(())
                         },
-                        no_presentation,
                         |revision| {
                             assert!(shell.lock().unwrap().is_closing(revision));
                             hiding.send(()).unwrap();
@@ -2016,77 +2037,23 @@ mod tests {
     }
 
     #[test]
-    fn successful_copy_starts_the_queued_take_without_hiding_and_rejects_stale_completions() {
-        let shell = DictationShell::default();
-        let first = start(&shell);
-        stop(&shell, true);
-        assert!(shell.lock().unwrap().toggle().is_none());
-        let wrote = Cell::new(false);
-
-        let result = complete(
-            &shell,
-            first.take_id,
-            completed("first take"),
-            |_| {
-                wrote.set(true);
-                Ok(())
-            },
-            |revision| {
-                assert!(wrote.get());
-                let stale = complete_without_effects(&shell, first.take_id, completed("stale"));
-                assert_result(&stale, CompleteStatus::Ignored, false);
-                run_start(&shell, revision, || Ok(()), |_| Ok(()))
-                    .map(|work| assert!(work.is_none()))
-            },
-            no_presentation,
-        );
-        assert_result(&result, CompleteStatus::Applied, true);
-
-        let next = current(&shell);
-        assert_eq!(next.action, DictationAction::Start);
-        assert!(next.take_id > first.take_id);
-        let stale = complete_without_effects(&shell, first.take_id, DictationOutcome::Cancelled);
-        assert_result(&stale, CompleteStatus::Ignored, false);
-        assert_eq!(current(&shell), next);
-    }
-
-    #[test]
-    fn empty_takes_close_or_follow_the_final_queued_intent() {
-        for queued in [true, false] {
-            for outcome in [DictationOutcome::NoSpeech, DictationOutcome::Cancelled] {
-                let shell = DictationShell::default();
-                let first = start(&shell);
-                stop(&shell, true);
-                assert!(shell.lock().unwrap().toggle().is_none());
-                if !queued {
-                    assert!(shell.lock().unwrap().toggle().is_none());
-                }
-                let result = complete(
-                    &shell,
-                    first.take_id,
-                    outcome,
-                    no_write,
-                    |revision| {
-                        assert!(queued);
-                        run_start(&shell, revision, || Ok(()), |_| Ok(()))
-                            .map(|work| assert!(work.is_none()))
-                    },
-                    |revision| {
-                        assert!(!queued);
-                        assert!(shell.lock().unwrap().finish_close(revision).is_some());
-                        Ok(())
-                    },
-                );
-                assert_result(&result, CompleteStatus::Applied, false);
-                assert_eq!(
-                    current(&shell).action,
-                    if queued {
-                        DictationAction::Start
-                    } else {
-                        DictationAction::Idle
-                    }
-                );
-            }
+    fn empty_takes_close_immediately_without_queuing() {
+        for outcome in [DictationOutcome::NoSpeech, DictationOutcome::Cancelled] {
+            let shell = DictationShell::default();
+            let first = start(&shell);
+            stop(&shell, true);
+            let result = complete(
+                &shell,
+                first.take_id,
+                outcome,
+                no_write,
+                |revision| {
+                    assert!(shell.lock().unwrap().finish_close(revision).is_some());
+                    Ok(())
+                },
+            );
+            assert_result(&result, CompleteStatus::Applied, false);
+            assert_eq!(current(&shell).action, DictationAction::Idle);
         }
     }
 
@@ -2095,7 +2062,6 @@ mod tests {
         let shell = DictationShell::default();
         let first = start(&shell);
         let stopped = stop(&shell, false);
-        assert!(shell.lock().unwrap().toggle().is_none());
         let result = complete_without_effects(&shell, first.take_id, asr_error());
         assert_result(&result, CompleteStatus::Applied, false);
         let request = current(&shell);
@@ -2174,7 +2140,6 @@ mod tests {
         .unwrap()
         .is_none());
         let mut requests = shell.lock().unwrap();
-        assert!(requests.toggle().is_none());
         assert!(requests
             .stop_for(outcome.take_id, outcome.revision)
             .is_none());
@@ -2182,7 +2147,7 @@ mod tests {
         assert!(matches!(
             requests.phase,
             Phase::Finishing {
-                queued_start: true,
+                writing_clipboard: false,
                 ..
             }
         ));
@@ -2217,7 +2182,6 @@ mod tests {
                 assert_eq!(text, "partial text");
                 Ok(())
             },
-            no_presentation,
             |revision| {
                 assert!(shell.lock().unwrap().finish_close(revision).is_some());
                 Ok(())
@@ -2249,7 +2213,6 @@ mod tests {
             completed("retry this text"),
             |_| Err("pasteboard unavailable".into()),
             no_presentation,
-            no_presentation,
         );
         assert_result(&failed, CompleteStatus::CopyFailed, false);
         let retained = current(&shell);
@@ -2263,14 +2226,12 @@ mod tests {
         let shell = DictationShell::default();
         let first = start(&shell);
         stop(&shell, false);
-        assert!(shell.lock().unwrap().toggle().is_none());
         let text = "keep this text";
         let failed = complete(
             &shell,
             first.take_id,
             completed(text),
             |_| Err("pasteboard unavailable".into()),
-            no_presentation,
             no_presentation,
         );
         assert_result(&failed, CompleteStatus::CopyFailed, false);
@@ -2326,7 +2287,6 @@ mod tests {
                 wrote.set(true);
                 Ok(())
             },
-            no_presentation,
             |revision| {
                 assert!(wrote.get());
                 assert!(shell.lock().unwrap().finish_close(revision).is_some());
@@ -2351,7 +2311,6 @@ mod tests {
                 writes.set(writes.get() + 1);
                 Ok(())
             },
-            no_presentation,
             |_| Err("hide failed".into()),
         );
         assert_result(&result, CompleteStatus::PresentationFailed, true);
@@ -2384,7 +2343,6 @@ mod tests {
                     writes.set(writes.get() + 1);
                     Ok(())
                 },
-                no_presentation,
                 |revision| {
                     close_revision = Some(revision);
                     Ok(())
@@ -2419,35 +2377,6 @@ mod tests {
     }
 
     #[test]
-    fn failed_queued_start_returns_presentation_failure_after_one_write() {
-        let shell = DictationShell::default();
-        let first = start(&shell);
-        stop(&shell, false);
-        assert!(shell.lock().unwrap().toggle().is_none());
-        let writes = Cell::new(0);
-        let result = complete(
-            &shell,
-            first.take_id,
-            completed("already copied"),
-            |_| {
-                writes.set(writes.get() + 1);
-                Ok(())
-            },
-            |_| Err("start dispatch failed".into()),
-            no_presentation,
-        );
-        assert_result(&result, CompleteStatus::PresentationFailed, true);
-        let outcome = current(&shell);
-        assert_eq!(result.request, Some(outcome.clone()));
-        assert_eq!(outcome.take_id, first.take_id);
-        assert!(visible(&outcome, VisibleOutcomeKind::CopiedPresentationFailed).copied);
-        let duplicate =
-            complete_without_effects(&shell, first.take_id, completed("already copied"));
-        assert_result(&duplicate, CompleteStatus::Ignored, true);
-        assert_eq!(writes.get(), 1);
-    }
-
-    #[test]
     fn starting_during_close_invalidates_the_old_fade_and_hide_failure() {
         let shell = DictationShell::default();
         let first = start(&shell);
@@ -2458,7 +2387,6 @@ mod tests {
             first.take_id,
             DictationOutcome::Cancelled,
             no_write,
-            no_presentation,
             |revision| {
                 closing = Some(revision);
                 Ok(())
@@ -2502,7 +2430,6 @@ mod tests {
                 assert_eq!(text.len(), MAX_CLIPBOARD_BYTES);
                 Ok(())
             },
-            no_presentation,
             |_| Ok(()),
         );
         assert_result(&result, CompleteStatus::Applied, true);

@@ -2,18 +2,15 @@ import { describe, expect, it } from "vitest";
 import {
   applyGrouping,
   applyPiece,
-  applyRegroup,
   applyWindowResult,
   beginGrouping,
   confirmLive,
   editParagraph,
   emptyTranscript,
   groupingRequest,
-  nextRegroupChunk,
   nextWindow,
   paragraphCheck,
   paragraphSentences,
-  paragraphText,
   storableTranscript,
   type TranscriptState,
 } from "./liveTranscript";
@@ -119,7 +116,7 @@ describe("paragraphs by content", () => {
     expect(texts(next)).toEqual([["A.", "B."], ["C."]]);
   });
 
-  it("an edited paragraph is never grouped, live or after Stop", () => {
+  it("an edited paragraph is never grouped", () => {
     let state = confirmSentences(grouped(), ["A.", "B."]);
     state = applyGrouping(state, groupingRequest(state)!, { starts: [0, 1] });
     state = confirmSentences(state, ["C.", "D."]);
@@ -128,46 +125,6 @@ describe("paragraphs by content", () => {
     const edited = editParagraph(state, state.paragraphs[1]!.id, "My own words.");
     expect(applyGrouping(edited, request, { starts: [0, 1] }).paragraphs).toEqual(edited.paragraphs);
     expect(groupingRequest(edited)).toBeNull();
-
-    let after = confirmSentences(grouped(), ["A.", "B.", "C.", "D.", "E.", "F."]);
-    after = applyGrouping(after, groupingRequest(after)!, { starts: [0, 2, 4] });
-    after = editParagraph(after, after.paragraphs[1]!.id, "Edited.");
-    const chunk = nextRegroupChunk(after)!;
-    expect(chunk).toMatchObject({ chunkStart: 0, sentences: ["A.", "B."] });
-    expect(nextRegroupChunk(after, chunk.endMs)).toMatchObject({ chunkStart: 2, sentences: ["E.", "F."] });
-    const regrouped = applyRegroup(after, 0, chunk.sentenceIds, { starts: [0, 1] });
-    expect(regrouped.paragraphs[2]).toBe(after.paragraphs[1]);
-    expect(paragraphText(regrouped, regrouped.paragraphs[2]!)).toBe("Edited.");
-    // A run that includes an edited paragraph is refused.
-    const all = after.paragraphs.flatMap((p) => p.sentenceIds).slice(0, 4);
-    expect(applyRegroup(after, 0, all, { starts: [0, 1, 2] }).paragraphs).toEqual(after.paragraphs);
-  });
-
-  it("regroup chunks start at paragraph starts and hold at most the limit", () => {
-    let state = confirmSentences(grouped(), numbered(10));
-    state = applyGrouping(state, groupingRequest(state)!, { starts: [0, 3, 6] });
-    const first = nextRegroupChunk(state, 0, 7)!;
-    expect(first.chunkStart).toBe(0);
-    expect(first.sentences).toHaveLength(6);
-    const second = nextRegroupChunk(state, first.endMs, 7)!;
-    expect(second.chunkStart).toBe(2);
-    expect(second.sentences).toEqual(["S7.", "S8.", "S9.", "S10."]);
-    expect(second.before).toBe("S4. S5. S6.");
-    expect(nextRegroupChunk(state, second.endMs, 7)).toBeNull();
-
-    const result = applyRegroup(state, 0, first.sentenceIds, { starts: [0, 1, 5] });
-    expect(texts(result).slice(0, 3)).toEqual([["S1."], ["S2.", "S3.", "S4.", "S5."], ["S6."]]);
-    expect(result.paragraphs.map((p) => p.id).slice(0, 3)).toEqual(["p-10", "p-1010", "p-5010"]);
-    expect(result.paragraphs.slice(0, 3).every((p) => p.frozen)).toBe(true);
-  });
-
-  it("a failed regroup changes nothing but the grouping state", () => {
-    let state = confirmSentences(grouped(), ["A.", "B.", "C."]);
-    state = applyGrouping(state, groupingRequest(state)!, { starts: [0, 1] });
-    const chunk = nextRegroupChunk(state)!;
-    const failed = applyRegroup(state, chunk.chunkStart, chunk.sentenceIds, { error: "no" });
-    expect({ ...failed, grouping: state.grouping }).toEqual(state);
-    expect(failed.grouping.state).toBe("failed");
   });
 
   it("a grouping request in flight when the app closes is forgotten", () => {

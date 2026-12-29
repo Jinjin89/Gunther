@@ -34,7 +34,6 @@ import { encodePcm16, pcm16Length } from "../services/pcm";
 import {
   applyGrouping,
   applyLiveEvent,
-  applyRegroup,
   applyRetry,
   applyWindowResult,
   beginCheck,
@@ -46,12 +45,10 @@ import {
   hasTranscriptContent,
   groupingRequest,
   decodeTranscriptState,
-  nextRegroupChunk,
   nextWindow,
   renderTranscript,
   retryRange,
   storableTranscript,
-  textBefore,
   tokenize,
   transcriptFromText,
   type GroupingOutcome,
@@ -381,7 +378,19 @@ export const LectureRecorder = forwardRef<LectureRecorderHandle, LectureRecorder
   }, [workspaceId]);
   const [phase, setPhase] = useState<RecorderPhase>("idle");
   const [seconds, setSeconds] = useState(0);
-  const [level, setLevel] = useState(0);
+  const meterRef = useRef<HTMLDivElement>(null);
+  const meterRafRef = useRef<number | null>(null);
+  const startMeterRef = useRef<(() => void) | null>(null);
+  const lastMeterAtRef = useRef(0);
+  const setMeterLevel = useCallback((value: number, force = false) => {
+    const el = meterRef.current;
+    if (!el) return;
+    const now = performance.now();
+    if (!force && now - lastMeterAtRef.current < 60) return;
+    lastMeterAtRef.current = now;
+    const clamped = Math.max(0, Math.min(1, value));
+    el.style.setProperty("--level", clamped.toFixed(3));
+  }, []);
   const [transcript, setTranscript] = useState("");
   const [segments, setSegments] = useState<TranscriptState>(emptyTranscript);
   // What is saved of the transcript changes only when settled text does, not with every
@@ -443,13 +452,13 @@ export const LectureRecorder = forwardRef<LectureRecorderHandle, LectureRecorder
   const checkAgainRef = useRef(false);
   const checkLoopRef = useRef<Promise<void> | null>(null);
   const closingRef = useRef(false);
+  const pauseGenRef = useRef(0);
   const skipRef = useRef(false);
   const transcriptWorkRef = useRef(new AbortController());
   const groupLoopRef = useRef<Promise<void> | null>(null);
-  const groupRetryRef = useRef<(() => Promise<void>) | null>(null);
   const titleRef = useRef(title);
   titleRef.current = title;
-  const flushWaitersRef = useRef<{ untilMs: number; done: () => void }[]>([]);
+  const flushWaitersRef = useRef<{ expectedMs: number; done: () => void }[]>([]);
   const reconnectTimerRef = useRef<number | null>(null);
   const reconnectAttemptsRef = useRef(0);
   const transcriptionEnabledRef = useRef(true);
@@ -655,7 +664,7 @@ export const LectureRecorder = forwardRef<LectureRecorderHandle, LectureRecorder
         startMs: range.startMs,
         endMs: range.endMs,
         pass,
-        context: { terms, before: textBefore(segmentsRef.current, range.startMs) },
+        context: { terms, before: "", after: "" },
       }, signal);
       return { text: answer.text, sentences: answer.sentences, model: answer.model };
     } catch (reason) {
@@ -694,7 +703,7 @@ export const LectureRecorder = forwardRef<LectureRecorderHandle, LectureRecorder
   };
 
   /** Ask the Analysis model where paragraphs start among these sentences. */
-  const askParagraphs = async (sentences: string[], before: string, pass: "live" | "regroup", signal: AbortSignal): Promise<GroupingOutcome> => {
+  const askParagraphs = async (sentences: string[], before: string, pass: "live", signal: AbortSignal): Promise<GroupingOutcome> => {
     const id = recordingSessionRef.current?.id;
     if (!id) return { error: "The recording is not saved yet." };
     try {
@@ -736,40 +745,9 @@ export const LectureRecorder = forwardRef<LectureRecorderHandle, LectureRecorder
     });
   };
 
-  /** After a grouping failed: send the same sentences again (or the regroup, from where it stopped). */
+  /** After a grouping failed: send the same sentences again. */
   const retryGrouping = () => {
-    const retry = groupRetryRef.current;
-    groupRetryRef.current = null;
-    void (retry ? retry() : pumpGrouping());
-  };
-
-  /** After Stop: group the whole transcript again, in runs that start at a paragraph start and end before an edited one. */
-  const regroupTranscript = async (fromMs = 0): Promise<void> => {
-    const signal = transcriptWorkRef.current.signal;
-    let cursor = fromMs;
-    for (let guard = 0; guard < 1_000; guard += 1) {
-      if (skipRef.current || signal.aborted || segmentsRef.current.grouping.state === "off") return;
-      const chunk = nextRegroupChunk(segmentsRef.current, cursor);
-      if (!chunk) return;
-      commitTranscript(beginGrouping(segmentsRef.current));
-      const outcome = await askParagraphs(chunk.sentences, chunk.before, "regroup", signal);
-      if (signal.aborted) return;
-      if (skipRef.current) {
-        commitTranscript({ ...segmentsRef.current, grouping: { state: "idle" } });
-        return;
-      }
-      // Find the run again: something may have been retried or edited while the model worked.
-      const now = segmentsRef.current;
-      const first = chunk.sentenceIds[0];
-      const at = now.paragraphs.findIndex((paragraph) => paragraph.sentenceIds[0] === first);
-      commitTranscript(applyRegroup(now, at, chunk.sentenceIds, outcome));
-      if ("error" in outcome) {
-        const from = cursor;
-        groupRetryRef.current = () => regroupTranscript(from);
-        return;
-      }
-      cursor = chunk.endMs;
-    }
+    void pumpGrouping();
   };
 
   /** Pause and Stop: listen to what is left, then confirm anything still live as it is. */
@@ -797,7 +775,7 @@ export const LectureRecorder = forwardRef<LectureRecorderHandle, LectureRecorder
     transcriptWorkRef.current.abort();
     // Pasted or typed text lives outside the sentence state and must stay intact.
     if (hasTranscriptContent(segmentsRef.current)) {
-      commitTranscript(confirmLive(storableTranscript(segmentsRef.current), { closing: true }));
+      commitTranscript(storableTranscript(confirmLive(segmentsRef.current, { closing: true })));
     }
     setFinalizing(false);
     socketRef.current?.close();
@@ -806,25 +784,46 @@ export const LectureRecorder = forwardRef<LectureRecorderHandle, LectureRecorder
   };
 
   const releaseFlushWaiters = (untilMs = Number.POSITIVE_INFINITY) => {
-    const ready = flushWaitersRef.current.filter((waiter) => waiter.untilMs <= untilMs + 250);
-    flushWaitersRef.current = flushWaitersRef.current.filter((waiter) => !ready.includes(waiter));
-    ready.forEach((waiter) => waiter.done());
+    if (!Number.isFinite(untilMs)) {
+      const ready = flushWaitersRef.current.splice(0);
+      ready.forEach((waiter) => waiter.done());
+      return;
+    }
+    // Match each transcript.flushed in strict FIFO order to the oldest waiter with a tight
+    // rounding tolerance so a delayed Pause ack can never satisfy a later Stop commit.
+    const oldest = flushWaitersRef.current[0];
+    if (oldest && untilMs >= oldest.expectedMs - 20) {
+      flushWaitersRef.current.shift();
+      oldest.done();
+    }
   };
 
   /** Ask the backend to finish the sentence being heard, and wait (a while) for its answer. */
   const commitAndWait = (socket: WebSocket) => new Promise<void>((resolve) => {
-    const waiter = { untilMs: currentClockMs(), done: () => { window.clearTimeout(timer); resolve(); } };
+    const waiter = { expectedMs: currentClockMs(), done: () => { window.clearTimeout(timer); resolve(); } };
     const timer = window.setTimeout(() => {
       flushWaitersRef.current = flushWaitersRef.current.filter((item) => item !== waiter);
       resolve();
     }, FLUSH_WAIT_MS);
     flushWaitersRef.current.push(waiter);
-    commitLiveAudio(socket);
+    try {
+      commitLiveAudio(socket);
+    } catch {
+      window.clearTimeout(timer);
+      flushWaitersRef.current = flushWaitersRef.current.filter((item) => item !== waiter);
+      resolve();
+    }
   });
 
   const closeAudioPipeline = useCallback(() => {
     microphoneRequestRef.current?.abort();
     microphoneRequestRef.current = null;
+    if (meterRafRef.current !== null) {
+      window.cancelAnimationFrame(meterRafRef.current);
+      meterRafRef.current = null;
+    }
+    startMeterRef.current = null;
+    setMeterLevel(0, true);
     if (timerRef.current) window.clearInterval(timerRef.current);
     timerRef.current = null;
     processorRef.current?.disconnect();
@@ -833,7 +832,7 @@ export const LectureRecorder = forwardRef<LectureRecorderHandle, LectureRecorder
     audioContextRef.current = null;
     if (streamRef.current) stopMediaStream(streamRef.current);
     streamRef.current = null;
-  }, []);
+  }, [setMeterLevel]);
 
   const stopTranscriptionReconnect = useCallback(() => {
     transcriptionEnabledRef.current = false;
@@ -850,14 +849,42 @@ export const LectureRecorder = forwardRef<LectureRecorderHandle, LectureRecorder
     while (sent.length > 1 && item.offsetMs - sent[0]!.offsetMs > SENT_AUDIO_MS) sent.shift();
   };
 
+  const slicePendingAudio = (item: PendingAudio, fromMs: number): PendingAudio | null => {
+    if (item.offsetMs >= fromMs) return item;
+    if (Math.floor(item.offsetMs + item.ms) <= fromMs) return null;
+    try {
+      const binary = window.atob(item.audio);
+      const totalSamples = Math.floor(binary.length / 2);
+      if (totalSamples <= 0) return item;
+      const skipSamples = Math.min(
+        totalSamples,
+        Math.max(0, Math.round(((fromMs - item.offsetMs) * LIVE_RATE) / 1_000)),
+      );
+      if (skipSamples >= totalSamples) return null;
+      if (skipSamples === 0) return item;
+      const remaining = binary.slice(skipSamples * 2);
+      const remainingSamples = totalSamples - skipSamples;
+      return {
+        audio: window.btoa(remaining),
+        offsetMs: item.offsetMs + Math.round((skipSamples * 1_000) / LIVE_RATE),
+        ms: (remainingSamples * 1_000) / LIVE_RATE,
+      };
+    } catch {
+      return item;
+    }
+  };
+
   /**
    * The connection dropped: audio sent after the last sentence the backend finished may never
-   * have been heard. Put it back in front of the queue; the backend drops what it already has.
+   * have been heard. Put it back in front of the queue; slice straddling frames so the already
+   * heard prefix is not replayed.
    */
   const requeueUnheardAudio = () => {
     const state = segmentsRef.current;
     const heardUntil = state.live.reduce((end, sentence) => Math.max(end, sentence.endMs), state.confirmedUntilMs);
-    const unheard = sentPcmRef.current.filter((item) => item.offsetMs >= heardUntil);
+    const unheard = sentPcmRef.current
+      .map((item) => slicePendingAudio(item, heardUntil))
+      .filter((item): item is PendingAudio => item !== null);
     sentPcmRef.current = [];
     if (!unheard.length) return;
     const queued = new Set(pendingPcmRef.current.map((item) => item.offsetMs));
@@ -896,7 +923,12 @@ export const LectureRecorder = forwardRef<LectureRecorderHandle, LectureRecorder
     const reconnecting = reconnectAttemptsRef.current > 0;
     // Audio captured while the socket opened goes first, in order, before anything new.
     const sendQueued = () => {
-      const sent = flushAudio(pendingPcmRef.current, (item) => sendAudio(socket, item));
+      let sent = 0;
+      try {
+        sent = flushAudio(pendingPcmRef.current, (item) => sendAudio(socket, item));
+      } catch {
+        return;
+      }
       if (sent && reconnecting) setNotice("Live transcription reconnected and caught up with buffered audio.");
     };
     socket.onopen = sendQueued;
@@ -1209,8 +1241,8 @@ export const LectureRecorder = forwardRef<LectureRecorderHandle, LectureRecorder
     groupLoopRef.current = null;
     skipRef.current = false;
     closingRef.current = false;
+    pauseGenRef.current += 1;
     checkAgainRef.current = false;
-    groupRetryRef.current = null;
     setGroupHint(false);
     sentPcmRef.current = [];
     flushWaitersRef.current = [];
@@ -1413,15 +1445,22 @@ export const LectureRecorder = forwardRef<LectureRecorderHandle, LectureRecorder
       source.connect(processor);
       processor.connect(audioContext.destination);
       const samples = new Uint8Array(analyser.frequencyBinCount);
-      const meter = () => {
-        if (!streamRef.current) return;
-        analyser.getByteTimeDomainData(samples);
-        let energy = 0;
-        samples.forEach((sample) => { energy += ((sample - 128) / 128) ** 2; });
-        setLevel(Math.min(1, Math.sqrt(energy / samples.length) * 3.4));
-        window.requestAnimationFrame(meter);
+      const startMeter = () => {
+        if (meterRafRef.current !== null) window.cancelAnimationFrame(meterRafRef.current);
+        const meter = () => {
+          if (!streamRef.current || phaseRef.current !== "recording") {
+            meterRafRef.current = null;
+            return;
+          }
+          analyser.getByteTimeDomainData(samples);
+          let energy = 0;
+          samples.forEach((sample) => { energy += ((sample - 128) / 128) ** 2; });
+          setMeterLevel(Math.sqrt(energy / samples.length) * 3.4);
+          meterRafRef.current = window.requestAnimationFrame(meter);
+        };
+        meterRafRef.current = window.requestAnimationFrame(meter);
       };
-      window.requestAnimationFrame(meter);
+      startMeterRef.current = startMeter;
       processor.onaudioprocess = (event) => {
         if (phaseRef.current !== "recording") return;
         const channel = event.inputBuffer.getChannelData(0);
@@ -1450,6 +1489,7 @@ export const LectureRecorder = forwardRef<LectureRecorderHandle, LectureRecorder
         setNotice("Recovered and flushed the saved recording before continuing.");
       }
       updatePhase("recording");
+      startMeter();
       timerRef.current = window.setInterval(() => {
         if (phaseRef.current === "recording") syncRecordingTime();
       }, 1_000);
@@ -1483,6 +1523,7 @@ export const LectureRecorder = forwardRef<LectureRecorderHandle, LectureRecorder
   const pause = () => {
     syncRecordingTime();
     const signal = transcriptWorkRef.current.signal;
+    const gen = pauseGenRef.current;
     const socket = socketRef.current;
     // The sentence being said is finished; once the backend says so, everything is confirmed.
     const heard = socket?.readyState === WebSocket.OPEN && transcriptionEnabledRef.current
@@ -1491,53 +1532,72 @@ export const LectureRecorder = forwardRef<LectureRecorderHandle, LectureRecorder
     if (recorderRef.current?.state === "recording") recorderRef.current.requestData();
     recorderRef.current?.pause();
     void audioContextRef.current?.suspend();
+    if (meterRafRef.current !== null) {
+      window.cancelAnimationFrame(meterRafRef.current);
+      meterRafRef.current = null;
+    }
+    setMeterLevel(0, true);
     updatePhase("paused");
     void queueCheckpoint();
     void heard.then(async () => {
-      if (signal.aborted) return;
+      if (signal.aborted || pauseGenRef.current !== gen || phaseRef.current !== "paused") return;
       await settleTranscript();
-      if (signal.aborted) return;
-      // Resumed meanwhile: what is live now belongs to the recording that goes on.
-      if (phaseRef.current === "paused") closeOutTranscript();
+      if (signal.aborted || pauseGenRef.current !== gen || phaseRef.current !== "paused") return;
+      closeOutTranscript();
       void queueCheckpoint();
     });
   };
 
   const resume = () => {
+    pauseGenRef.current += 1;
     closingRef.current = false;
     recorderRef.current?.resume();
     void audioContextRef.current?.resume();
     updatePhase("recording");
+    startMeterRef.current?.();
   };
 
   const stop = () => {
+    pauseGenRef.current += 1;
     syncRecordingTime();
     const signal = transcriptWorkRef.current.signal;
     const transcriptionSocket = socketRef.current;
     let heard = Promise.resolve();
     if (transcriptionSocket?.readyState === WebSocket.OPEN && transcriptionEnabledRef.current) {
-      pendingPcmRef.current.splice(0).forEach((item) => sendAudio(transcriptionSocket, item));
-      heard = commitAndWait(transcriptionSocket);
-    } else transcriptionSocket?.close();
+      try {
+        flushAudio(pendingPcmRef.current, (item) => sendAudio(transcriptionSocket, item));
+        heard = commitAndWait(transcriptionSocket);
+      } catch {
+        // Socket closed/threw while stopping: never block stopping the recorder or closing audio.
+      }
+    } else {
+      try {
+        transcriptionSocket?.close();
+      } catch {
+        // Ignore close errors on already-failed sockets.
+      }
+    }
     stopTranscriptionReconnect();
     // Transcript work can continue during review. Only durable audio gates Save;
     // prepareSave freezes whatever text is ready when the user chooses to save.
     setFinalizing(true);
     void heard.then(async () => {
       if (signal.aborted) return;
-      transcriptionSocket?.close();
+      try {
+        transcriptionSocket?.close();
+      } catch {
+        // Ignore close errors on already-closed sockets.
+      }
       await settleTranscript();
       if (signal.aborted) return;
       closeOutTranscript();
-      // The last live grouping, then one pass over the whole talk (Skip keeps the live grouping).
+      // Finish the open tail paragraph without reshuffling earlier finished paragraphs from 00:00.
       await pumpGrouping();
-      if (signal.aborted) return;
-      await regroupTranscript();
       if (!signal.aborted) setFinalizing(false);
     });
     if (recorderRef.current?.state !== "inactive") recorderRef.current?.stop();
     closeAudioPipeline();
-    setLevel(0);
+    setMeterLevel(0, true);
     updatePhase("stopped");
   };
 
@@ -1638,6 +1698,7 @@ export const LectureRecorder = forwardRef<LectureRecorderHandle, LectureRecorder
     checkLoopRef.current = null;
     groupLoopRef.current = null;
     skipRef.current = false;
+    pauseGenRef.current += 1;
     setFinalizing(false);
     socketRef.current?.close();
     socketRef.current = null;
@@ -1675,7 +1736,7 @@ export const LectureRecorder = forwardRef<LectureRecorderHandle, LectureRecorder
     setAudioType(draft.recording.contentType);
     setAudioUrl(recordingAssetUrl(draft.recording.id));
     setPersistence("recovering");
-    setLevel(0);
+    setMeterLevel(0, true);
     setNotice("Recovering the server checkpoint and saved audio…");
     updatePhase("stopped");
     void (async () => {
@@ -1835,7 +1896,10 @@ export const LectureRecorder = forwardRef<LectureRecorderHandle, LectureRecorder
   const downloadExtension = savedRecording?.fileName.split(".").pop() || (audioType.includes("mp4") ? "m4a" : "webm");
   // Words the way word processors count them: each Chinese or Japanese character is one, the
   // [mm:ss] times are not words.
-  const transcriptWords = tokenize(transcript.replace(/\[\d{1,2}:\d{2}(?::\d{2})?\]/g, " ")).length;
+  const transcriptWords = useMemo(
+    () => tokenize(transcript.replace(/\[\d{1,2}:\d{2}(?::\d{2})?\]/g, " ")).length,
+    [transcript],
+  );
   useEffect(() => {
     onActiveChange?.(capturing);
   }, [capturing, onActiveChange]);
@@ -1913,8 +1977,16 @@ export const LectureRecorder = forwardRef<LectureRecorderHandle, LectureRecorder
 
   return <section className={`lecture-recorder is-${phase}`}>
     <div className="lecture-stage">
-      <div className="lecture-meter" aria-label={`Microphone level ${Math.round(level * 100)} percent`}>
-        {Array.from({ length: 36 }, (_, index) => <i key={index} style={{ transform: `scaleY(${Math.max(.08, Math.min(1, level * 1.8 - Math.abs(index - 18) / 42))})` }} />)}
+      <div className="lecture-meter" ref={meterRef} aria-label="Microphone level">
+        {Array.from({ length: 36 }, (_, index) => (
+          <i
+            key={index}
+            style={{
+              ["--dist" as string]: (Math.abs(index - 18) / 42).toFixed(4),
+              transform: "scaleY(clamp(0.08, calc(var(--level, 0) * 1.8 - var(--dist)), 1))",
+            }}
+          />
+        ))}
       </div>
       <div className="lecture-clock"><span className={active ? "is-live" : ""} /><strong>{formatTime(seconds)}</strong><small>{phase === "recording" ? "Listening" : phase === "paused" ? "Paused" : phase === "requesting" ? "Opening microphone…" : phase === "importing" ? "Importing audio…" : recordingLabel}</small></div>
       <div className="lecture-controls">

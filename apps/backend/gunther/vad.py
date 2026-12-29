@@ -122,7 +122,7 @@ class Segmenter:
         threshold: float = 0.5,
         negative_margin: float = 0.15,
         min_silence_ms: int = 500,
-        max_piece_ms: int = 15_000,
+        max_piece_ms: int = 10_000,
         cap_window_ms: int = 2_000,
         min_piece_ms: int = 1_000,
         pad_ms: int = 200,
@@ -228,6 +228,10 @@ class Segmenter:
             ):
                 self._close(self._quiet_from, True, pieces, self._frames * FRAME_BYTES)
                 return
+        else:
+            # Hysteresis band [negative, threshold): continuing speech, reset quiet run.
+            self._last_speech = index
+            self._quiet_from = None
         if index + 1 - self._open >= self._max_frames:
             self._cut_at_quietest(index, pieces)
 

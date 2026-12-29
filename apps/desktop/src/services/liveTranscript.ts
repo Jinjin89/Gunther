@@ -61,6 +61,8 @@ export interface TranscriptState {
   gaps: TranscriptGap[];
   /** End of a window whose whole result was held back; the next window waits for more audio. */
   heldEndMs?: number | undefined;
+  /** Original pieceIds whose non-empty drafts were promoted as `<id>.draft` (suppresses late duplicate finals). */
+  promotedPieceIds?: string[] | undefined;
 }
 
 /** What the backend sends for one piece of live text (``transcript.piece``). */
@@ -93,7 +95,7 @@ export interface WindowRules {
   wholeWindowMs: number;
 }
 
-export const DEFAULT_RULES: WindowRules = { windowMs: 60_000, maxWindowMs: 180_000, wholeWindowMs: 150_000 };
+export const DEFAULT_RULES: WindowRules = { windowMs: 60_000, maxWindowMs: 180_000, wholeWindowMs: 45_000 };
 
 /** Live sentences that end this close after a cut belong to the text before it (timing jitter). */
 const CUT_TOLERANCE_MS = 250;
@@ -160,6 +162,8 @@ export function decodeTranscriptState(value: unknown): TranscriptState | null {
   if (draft !== null && (typeof draft.pieceId !== "string" || typeof draft.text !== "string" || !Number.isFinite(draft.startMs))) return null;
   if (checking !== null && !hasTimes(checking)) return null;
   if (state.heldEndMs !== undefined && !Number.isFinite(state.heldEndMs)) return null;
+  if (state.promotedPieceIds !== undefined
+      && (!Array.isArray(state.promotedPieceIds) || !state.promotedPieceIds.every((id) => typeof id === "string"))) return null;
   return { ...state, version: 1, sentences, windows, paragraphs, live, gaps, confirmedUntilMs, draft, checking, grouping };
 }
 
@@ -321,12 +325,40 @@ export function changedRanges(before: string, afterSentences: string[]): [number
 
 // Live text ----------------------------------------------------------------------
 
+/** Promote a non-empty draft into `live` under `<pieceId>.draft` and record its id to suppress late finals. */
+function promoteDraft(state: TranscriptState, draft: LiveDraft, endMs: number): TranscriptState {
+  const text = draft.text.trim();
+  if (!text) return { ...state, draft: null };
+  const id = `${draft.pieceId}.draft`;
+  const alreadyLive = state.live.some((sentence) => sentence.id === id);
+  const alreadyPromoted = state.promotedPieceIds?.includes(draft.pieceId) ?? false;
+  const promotedPieceIds = alreadyPromoted
+    ? state.promotedPieceIds
+    : [...(state.promotedPieceIds ?? []), draft.pieceId];
+  const live = alreadyLive || endMs <= state.confirmedUntilMs
+    ? state.live
+    : [...state.live, { id, startMs: draft.startMs, endMs, text }]
+      .sort((left, right) => left.startMs - right.startMs);
+  return { ...state, live, draft: null, promotedPieceIds };
+}
+
 /** A piece from the socket: a draft replaces the grey tail, a final adds its sentences. */
 export function applyPiece(state: TranscriptState, event: PieceEvent): TranscriptState {
   if (!event.final) {
     const text = event.text.trim();
-    const draft = text ? { pieceId: event.id, startMs: event.start_ms, text } : null;
-    return { ...state, draft };
+    // Ignore empty partials so a late empty partial never wipes a newer active draft.
+    if (!text) return state;
+    let base = state;
+    // Only promote a superseded draft when the new partial starts strictly forward/disjoint;
+    // a reconnect partial overlapping the same start replaces the draft in place.
+    if (base.draft && base.draft.pieceId !== event.id && event.start_ms > base.draft.startMs + CUT_TOLERANCE_MS) {
+      base = promoteDraft(base, base.draft, Math.max(base.draft.startMs, event.start_ms));
+    }
+    return { ...base, draft: { pieceId: event.id, startMs: event.start_ms, text } };
+  }
+  // Ignore a delayed real final whose draft was already promoted under `<id>.draft`.
+  if (state.promotedPieceIds?.includes(event.id) || state.live.some((sentence) => sentence.id === `${event.id}.draft`)) {
+    return state;
   }
   const timed = event.sentences?.length
     ? event.sentences
@@ -343,7 +375,19 @@ export function applyPiece(state: TranscriptState, event: PieceEvent): Transcrip
     added.push({ id, startMs: item.start_ms, endMs: item.end_ms, text });
   });
   const live = [...state.live, ...added].sort((left, right) => left.startMs - right.startMs);
-  const draft = state.draft && state.draft.pieceId === event.id ? null : state.draft;
+  // Never wipe a non-empty live draft on an empty final event (failure/reconnect/empty provider final).
+  // Clear when the piece id matches OR when an incoming non-empty final sentence covers/overlaps the draft start
+  // (e.g. reconnect replay arriving under a new server piece tag).
+  const hasFinalContent = timed.some((item) => item.text.trim().length > 0);
+  const draftCovered = Boolean(
+    hasFinalContent && state.draft && (
+      state.draft.pieceId === event.id
+      || timed.some((item) => item.text.trim().length > 0
+        && item.start_ms <= state.draft!.startMs + CUT_TOLERANCE_MS
+        && item.end_ms > state.draft!.startMs)
+    ),
+  );
+  const draft = draftCovered ? null : state.draft;
   return { ...state, live, draft };
 }
 
@@ -536,6 +580,18 @@ export function confirmLive(
   options: { closing?: boolean | undefined; rules?: WindowRules | undefined } = {},
 ): TranscriptState {
   let current = state;
+  // Promote any non-empty draft before confirming on Pause / Stop / Keep current text
+  // so unfinalized speech is never discarded.
+  if (options.closing && current.draft && current.draft.text.trim()) {
+    const promoted = current.draft;
+    const minEnd = current.confirmedUntilMs + CUT_TOLERANCE_MS + 1;
+    const endMs = Math.max(
+      promoted.startMs,
+      ...current.live.map((sentence) => sentence.endMs),
+      minEnd,
+    );
+    current = promoteDraft(current, promoted, endMs);
+  }
   for (let guard = 0; guard < 10_000; guard += 1) {
     const window = nextWindow(current, options.rules ?? DEFAULT_RULES, { closing: options.closing });
     if (!window) break;
@@ -550,8 +606,6 @@ export function confirmLive(
 
 /** The pool a grouping request may hold: past this, the oldest sentences are frozen first. */
 export const GROUPING_POOL = { sentences: 60, chars: 6_000 };
-/** The most sentences one request may hold (the backend's limit); the regroup is chunked to it. */
-export const GROUPING_REQUEST_MAX = 300;
 /** How much of the paragraph before a request is sent as context. */
 const BEFORE_CHARS = 400;
 
@@ -653,91 +707,6 @@ export function applyGrouping(state: TranscriptState, request: GroupingRequest, 
   parts[parts.length - 1]!.push(...pick(open.sentenceIds.slice(at + sent.length)));
   const made = parts.filter((part) => part.length).map((part, index, all) => ({ ...paragraphOf(part), frozen: index < all.length - 1 }));
   return { ...state, paragraphs: [...state.paragraphs.slice(0, -1), ...made], grouping: { state: "idle" } };
-}
-
-/** A run of paragraphs to group again after Stop. */
-export interface RegroupChunk {
-  /** Index in `paragraphs` of the run's first paragraph. */
-  chunkStart: number;
-  sentenceIds: string[];
-  sentences: string[];
-  before: string;
-  /** Just past the start of the run's last sentence: ask for the next chunk from here. */
-  endMs: number;
-}
-
-/**
- * The first run of paragraphs that starts at or after `fromMs`, to group again: at most
- * `max` sentences, beginning at a paragraph start and ending before a paragraph the user
- * edited. Edited paragraphs are never in a run. Runs of one sentence are skipped.
- */
-export function nextRegroupChunk(state: TranscriptState, fromMs = 0, max = GROUPING_REQUEST_MAX): RegroupChunk | null {
-  const sentencesOf = state.paragraphs.map((paragraph) => paragraphSentences(state, paragraph));
-  let index = 0;
-  while (index < state.paragraphs.length) {
-    const paragraph = state.paragraphs[index]!;
-    const own = sentencesOf[index]!;
-    if (paragraph.edited !== undefined || !own.length || own[0]!.startMs < fromMs || own.length > max) {
-      index += 1;
-      continue;
-    }
-    let end = index;
-    let count = 0;
-    while (end < state.paragraphs.length && state.paragraphs[end]!.edited === undefined && count + sentencesOf[end]!.length <= max) {
-      count += sentencesOf[end]!.length;
-      end += 1;
-    }
-    const run = sentencesOf.slice(index, end).flat();
-    if (run.length < 2) {
-      index = Math.max(end, index + 1);
-      continue;
-    }
-    const previous = index > 0 ? paragraphText(state, state.paragraphs[index - 1]!) : "";
-    return {
-      chunkStart: index,
-      sentenceIds: run.map((sentence) => sentence.id),
-      sentences: run.map((sentence) => sentence.text),
-      before: tail(previous),
-      endMs: run.at(-1)!.startMs + 1,
-    };
-  }
-  return null;
-}
-
-/**
- * After Stop: split a run of paragraphs again where the answer says; every new paragraph is
- * frozen. The run must still be exactly those paragraphs and none edited, else nothing
- * changes (an edited paragraph is never merged, split or moved). A failure changes nothing
- * but `grouping`.
- */
-export function applyRegroup(
-  state: TranscriptState,
-  chunkStart: number,
-  chunkSentenceIds: string[],
-  outcome: GroupingOutcome,
-): TranscriptState {
-  if ("error" in outcome) return failedGrouping(state, outcome.error);
-  const idle: TranscriptState = { ...state, grouping: { state: "idle" } };
-  const involved: TranscriptParagraph[] = [];
-  let count = 0;
-  for (let index = chunkStart; index < state.paragraphs.length && count < chunkSentenceIds.length; index += 1) {
-    const paragraph = state.paragraphs[index]!;
-    if (paragraph.edited !== undefined) return idle;
-    involved.push(paragraph);
-    count += paragraph.sentenceIds.length;
-  }
-  const ids = involved.flatMap((paragraph) => paragraph.sentenceIds);
-  if (ids.length !== chunkSentenceIds.length || ids.some((id, index) => id !== chunkSentenceIds[index])) return idle;
-  const byId = sentenceById(state);
-  const sentences = ids.flatMap((id) => byId.get(id) ?? []);
-  if (sentences.length !== ids.length) return idle;
-  const starts = cleanStarts(outcome.starts, sentences.length);
-  const made = starts.map((start, index) => paragraphOf(sentences.slice(start, starts[index + 1] ?? sentences.length)));
-  return {
-    ...state,
-    paragraphs: [...state.paragraphs.slice(0, chunkStart), ...made, ...state.paragraphs.slice(chunkStart + involved.length)],
-    grouping: { state: "idle" },
-  };
 }
 
 // Retry --------------------------------------------------------------------------
@@ -942,11 +911,4 @@ export function heardLive(state: TranscriptState, paragraph: TranscriptParagraph
   const text = joinSentences([...seen.values()].sort((a, b) => a.startMs - b.startMs).map((live) => live.text));
   if (!text || tokenize(text).join(" ") === tokenize(joinSentences(sentences.map((sentence) => sentence.text))).join(" ")) return null;
   return text;
-}
-
-/** The end of the last paragraph that starts before `ms`, as context for listening again. */
-export function textBefore(state: TranscriptState, ms: number, limit = 400): string {
-  const earlier = state.paragraphs.filter((paragraph) => paragraphStartMs(state, paragraph) < ms);
-  const last = earlier.at(-1);
-  return last ? paragraphText(state, last).slice(-limit) : "";
 }

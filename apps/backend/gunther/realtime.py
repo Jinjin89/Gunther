@@ -5,13 +5,14 @@ import base64
 import binascii
 import json
 import logging
+import math
 import secrets
 import uuid
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from anyio import CancelScope
@@ -24,20 +25,21 @@ from websockets.protocol import State
 from gunther import listen_copy, vad
 from gunther.qwen_stream import (
     BYTES_PER_MS,
-    CONTEXT_TURN_CHARS,
     LIVE_RATE,
     Pcm16Resampler,
-    context_turns,
     finish_task_message,
+    format_context_turns,
+    join_sentences_text,
     run_task_message,
     split_sentences,
     stream_url,
 )
 from gunther.speech_registry import Choice, is_duplex_stream, qwen_live_id, qwen_upload_id
 from gunther.transcription import (
-    CONTEXT_CHARS,
     AsrHttpConfigurationError,
+    ListenError,
     asr_http_client,
+    build_asr_hints,
     sensevoice_health,
     sensevoice_root,
     transcribe_segment,
@@ -58,12 +60,27 @@ async def _accept(websocket: WebSocket) -> None:
 TASK_START_TIMEOUT = 10.0
 # Leave time within the desktop's 30 s ready deadline for cleanup and upload fallback.
 LIVE_SETUP_TIMEOUT = 10.0
+# Tighter setup budget for dictation sockets so fields never hang waiting to start.
+DICTATION_LIVE_SETUP_TIMEOUT = 5.0
 # Idle seconds after finish-task before treating the live task as stalled (matches try_qwen_live).
 TASK_END_TIMEOUT = 5.0
+# Dictation finishes promptly under one unified budget cleanly under desktop's 2.8 s timeout.
+DICTATION_TASK_END_TIMEOUT = 1.0
+DICTATION_TOTAL_FINISH_BUDGET = 2.2
 # Cap active-result extensions after finish-task so 20 s + upload recovery stays within 30 s.
 TASK_END_MAX_MULTIPLIER = 4
 # Bound the single-shot HTTP upload fallback when finish-task is never confirmed.
 FINISH_UPLOAD_TIMEOUT = 10.0
+DICTATION_FINISH_UPLOAD_TIMEOUT = 1.1
+# Bound speculative draft requests so a slow draft never lingers.
+DRAFT_REQUEST_TIMEOUT = 3.0
+# Internal Qwen task rotation thresholds: give DashScope's 500 ms server VAD first crack,
+# and cap continuous unresolved speech at 10 s even without Silero.
+ROTATION_SILENCE_MS = 1_200
+ROTATION_MAX_UNRESOLVED_MS = 10_000
+IMMEDIATE_FINISH_TAIL_BYTES = 160 * BYTES_PER_MS
+VAD_THRESHOLD = 0.5
+VAD_NEGATIVE = 0.35
 # How long one frame may take to go out before the live socket counts as stalled.
 SEND_TIMEOUT = 10.0
 CONNECT_TIMEOUT = 30.0
@@ -159,7 +176,13 @@ async def _close_live_socket(socket: ClientConnection) -> None:
 
 
 async def _prepare_live_task(
-    base_url: str, api_key: str, model: str, context: str = "", *, timeout: float | None = None
+    base_url: str,
+    api_key: str,
+    model: str,
+    context: str = "",
+    *,
+    vocabulary: Sequence[str] = (),
+    timeout: float | None = None,
 ) -> tuple[tuple[ClientConnection, _Task] | None, str]:
     """Hand off an open socket only after Qwen starts its first task."""
 
@@ -169,7 +192,8 @@ async def _prepare_live_task(
     try:
         async with budget:
             socket = await _connect_live_socket(base_url, api_key)
-            task = await _start_live_task(socket, model, context_turns(context, ""), 1)
+            _, qwen_turns = build_asr_hints(vocabulary, context)
+            task = await _start_live_task(socket, model, format_context_turns(qwen_turns), 1)
             return (socket, task), ""
     except InvalidStatus as error:
         return None, f"Qwen answered {error.response.status_code} when connecting"
@@ -358,6 +382,82 @@ def _warn_no_pause_model() -> None:
         )
 
 
+def _normalize_spacing(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _words_within_bounds(words: list[dict[str, Any]], origin_ms: int, max_end_ms: int) -> bool:
+    """True when every timed word has finite, ordered timestamps within ``[origin_ms, max]``."""
+
+    for word in words:
+        if not isinstance(word, dict):
+            return False
+        raw_begin = word.get("begin_time")
+        if raw_begin is None:
+            continue
+        if isinstance(raw_begin, bool) or not isinstance(raw_begin, int | float):
+            return False
+        if not math.isfinite(raw_begin) or raw_begin < 0:
+            return False
+        raw_end = word.get("end_time")
+        if raw_end is None:
+            end_val = raw_begin
+        else:
+            if isinstance(raw_end, bool) or not isinstance(raw_end, int | float):
+                return False
+            if not math.isfinite(raw_end) or raw_end < raw_begin:
+                return False
+            end_val = raw_end
+        if origin_ms + raw_begin > max_end_ms or origin_ms + end_val > max_end_ms:
+            return False
+    return True
+
+
+def _sentences_with_fallback(
+    words: list[dict[str, Any]],
+    canonical_text: str,
+    start_ms: int,
+    end_ms: int,
+    origin_ms: int,
+    *,
+    max_end_ms: int | None = None,
+) -> list[dict[str, Any]]:
+    """Build timed sentences, falling back to canonical text if words differ, overflow, or fail."""
+
+    canonical = canonical_text.strip()
+    clamped_end = min(end_ms, max_end_ms) if max_end_ms is not None else end_ms
+    if canonical and clamped_end <= start_ms:
+        clamped_end = start_ms + 1
+    sentences: list[dict[str, Any]] = []
+    if words and (max_end_ms is None or _words_within_bounds(words, origin_ms, max_end_ms)):
+        try:
+            sentences = split_sentences(words, origin_ms)
+        except (ValueError, TypeError, KeyError, OverflowError):
+            sentences = []
+    coarse = [{"start_ms": start_ms, "end_ms": clamped_end, "text": canonical}] if canonical else []
+    if not sentences:
+        return coarse
+    if canonical:
+        joined = join_sentences_text([item["text"] for item in sentences])
+        if _normalize_spacing(joined) != _normalize_spacing(canonical):
+            return coarse
+    if max_end_ms is not None and any(
+        item["end_ms"] > max_end_ms or item["start_ms"] > max_end_ms for item in sentences
+    ):
+        return coarse
+    return sentences
+
+
+def _parse_rel_ms(value: Any, max_ms: int) -> int | None:
+    """Validate a finite non-negative relative millisecond timestamp clamped to submitted PCM."""
+
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return min(int(value), max(0, max_ms))
+
+
 async def _proxy_segmented_transcription(
     websocket: WebSocket,
     frames: _ClientFrames,
@@ -373,6 +473,7 @@ async def _proxy_segmented_transcription(
     listen: listen_copy.ListenCopy | None = None,
     check_again: bool = False,
     group_paragraphs: bool = False,
+    vocabulary: Sequence[str] = (),
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> None:
     """Cut live audio into pieces and have an OpenAI-style server write each one.
@@ -382,8 +483,8 @@ async def _proxy_segmented_transcription(
     into 16 kHz once. With ``pause_cuts`` a piece ends at a pause (Silero VAD, ``vad.py``);
     without the model file, or for a take that goes up whole, pieces are fixed blocks.
     Final pieces use the recording clock (``offset_ms`` plus the audio received).
-    SenseVoice can also send a draft of the open piece. A ``commit`` flushes the
-    current piece and acknowledges its boundary after transcription.
+    SenseVoice can also send a draft of the open piece outside the final FIFO worker.
+    A ``commit`` flushes the current piece and acknowledges its boundary after transcription.
     """
 
     await _accept(websocket)
@@ -411,27 +512,53 @@ async def _proxy_segmented_transcription(
         return clock_ms + (clock_bytes + byte) // BYTES_PER_MS
 
     tag = secrets.token_hex(2)
+    piece_seq = 0
+    piece_ids: dict[int, str] = {}  # internal piece number -> server monotonic piece_id
+
+    def id_for_piece(number: int) -> str:
+        nonlocal piece_seq
+        existing = piece_ids.get(number)
+        if existing is not None:
+            return existing
+        piece_seq += 1
+        assigned = f"{tag}-{piece_seq}"
+        piece_ids[number] = assigned
+        return assigned
+
     resampler = Pcm16Resampler(sample_rate, LIVE_RATE) if sample_rate != LIVE_RATE else None
     copy_cursor = max(0, offset_ms) * BYTES_PER_MS
     jobs: asyncio.Queue[tuple[Any, ...]] = asyncio.Queue()
-    outstanding = 0  # jobs queued or running
+    outstanding = 0  # final piece/event jobs queued or running
     pieces_closed = 0  # the next open piece is number pieces_closed + 1
     draft_marks: dict[int, int] = {}  # piece number -> its end byte when the last draft went
-    drafted: set[int] = set()  # pieces whose draft put text on screen
-    active_draft: tuple[int, asyncio.Task[str]] | None = None
-    recent = ""  # the tail of what was written, the context for the next piece
+    last_draft_text: dict[int, str] = {}  # piece number -> last non-empty published draft text
+    active_draft: tuple[int, asyncio.Task[None]] | None = None
+    draft_tasks: set[asyncio.Task[None]] = set()
+    send_lock = asyncio.Lock()
+
+    async def send_event(event: dict[str, Any]) -> None:
+        async with send_lock:
+            await websocket.send_json(event)
 
     def enqueue(job: tuple[Any, ...]) -> None:
         nonlocal outstanding
         outstanding += 1
         jobs.put_nowait(job)
 
+    def cancel_active_draft() -> None:
+        nonlocal active_draft
+        if active_draft is not None:
+            task = active_draft[1]
+            active_draft = None
+            if not task.done():
+                task.cancel()
+
     def close_piece() -> int:
         nonlocal pieces_closed
         pieces_closed += 1
         draft_marks.pop(pieces_closed, None)
-        if active_draft is not None and active_draft[0] == pieces_closed:
-            active_draft[1].cancel()
+        if active_draft is not None and active_draft[0] <= pieces_closed:
+            cancel_active_draft()
         return pieces_closed
 
     def enqueue_pieces(found: list[vad.Piece]) -> None:
@@ -457,7 +584,7 @@ async def _proxy_segmented_transcription(
             if reset_url:
                 with suppress(httpx.HTTPError):
                     await client.post(reset_url)
-            await websocket.send_json(
+            await send_event(
                 {
                     "type": "service.ready",
                     "provider": choice.kind,
@@ -469,53 +596,69 @@ async def _proxy_segmented_transcription(
             )
 
             async def write_piece(number: int, chunk: bytes, start_ms: int, end_ms: int) -> None:
-                nonlocal recent
                 text = ""
+                error_event: dict[str, Any] | None = None
                 if len(chunk) >= 2:
                     try:
                         text = await transcribe_segment(
-                            client, choice, chunk, title=context, recent=recent
+                            client, choice, chunk, title=context, vocabulary=vocabulary
                         )
-                    except (httpx.HTTPError, ValueError, TypeError) as error:
-                        await websocket.send_json(
-                            {
-                                "type": "service.error",
-                                "code": "segment_failed",
-                                "message": f"{choice.provider} missed one segment: {error}",
-                            }
-                        )
-                        text = ""
-                # Empty speech clears a draft that was on screen.
-                had_draft = number in drafted
-                drafted.discard(number)
-                if text:
-                    recent = f"{recent} {text}".strip()[-CONTEXT_CHARS:]
-                elif not had_draft:
+                    except (
+                        httpx.HTTPError,
+                        ListenError,
+                        RuntimeError,
+                        ValueError,
+                        TypeError,
+                    ) as error:
+                        error_event = {
+                            "type": "service.error",
+                            "code": "segment_failed",
+                            "message": f"{choice.provider} missed one segment: {error}",
+                        }
+                piece_id = piece_ids.pop(number, None)
+                draft_text = last_draft_text.pop(number, "")
+                if error_event is not None:
+                    await send_event(error_event)
+                final_text = text or draft_text
+                if not final_text:
                     return
-                await websocket.send_json(_piece_event(f"{tag}-{number}", start_ms, end_ms, text))
+                if piece_id is None:
+                    piece_id = id_for_piece(number)
+                    piece_ids.pop(number, None)
+                await send_event(_piece_event(piece_id, start_ms, end_ms, final_text))
 
-            async def write_draft(number: int, chunk: bytes, start_ms: int) -> None:
+            async def run_draft(number: int, chunk: bytes, start_ms: int) -> None:
                 nonlocal active_draft
-                if number <= pieces_closed:
-                    return  # its final is already queued: a draft now would only be stale
-                request = asyncio.create_task(
-                    transcribe_segment(client, choice, chunk, title=context)
-                )
-                active_draft = number, request
+                current = asyncio.current_task()
                 try:
-                    text = await asyncio.shield(request)
+                    async with asr_http_client(DRAFT_REQUEST_TIMEOUT, transport) as draft_client:
+                        text = await transcribe_segment(
+                            draft_client, choice, chunk, title=context, vocabulary=vocabulary
+                        )
                 except asyncio.CancelledError:
-                    if worker.cancelling() or number > pieces_closed:
-                        raise
                     return
-                except (httpx.HTTPError, ValueError, TypeError) as error:
+                except (
+                    httpx.HTTPError,
+                    ListenError,
+                    RuntimeError,
+                    ValueError,
+                    TypeError,
+                ) as error:
                     logger.debug("Draft of a live piece failed: %s", error)
                     return
+                else:
+                    if text and number > pieces_closed:
+                        async with send_lock:
+                            if number > pieces_closed:
+                                last_draft_text[number] = text
+                                await websocket.send_json(
+                                    _piece_event(id_for_piece(number), start_ms, None, text)
+                                )
+                            if active_draft is not None and active_draft[1] is current:
+                                active_draft = None
                 finally:
-                    active_draft = None
-                if text and number > pieces_closed:
-                    drafted.add(number)
-                    await websocket.send_json(_piece_event(f"{tag}-{number}", start_ms, None, text))
+                    if active_draft is not None and active_draft[1] is current:
+                        active_draft = None
 
             async def work() -> None:
                 nonlocal outstanding
@@ -525,17 +668,15 @@ async def _proxy_segmented_transcription(
                         try:
                             if job[0] == "piece":
                                 await write_piece(*job[1:])
-                            elif job[0] == "draft":
-                                await write_draft(*job[1:])
                             else:
-                                await websocket.send_json(job[1])
+                                await send_event(job[1])
                         finally:
                             outstanding -= 1
                 except (WebSocketDisconnect, RuntimeError):
                     return
                 except Exception as error:
                     with suppress(RuntimeError, WebSocketDisconnect):
-                        await websocket.send_json(
+                        await send_event(
                             {
                                 "type": "service.error",
                                 "code": "provider_unavailable",
@@ -545,8 +686,9 @@ async def _proxy_segmented_transcription(
                         await websocket.close(code=1011)
 
             def maybe_draft() -> None:
+                nonlocal active_draft
                 opened = segmenter.open_piece()
-                if not drafts or opened is None or outstanding:
+                if not drafts or opened is None or outstanding or active_draft is not None:
                     return
                 start, end = opened
                 number = pieces_closed + 1
@@ -555,7 +697,10 @@ async def _proxy_segmented_transcription(
                     return  # the piece is under 1 s, or under 2 s of new audio has come
                 draft_marks[number] = end
                 chunk = bytes(audio[start - audio_base : end - audio_base])
-                enqueue(("draft", number, chunk, at_ms(start)))
+                task = asyncio.create_task(run_draft(number, chunk, at_ms(start)))
+                draft_tasks.add(task)
+                task.add_done_callback(draft_tasks.discard)
+                active_draft = number, task
 
             worker = asyncio.create_task(work())
             try:
@@ -599,18 +744,21 @@ async def _proxy_segmented_transcription(
                             del audio[: keep - audio_base]
                             audio_base = keep
                     elif message_type == "input_audio_buffer.commit":
+                        cancel_active_draft()
                         flush_pieces()
                         enqueue(("event", _flushed_event(input_clock.until_ms)))
                     elif message_type == "input_audio_buffer.clear":
                         opened = segmenter.open_piece()
                         if opened is not None:
                             number = close_piece()
-                            enqueue(("piece", number, b"", at_ms(opened[0]), input_clock.until_ms))
+                            piece_ids.pop(number, None)
+                            last_draft_text.pop(number, None)
+                        cancel_active_draft()
                         segmenter.discard()
                         reset_segmenter()
             finally:
-                tasks = [worker]
-                if active_draft is not None:
+                tasks = [worker, *list(draft_tasks)]
+                if active_draft is not None and active_draft[1] not in draft_tasks:
                     tasks.append(active_draft[1])
                 await _cancel_tasks(*tasks)
     except WebSocketDisconnect:
@@ -663,7 +811,10 @@ class _Task:
     finish_sent: bool = False
     submitted_until: int = 0  # recording-clock bytes
     confirmed_until_byte: int = 0  # provider-confirmed recording-clock bytes
-    drafts: set[str] = field(default_factory=set)
+    retired: bool = False  # revoked synchronously on retirement; reader may only end itself
+    sentence_pieces: dict[Any, str] = field(default_factory=dict)  # provider sid -> server id
+    settled_finals: set[tuple[Any, int, int]] = field(default_factory=set)  # (sid, start, end)
+    settled_exact: set[tuple[int, int, str]] = field(default_factory=set)  # (start, end, text)
 
     def end(self, outcome: str, error: str = "") -> None:
         if not self.ended.is_set():
@@ -675,10 +826,11 @@ class _LiveStream:
     """Qwen's streaming model heard through one live socket, for one client.
 
     Audio from the client is cut into 100 ms frames and sent to a *task* on the upstream
-    socket; a pause (``commit``) finishes the task and the next audio starts a new one,
-    so no task sits silent. Audio not yet confirmed by a final sentence is kept (up to
-    ``RETAIN_SECONDS``) so a task that fails can be started again where the last final
-    ended. All times sent to the client are on the recording clock, in milliseconds.
+    socket; a pause (``commit``) or internal VAD rotation finishes the task and the next
+    audio starts a new one, so no task sits silent or leaves an unbounded mutable window.
+    Audio not yet confirmed by a final sentence is kept (up to ``RETAIN_SECONDS``) so a
+    task that fails can be started again where the last final ended. All times sent to
+    the client are on the recording clock, in milliseconds.
     """
 
     def __init__(
@@ -693,12 +845,16 @@ class _LiveStream:
         listen: listen_copy.ListenCopy | None = None,
         check_again: bool = False,
         group_paragraphs: bool = False,
+        purpose: Literal["recording", "dictation"] = "recording",
+        vocabulary: Sequence[str] = (),
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.websocket = websocket
         self.listen = listen
         self.check_again = check_again
         self.group_paragraphs = group_paragraphs
+        self.purpose = purpose
+        self.vocabulary = tuple(vocabulary)
         self.transport = transport
         upstream, task = prepared
         self.up: ClientConnection | None = upstream
@@ -706,6 +862,7 @@ class _LiveStream:
         self.model = qwen_live_id(choice.model)
         self.context = context
         self.tag = secrets.token_hex(2)
+        self._piece_seq = 0
         self.resampler = (
             Pcm16Resampler(sample_rate, LIVE_RATE) if sample_rate != LIVE_RATE else None
         )
@@ -719,14 +876,218 @@ class _LiveStream:
         # Track an audio-bearing task whose loss still awaits replay or commit failure.
         self.interrupted_task: _Task | None = None
         self.failures = 0
-        self.recent = ""
-        # Finish each task at the next pending commit's recording-clock byte offset.
-        self.flush_marks: deque[tuple[int, int]] = deque()
+        # Single replaceable active tail draft slot preserved across failures/recovery.
+        self.active_draft_id: str | None = None
+        self.active_draft_text: str = ""
+        self.active_draft_start_ms: int = max(0, offset_ms)
+        self.replay_preserved_text: str = ""
+        self.replay_active: bool = False
+        # Finish each task at the next pending boundary:
+        # (byte_offset, until_ms, is_client_commit, deadline).
+        self.flush_marks: deque[tuple[int, int, bool, float | None]] = deque()
+        # Local Silero VAD state for internal rotation when Qwen withholds sentence_end.
+        self._detector: vad.SileroVad | None = None
+        self._vad_partial = bytearray()
+        self._vad_saw_speech = False
+        self._vad_quiet_ms = 0
+        self._vad_cursor_byte = max(0, offset_ms) * BYTES_PER_MS
+        self._vad_scored_from: int | None = None
+        self._vad_scored_until: int | None = None
+        self._vad_silent_from: int | None = None
+        self._vad_silent_until: int | None = None
+        self._vad_epoch = 0
+        self._vad_needs_reset = False
+        self._vad_lock = asyncio.Lock()
         self.wake = asyncio.Event()
         self.send_lock = asyncio.Lock()
         self.reader: asyncio.Task[None] | None = None
         self.retiring: dict[asyncio.Task[None], _Task] = {}
         self.gone = False
+
+    @property
+    def _task_end_timeout(self) -> float:
+        if self.purpose == "dictation":
+            return min(TASK_END_TIMEOUT, DICTATION_TASK_END_TIMEOUT)
+        return TASK_END_TIMEOUT
+
+    @property
+    def _task_end_max(self) -> float:
+        if self.purpose == "dictation":
+            return min(
+                max(self._task_end_timeout, 0.0) * TASK_END_MAX_MULTIPLIER,
+                DICTATION_TOTAL_FINISH_BUDGET,
+            )
+        return max(TASK_END_TIMEOUT, 0.0) * TASK_END_MAX_MULTIPLIER
+
+    @property
+    def _upload_timeout(self) -> float:
+        if self.purpose == "dictation":
+            return min(FINISH_UPLOAD_TIMEOUT, DICTATION_FINISH_UPLOAD_TIMEOUT)
+        return FINISH_UPLOAD_TIMEOUT
+
+    def _next_piece_id(self) -> str:
+        self._piece_seq += 1
+        return f"{self.tag}-{self._piece_seq}"
+
+    def _clear_active_draft(self) -> None:
+        self.active_draft_id = None
+        self.active_draft_text = ""
+        self.active_draft_start_ms = self.client_ack_ms
+        self.replay_preserved_text = ""
+        self.replay_active = False
+
+    def _active_finish_deadline(self) -> float | None:
+        if self.flush_marks and self.flush_marks[0][3] is not None:
+            return self.flush_marks[0][3]
+        if self.purpose == "dictation":
+            return asyncio.get_running_loop().time() + self._task_end_max
+        return None
+
+    def _clear_vad_silence(self) -> None:
+        self._vad_scored_from = None
+        self._vad_scored_until = None
+        self._vad_silent_from = None
+        self._vad_silent_until = None
+
+    def _disarm_vad_rotation(self) -> None:
+        self._vad_saw_speech = False
+        self._vad_quiet_ms = 0
+
+    def _reset_vad_state(self) -> None:
+        self._vad_partial.clear()
+        self._disarm_vad_rotation()
+        self._clear_vad_silence()
+        self._vad_epoch += 1
+        self._vad_needs_reset = True
+
+    def _tail_confirmed_silent(self, confirmed_until_byte: int, boundary: int) -> bool:
+        """True only when local VAD contiguously scored pure silence through ``boundary``."""
+
+        if self._detector is None:
+            return False
+        if self._vad_silent_from is None or self._vad_silent_until is None:
+            return False
+        return (
+            self._vad_silent_from <= confirmed_until_byte
+            and self._vad_silent_until >= boundary
+        )
+
+    def _resolve_piece_id(self, task: _Task, raw_sid: Any, *, is_final: bool) -> str:
+        if raw_sid is not None and raw_sid in task.sentence_pieces:
+            piece_id = task.sentence_pieces[raw_sid]
+            if is_final:
+                task.sentence_pieces.pop(raw_sid, None)
+            return piece_id
+        # Reuse the visible active draft slot when resuming from a prior task or when
+        # the provider omitted sentence_id, unless another sid on this task owns it.
+        active_owned_by_other = (
+            self.active_draft_id is not None
+            and raw_sid is not None
+            and self.active_draft_id in task.sentence_pieces.values()
+        )
+        if self.active_draft_id is not None and not active_owned_by_other:
+            piece_id = self.active_draft_id
+        else:
+            piece_id = self._next_piece_id()
+        if not is_final and raw_sid is not None:
+            task.sentence_pieces[raw_sid] = piece_id
+        return piece_id
+
+    async def _feed_vad(self, pcm: bytes, pcm_start_byte: int) -> None:
+        detector = self._detector
+        if detector is None or not pcm:
+            return
+        if not self._vad_partial:
+            self._vad_cursor_byte = pcm_start_byte
+        partial_start_byte = self._vad_cursor_byte
+        self._vad_partial.extend(pcm)
+        frames: list[tuple[int, int, bytes]] = []
+        frame_offset = 0
+        while len(self._vad_partial) >= vad.FRAME_BYTES:
+            start_b = partial_start_byte + frame_offset
+            chunk = bytes(self._vad_partial[: vad.FRAME_BYTES])
+            frames.append((start_b, start_b + vad.FRAME_BYTES, chunk))
+            del self._vad_partial[: vad.FRAME_BYTES]
+            frame_offset += vad.FRAME_BYTES
+        if not frames:
+            return
+
+        epoch = self._vad_epoch
+
+        async with self._vad_lock:
+            needs_reset = self._vad_needs_reset
+            self._vad_needs_reset = False
+
+            def score_frames() -> list[float]:
+                if needs_reset:
+                    reset = getattr(detector, "reset", None)
+                    if callable(reset):
+                        reset()
+                return [detector(frame) for _, _, frame in frames]
+
+            probs = await asyncio.to_thread(score_frames)
+
+        # Discard stale scores if reset() ran while scoring off-loop.
+        if epoch != self._vad_epoch:
+            self._clear_vad_silence()
+            return
+        for (frame_start, frame_end, _), prob in zip(frames, probs, strict=True):
+            if self._vad_scored_until is not None and frame_start != self._vad_scored_until:
+                self._clear_vad_silence()
+            if self._vad_scored_from is None:
+                self._vad_scored_from = frame_start
+            self._vad_scored_until = frame_end
+            self._vad_cursor_byte = frame_end
+            if prob >= VAD_THRESHOLD:
+                self._vad_saw_speech = True
+                self._vad_quiet_ms = 0
+                self._vad_silent_from = None
+                self._vad_silent_until = None
+            elif prob < VAD_NEGATIVE:
+                if self._vad_silent_from is None or self._vad_silent_until != frame_start:
+                    self._vad_silent_from = frame_start
+                self._vad_silent_until = frame_end
+                if self._vad_saw_speech:
+                    self._vad_quiet_ms += vad.FRAME_MS
+            else:
+                # Hysteresis band: treat as continuing speech; require consecutive quiet frames.
+                self._vad_quiet_ms = 0
+                self._vad_silent_from = None
+                self._vad_silent_until = None
+            if self._vad_saw_speech and self._vad_quiet_ms >= ROTATION_SILENCE_MS:
+                task = self.task
+                if (
+                    task is not None
+                    and not task.retired
+                    and task.start_byte is not None
+                    and (
+                        self.active_draft_id is not None
+                        or self.cursor > max(task.start_byte, task.confirmed_until_byte)
+                    )
+                ):
+                    self._schedule_rotation(self.cursor)
+                    return
+                self._disarm_vad_rotation()
+
+    def _schedule_rotation(self, boundary: int) -> None:
+        """Insert an internal rotation fence ahead of any later client commit mark."""
+
+        new_mark = (boundary, boundary // BYTES_PER_MS, False, None)
+        for existing_boundary, _, is_client, _ in self.flush_marks:
+            if not is_client and existing_boundary == boundary:
+                return
+        marks = list(self.flush_marks)
+        inserted = False
+        for idx, (existing_boundary, _, is_client, _) in enumerate(marks):
+            if existing_boundary > boundary or (existing_boundary == boundary and is_client):
+                marks.insert(idx, new_mark)
+                inserted = True
+                break
+        if not inserted:
+            marks.append(new_mark)
+        self.flush_marks = deque(marks)
+        self._disarm_vad_rotation()
+        self.wake.set()
 
     # Talking to the client ----------------------------------------------------
 
@@ -759,6 +1120,7 @@ class _LiveStream:
         }
         worker = None
         try:
+            self._detector = await asyncio.to_thread(vad.new_detector)
             await self.send(ready)
             assert self.up is not None and self.task is not None
             self._attach(self.up, self.task)
@@ -805,13 +1167,14 @@ class _LiveStream:
         until_ms = self.input_clock.until_ms
         pcm, start_ms = self.input_clock.append(pcm, payload.get("offset_ms"))
         if start_ms is not None:
+            self._reset_vad_state()
             if start_ms > until_ms:
                 await self.send(_gap_event(until_ms, start_ms, "missing"))
                 if self.chunks or (self.task is not None and self.task.start_byte is not None):
-                    mark = (self.cursor, until_ms)
-                    if not self.flush_marks or self.flush_marks[-1] != mark:
-                        self._commit(until_ms)
+                    # Discontinuity fence is internal: only client commit emits transcript.flushed.
+                    self._schedule_rotation(self.cursor)
             self.cursor = start_ms * BYTES_PER_MS
+            self._vad_cursor_byte = self.cursor
             if self.resampler is not None:
                 self.resampler = Pcm16Resampler(self.input_clock.sample_rate, LIVE_RATE)
         if not pcm:
@@ -830,27 +1193,39 @@ class _LiveStream:
         self.cursor = start + len(pcm)
         await self._trim_queue()
         self.wake.set()
+        await self._feed_vad(pcm, start)
 
     def _commit(self, until_ms: int) -> None:
         """The client paused or stopped: finish the task once everything so far is sent."""
 
-        self.flush_marks.append((self.cursor, until_ms))
+        self._disarm_vad_rotation()
+        deadline = (
+            asyncio.get_running_loop().time() + DICTATION_TOTAL_FINISH_BUDGET
+            if self.purpose == "dictation"
+            else None
+        )
+        self.flush_marks.append((self.cursor, until_ms, True, deadline))
         self.wake.set()
 
     async def _flush(self) -> None:
         while self.flush_marks:
-            boundary, until_ms = self.flush_marks[0]
+            boundary, until_ms, is_client_commit, _deadline = self.flush_marks[0]
             if self.chunks and self.chunks[0].start < boundary:
                 break  # There is still audio to send (or replay) for this commit.
             interrupted = self.interrupted_task
-            if interrupted is not None and interrupted.submitted_until <= boundary:
+            if (
+                is_client_commit
+                and interrupted is not None
+                and interrupted.submitted_until <= boundary
+            ):
                 raise _Fatal(
                     "finish_unconfirmed", "Qwen ended before the audio could be confirmed."
                 )
             self.flush_marks.popleft()
-            await self.send(_flushed_event(until_ms))
-            if not self.gone:
-                self.client_ack_ms = max(self.client_ack_ms, until_ms)
+            if is_client_commit:
+                await self.send(_flushed_event(until_ms))
+                if not self.gone:
+                    self.client_ack_ms = max(self.client_ack_ms, until_ms)
 
     def _remove_front(self, count: int) -> None:
         del self.chunks[:count]
@@ -900,6 +1275,7 @@ class _LiveStream:
     def _retire_unused(self, upstream: ClientConnection, task: _Task) -> None:
         reader = self.reader
         assert reader is not None
+        task.retired = True
         self.reader = self.task = self.up = None
         job = asyncio.create_task(self._finish_unused(upstream, task, reader))
         self.retiring[job] = task
@@ -956,11 +1332,18 @@ class _LiveStream:
                 task.end("finished")
             else:
                 task.end("failed", "the task ended on its own")
-            self.wake.set()
+            if not task.retired and self.task is task:
+                self.wake.set()
         elif event == "task-failed":
             task.end("failed", _task_error(header))
-            self.wake.set()
-        elif event == "result-generated" and task.start_byte is not None:
+            if not task.retired and self.task is task:
+                self.wake.set()
+        elif (
+            event == "result-generated"
+            and task.start_byte is not None
+            and not task.retired
+            and self.task is task
+        ):
             output = (data.get("payload") or {}).get("output") or {}
             sentence = output.get("sentence") or {}
             if sentence and not sentence.get("heartbeat"):
@@ -969,37 +1352,151 @@ class _LiveStream:
         elif event and event not in ("task-started", "result-generated"):
             logger.warning("Ignoring unexpected Qwen event %r for task %s", event, task.id)
 
+    @staticmethod
+    def _is_duplicate_final(
+        task: _Task, raw_sid: Any, start_ms: int, end_ms: int, text: str
+    ) -> bool:
+        if raw_sid is not None and (raw_sid, start_ms, end_ms) in task.settled_finals:
+            return True
+        norm = _normalize_spacing(text)
+        return bool(norm) and (start_ms, end_ms, norm) in task.settled_exact
+
+    @staticmethod
+    def _record_settled(
+        task: _Task, raw_sid: Any, start_ms: int, end_ms: int, text: str
+    ) -> None:
+        if raw_sid is not None:
+            task.settled_finals.add((raw_sid, start_ms, end_ms))
+        norm = _normalize_spacing(text)
+        if norm:
+            task.settled_exact.add((start_ms, end_ms, norm))
+
     async def _on_result(self, task: _Task, sentence: dict[str, Any]) -> None:
-        assert task.start_byte is not None
-        origin_ms = task.start_byte // BYTES_PER_MS
-        text = str(sentence.get("text") or "")
-        piece_id = f"{self.tag}-{task.number}-{sentence.get('sentence_id', 0)}"
-        begin = sentence.get("begin_time")
-        start_ms = origin_ms + int(begin if begin is not None else 0)
-        if not sentence.get("sentence_end"):
-            if text.strip():
-                task.drafts.add(piece_id)
-                await self.send(_piece_event(piece_id, start_ms, None, text))
+        if task.retired or self.task is not task or task.start_byte is None:
             return
-        end = sentence.get("end_time")
-        end_rel_ms = int(end) if end is not None else int(begin if begin is not None else 0)
-        end_ms = origin_ms + end_rel_ms
-        sentences = split_sentences(sentence.get("words") or [], origin_ms)
-        if not sentences and text.strip():
-            sentences = [{"start_ms": start_ms, "end_ms": end_ms, "text": text.strip()}]
-        confirmed_byte = task.start_byte + max(0, end_rel_ms) * BYTES_PER_MS
+        origin_ms = task.start_byte // BYTES_PER_MS
+        submitted_end_ms = task.submitted_until // BYTES_PER_MS
+        submitted_span_ms = max(0, (task.submitted_until - task.start_byte) // BYTES_PER_MS)
+        text = str(sentence.get("text") or "")
+        raw_sid = sentence.get("sentence_id")
+        begin_rel = _parse_rel_ms(sentence.get("begin_time"), submitted_span_ms)
+        start_ms = origin_ms + (begin_rel if begin_rel is not None else 0)
+        if not sentence.get("sentence_end"):
+            if not text.strip():
+                return
+            # During replay, keep shifted-start partials bound to active_draft_id.
+            if (
+                not self.replay_active
+                and self.active_draft_id is not None
+                and raw_sid is not None
+                and raw_sid not in task.sentence_pieces
+                and (
+                    self.active_draft_id in task.sentence_pieces.values()
+                    or start_ms > self.active_draft_start_ms
+                )
+            ):
+                stale_id = self.active_draft_id
+                await self._promote_active_draft(
+                    min(task.submitted_until, max(task.start_byte, start_ms * BYTES_PER_MS)),
+                    task=task,
+                )
+                if task.retired or self.task is not task:
+                    return
+                for sid, mapped in list(task.sentence_pieces.items()):
+                    if mapped == stale_id:
+                        task.sentence_pieces.pop(sid, None)
+            piece_id = self._resolve_piece_id(task, raw_sid, is_final=False)
+            if self.replay_active and piece_id == self.active_draft_id:
+                if len(text.strip()) < len(self.replay_preserved_text.strip()):
+                    return
+                self.replay_active = False
+                self.replay_preserved_text = ""
+            if self.active_draft_id is None or self.active_draft_id == piece_id:
+                self.active_draft_id = piece_id
+                self.active_draft_text = text
+                self.active_draft_start_ms = start_ms
+            await self.send(_piece_event(piece_id, start_ms, None, text))
+            return
+        end_rel = _parse_rel_ms(sentence.get("end_time"), submitted_span_ms)
+        if end_rel is not None and begin_rel is not None and end_rel < begin_rel:
+            end_rel = begin_rel
+        end_rel_ms = end_rel if end_rel is not None else (begin_rel if begin_rel is not None else 0)
+        end_ms = min(submitted_end_ms, origin_ms + end_rel_ms)
+        if text.strip() and end_ms <= start_ms:
+            end_ms = max(start_ms + 1, submitted_end_ms)
+        sentences = _sentences_with_fallback(
+            sentence.get("words") or [],
+            text,
+            start_ms,
+            end_ms,
+            origin_ms,
+            max_end_ms=submitted_end_ms,
+        )
+        candidate_text = (
+            join_sentences_text([item["text"] for item in sentences]) if sentences else ""
+        )
+        if self._is_duplicate_final(task, raw_sid, start_ms, end_ms, candidate_text):
+            return
+        confirmed_byte = min(
+            task.submitted_until, task.start_byte + max(0, end_rel_ms) * BYTES_PER_MS
+        )
+        # If this final belongs to a newer sentence confirming past an older unfinalized draft,
+        # seal the superseded draft first so it never stays stuck as active_draft_id.
+        if (
+            not self.replay_active
+            and self.active_draft_id is not None
+            and raw_sid is not None
+            and raw_sid not in task.sentence_pieces
+            and self.active_draft_id in task.sentence_pieces.values()
+        ):
+            stale_id = self.active_draft_id
+            await self._promote_active_draft(
+                min(task.submitted_until, max(task.start_byte, start_ms * BYTES_PER_MS)),
+                task=task,
+            )
+            if task.retired or self.task is not task:
+                return
+            for sid, mapped in list(task.sentence_pieces.items()):
+                if mapped == stale_id:
+                    task.sentence_pieces.pop(sid, None)
+        has_draft_for_sentence = raw_sid is not None and raw_sid in task.sentence_pieces
+        piece_id = self._resolve_piece_id(task, raw_sid, is_final=True)
+        if not sentences:
+            # Empty sentence_end: seal any active readable draft and clear mapping together
+            # so a dangling active_draft_id can never be hijacked by a later sentence.
+            if (has_draft_for_sentence or raw_sid is None) and self.active_draft_id == piece_id:
+                if self.active_draft_text.strip() or self.replay_preserved_text.strip():
+                    await self._promote_active_draft(confirmed_byte, task=task, raw_sid=raw_sid)
+                    if task.retired or self.task is not task:
+                        return
+                    if end_rel is not None:
+                        task.confirmed_until_byte = max(task.confirmed_until_byte, confirmed_byte)
+                        self._confirm_until_byte(confirmed_byte)
+                    self._disarm_vad_rotation()
+                else:
+                    self._clear_active_draft()
+            elif not has_draft_for_sentence and not self.active_draft_id and end_rel is not None:
+                task.confirmed_until_byte = max(task.confirmed_until_byte, confirmed_byte)
+                self._confirm_until_byte(confirmed_byte)
+            return
+        start_ms, end_ms = sentences[0]["start_ms"], sentences[-1]["end_ms"]
+        spoken = candidate_text
+        if (
+            self.replay_active
+            and piece_id == self.active_draft_id
+            and len(spoken.strip()) < len(self.replay_preserved_text.strip())
+        ):
+            spoken = self.replay_preserved_text.strip()
+            sentences = [{"start_ms": start_ms, "end_ms": end_ms, "text": spoken}]
+        if self._is_duplicate_final(task, raw_sid, start_ms, end_ms, spoken):
+            return
+        self._record_settled(task, raw_sid, start_ms, end_ms, spoken)
         task.confirmed_until_byte = max(task.confirmed_until_byte, confirmed_byte)
         self.failures = 0
         self._confirm_until_byte(confirmed_byte)
-        had_draft = piece_id in task.drafts
-        task.drafts.discard(piece_id)
-        if not sentences and not had_draft:
-            return
-        spoken = ""
-        if sentences:
-            start_ms, end_ms = sentences[0]["start_ms"], sentences[-1]["end_ms"]
-            spoken = " ".join(item["text"] for item in sentences)
-            self.recent = f"{self.recent} {spoken}".strip()[-2 * 400 :]
+        self._disarm_vad_rotation()
+        if self.active_draft_id == piece_id:
+            self._clear_active_draft()
         await self.send(_piece_event(piece_id, start_ms, end_ms, spoken, sentences))
         if not self.gone:
             self.client_ack_ms = max(self.client_ack_ms, end_ms)
@@ -1027,7 +1524,7 @@ class _LiveStream:
         while True:
             task = self.task
             if task is not None and task.ended.is_set():
-                await self._settle(task)
+                await self._settle(task, deadline=self._active_finish_deadline())
                 continue
             if task is None:
                 await self._flush()
@@ -1038,6 +1535,7 @@ class _LiveStream:
             upstream = self.up
             assert upstream is not None
             try:
+                max_unresolved_bytes = ROTATION_MAX_UNRESOLVED_MS * BYTES_PER_MS
                 while (
                     not task.ended.is_set()
                     and not task.finish_sent
@@ -1046,6 +1544,23 @@ class _LiveStream:
                     chunk = self.chunks[self.sent]
                     if self.flush_marks and chunk.start >= self.flush_marks[0][0]:
                         break
+                    if task.start_byte is not None:
+                        unresolved_from = max(task.start_byte, task.confirmed_until_byte)
+                        cap_byte = unresolved_from + max_unresolved_bytes
+                        if chunk.start > unresolved_from and chunk.start >= cap_byte:
+                            self._schedule_rotation(chunk.start)
+                            break
+                        if chunk.start < cap_byte < chunk.end:
+                            split_at = (cap_byte - chunk.start) & ~1
+                            if split_at >= 2 and split_at < len(chunk.data):
+                                first_half = _Chunk(chunk.start, chunk.data[:split_at])
+                                second_half = _Chunk(
+                                    chunk.start + split_at, chunk.data[split_at:]
+                                )
+                                self.chunks[self.sent] = first_half
+                                self.chunks.insert(self.sent + 1, second_half)
+                                self._schedule_rotation(first_half.end)
+                                chunk = first_half
                     if task.start_byte is None:
                         # The provider may receive this frame before send() returns.
                         task.start_byte = chunk.start
@@ -1058,6 +1573,26 @@ class _LiveStream:
                     if task.start_byte is None:
                         self._retire_unused(upstream, task)
                         continue
+                    boundary, _, is_client_commit, _deadline = self.flush_marks[0]
+                    confirmed_until = max(task.start_byte, task.confirmed_until_byte)
+                    remaining = max(0, boundary - confirmed_until)
+                    if (
+                        is_client_commit
+                        and self.purpose == "dictation"
+                        and not self.active_draft_id
+                        and (
+                            remaining <= 0
+                            or (
+                                remaining <= IMMEDIATE_FINISH_TAIL_BYTES
+                                and self._tail_confirmed_silent(confirmed_until, boundary)
+                            )
+                        )
+                    ):
+                        # Exact coverage or VAD-confirmed silent tail with no open draft.
+                        self._retire_unused(upstream, task)
+                        self.interrupted_task = None
+                        self._remove_front(self.sent)
+                        continue
                     task.finish_sent = True
                     await asyncio.wait_for(
                         upstream.send(finish_task_message(task.id)), SEND_TIMEOUT
@@ -1069,40 +1604,60 @@ class _LiveStream:
                 task.end("failed", f"the connection closed ({error})")
                 await self._close_upstream()
             if task.finish_sent and not task.ended.is_set():
-                if not await self._wait_task_end(task):
+                loop = asyncio.get_running_loop()
+                mark_deadline = self.flush_marks[0][3] if self.flush_marks else None
+                finish_deadline = (
+                    mark_deadline if mark_deadline is not None else loop.time() + self._task_end_max
+                )
+                if not await self._wait_task_end(task, deadline=finish_deadline):
+                    task.retired = True
                     await self._close_upstream()
                     if task.ended.is_set() and task.outcome == "finished":
-                        self.task = None
-                        self._remove_front(self.sent)
+                        await self._settle(task, deadline=finish_deadline)
                         continue
                     self.task = None
+                    boundary, _, _is_client_commit, _ = self.flush_marks[0]
+                    effective_boundary = min(boundary, task.submitted_until)
                     logger.warning(
                         "Qwen did not confirm finish-task for task %s within %gs "
-                        "(submitted=%dB, confirmed=%dB, drafts=%d, last_event=%s)",
+                        "(submitted=%dB, confirmed=%dB, active_draft=%s, last_event=%s)",
                         task.id,
-                        TASK_END_TIMEOUT,
+                        self._task_end_timeout,
                         task.submitted_until - (task.start_byte or 0),
                         max(0, task.confirmed_until_byte - (task.start_byte or 0)),
-                        len(task.drafts),
+                        bool(self.active_draft_id),
                         task.last_event or "none",
                     )
-                    if await self._recover_finish_via_upload(task, self.flush_marks[0][0]):
+                    upload_budget = (
+                        min(self._upload_timeout, max(0.0, finish_deadline - loop.time()))
+                        if self.purpose == "dictation"
+                        else self._upload_timeout
+                    )
+                    if await self._recover_finish_via_upload(
+                        task, effective_boundary, timeout=upload_budget
+                    ):
+                        continue
+                    if self.active_draft_text.strip() or self.replay_preserved_text.strip():
+                        await self._promote_active_draft(effective_boundary, task=task)
+                        self.failures = 0
+                        self._remove_front(self.sent)
                         continue
                     raise _Fatal(
                         "finish_unconfirmed",
-                        f"Qwen did not confirm finish within {TASK_END_TIMEOUT:g} s.",
+                        f"Qwen did not confirm finish within {self._task_end_timeout:g} s.",
                     ) from None
                 continue
             if not task.ended.is_set():
                 return
 
-    async def _wait_task_end(self, task: _Task) -> bool:
+    async def _wait_task_end(self, task: _Task, *, deadline: float | None = None) -> bool:
         """Wait for ``task`` to end; each non-heartbeat result resets the idle window."""
 
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + max(TASK_END_TIMEOUT, 0.0) * TASK_END_MAX_MULTIPLIER
+        idle_window = self._task_end_timeout
+        end_deadline = deadline if deadline is not None else loop.time() + self._task_end_max
         while not task.ended.is_set():
-            remaining = deadline - loop.time()
+            remaining = end_deadline - loop.time()
             if remaining <= 0:
                 return False
             task.activity.clear()
@@ -1111,7 +1666,7 @@ class _LiveStream:
             try:
                 await asyncio.wait(
                     (ended, activity),
-                    timeout=min(TASK_END_TIMEOUT, remaining),
+                    timeout=min(idle_window, remaining),
                     return_when=asyncio.FIRST_COMPLETED,
                 )
             finally:
@@ -1122,11 +1677,29 @@ class _LiveStream:
                 return False
         return True
 
-    async def _retract_drafts(self, task: _Task) -> None:
-        confirmed_ms = self.client_ack_ms
-        for piece_id in task.drafts:
-            await self.send(_piece_event(piece_id, confirmed_ms, confirmed_ms, ""))
-        task.drafts.clear()
+    async def _promote_active_draft(
+        self, boundary: int, *, task: _Task | None = None, raw_sid: Any = None
+    ) -> None:
+        """Finalize the visible tail draft in place instead of hanging or wiping text."""
+
+        text = (
+            self.replay_preserved_text
+            if len(self.replay_preserved_text.strip()) > len(self.active_draft_text.strip())
+            else self.active_draft_text
+        ).strip()
+        if not text:
+            self._clear_active_draft()
+            return
+        piece_id = self.active_draft_id or self._next_piece_id()
+        start_ms = self.active_draft_start_ms
+        end_ms = max(start_ms + 1, boundary // BYTES_PER_MS)
+        sentences = [{"start_ms": start_ms, "end_ms": end_ms, "text": text}]
+        if task is not None:
+            self._record_settled(task, raw_sid, start_ms, end_ms, text)
+        self._clear_active_draft()
+        await self.send(_piece_event(piece_id, start_ms, end_ms, text, sentences))
+        if not self.gone:
+            self.client_ack_ms = max(self.client_ack_ms, end_ms)
 
     def _contiguous_unconfirmed(self, task: _Task, boundary: int) -> tuple[int, bytes] | None:
         if task.start_byte is None or boundary <= 0:
@@ -1145,47 +1718,59 @@ class _LiveStream:
             return None
         return resume, bytes(pcm)
 
-    async def _recover_finish_via_upload(self, task: _Task, boundary: int) -> bool:
+    async def _recover_finish_via_upload(
+        self, task: _Task, boundary: int, *, timeout: float | None = None
+    ) -> bool:
         """Finish retained unconfirmed audio via the paired HTTP upload model after a hang."""
 
         if is_duplex_stream(self.choice.kind, qwen_upload_id(self.choice.model)):
+            return False
+        effective_timeout = self._upload_timeout if timeout is None else timeout
+        if effective_timeout <= 0.05:
             return False
         unconfirmed = self._contiguous_unconfirmed(task, boundary)
         if unconfirmed is None:
             return False
         resume, pcm = unconfirmed
-        context = [
-            self.context.strip()[:CONTEXT_TURN_CHARS],
-            self.recent.strip()[-CONTEXT_TURN_CHARS:],
-        ]
+        _, context = build_asr_hints(self.vocabulary, self.context)
         try:
-            async with asr_http_client(FINISH_UPLOAD_TIMEOUT, self.transport) as client:
-                heard = await transcribe_upload(
-                    client,
-                    self.choice,
-                    pcm,
-                    prompt="",
-                    context=context,
+            async with asr_http_client(effective_timeout, self.transport) as client:
+                heard = await asyncio.wait_for(
+                    transcribe_upload(
+                        client,
+                        self.choice,
+                        pcm,
+                        prompt="",
+                        context=context,
+                    ),
+                    timeout=effective_timeout,
                 )
-        except (httpx.HTTPError, ValueError, TypeError) as error:
+        except (TimeoutError, httpx.HTTPError, ValueError, TypeError) as error:
             logger.warning("Upload recovery after finish-task timeout failed: %s", error)
             return False
         if self.gone:
             return False
-        await self._retract_drafts(task)
         resume_ms = resume // BYTES_PER_MS
         boundary_ms = max(resume_ms, boundary // BYTES_PER_MS)
-        sentences = split_sentences(heard.words, resume_ms) if heard.words else []
-        if not sentences and heard.text.strip():
-            sentences = [{"start_ms": resume_ms, "end_ms": boundary_ms, "text": heard.text.strip()}]
-        if sentences:
-            start_ms, end_ms = sentences[0]["start_ms"], sentences[-1]["end_ms"]
-            spoken = " ".join(item["text"] for item in sentences)
-            self.recent = f"{self.recent} {spoken}".strip()[-2 * CONTEXT_TURN_CHARS :]
-            piece_id = f"{self.tag}-{task.number}-upload"
-            await self.send(_piece_event(piece_id, start_ms, end_ms, spoken, sentences))
-            if not self.gone:
-                self.client_ack_ms = max(self.client_ack_ms, end_ms)
+        sentences = _sentences_with_fallback(
+            heard.words, heard.text, resume_ms, boundary_ms, resume_ms, max_end_ms=boundary_ms
+        )
+        if not sentences:
+            if self.active_draft_text.strip() or self.replay_preserved_text.strip():
+                # Let caller promote the visible draft & clear ownership before flushing.
+                return False
+            self._clear_active_draft()
+            self.failures = 0
+            self._remove_front(self.sent)
+            return True
+        start_ms, end_ms = sentences[0]["start_ms"], sentences[-1]["end_ms"]
+        spoken = join_sentences_text([item["text"] for item in sentences])
+        piece_id = self.active_draft_id or self._next_piece_id()
+        self._record_settled(task, None, start_ms, end_ms, spoken)
+        self._clear_active_draft()
+        await self.send(_piece_event(piece_id, start_ms, end_ms, spoken, sentences))
+        if not self.gone:
+            self.client_ack_ms = max(self.client_ack_ms, end_ms)
         self.failures = 0
         self._remove_front(self.sent)
         logger.warning(
@@ -1196,10 +1781,25 @@ class _LiveStream:
         )
         return True
 
-    async def _settle(self, task: _Task) -> None:
+    async def _settle(self, task: _Task, *, deadline: float | None = None) -> None:
+        task.retired = True
         await self._stop_reader()
         self.task = None
         if task.outcome == "finished":
+            if self.active_draft_id is not None and task.start_byte is not None:
+                boundary = task.submitted_until
+                upload_timeout = self._upload_timeout
+                if deadline is not None:
+                    remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+                    upload_timeout = min(upload_timeout, remaining)
+                if await self._recover_finish_via_upload(task, boundary, timeout=upload_timeout):
+                    return
+                if self.active_draft_text.strip() or self.replay_preserved_text.strip():
+                    await self._promote_active_draft(boundary, task=task)
+                    self.failures = 0
+                    self._remove_front(self.sent)
+                    return
+                self._clear_active_draft()
             self._remove_front(self.sent)
             return
         if task.start_byte is None:
@@ -1219,7 +1819,12 @@ class _LiveStream:
         self.sent = 0
         if task is not None:
             assert task.start_byte is not None
-            await self._retract_drafts(task)
+            # Preserve the active draft across reconnect; replay replaces the same slot
+            # and shorter replay partials cannot overwrite the longer preserved text.
+            if self.active_draft_text.strip():
+                if len(self.active_draft_text.strip()) > len(self.replay_preserved_text.strip()):
+                    self.replay_preserved_text = self.active_draft_text
+                self.replay_active = True
             resume = max(task.start_byte, task.confirmed_until_byte)
             while self.chunks and self.chunks[0].end <= resume:
                 self._remove_front(1)
@@ -1242,8 +1847,9 @@ class _LiveStream:
                     self.choice.base_url, self.choice.api_key or ""
                 )
             self.task_count += 1
+            _, qwen_turns = build_asr_hints(self.vocabulary, self.context)
             self.task = await _start_live_task(
-                self.up, self.model, context_turns(self.context, self.recent), self.task_count
+                self.up, self.model, format_context_turns(qwen_turns), self.task_count
             )
             self._attach(self.up, self.task)
         except (OSError, WebSocketException) as error:
@@ -1252,11 +1858,23 @@ class _LiveStream:
 
 
 async def _prepare_for_client(
-    frames: _ClientFrames, choice: Choice, live_model: str, context: str, sample_rate: int
+    frames: _ClientFrames,
+    choice: Choice,
+    live_model: str,
+    context: str,
+    sample_rate: int,
+    *,
+    vocabulary: Sequence[str] = (),
+    timeout: float = LIVE_SETUP_TIMEOUT,
 ) -> tuple[tuple[ClientConnection, _Task] | None, str]:
     setup = asyncio.create_task(
         _prepare_live_task(
-            choice.base_url, choice.api_key or "", live_model, context, timeout=LIVE_SETUP_TIMEOUT
+            choice.base_url,
+            choice.api_key or "",
+            live_model,
+            context,
+            vocabulary=vocabulary,
+            timeout=timeout,
         )
     )
     try:
@@ -1293,6 +1911,8 @@ async def proxy_realtime_transcription(
     listen: listen_copy.ListenCopy | None = None,
     check_again: bool = False,
     group_paragraphs: bool = False,
+    purpose: Literal["recording", "dictation"] = "recording",
+    vocabulary: Sequence[str] = (),
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> None:
     """Have the model chosen for a job write the words of audio sent over the socket.
@@ -1330,8 +1950,19 @@ async def proxy_realtime_transcription(
         elif choice.kind == "qwen" and choice.stream:
             await _accept(websocket)
             live_model = qwen_live_id(choice.model)
+            setup_timeout = (
+                min(LIVE_SETUP_TIMEOUT, DICTATION_LIVE_SETUP_TIMEOUT)
+                if purpose == "dictation"
+                else LIVE_SETUP_TIMEOUT
+            )
             prepared, reason = await _prepare_for_client(
-                frames, choice, live_model, context, sample_rate
+                frames,
+                choice,
+                live_model,
+                context,
+                sample_rate,
+                vocabulary=vocabulary,
+                timeout=setup_timeout,
             )
             if prepared is not None:
                 live = _LiveStream(
@@ -1344,10 +1975,18 @@ async def proxy_realtime_transcription(
                     listen=listen,
                     check_again=check_again,
                     group_paragraphs=group_paragraphs,
+                    purpose=purpose,
+                    vocabulary=vocabulary,
                     transport=transport,
                 )
                 await live.run(frames)
                 return
+            if is_duplex_stream(choice.kind, qwen_upload_id(choice.model)):
+                raise _Fatal(
+                    "provider_unavailable",
+                    f"{live_model} has no live text here ({reason}), "
+                    "and has no upload fallback.",
+                )
             logger.warning(
                 "%s has no live text here (%s); recording sends short pieces instead",
                 live_model,
@@ -1368,6 +2007,7 @@ async def proxy_realtime_transcription(
             listen=listen,
             check_again=check_again,
             group_paragraphs=group_paragraphs,
+            vocabulary=vocabulary,
             transport=transport,
         )
     except WebSocketDisconnect:

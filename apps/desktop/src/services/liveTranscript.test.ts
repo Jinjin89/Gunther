@@ -11,6 +11,7 @@ import {
   changedRanges,
   clockLabel,
   confirmLive,
+  DEFAULT_RULES,
   editParagraph,
   emptyTranscript,
   heardLive,
@@ -24,7 +25,6 @@ import {
   retryRange,
   splitChanged,
   storableTranscript,
-  textBefore,
   tokenize,
   transcriptFromText,
   type PieceEvent,
@@ -63,12 +63,61 @@ describe("live pieces", () => {
     ]);
   });
 
-  it("keeps the newest draft when an older piece finishes, and ignores empty text", () => {
+  it("keeps the newest draft when an older piece finishes, preserves draft on empty final, and ignores empty text", () => {
     let state = applyPiece(emptyTranscript(), draft("a-1-2", 5_000, "next words"));
     state = applyPiece(state, final("a-1-1", [[1_000, 3_000, "Before."]]));
     expect(state.draft?.pieceId).toBe("a-1-2");
-    expect(applyPiece(state, draft("a-1-2", 5_000, "  ")).draft).toBeNull();
+    // Empty final event for the active draft piece must NOT wipe visible draft text.
+    const emptyFinal = applyPiece(state, { id: "a-1-2", start_ms: 5_000, end_ms: 6_000, text: "  ", final: true, sentences: [] });
+    expect(emptyFinal.draft).toEqual({ pieceId: "a-1-2", startMs: 5_000, text: "next words" });
+    // Late or stray empty partial must NOT wipe a newer active draft.
+    expect(applyPiece(state, draft("a-1-2", 5_000, "  ")).draft).toEqual({ pieceId: "a-1-2", startMs: 5_000, text: "next words" });
+    expect(applyPiece(state, draft("a-1-0", 1_000, "")).draft).toEqual({ pieceId: "a-1-2", startMs: 5_000, text: "next words" });
     expect(applyPiece(emptyTranscript(), final("a-1-3", [[0, 500, "   "]])).live).toEqual([]);
+  });
+
+  it("promotes a superseded non-empty draft when a newer piece partial arrives and ignores its late final", () => {
+    let state = applyPiece(emptyTranscript(), draft("a-1-1", 1_000, "First clause"));
+    state = applyPiece(state, draft("a-1-2", 4_000, "Second clause"));
+    expect(state.live).toEqual([{ id: "a-1-1.draft", startMs: 1_000, endMs: 4_000, text: "First clause" }]);
+    expect(state.draft).toEqual({ pieceId: "a-1-2", startMs: 4_000, text: "Second clause" });
+    expect(state.promotedPieceIds).toContain("a-1-1");
+    // Late real final for the promoted draft is ignored instead of duplicating text.
+    const afterLate = applyPiece(state, final("a-1-1", [[1_000, 3_900, "First clause."]]));
+    expect(afterLate).toBe(state);
+    expect(afterLate.live.map((sentence) => sentence.text)).toEqual(["First clause"]);
+  });
+
+  it("replaces draft in place when a reconnect partial overlaps the same start under a new pieceId", () => {
+    let state = applyPiece(emptyTranscript(), draft("a-1-1", 1_000, "We are talk"));
+    state = applyPiece(state, draft("b-1-1", 1_150, "We are talking about"));
+    expect(state.live).toEqual([]);
+    expect(state.promotedPieceIds).toBeUndefined();
+    expect(state.draft).toEqual({ pieceId: "b-1-1", startMs: 1_150, text: "We are talking about" });
+    state = applyPiece(state, final("b-1-1", [[1_000, 2_500, "We are talking about gradients."]]));
+    expect(state.draft).toBeNull();
+    expect(state.live.map((sentence) => sentence.text)).toEqual(["We are talking about gradients."]);
+  });
+
+  it("clears an old draft when a reconnect replay final arrives under a different server tag", () => {
+    let state = applyPiece(emptyTranscript(), draft("a-1-2", 4_000, "unfinished replay"));
+    state = applyPiece(state, final("b-1-1", [[3_800, 6_000, "Complete replayed sentence."]]));
+    expect(state.draft).toBeNull();
+    const closed = confirmLive(state, { closing: true });
+    expect(renderTranscript(closed)).toBe("[00:03] Complete replayed sentence.");
+  });
+
+  it("ignores a late real final arriving after confirmLive({ closing: true }) promoted a draft", () => {
+    let state = withLive(final("a-1-1", [[0, 4_000, "Opening."]]), draft("a-1-2", 5_000, "Closing words"));
+    state = confirmLive(state, { closing: true });
+    expect(renderTranscript(state)).toBe("[00:00] Opening. Closing words");
+    const afterLateFinal = applyPiece(state, final("a-1-2", [[5_000, 8_000, "Closing words."]]));
+    expect(afterLateFinal).toBe(state);
+    expect(renderTranscript(afterLateFinal)).toBe("[00:00] Opening. Closing words");
+    // Persisted state keeps promotedPieceIds valid across decode.
+    const decoded = decodeTranscriptState(JSON.parse(JSON.stringify(storableTranscript(state))));
+    expect(decoded?.promotedPieceIds).toContain("a-1-2");
+    expect(decodeTranscriptState({ ...storableTranscript(state), promotedPieceIds: [123] })).toBeNull();
   });
 
   it("does not take back audio that was replayed after a reconnect", () => {
@@ -139,14 +188,26 @@ describe("paragraphs without the minute check", () => {
     expect(confirmed.paragraphs.map((paragraph) => paragraph.id)).toEqual(["p-0", "p-170000"]);
   });
 
-  it("confirms everything when closing and drops the draft", () => {
+  it("promotes a non-empty draft when closing so Pause / Stop / Keep current text never drop speech", () => {
     let state = withLive(final("a-1-1", [[0, 4_000, "Short."]]), draft("a-1-2", 5_000, "unfinished"));
     expect(confirmLive(state).paragraphs).toEqual([]);
     state = confirmLive(state, { closing: true });
     expect(state.paragraphs).toHaveLength(1);
     expect(state.live).toEqual([]);
     expect(state.draft).toBeNull();
-    expect(renderTranscript(state)).toBe("[00:00] Short.");
+    expect(renderTranscript(state)).toBe("[00:00] Short. unfinished");
+
+    // Draft-only state right after a confirmed window (startMs === confirmedUntilMs) is also promoted.
+    const confirmedOnly = confirmLive(withLive(final("a-2-1", [[0, 65_000, "First minute."]])));
+    const draftOnly = applyPiece(confirmedOnly, draft("a-2-2", 65_000, "tail after minute"));
+    const closed = confirmLive(draftOnly, { closing: true });
+    expect(closed.draft).toBeNull();
+    expect(closed.live).toEqual([]);
+    expect(renderTranscript(closed)).toContain("tail after minute");
+  });
+
+  it("caps DEFAULT_RULES.wholeWindowMs at 45_000 ms", () => {
+    expect(DEFAULT_RULES.wholeWindowMs).toBe(45_000);
   });
 });
 
@@ -447,11 +508,7 @@ describe("with the minute check on", () => {
     expect(heardLive(checked, checked.paragraphs[0]!)).toBe("Heard live wrongly.");
   });
 
-  it("gives the tail of the paragraph before a time as context, and sorts a gap inside live text after it", () => {
-    const base = withLive(final("a-1-1", [[0, 70_000, "x"]]));
-    const checked = applyWindowResult(base, { startMs: 0, endMs: 70_000 }, { text: "", sentences: [timed(0, 30_000, "A".repeat(500)), timed(30_000, 70_000, "End.")] }, { rules });
-    expect(textBefore(checked, 40_000)).toHaveLength(400);
-    expect(textBefore(checked, 0)).toBe("");
+  it("sorts a gap inside live text after it", () => {
     const withGap = {
       ...applyPiece(emptyTranscript(), final("a-2-1", [[2_000, 30_000, "Live text."]])),
       gaps: [{ startMs: 58_000, endMs: 59_000, reason: "connection" }],

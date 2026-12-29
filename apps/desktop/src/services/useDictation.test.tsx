@@ -102,7 +102,7 @@ async function setup() {
 }
 
 describe("streaming dictation lifecycle", () => {
-  it("starts both operations immediately and listens only after the first live unmuted block", async () => {
+  it("starts both operations immediately, batches to ~100ms, and drains remainder on stop", async () => {
     const permission = deferred<MediaStream>();
     getUserMedia.mockReturnValueOnce(permission.promise);
     const { result, onStart } = renderDictation();
@@ -120,32 +120,60 @@ describe("streaming dictation lifecycle", () => {
 
     await act(async () => { permission.resolve(mic.stream); await starting; });
     expect(context.createScriptProcessor).toHaveBeenCalledExactlyOnceWith(1_024, 1, 1);
-    expect(result.current.state).toBe("starting");
     mic.track.muted = true;
     act(() => audio());
     expect(result.current.state).toBe("starting");
     expect(socket.sent).toHaveLength(0);
 
     mic.track.muted = false;
+    // One 1024-sample block (64 ms) is buffered until >= 1600 samples (100 ms) accumulate.
     act(() => audio());
     expect(result.current.state).toBe("listening");
-    expect(appendedPcm(socket)).toEqual(["\0".repeat(2_048)]);
+    expect(socket.sent).toHaveLength(0);
+    // Second block reaches 2048 samples (128 ms) and flushes one batched frame at offset_ms 0.
+    act(() => audio());
+    expect(socket.sent).toHaveLength(1);
+    expect(socket.sent[0]).toMatchObject({ type: "input_audio_buffer.append", offset_ms: 0 });
+    expect(appendedPcm(socket)).toEqual(["\0".repeat(4_096)]);
+    // A trailing partial block is drained on stop right before commit at offset_ms 128.
+    act(() => { audio(0.25); result.current.stop(); });
+    expect(socket.sent.map(({ type }) => type)).toEqual([
+      "input_audio_buffer.append",
+      "input_audio_buffer.append",
+      "input_audio_buffer.commit",
+    ]);
+    expect(socket.sent[1]).toMatchObject({ type: "input_audio_buffer.append", offset_ms: 128 });
+    expect(appendedPcm(socket)[1]!.length).toBe(2_048);
   });
 
-  it("captures before service readiness and drains queued audio before subsequent live audio", async () => {
+  it("updates volume meter imperatively via subscribeLevel/levelRef and syncs immediately on subscribe", async () => {
     const { result, socket } = await setup();
-    expect(result.current.state).toBe("starting");
+    const seen: number[] = [];
+    const unsubscribe = result.current.subscribeLevel((lvl) => seen.push(lvl));
+    expect(seen).toEqual([0]);
     act(() => audio(0.25));
     expect(result.current.state).toBe("listening");
-    expect(result.current.level).toBeGreaterThan(0);
-    expect(socket.sent).toHaveLength(0);
+    expect("level" in result.current).toBe(false);
+    expect(result.current.levelRef.current).toBeGreaterThan(0);
+    expect(seen.at(-1)).toBeGreaterThan(0);
+    // Late subscriber receives current level immediately.
+    const lateSeen: number[] = [];
+    const unsubLate = result.current.subscribeLevel((lvl) => lateSeen.push(lvl));
+    expect(lateSeen).toEqual([result.current.levelRef.current]);
+    unsubLate();
     act(() => {
       socket.receive(ready);
       audio(0.5);
-      socket.receive(ready);
+      result.current.stop();
     });
-    expect(socket.sent.map(({ type }) => type)).toEqual(["input_audio_buffer.append", "input_audio_buffer.append"]);
-    expect(appendedPcm(socket).map((frame) => frame.charCodeAt(1))).toEqual([0x1f, 0x3f]);
+    expect(result.current.levelRef.current).toBe(0);
+    expect(seen.at(-1)).toBe(0);
+    unsubscribe();
+    expect(socket.sent.map(({ type }) => type)).toEqual([
+      "input_audio_buffer.append",
+      "input_audio_buffer.commit",
+    ]);
+    expect(appendedPcm(socket)[0]!.length).toBe(4_096);
   });
 
   it("shows revisions before stopping and keeps the confirmed final", async () => {
@@ -172,13 +200,13 @@ describe("streaming dictation lifecycle", () => {
     expect(result.current.state).toBe("idle");
   });
 
-  it("releases capture on Stop, drains the delivered blocks in order and commits once", async () => {
+  it("releases capture on Stop, drains the batched blocks in order and commits once", async () => {
     const { result, socket, onComplete } = await setup();
     const deliverBlock = context.processor.onaudioprocess!;
     act(() => { audio(0.25); audio(0.5); result.current.stop(); });
     expect(socket.sent).toHaveLength(0);
     expect(result.current.state).toBe("finishing");
-    expect(result.current.level).toBe(0);
+    expect(result.current.levelRef.current).toBe(0);
     expect(mic.track.stop).toHaveBeenCalledTimes(1);
     expect(context.source.disconnect).toHaveBeenCalledTimes(1);
     expect(context.processor.disconnect).toHaveBeenCalledTimes(1);
@@ -196,9 +224,9 @@ describe("streaming dictation lifecycle", () => {
       deliverBlock(audioEvent(0.75));
     });
     expect(socket.sent.map(({ type }) => type)).toEqual([
-      "input_audio_buffer.append", "input_audio_buffer.append", "input_audio_buffer.commit",
+      "input_audio_buffer.append", "input_audio_buffer.commit",
     ]);
-    expect(appendedPcm(socket).map((frame) => frame.charCodeAt(1))).toEqual([0x1f, 0x3f]);
+    expect(appendedPcm(socket)[0]!.length).toBe(4_096);
     act(() => {
       socket.receive(phrase("最后一句。", true));
       socket.receive(flushed(128));
@@ -295,7 +323,7 @@ describe("streaming dictation lifecycle", () => {
     expect(socket.sent).toHaveLength(0);
   });
 
-  it.each(["permission", "resume", "first input"] as const)("keeps the microphone deadline after early service readiness while waiting for %s", async (phase) => {
+  it.each(["permission", "resume", "first input"] as const)("keeps the 10s microphone deadline after early service readiness while waiting for %s", async (phase) => {
     vi.useFakeTimers();
     const permission = deferred<MediaStream>();
     const resume = deferred<void>();
@@ -307,7 +335,7 @@ describe("streaming dictation lifecycle", () => {
     const socket = Socket.instances[0]!;
     act(() => socket.receive(ready));
     expect(result.current.state).toBe("starting");
-    act(() => vi.advanceTimersByTime(30_001));
+    act(() => vi.advanceTimersByTime(10_001));
     expect(result.current.state).toBe("idle");
     expect(onError).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("microphone could not start"));
     expect(onComplete).not.toHaveBeenCalled();
@@ -318,12 +346,12 @@ describe("streaming dictation lifecycle", () => {
     if (phase !== "first input") expect(context.createScriptProcessor).not.toHaveBeenCalled();
   });
 
-  it("keeps the socket readiness deadline after the microphone starts capturing", async () => {
+  it("keeps the 10s socket readiness deadline after the microphone starts capturing", async () => {
     vi.useFakeTimers();
     const { result, socket, onError, onComplete } = await setup();
     act(() => audio());
     expect(result.current.state).toBe("listening");
-    act(() => vi.advanceTimersByTime(30_001));
+    act(() => vi.advanceTimersByTime(10_001));
     expect(result.current.state).toBe("idle");
     expect(onError).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("Could not connect to live transcription"));
     expect(onComplete).not.toHaveBeenCalled();
@@ -347,21 +375,19 @@ describe("streaming dictation lifecycle", () => {
     expect(mic.track.stop).toHaveBeenCalledTimes(1);
   });
 
-  it.each([16_000, 44_100, 48_000])("commits the cumulative 16 kHz boundary at a source rate of %d Hz", async (rate) => {
+  it.each([16_000, 44_100, 48_000])("accepts flush within 250ms of the cumulative 16 kHz boundary at %d Hz", async (rate) => {
     context.sampleRate = rate;
     const { result, socket, onComplete } = await setup();
-    const sampleCount = Math.round(2 * 1_024 * 16_000 / rate);
+    const sampleCount = Math.round(10 * 1_024 * 16_000 / rate);
     const until = Math.floor(sampleCount * 1000 / 16_000);
     act(() => {
       socket.receive(ready);
-      audio();
-      audio();
-      socket.receive(flushed(until));
+      for (let i = 0; i < 10; i += 1) audio();
       result.current.stop();
     });
     expect(appendedPcm(socket).reduce((bytes, frame) => bytes + frame.length, 0) / 2).toBe(sampleCount);
     act(() => {
-      socket.receive(flushed(until - 1));
+      socket.receive(flushed(until - 251));
       socket.receive({ type: "transcript.flushed", until_ms: String(until) });
       socket.receive({ type: "transcript.flushed" });
       socket.onmessage?.(new MessageEvent("message", { data: '{"type":"transcript.flushed","until_ms":1e400}' }));
@@ -370,57 +396,47 @@ describe("streaming dictation lifecycle", () => {
     expect(onComplete).not.toHaveBeenCalled();
     act(() => {
       socket.receive(phrase("Hello", true));
-      socket.receive(flushed(until));
+      socket.receive(flushed(until - 10));
     });
     expect(onComplete).toHaveBeenCalledExactlyOnceWith("Hello", "completed");
   });
 
-  it.each([65, 64.5])("ignores a %s ms flush while waiting for the exact 64 ms flush", async (until) => {
-    const { result, socket, onComplete } = await setup();
-    act(() => {
-      socket.receive(ready);
-      audio();
-      socket.receive(phrase("Preview"));
-      result.current.stop();
-    });
-    act(() => socket.receive(flushed(until)));
-    expect(result.current.state).toBe("finishing");
-    expect(onComplete).not.toHaveBeenCalled();
-
-    act(() => {
-      socket.receive(phrase("Final correction.", true));
-      socket.receive(flushed(64));
-    });
-    expect(onComplete).toHaveBeenCalledExactlyOnceWith("Final correction.", "completed");
+  it("cancels immediately in 0 ms when stopped before service readiness with no captured audio", async () => {
+    const { result, socket, onComplete, onError } = await setup();
+    act(() => result.current.stop());
+    expect(result.current.state).toBe("idle");
+    expect(socket.sent).toHaveLength(0);
+    expect(socket.close).toHaveBeenCalledTimes(1);
+    expect(onError).not.toHaveBeenCalled();
+    expect(onComplete).toHaveBeenCalledExactlyOnceWith("", "cancelled");
   });
 
-  it("commits at zero after Stop on a wired graph with no delivered blocks", async () => {
+  it("cancels cleanly after 1.5s when stopped before service readiness with buffered audio", async () => {
+    vi.useFakeTimers();
+    const { result, socket, onComplete, onError } = await setup();
+    act(() => { audio(); result.current.stop(); });
+    expect(result.current.state).toBe("finishing");
+    act(() => vi.advanceTimersByTime(1_499));
+    expect(result.current.state).toBe("finishing");
+    act(() => vi.advanceTimersByTime(1));
+    expect(result.current.state).toBe("idle");
+    expect(socket.close).toHaveBeenCalledTimes(1);
+    expect(onError).not.toHaveBeenCalled();
+    expect(onComplete).toHaveBeenCalledExactlyOnceWith("", "cancelled");
+  });
+
+  it("commits at zero after Stop on a ready wired graph with no delivered blocks", async () => {
     const { result, socket, onComplete } = await setup();
+    act(() => socket.receive(ready));
     act(() => result.current.stop());
     expect(result.current.state).toBe("finishing");
-    expect(socket.sent).toHaveLength(0);
-    act(() => socket.receive(ready));
     expect(socket.sent).toEqual([{ type: "input_audio_buffer.commit" }]);
     expect(onComplete).not.toHaveBeenCalled();
     act(() => socket.receive(flushed(0)));
     expect(onComplete).toHaveBeenCalledExactlyOnceWith("", "no_speech");
   });
 
-  it.each([1, 0.5])("ignores a %s ms flush while waiting for the exact zero-sample flush", async (until) => {
-    const { result, socket, onComplete } = await setup();
-    act(() => {
-      socket.receive(ready);
-      result.current.stop();
-      socket.receive(flushed(until));
-    });
-    expect(result.current.state).toBe("finishing");
-    expect(onComplete).not.toHaveBeenCalled();
-
-    act(() => socket.receive(flushed(0)));
-    expect(onComplete).toHaveBeenCalledExactlyOnceWith("", "no_speech");
-  });
-
-  it("reports no speech when a captured take's draft is finalized as empty", async () => {
+  it("preserves non-empty draft when backend sends an empty retraction on finish", async () => {
     const { result, socket, onComplete } = await setup();
     act(() => {
       socket.receive(ready);
@@ -430,8 +446,8 @@ describe("streaming dictation lifecycle", () => {
       socket.receive(phrase(" ", true));
       socket.receive(flushed(64));
     });
-    expect(result.current.transcript).toBe("");
-    expect(onComplete).toHaveBeenCalledExactlyOnceWith("", "no_speech");
+    expect(result.current.transcript).toBe("Draft");
+    expect(onComplete).toHaveBeenCalledExactlyOnceWith("Draft", "completed");
   });
 
   it("returns the latest recognized text without adding a sentence-confirmation gate", async () => {
@@ -442,24 +458,57 @@ describe("streaming dictation lifecycle", () => {
     expect(result.current.error).toBeNull();
   });
 
-  it("keeps the post-commit deadline after a duplicate ready and mismatched flushes", async () => {
+  it("auto-completes with preserved text when the 2.8s finish deadline expires", async () => {
     vi.useFakeTimers();
-    const { result, socket, onComplete } = await setup();
-    act(() => { socket.receive(ready); audio(); socket.receive(phrase("已收到。", true)); });
-    act(() => vi.advanceTimersByTime(30_001));
+    const { result, socket, onComplete, onError, onText } = await setup();
+    act(() => { socket.receive(ready); audio(); socket.receive(phrase("已收到。", false)); });
+    act(() => vi.advanceTimersByTime(10_001));
     expect(result.current.state).toBe("listening");
     act(() => result.current.stop());
-    act(() => vi.advanceTimersByTime(29_999));
-    act(() => {
-      socket.receive(ready);
-      socket.receive(flushed(65));
-      socket.receive(flushed(64.5));
-    });
+    act(() => vi.advanceTimersByTime(2_799));
     expect(result.current.state).toBe("finishing");
     act(() => vi.advanceTimersByTime(1));
     expect(result.current.state).toBe("idle");
     expect(result.current.transcript).toBe("已收到。");
-    expect(result.current.error).toContain("timed out");
+    expect(onText.mock.lastCall?.[1]?.every((p: { final: boolean }) => p.final)).toBe(true);
+    expect(onError).not.toHaveBeenCalled();
+    expect(onComplete).toHaveBeenCalledExactlyOnceWith("已收到。", "completed");
+  });
+
+  it("auto-completes with preserved text when socket closes after commit during finishing", async () => {
+    const { result, socket, onComplete, onError } = await setup();
+    act(() => {
+      socket.receive(ready);
+      audio();
+      socket.receive(phrase("断线前文字", false));
+      result.current.stop();
+      socket.disconnect();
+    });
+    expect(result.current.state).toBe("idle");
+    expect(onError).not.toHaveBeenCalled();
+    expect(onComplete).toHaveBeenCalledExactlyOnceWith("断线前文字", "completed");
+  });
+
+  it("supports finishNow() to settle immediately with finalized draft text", async () => {
+    const { result, socket, onComplete } = await setup();
+    act(() => {
+      socket.receive(ready);
+      audio();
+      socket.receive(phrase("立即完成", false));
+      result.current.stop();
+      result.current.finishNow();
+    });
+    expect(result.current.state).toBe("idle");
+    expect(onComplete).toHaveBeenCalledExactlyOnceWith("立即完成", "completed");
+  });
+
+  it("keeps the 2.8s error deadline when finishing with no text", async () => {
+    vi.useFakeTimers();
+    const { result, socket, onComplete, onError } = await setup();
+    act(() => { socket.receive(ready); audio(); result.current.stop(); });
+    act(() => vi.advanceTimersByTime(2_800));
+    expect(result.current.state).toBe("idle");
+    expect(onError).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("timed out"));
     expect(onComplete).not.toHaveBeenCalled();
   });
 
@@ -480,7 +529,8 @@ describe("streaming dictation lifecycle", () => {
 
   it("fails before sending the rest of the queue if draining raises socket backpressure", async () => {
     const { result, socket, onError, onComplete } = await setup();
-    act(() => { audio(); audio(); result.current.stop(); });
+    // 4 blocks = 2 batched chunks (2048 samples each)
+    act(() => { audio(); audio(); audio(); audio(); result.current.stop(); });
     const send = socket.send.getMockImplementation()!;
     socket.send.mockImplementationOnce((data) => {
       send(data);
@@ -498,7 +548,7 @@ describe("streaming dictation lifecycle", () => {
     const { result, socket, onError } = await setup();
     act(() => socket.receive(ready));
     socket.bufferedAmount = 2 * 1024 * 1024 + 1;
-    act(() => audio());
+    act(() => { audio(); audio(); });
     expect(socket.sent).toHaveLength(0);
     expect(result.current.state).toBe("idle");
     expect(onError).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("too slow"));
@@ -509,9 +559,9 @@ describe("streaming dictation lifecycle", () => {
     const { result, socket, onError, onComplete } = await setup();
     socket.send.mockImplementationOnce(() => { throw new Error("Send failed."); });
     act(() => {
-      if (message === "queued audio") audio();
+      if (message === "queued audio") { audio(); audio(); }
       socket.receive(ready);
-      if (message === "live audio") audio();
+      if (message === "live audio") { audio(); audio(); }
       if (message === "commit") result.current.stop();
     });
     expect(socket.send).toHaveBeenCalledTimes(1);
@@ -546,13 +596,36 @@ describe("streaming dictation lifecycle", () => {
     expect(Socket.instances[1]!.sent).toHaveLength(0);
   });
 
-  it("does not discard a segment failure as if the take were complete", async () => {
-    const { result, socket, onComplete } = await setup();
-    act(() => { socket.receive(ready); socket.receive(phrase("Earlier words.", true)); });
+  it("treats segment_failed and transcript.gap as non-fatal and keeps listening", async () => {
+    const { result, socket, onComplete, onError } = await setup();
+    act(() => {
+      socket.receive(ready);
+      audio();
+      socket.receive(phrase("Earlier words.", true));
+    });
+    expect(result.current.state).toBe("listening");
     act(() => socket.receive({ type: "service.error", code: "segment_failed", message: "A segment failed." }));
+    expect(result.current.state).toBe("listening");
     expect(result.current.error).toBe("A segment failed.");
     expect(result.current.transcript).toBe("Earlier words.");
+    expect(onError).not.toHaveBeenCalled();
     expect(onComplete).not.toHaveBeenCalled();
+
+    act(() => socket.receive({ type: "transcript.gap", message: "Brief audio gap." }));
+    expect(result.current.state).toBe("listening");
+    expect(result.current.error).toBe("Brief audio gap.");
+    expect(result.current.transcript).toBe("Earlier words.");
+
+    // Warning clears automatically when new speech arrives.
+    act(() => socket.receive({ type: "transcript.piece", id: "s2", start_ms: 1000, text: "Later words.", final: true }));
+    expect(result.current.error).toBeNull();
+    expect(result.current.transcript).toBe("Earlier words. Later words.");
+
+    // Cancel also clears any stale transient warning.
+    act(() => socket.receive({ type: "transcript.gap", message: "Another gap." }));
+    expect(result.current.error).toBe("Another gap.");
+    act(() => result.current.cancel());
+    expect(result.current.error).toBeNull();
   });
 
   it("keeps the latest text when the transport receives a malformed message", async () => {
@@ -567,7 +640,7 @@ describe("streaming dictation lifecycle", () => {
     expect(onComplete).not.toHaveBeenCalled();
   });
 
-  it("preserves manual field edits when a final arrives during finishing", async () => {
+  it("preserves manual field edits while streaming newly appended words during finishing", async () => {
     const { result } = renderHook(() => {
       const [value, setValue] = useState("Question:");
       const dictation = useDictatedField(value, setValue);
@@ -584,7 +657,9 @@ describe("streaming dictation lifecycle", () => {
       socket.receive({ ...phrase("New words.", true), id: "next", start_ms: 32 });
       socket.receive(flushed(64));
     });
-    expect(result.current.value).toBe("Question: edited New words.");
+    // Manual edit ("Question: edited") stays untouched; frozen draft prefix ("hello") is not re-inserted,
+    // while newly spoken suffix words ("there") and the next sentence still append cleanly.
+    expect(result.current.value).toBe("Question: edited there New words.");
     expect(result.current.dictation.state).toBe("idle");
   });
 });

@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
+import type { DictationText } from "../services/dictationText";
 import type { DictationCompletion, DictationState } from "../services/useDictation";
 import type { CompleteResult, DictationEvent, DictationOutcome, DictationRequest, VisibleOutcome } from "./bridge";
 import DictationWindowApp from "./DictationWindowApp";
@@ -14,7 +15,15 @@ const mock = vi.hoisted(() => ({
   onText: null as ((text: string) => void) | null,
   request: null as ((event: DictationEvent) => void) | null,
   realCapture: false,
-  capture: { state: "idle" as DictationState, transcript: "", level: 0 },
+  capture: { state: "idle" as DictationState, transcript: "", pieces: [] as DictationText, error: null as string | null },
+  levelListener: null as ((level: number) => void) | null,
+  levelRef: { current: 0 },
+  subscribeLevel: vi.fn((fn: (level: number) => void) => {
+    mock.levelListener = fn;
+    fn(mock.levelRef.current);
+    return () => { if (mock.levelListener === fn) mock.levelListener = null; };
+  }),
+  finishNow: vi.fn(),
   snapshot: vi.fn<() => Promise<DictationRequest>>(),
   start: vi.fn(),
   stop: vi.fn(),
@@ -32,7 +41,15 @@ vi.mock("../services/useDictation", async (importOriginal) => {
       if (mock.realCapture) return real.useDictation(onText, options);
       mock.options = options;
       mock.onText = onText;
-      return { ...mock.capture, error: null, start: mock.start, stop: mock.stop, cancel: mock.cancel };
+      return {
+        ...mock.capture,
+        levelRef: mock.levelRef,
+        subscribeLevel: mock.subscribeLevel,
+        start: mock.start,
+        stop: mock.stop,
+        cancel: mock.cancel,
+        finishNow: mock.finishNow,
+      };
     },
   };
 });
@@ -71,7 +88,11 @@ beforeEach(() => {
   mock.onText = null;
   mock.request = null;
   mock.realCapture = false;
-  mock.capture = { state: "starting", transcript: "", level: 0 };
+  mock.capture = { state: "starting", transcript: "", pieces: [], error: null };
+  mock.levelListener = null;
+  mock.levelRef.current = 0;
+  mock.subscribeLevel.mockClear();
+  mock.finishNow.mockReset();
   mock.snapshot.mockReset().mockResolvedValue(startRequest);
   mock.start.mockReset().mockResolvedValue(undefined);
   mock.stop.mockReset();
@@ -94,9 +115,11 @@ async function openPanel() {
   return {
     unmount: view.unmount,
     signal: view.container.querySelector<HTMLElement>(".dictation-signal")!,
-    capture(state: DictationState, transcript = "", level = 0) {
-      mock.capture = { state, transcript, level };
+    capture(state: DictationState, transcript = "", level = 0, pieces: DictationText = [], error: string | null = null) {
+      mock.levelRef.current = level;
+      mock.capture = { state, transcript, pieces, error };
       mock.onText!(transcript);
+      mock.levelListener?.(level);
       view.rerender(<DictationWindowApp />);
     },
   };
@@ -341,6 +364,7 @@ it("omits Copy on blank error outcomes and lets the user cancel while finishing"
 
   mock.stopWindow.mockRejectedValueOnce(new Error("close failed"));
   await act(async () => { fireEvent.click(cancel); });
+  expect(mock.cancel).toHaveBeenCalledTimes(1);
   expect(mock.stopWindow).toHaveBeenCalledExactlyOnceWith(stopRequest.takeId, stopRequest.revision);
   expect(screen.getByRole("alert")).toHaveTextContent("Could not close voice input. Try again.");
 
@@ -718,4 +742,45 @@ it("keeps a failed outcome notice dismissible at its real revision and allows sn
   await act(async () => lateRead.resolve(outcomeRequest({ kind: "error", copied: false, message: "Service disconnected" }, 5)));
   expect(mock.start).toHaveBeenCalledTimes(2);
   expect(preview()).toHaveTextContent("Starting…");
+});
+
+it("protects capturedText against blank updates, styles draft tails distinctly, and offers Copy now after 1.2s", async () => {
+  const panel = await openPanel();
+  const pieces: DictationText = [
+    { id: "p1", start: 0, text: "Committed text.", final: true },
+    { id: "p2", start: 500, text: "Pending tail", final: false },
+  ];
+  panel.capture("listening", "Committed text. Pending tail", 0.5, pieces);
+  const draftEl = preview().querySelector(".dictation-draft");
+  expect(draftEl).not.toBeNull();
+  expect(draftEl?.textContent).toBe(" Pending tail");
+  expect(preview().textContent).toBe("Committed text. Pending tail");
+
+  // Imperative meter updates DOM directly without React rerender.
+  act(() => mock.levelListener?.(0.8));
+  expect(panel.signal.style.opacity).toBe(String(0.45 + 0.8 * 0.55));
+
+  // A blank update must not wipe capturedText before an error finishes the take.
+  act(() => { mock.onText!("   "); });
+  await act(async () => { await mock.options!.onError("Connection lost."); });
+  expect(mock.complete).toHaveBeenCalledWith(1, {
+    kind: "error",
+    text: "Committed text. Pending tail",
+    message: "Connection lost.",
+  });
+
+  // Restart and test slow-finish Copy now CTA at 600 ms (keeps "Finishing…" despite transient warning).
+  vi.useFakeTimers();
+  try {
+    deliver(nextStart);
+    panel.capture("finishing", "Almost done", 0, [{ id: "f1", start: 0, text: "Almost done", final: false }], "Transient gap.");
+    expect(screen.getByRole("status")).toHaveTextContent("Finishing…");
+    expect(screen.queryByRole("button", { name: "Copy now" })).not.toBeInTheDocument();
+    act(() => vi.advanceTimersByTime(600));
+    const copyNow = screen.getByRole("button", { name: "Copy now" });
+    fireEvent.click(copyNow);
+    expect(mock.finishNow).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
 });

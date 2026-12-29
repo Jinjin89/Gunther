@@ -122,10 +122,10 @@ class Recorder:
     def __init__(self, sentences: list[tuple[int, int, str]], word_times: bool = True) -> None:
         self.sentences = sentences
         self.word_times = word_times
-        self.calls: list[tuple[int, int, str]] = []
+        self.calls: list[tuple[int, int]] = []
 
-    async def __call__(self, start_ms: int, end_ms: int, before: str) -> dict[str, Any]:
-        self.calls.append((start_ms, end_ms, before))
+    async def __call__(self, start_ms: int, end_ms: int) -> dict[str, Any]:
+        self.calls.append((start_ms, end_ms))
         heard = []
         for begin, end, text in self.sentences:
             if end <= start_ms or begin >= end_ms:
@@ -149,17 +149,13 @@ def test_each_window_holds_back_its_last_sentence_and_the_next_one_hears_it_agai
     async def progress(ms: int) -> None:
         seen.append(ms)
 
-    stretch = run(hear_stretch(recorder, 0, 300_000, "Earlier talk.", progress))
+    stretch = run(hear_stretch(recorder, 0, 300_000, progress))
     assert [item.text for item in stretch.sentences] == [f"Sentence {i}." for i in range(29)]
     # Windows of two minutes, each starting where the sentences kept before it end.
-    assert recorder.calls[0][:2] == (0, 120_000)
+    assert recorder.calls[0] == (0, 120_000)
     assert 100_000 < recorder.calls[1][0] < 120_000  # where the sentences kept so far end
     assert recorder.calls[-1][1] == 300_000
-    assert all(end - start <= 180_000 for start, end, _ in recorder.calls)
-    # Context: the old text at the start, then what was confirmed in this chain.
-    assert recorder.calls[0][2] == "Earlier talk."
-    assert recorder.calls[1][2].startswith("Earlier talk. Sentence 0. Sentence 1.")
-    assert all(len(before) <= 400 for _, _, before in recorder.calls)
+    assert all(end - start <= 180_000 for start, end in recorder.calls)
     assert seen == sorted(seen) and seen[-1] == 300_000
     assert [window.start_ms for window in stretch.windows][0] == 0
     assert {item.window for item in stretch.sentences} <= {w.id for w in stretch.windows}
@@ -197,7 +193,7 @@ def test_a_one_sentence_answer_is_asked_again_with_a_longer_window_then_kept() -
     ]
     calls: list[tuple[int, int]] = []
 
-    async def hear(start_ms: int, end_ms: int, before: str) -> dict[str, Any]:
+    async def hear(start_ms: int, end_ms: int) -> dict[str, Any]:
         calls.append((start_ms, end_ms))
         index = len(calls) - 1
         items = answers[index] if index < len(answers) else []
@@ -235,10 +231,10 @@ def test_a_seam_is_heard_as_one_request_and_replaces_the_two_edge_sentences() ->
         (604_000, 606_000, "Next."),
         window="w-600000",
     )
-    calls: list[tuple[int, int, str]] = []
+    calls: list[tuple[int, int]] = []
 
-    async def hear(start_ms: int, end_ms: int, before: str) -> dict[str, Any]:
-        calls.append((start_ms, end_ms, before))
+    async def hear(start_ms: int, end_ms: int) -> dict[str, Any]:
+        calls.append((start_ms, end_ms))
         sentence = {
             "start_ms": 595_000,
             "end_ms": 603_000,
@@ -247,7 +243,7 @@ def test_a_seam_is_heard_as_one_request_and_replaces_the_two_edge_sentences() ->
         return {"text": sentence["text"], "sentences": [sentence]}
 
     merged = run(mend_seams(hear, [first, second]))
-    assert calls == [(595_000, 603_000, "One.")]
+    assert calls == [(595_000, 603_000)]
     assert [item.text for item in merged.sentences] == [
         "One.",
         "So the loss jumps around and we lower the rate.",
@@ -261,7 +257,7 @@ def test_an_empty_seam_answer_keeps_both_and_a_long_seam_is_not_asked() -> None:
     first = stretch_of((0, 5_000, "One."), (595_000, 600_000, "So it"), window="w-0")
     second = stretch_of((600_000, 603_000, "goes on."), window="w-600000")
 
-    async def silent(start_ms: int, end_ms: int, before: str) -> dict[str, Any]:
+    async def silent(start_ms: int, end_ms: int) -> dict[str, Any]:
         return {"text": "", "sentences": []}
 
     kept = run(mend_seams(silent, [first, second]))
@@ -270,7 +266,7 @@ def test_an_empty_seam_answer_keeps_both_and_a_long_seam_is_not_asked() -> None:
     far = stretch_of((0, 5_000, "One."), (400_000, 600_000, "A very long one"), window="w-0")
     asked: list[Any] = []
 
-    async def hear(start_ms: int, end_ms: int, before: str) -> dict[str, Any]:
+    async def hear(start_ms: int, end_ms: int) -> dict[str, Any]:
         asked.append((start_ms, end_ms))
         return {"text": "x", "sentences": [{"start_ms": start_ms, "end_ms": end_ms, "text": "x"}]}
 
@@ -284,7 +280,7 @@ def test_a_stretch_with_nothing_heard_has_no_seam() -> None:
     empty = Stretch()
     third = stretch_of((1_200_000, 1_205_000, "Later."), window="w-1200000")
 
-    async def hear(start_ms: int, end_ms: int, before: str) -> dict[str, Any]:
+    async def hear(start_ms: int, end_ms: int) -> dict[str, Any]:
         raise AssertionError("no seam to hear")
 
     merged = run(mend_seams(hear, [first, empty, third]))
@@ -313,18 +309,18 @@ def test_text_windows_start_and_end_at_pieces_and_are_a_minute_or_more() -> None
 
 def test_each_text_window_is_one_sentence() -> None:
     texts = iter(["First part", "", "Third part"])
-    calls: list[tuple[int, int, str]] = []
+    calls: list[tuple[int, int]] = []
 
-    async def hear(start_ms: int, end_ms: int, before: str) -> dict[str, Any]:
-        calls.append((start_ms, end_ms, before))
+    async def hear(start_ms: int, end_ms: int) -> dict[str, Any]:
+        calls.append((start_ms, end_ms))
         return {"text": next(texts), "sentences": []}
 
-    stretch = run(hear_text_run(hear, [(0, 62_000), (70_000, 131_000), (140_000, 200_000)], "Old."))
+    stretch = run(hear_text_run(hear, [(0, 62_000), (70_000, 131_000), (140_000, 200_000)]))
     assert [(item.start_ms, item.end_ms, item.text) for item in stretch.sentences] == [
         (0, 62_000, "First part"),
         (140_000, 200_000, "Third part"),
     ]
-    assert calls[0][2] == "Old." and calls[2][2] == "Old. First part"
+    assert calls == [(0, 62_000), (70_000, 131_000), (140_000, 200_000)]
     assert len(stretch.windows) == 3
 
 
@@ -446,7 +442,7 @@ class FakeRecording:
         if self.fail and request["start_ms"] >= self.fail_from_ms:
             raise ListenError(self.fail)
         assert len(pcm) > 0
-        return await self.recorder(request["start_ms"], request["end_ms"], request["before"])
+        return await self.recorder(request["start_ms"], request["end_ms"])
 
 
 def make_app(tmp_path: Path) -> TestClient:
@@ -1047,3 +1043,137 @@ def test_a_job_that_is_saving_its_transcript_can_no_longer_be_stopped(
         assert saving["detail"] == "Saving the transcript"
         assert status_of(client)["state"] == "done"
         assert listed(client)[f"transcribe:{REC}"]["title"] == "Transcript updated"
+
+
+def test_retranscribe_uses_user_vocabulary_not_summary_terms_or_prior_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[dict[str, Any]] = []
+
+    async def capture(choice: Any, pcm: bytes, **request: Any) -> dict[str, Any]:
+        seen.append(dict(request))
+        return {
+            "text": "Heard once.",
+            "sentences": [{"start_ms": 0, "end_ms": 2_000, "text": "Heard once."}],
+        }
+
+    monkeypatch.setattr(retranscribe, "relisten_audio", capture)
+    with make_app(tmp_path) as client:
+        seed(client, tmp_path, title="Compilers 101")
+        ready(client)
+        client.app.state.speech_registry = dataclasses.replace(
+            client.app.state.speech_registry,
+            vocabulary=("CustomA", "CustomB"),
+        )
+        assert press(client).status_code == 202
+        assert finished(client)["state"] == "done"
+
+    assert seen
+    for call in seen:
+        assert call["terms"] == ["CustomA", "CustomB"]
+        assert "gradient" not in call["terms"]
+        assert "loss function" not in call["terms"]
+        assert call.get("title") == "Compilers 101"
+        assert call.get("before", "") == ""
+        assert call.get("after", "") == ""
+
+
+def test_malformed_middle_window_fails_without_overwriting_transcript(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    from gunther import transcription
+
+    responses = iter([
+        {"text": "First window."},
+        {"text": None},
+        {"text": None},
+        {"text": None},
+    ])
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=next(responses))
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        transcription.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    monkeypatch.setattr(
+        retranscribe,
+        "speech_pieces",
+        lambda directory, recording_id, total: [(0, 65_000), (70_000, 135_000)],
+    )
+    with make_app(tmp_path) as client:
+        source_id = seed(client, tmp_path, seconds=140.0)
+        with_provider(client, "compatible")
+        client.app.state.models = SimpleNamespace(for_role=lambda role: None)
+        client.app.state.retranscriber.retry_waits = (0, 0, 0)
+        before = snapshot(client, source_id)
+        assert press(client).status_code == 202
+        failed = finished(client)
+        assert failed["state"] == "failed"
+        assert "unexpected response" in (failed["error"] or "")
+        assert snapshot(client, source_id) == before
+
+
+def test_bogus_out_of_window_sentence_end_does_not_skip_remaining_windows() -> None:
+    calls: list[tuple[int, int]] = []
+
+    async def hear(start_ms: int, end_ms: int) -> dict[str, Any]:
+        calls.append((start_ms, end_ms))
+        if start_ms == 0:
+            # Provider reports an absurd 500s end_ms on a 120s window.
+            return {
+                "text": "Bogus.",
+                "sentences": [{"start_ms": 1_000, "end_ms": 500_000, "text": "Bogus."}],
+            }
+        return {
+            "text": "Later.",
+            "sentences": [
+                {
+                    "start_ms": start_ms + 1_000,
+                    "end_ms": min(end_ms, start_ms + 5_000),
+                    "text": "A.",
+                },
+                {"start_ms": start_ms + 6_000, "end_ms": end_ms, "text": "B."},
+            ],
+        }
+
+    stretch = run(hear_stretch(hear, 0, 300_000))
+    # Bogus 500s sentence must be clamped to 120s (or 180s retry), never skipping past 180s!
+    assert any(start in (120_000, 180_000) for start, _ in calls)
+    assert calls[-1][1] == 300_000
+    assert all(sentence.end_ms <= 300_000 for sentence in stretch.sentences)
+    assert any(sentence.text == "B." for sentence in stretch.sentences)
+
+
+def test_qwen_null_text_fails_without_overwriting_transcript(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    from gunther import transcription
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"output": {"text": None}})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        transcription.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    with make_app(tmp_path) as client:
+        source_id = seed(client, tmp_path, seconds=60.0)
+        with_provider(client, "qwen")
+        client.app.state.models = SimpleNamespace(for_role=lambda role: None)
+        client.app.state.retranscriber.retry_waits = (0, 0, 0)
+        before = snapshot(client, source_id)
+        assert press(client).status_code == 202
+        failed = finished(client)
+        assert failed["state"] == "failed"
+        assert "unexpected response" in (failed["error"] or "")
+        assert snapshot(client, source_id) == before

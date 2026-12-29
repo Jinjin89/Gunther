@@ -275,3 +275,422 @@ def test_http_pool_reuses_the_connection_across_health_reset_and_takes(
         == [(path, through_proxy) for path in ("/health", "/reset", "/v1/audio/transcriptions")] * 2
     )
     assert len(connections) == 1
+
+
+def test_build_asr_hints_packs_whole_terms_and_bounds_lengths() -> None:
+    from gunther.qwen_stream import CONTEXT_TURN_CHARS
+    from gunther.transcription import RELISTEN_PROMPT_CHARS, build_asr_hints
+
+    assert build_asr_hints() == ("", [])
+    prompt, turns = build_asr_hints(["  Git ", "Qwen", "e\u0301", "é"], title="Lecture 1")
+    assert prompt == "Git, Qwen, é\nLecture 1"
+    assert turns == ["Git, Qwen, é", "Lecture 1"]
+
+    long_terms = [f"t{i:02d}_" + ("a" * 70) for i in range(40)]
+    big_prompt, big_turns = build_asr_hints(long_terms, title="My Session")
+    assert len(big_prompt) <= RELISTEN_PROMPT_CHARS
+    assert len(big_turns) <= 5
+    assert big_turns[-1] == "My Session"
+    for turn in big_turns:
+        assert len(turn) <= CONTEXT_TURN_CHARS
+    for piece in big_prompt.split(", "):
+        if "\n" not in piece:
+            assert piece in long_terms
+
+
+def test_transcribe_upload_rejects_malformed_json_and_allows_empty_string() -> None:
+    from gunther.speech_registry import Choice
+    from gunther.transcription import ListenError, transcribe_upload
+
+    answers = iter([{"text": None}, {}, {"text": ""}])
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=next(answers))
+
+    choice = Choice(
+        kind="compatible",
+        provider="Other",
+        base_url="https://asr.example/v1",
+        api_key="k",
+        model="whisper-1",
+        label="whisper-1",
+        stream=False,
+        language="",
+    )
+
+    async def run() -> str:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(ListenError, match="unexpected response"):
+                await transcribe_upload(
+                    client, choice, b"\x00\x00" * 160, prompt="", context=[]
+                )
+            with pytest.raises(ListenError, match="unexpected response"):
+                await transcribe_upload(
+                    client, choice, b"\x00\x00" * 160, prompt="", context=[]
+                )
+            empty = await transcribe_upload(
+                client, choice, b"\x00\x00" * 160, prompt="", context=[]
+            )
+            return empty.text
+
+    assert asyncio.run(run()) == ""
+
+
+def test_vocabulary_reaches_qwen_and_openai_not_sensevoice_and_ignores_recent() -> None:
+    from gunther.speech_registry import Choice
+    from gunther.transcription import transcribe_segment
+
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        if "multimodal-generation" in str(request.url):
+            return httpx.Response(200, json={"output": {"text": "ok"}})
+        return httpx.Response(200, json={"text": "ok"})
+
+    qwen = Choice(
+        "qwen", "Qwen", "https://dashscope.example", "k", "qwen-audio-3.1-asr-flash", "q", True, "",
+    )
+    openai_c = Choice(
+        "openai", "OpenAI", "https://api.openai.com/v1", "k", "whisper-1", "w", False, "",
+    )
+    sensevoice = Choice(
+        "sensevoice", "SenseVoice", "http://127.0.0.1:8765", None, "sensevoice-small", "s", True,
+        "",
+    )
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            for choice in (qwen, openai_c, sensevoice):
+                await transcribe_segment(
+                    client,
+                    choice,
+                    b"\x00\x00" * 160,
+                    title="Compiler Lecture",
+                    vocabulary=["git", "LLVM"],
+                    recent="STALE_RAW_PRIOR_TRANSCRIPT",
+                )
+
+    asyncio.run(run())
+    qwen_body = captured[0].read().decode("utf-8")
+    openai_body = captured[1].read().decode("utf-8", errors="replace")
+    sensevoice_body = captured[2].read().decode("utf-8", errors="replace")
+
+    assert "git, LLVM" in qwen_body and "Compiler Lecture" in qwen_body
+    assert "git, LLVM" in openai_body and "Compiler Lecture" in openai_body
+    assert "LLVM" not in sensevoice_body and "Compiler Lecture" not in sensevoice_body
+    for body in (qwen_body, openai_body, sensevoice_body):
+        assert "STALE_RAW_PRIOR_TRANSCRIPT" not in body
+
+
+def test_relisten_audio_ignores_before_after_and_keeps_canonical_text_when_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gunther import transcription
+    from gunther.speech_registry import Choice
+
+    seen_bodies: list[dict] = []
+    replies = iter([
+        # Missing begin_time on middle word must not drop "missing".
+        {
+            "output": {
+                "text": "Hello missing world.",
+                "sentence": {
+                    "words": [
+                        {"text": "Hello", "begin_time": 0, "end_time": 200},
+                        {"text": " missing", "begin_time": None, "end_time": None},
+                        {"text": " world", "begin_time": 400, "end_time": 600, "punctuation": "."},
+                    ]
+                },
+            }
+        },
+        # Complete word timings trim padding-only sentences normally.
+        {
+            "output": {
+                "text": "Pad. Kept here. After.",
+                "sentence": {
+                    "words": [
+                        {"text": "Pad", "begin_time": 0, "end_time": 200, "punctuation": "."},
+                        {"text": "Kept", "begin_time": 300, "end_time": 500},
+                        {"text": " here", "begin_time": 500, "end_time": 800, "punctuation": "."},
+                        {"text": "After", "begin_time": 1400, "end_time": 1600, "punctuation": "."},
+                    ]
+                },
+            }
+        },
+    ])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_bodies.append(json.loads(request.read()))
+        return httpx.Response(200, json=next(replies))
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        transcription.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    qwen = Choice(
+        "qwen", "Qwen", "https://dashscope.example", "k", "qwen-audio-3.1-asr-flash", "q", True, "",
+    )
+
+    async def run() -> tuple[dict, dict]:
+        first = await transcription.relisten_audio(
+            qwen,
+            b"\x00\x00" * 160,
+            audio_start_ms=10_000,
+            start_ms=10_300,
+            end_ms=11_200,
+            terms=["Gunther", "LLVM"],
+            before="RAW_BEFORE_TRANSCRIPT",
+            after="RAW_AFTER_TRANSCRIPT",
+        )
+        second = await transcription.relisten_audio(
+            qwen,
+            b"\x00\x00" * 160,
+            audio_start_ms=10_000,
+            start_ms=10_300,
+            end_ms=11_200,
+            terms=["Gunther"],
+            before="RAW_BEFORE_TRANSCRIPT",
+            after="RAW_AFTER_TRANSCRIPT",
+        )
+        return first, second
+
+    first, second = asyncio.run(run())
+    assert first == {"text": "Hello missing world.", "sentences": []}
+    assert second == {
+        "text": "Kept here.",
+        "sentences": [{"start_ms": 10_300, "end_ms": 10_800, "text": "Kept here."}],
+    }
+    for body in seen_bodies:
+        dumped = json.dumps(body)
+        assert "Gunther" in dumped
+        assert "RAW_BEFORE_TRANSCRIPT" not in dumped
+        assert "RAW_AFTER_TRANSCRIPT" not in dumped
+
+
+def test_relisten_audio_retries_unpadded_slice_when_padded_word_timings_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import struct
+    import wave
+
+    from gunther import transcription
+    from gunther.speech_registry import Choice
+
+    sent_pcm: list[bytes] = []
+    replies = iter([
+        # Padded reply drops a word time -> triggers one retry on exact unpadded slice.
+        {
+            "output": {
+                "text": "Pad. Kept missing. After.",
+                "sentence": {
+                    "words": [
+                        {"text": "Pad", "begin_time": 0, "end_time": 200, "punctuation": "."},
+                        {"text": "Kept", "begin_time": None, "end_time": None},
+                        {"text": "After", "begin_time": 1400, "end_time": 1600, "punctuation": "."},
+                    ]
+                },
+            }
+        },
+        {"output": {"text": "Kept missing."}},
+    ])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.read())
+        data_uri = body["input"]["messages"][-1]["content"][0]["input_audio"]["data"]
+        wav_bytes = base64.b64decode(data_uri.split(",", 1)[1])
+        with wave.open(io.BytesIO(wav_bytes)) as wav:
+            sent_pcm.append(wav.readframes(wav.getnframes()))
+        return httpx.Response(200, json=next(replies))
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        transcription.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    pad_start = struct.pack("<h", 1) * (16 * 300)
+    middle = struct.pack("<h", 2) * (16 * 1_000)
+    pad_end = struct.pack("<h", 3) * (16 * 300)
+    qwen = Choice(
+        "qwen", "Qwen", "https://dashscope.example", "k", "qwen-audio-3.1-asr-flash", "q", True, "",
+    )
+    result = asyncio.run(
+        transcription.relisten_audio(
+            qwen,
+            pad_start + middle + pad_end,
+            audio_start_ms=10_000,
+            start_ms=10_300,
+            end_ms=11_300,
+            terms=["Gunther"],
+        )
+    )
+    assert result == {"text": "Kept missing.", "sentences": []}
+    assert len(sent_pcm) == 2
+    assert sent_pcm[1] == middle
+
+
+def test_relisten_audio_text_only_makes_one_unpadded_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import struct
+    import wave
+
+    from gunther import transcription
+    from gunther.speech_registry import Choice
+
+    sent_pcm: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = request.read()
+        # Extract uploaded WAV bytes from multipart payload.
+        start = body.index(b"RIFF")
+        wav_bytes = body[start:].split(b"\r\n--", 1)[0]
+        with wave.open(io.BytesIO(wav_bytes)) as wav:
+            sent_pcm.append(wav.readframes(wav.getnframes()))
+        return httpx.Response(200, json={"text": "Clean unpadded."})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        transcription.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    pad_start = struct.pack("<h", 1) * (16 * 300)
+    middle = struct.pack("<h", 2) * (16 * 1_000)
+    pad_end = struct.pack("<h", 3) * (16 * 300)
+    compatible = Choice(
+        "compatible", "Other", "https://asr.example/v1", "k", "whisper-1", "w", False, "",
+    )
+    sensevoice = Choice(
+        "sensevoice", "SenseVoice", "http://127.0.0.1:8765", None, "sensevoice-small", "s", True,
+        "",
+    )
+    for choice in (compatible, sensevoice):
+        sent_pcm.clear()
+        result = asyncio.run(
+            transcription.relisten_audio(
+                choice,
+                pad_start + middle + pad_end,
+                audio_start_ms=10_000,
+                start_ms=10_300,
+                end_ms=11_300,
+                terms=["Gunther"],
+            )
+        )
+        assert result == {"text": "Clean unpadded.", "sentences": []}
+        assert len(sent_pcm) == 1
+        assert sent_pcm[0] == middle
+
+
+def test_transcribe_upload_validates_qwen_response_shape() -> None:
+    from gunther.speech_registry import Choice
+    from gunther.transcription import ListenError, transcribe_upload
+
+    qwen = Choice(
+        "qwen", "Qwen", "https://dashscope.example", "k", "qwen-audio-3.1-asr-flash", "q", True, "",
+    )
+    valid_empties = [
+        {"output": {"text": ""}},
+        {"output": {"sentence": {"text": ""}}},
+        {"output": {"choices": [{"message": {"content": ""}}]}},
+    ]
+    malformed = [
+        {"output": {"text": None}},
+        {"output": {}},
+        {"output": None},
+        {},
+    ]
+
+    for payload in valid_empties:
+        def ok_handler(_req: httpx.Request, body: dict = payload) -> httpx.Response:
+            return httpx.Response(200, json=body)
+
+        async def call_ok(h=ok_handler) -> str:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(h)) as client:
+                return (
+                    await transcribe_upload(
+                        client, qwen, b"\x00\x00" * 160, prompt="", context=[]
+                    )
+                ).text
+
+        assert asyncio.run(call_ok()) == ""
+
+    for payload in malformed:
+        def bad_handler(_req: httpx.Request, body: dict = payload) -> httpx.Response:
+            return httpx.Response(200, json=body)
+
+        async def call_bad(h=bad_handler) -> None:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(h)) as client:
+                with pytest.raises(ListenError, match="unexpected response"):
+                    await transcribe_upload(
+                        client, qwen, b"\x00\x00" * 160, prompt="", context=[]
+                    )
+
+        asyncio.run(call_bad())
+
+
+def test_relisten_audio_spacing_mismatch_triggers_unpadded_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import struct
+    import wave
+
+    from gunther import transcription
+    from gunther.speech_registry import Choice
+
+    sent_pcm: list[bytes] = []
+    replies = iter([
+        # Canonical text has a space ("ice cream"), but word parts join to "icecream".
+        {
+            "output": {
+                "text": "ice cream",
+                "sentence": {
+                    "words": [
+                        {"text": "ice", "begin_time": 300, "end_time": 500},
+                        {"text": "cream", "begin_time": 500, "end_time": 700},
+                    ]
+                },
+            }
+        },
+        {"output": {"text": "ice cream"}},
+    ])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.read())
+        data_uri = body["input"]["messages"][-1]["content"][0]["input_audio"]["data"]
+        wav_bytes = base64.b64decode(data_uri.split(",", 1)[1])
+        with wave.open(io.BytesIO(wav_bytes)) as wav:
+            sent_pcm.append(wav.readframes(wav.getnframes()))
+        return httpx.Response(200, json=next(replies))
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        transcription.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    pad_start = struct.pack("<h", 1) * (16 * 300)
+    middle = struct.pack("<h", 2) * (16 * 1_000)
+    pad_end = struct.pack("<h", 3) * (16 * 300)
+    qwen = Choice(
+        "qwen", "Qwen", "https://dashscope.example", "k", "qwen-audio-3.1-asr-flash", "q", True, "",
+    )
+    result = asyncio.run(
+        transcription.relisten_audio(
+            qwen,
+            pad_start + middle + pad_end,
+            audio_start_ms=10_000,
+            start_ms=10_300,
+            end_ms=11_300,
+            terms=["Gunther"],
+        )
+    )
+    assert result == {"text": "ice cream", "sentences": []}
+    assert len(sent_pcm) == 2
+    assert sent_pcm[1] == middle

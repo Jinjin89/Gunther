@@ -19,7 +19,9 @@ Services configures Tavily web search and capture summaries, including whether s
 
 ## Transcription
 
-Add a SenseVoice, Qwen, OpenAI or compatible transcription provider. Choose a model and language for Recording and Dictation independently. SenseVoice uses a configured local service. Qwen can use a live WebSocket task or the short-audio request supported by its selected provider. Compatible HTTP providers receive audio pieces. Desktop live dictation requests streaming for its own session. [Transcription registry](../apps/backend/gunther/speech_registry.py) · [Live transcript](CAPTURE.md#live-transcript-v2)
+Add a SenseVoice, Qwen, OpenAI or compatible transcription provider. Choose a model and language for Recording and Dictation independently. SenseVoice uses a configured local service. Qwen can use a live WebSocket task or the short-audio request supported by its selected provider. Compatible HTTP providers receive audio pieces. Desktop live dictation requests streaming for its own session.
+
+Optionally save **Vocabulary & terms** (up to 60 terms, 80 characters each) alongside your transcription jobs. Gunther passes only your saved terms and recording title to providers that support context hints (Qwen and OpenAI-compatible servers, never SenseVoice) and never feeds raw prior machine transcript back into ASR. Under Recording, **Check each minute again** defaults to off so committed live text stays stable unless you explicitly opt in. [Transcription registry](../apps/backend/gunther/speech_registry.py) · [Live transcript](CAPTURE.md#live-transcript-v2)
 
 ## Read aloud
 

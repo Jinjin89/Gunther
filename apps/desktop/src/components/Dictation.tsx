@@ -1,5 +1,5 @@
 import { LoaderCircle, Mic, Square } from "lucide-react";
-import type { CSSProperties } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { DictationState } from "../services/useDictation";
 import { formatCombo } from "../shortcuts/shortcuts";
 
@@ -11,7 +11,43 @@ export function MicGlyph({ state, size = 15 }: { state: DictationState; size?: n
 }
 
 /** Says that voice input is on, and moves with your voice, so it can't be missed. */
-export function DictationStatus({ state, level, className = "" }: { state: DictationState; level: number; className?: string }) {
+export function DictationStatus({
+  state,
+  subscribeLevel,
+  warning,
+  onFinishNow,
+  className = "",
+}: {
+  state: DictationState;
+  subscribeLevel?: ((listener: (level: number) => void) => () => void) | undefined;
+  warning?: string | null | undefined;
+  onFinishNow?: (() => void) | undefined;
+  className?: string;
+}) {
+  const barsRef = useRef<HTMLSpanElement>(null);
+  const [slowFinish, setSlowFinish] = useState(false);
+
+  useEffect(() => {
+    const el = barsRef.current;
+    if (!el) return;
+    if (state !== "listening" || !subscribeLevel) {
+      el.style.setProperty("--level", "0");
+      return;
+    }
+    return subscribeLevel((next) => {
+      el.style.setProperty("--level", next.toFixed(3));
+    });
+  }, [state, subscribeLevel]);
+
+  useEffect(() => {
+    if (state !== "finishing" || !onFinishNow) {
+      setSlowFinish(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setSlowFinish(true), 1_200);
+    return () => window.clearTimeout(timer);
+  }, [state, onFinishNow]);
+
   if (state === "idle") return null;
   const words = {
     starting: "Starting the microphone…",
@@ -19,7 +55,12 @@ export function DictationStatus({ state, level, className = "" }: { state: Dicta
     finishing: "Finishing…",
   };
   return <span className={`gx-dictation is-${state} ${className}`} role="status">
-    <span className="gx-dictation-bars" style={{ "--level": state === "listening" ? level : 0 } as CSSProperties} aria-hidden><i /><i /><i /><i /></span>
-    <span>{words[state]}</span>
+    <span ref={barsRef} className="gx-dictation-bars" aria-hidden><i /><i /><i /><i /></span>
+    <span>{words[state]}{warning ? ` · ${warning}` : ""}</span>
+    {slowFinish && onFinishNow && (
+      <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" onClick={onFinishNow}>
+        Done
+      </button>
+    )}
   </span>;
 }

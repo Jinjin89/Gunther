@@ -75,16 +75,54 @@ def test_a_piece_is_padded_on_both_sides_without_reaching_into_the_last_one() ->
 
 
 def test_a_long_run_is_cut_at_the_quietest_frame_of_its_last_two_seconds() -> None:
-    probabilities = script((SPEECH, 20_000))
-    dip = 450  # inside the last 2 s of the first 15 s (frames 407-467)
+    probabilities = script((SPEECH, 15_000))
+    # Default cap is 10 s (312 frames); last 2 s is 62 frames (250-311).
+    dip = 290
     probabilities[dip] = 0.3
     probabilities[dip - 20] = 0.4  # quieter than speech, but not the quietest
-    probabilities[300] = 0.0  # the quietest of all, but older than 2 s: ignored
+    probabilities[150] = 0.0  # the quietest of all, but older than 2 s: ignored
     pieces = run(probabilities, flush=True)
     assert pieces[0] == (0, (dip + 1) * FRAME_BYTES)
     assert pieces[1][0] == (dip + 1) * FRAME_BYTES
-    # Every piece is at most the cap plus the part that came after the cut.
-    assert all((end - start) <= 15_000 * vad.BYTES_PER_MS + PAD for start, end in pieces)
+    # Every piece is at most the 10 s cap plus the part that came after the cut.
+    assert all((end - start) <= 10_000 * vad.BYTES_PER_MS + PAD for start, end in pieces)
+
+
+def test_default_max_piece_is_ten_seconds() -> None:
+    pieces = run(script((SPEECH, 12_000)), flush=True)
+    assert len(pieces) >= 2
+    assert pieces[0][1] - pieces[0][0] <= 10_000 * vad.BYTES_PER_MS
+
+
+def test_hysteresis_band_resets_the_quiet_run() -> None:
+    # A brief quiet dip followed by frames in [negative, threshold) must NOT keep
+    # counting toward min_silence_ms, and the eventual cut must be at the second dip.
+    probabilities = script(
+        (SPEECH, 1500),
+        (QUIET, 200),
+        (0.42, 400),  # inside hysteresis band [0.35, 0.5): resets _quiet_from
+        (QUIET, 200),
+    )
+    segmenter, audio = segmenter_for(probabilities)
+    assert segmenter.feed(audio) == []
+    # Now add enough consecutive quiet frames to finish the second quiet run (320 ms more).
+    tail_probs = script((QUIET, 400))
+    tail_audio = bytes(len(tail_probs) * FRAME_BYTES)
+    source = iter(tail_probs)
+    segmenter._probability = lambda _frame: next(source)
+    pieces = segmenter.feed(tail_audio)
+    assert len(pieces) == 1
+    second_dip_frame = frames(1500) + frames(200) + frames(400)
+    assert pieces[0][1] == second_dip_frame * FRAME_BYTES + PAD
+
+
+def test_flush_inside_hysteresis_band_keeps_active_tail() -> None:
+    probabilities = script((SPEECH, 1500), (0.42, 400))
+    segmenter, audio = segmenter_for(probabilities)
+    assert segmenter.feed(audio) == []
+    pieces = segmenter.flush()
+    assert len(pieces) == 1
+    assert pieces[0] == (0, len(audio))
 
 
 def test_a_cut_at_the_cap_leaves_nothing_out_and_nothing_twice() -> None:
@@ -127,7 +165,7 @@ def test_flush_keeps_a_started_piece_even_when_the_quiet_has_just_begun() -> Non
 
 def test_the_cuts_do_not_depend_on_how_the_audio_is_chunked() -> None:
     probabilities = script(
-        (QUIET, 700), (SPEECH, 3000), (QUIET, 900), (SPEECH, 18_000), (QUIET, 700)
+        (QUIET, 700), (SPEECH, 3000), (QUIET, 900), (SPEECH, 13_000), (QUIET, 700)
     )
     whole = run(probabilities, chunk=10**9, flush=True)
     assert len(whole) >= 3

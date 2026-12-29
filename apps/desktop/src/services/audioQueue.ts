@@ -12,9 +12,17 @@ export function offerAudio<T>(queue: T[], item: T, socketOpen: boolean, send: (i
   return false;
 }
 
-/** Send everything waiting, oldest first, and empty the queue. Returns how many went. */
+/** Send everything waiting, oldest first, removing each chunk only after send succeeds. */
 export function flushAudio<T>(queue: T[], send: (item: T) => void): number {
-  const waiting = queue.splice(0);
-  waiting.forEach(send);
-  return waiting.length;
+  const total = queue.length;
+  let sent = 0;
+  try {
+    while (sent < total) {
+      send(queue[sent]!);
+      sent += 1;
+    }
+  } finally {
+    if (sent > 0) queue.splice(0, sent);
+  }
+  return sent;
 }

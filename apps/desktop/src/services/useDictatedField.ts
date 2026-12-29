@@ -18,9 +18,11 @@ export function useDictatedField(value: string, onChange: (next: string) => void
   latest.current = value;
   const insertion = useRef(new DictationInsertion());
   const dictation = useDictation((_text, pieces) => {
-    latest.current = insertion.current.update(latest.current, pieces);
-    onChange(latest.current);
-    options.onAppended?.(latest.current);
+    const next = insertion.current.update(latest.current, pieces);
+    if (next === latest.current) return;
+    latest.current = next;
+    onChange(next);
+    options.onAppended?.(next);
   }, { onStart: () => insertion.current.begin(latest.current) });
   const listening = dictation.state === "listening" || dictation.state === "starting";
   const enabled = options.enabled ?? true;

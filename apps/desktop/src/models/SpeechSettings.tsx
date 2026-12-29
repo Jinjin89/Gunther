@@ -1,4 +1,12 @@
-import type { SpeechOverview, SpeechProvider, SpeechRole, SpeechKind, SpeechTestResult } from "@gunther/contracts";
+import {
+  SPEECH_VOCABULARY_MAX_TERM_CHARS,
+  SPEECH_VOCABULARY_MAX_TERMS,
+  type SpeechKind,
+  type SpeechOverview,
+  type SpeechProvider,
+  type SpeechRole,
+  type SpeechTestResult,
+} from "@gunther/contracts";
 import { AudioLines, Check, ChevronRight, CircleAlert, Plug, Plus, Server, Trash2, TriangleAlert, X } from "lucide-react";
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { knowledgeApi } from "../api";
@@ -249,6 +257,149 @@ function RoleRow({ role, overview, onSave }: { role: SpeechRole; overview: Speec
   </div>;
 }
 
+function parseVocabulary(raw: string): string[] {
+  const seen = new Set<string>();
+  const terms: string[] = [];
+  for (const part of raw.normalize("NFC").split(/[,，;；\n]/)) {
+    const clean = part.trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    terms.push(clean);
+  }
+  return terms;
+}
+
+function vocabularyProblem(terms: string[]): string | null {
+  if (terms.length > SPEECH_VOCABULARY_MAX_TERMS) {
+    return `Keep vocabulary to ${SPEECH_VOCABULARY_MAX_TERMS} terms or fewer (${terms.length} entered).`;
+  }
+  const tooLong = terms.find((term) => [...term].length > SPEECH_VOCABULARY_MAX_TERM_CHARS);
+  if (tooLong) {
+    return `Each term must be ${SPEECH_VOCABULARY_MAX_TERM_CHARS} characters or fewer (“${[...tooLong].slice(0, 24).join("")}…”).`;
+  }
+  return null;
+}
+
+function VocabularyField({ vocabulary, onSave }: {
+  vocabulary: string[];
+  onSave: (terms: string[]) => Promise<void>;
+}) {
+  const id = useId();
+  const [text, setText] = useState(() => vocabulary.join(", "));
+  const [saving, setSaving] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const lastSaved = useRef(JSON.stringify(vocabulary));
+  const latestTextRef = useRef(text);
+  const editGenRef = useRef(0);
+  const savingRef = useRef(false);
+  const pendingSaveRef = useRef(false);
+
+  useEffect(() => {
+    const serialized = JSON.stringify(vocabulary);
+    if (serialized !== lastSaved.current) {
+      lastSaved.current = serialized;
+      if (!savingRef.current) {
+        const nextText = vocabulary.join(", ");
+        latestTextRef.current = nextText;
+        setText(nextText);
+        setError(null);
+      }
+    }
+  }, [vocabulary]);
+
+  const parsed = parseVocabulary(text);
+  const problem = vocabularyProblem(parsed);
+  const dirty = JSON.stringify(parsed) !== lastSaved.current;
+
+  const commit = async () => {
+    const toSave = parseVocabulary(latestTextRef.current);
+    const currentProblem = vocabularyProblem(toSave);
+    if (currentProblem) {
+      setError(currentProblem);
+      return;
+    }
+    if (JSON.stringify(toSave) === lastSaved.current) return;
+    if (savingRef.current) {
+      pendingSaveRef.current = true;
+      return;
+    }
+    savingRef.current = true;
+    setSaving(true);
+    setError(null);
+    setSavedNotice(false);
+    const submittedGen = editGenRef.current;
+    let shouldFollowUp = false;
+    try {
+      await onSave(toSave);
+      lastSaved.current = JSON.stringify(toSave);
+      if (editGenRef.current === submittedGen) {
+        const normalized = toSave.join(", ");
+        latestTextRef.current = normalized;
+        setText(normalized);
+        setSavedNotice(true);
+      }
+    } catch (reason) {
+      if (editGenRef.current === submittedGen) {
+        setError(message(reason, "Vocabulary could not be saved."));
+      }
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+      if (pendingSaveRef.current) {
+        pendingSaveRef.current = false;
+        shouldFollowUp = true;
+      }
+    }
+    if (shouldFollowUp) {
+      await commit();
+    }
+  };
+
+  return <div className="model-roles" role="group" aria-label="Vocabulary & terms">
+    <div className="gx-menu-label">Vocabulary &amp; terms</div>
+    <div className={`service-field ${problem || error ? "has-problem" : ""}`}>
+      <label htmlFor={`${id}-vocab`}>Custom terms</label>
+      <div className="service-control">
+        <textarea
+          id={`${id}-vocab`}
+          rows={2}
+          value={text}
+          placeholder="git, Worktree, FastAPI, scRNA-seq"
+          aria-invalid={Boolean(problem || error) || undefined}
+          aria-describedby={`${id}-vocab-help`}
+          onChange={(event) => {
+            editGenRef.current += 1;
+            latestTextRef.current = event.target.value;
+            setText(event.target.value);
+            setSavedNotice(false);
+            setError(null);
+          }}
+          onBlur={() => void commit()}
+          style={{ width: "100%", resize: "vertical", font: "inherit" }}
+        />
+        <small id={`${id}-vocab-help`} className={problem || error ? "is-problem" : ""}>
+          {problem ?? error ?? "Words and names you want recognized accurately across Recording and Dictation (sent to providers that support context hints; SenseVoice ignores prompts)."}
+        </small>
+        <div className="service-actions" style={{ marginTop: 6, justifyContent: "space-between", alignItems: "center" }}>
+          <small>{parsed.length} / {SPEECH_VOCABULARY_MAX_TERMS} terms</small>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            {savedNotice && !dirty && <span className="service-outcome is-ok" role="status"><Check size={13} />Saved</span>}
+            <button
+              type="button"
+              className="gx-btn gx-btn-quiet gx-btn-sm"
+              disabled={saving || Boolean(problem) || !dirty}
+              onClick={() => void commit()}
+            >
+              {saving ? "Saving…" : "Save terms"}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>;
+}
+
 /** Settings → Transcription: which model writes the words for recording and for Ask, and the providers they come from. */
 export function SpeechSettings({ onNotify }: { onNotify: (message: string) => void }) {
   const [overview, setOverview] = useState<SpeechOverview | null>(null);
@@ -275,6 +426,12 @@ export function SpeechSettings({ onNotify }: { onNotify: (message: string) => vo
     }
   };
 
+  const saveVocabulary = async (terms: string[]) => {
+    const next = await knowledgeApi.saveSpeechRoles({}, terms);
+    setOverview(next);
+    onNotify(terms.length ? "Vocabulary saved." : "Vocabulary cleared.");
+  };
+
   const add = async (kind: SpeechKind) => {
     try {
       const before = new Set(overview?.providers.map((provider) => provider.id));
@@ -299,6 +456,7 @@ export function SpeechSettings({ onNotify }: { onNotify: (message: string) => vo
         <div className="gx-menu-label">Used for</div>
         {overview.roles.map((role) => <RoleRow key={role.id} role={role} overview={overview} onSave={(id, choice) => void saveRole(id, choice)} />)}
       </div>
+      <VocabularyField vocabulary={overview.vocabulary ?? []} onSave={saveVocabulary} />
       <div className="gx-menu-label model-providers-label">Providers</div>
       <ul className="service-list">
         {overview.providers.map((provider) => {

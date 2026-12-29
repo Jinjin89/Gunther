@@ -220,7 +220,6 @@ void main() {
         ['piece-1', "We'll use", 60000, null, false],
         ['piece-1', "We'll use it.", 60000, 60300, true],
         [60600, 75000],
-        [60600],
         ['piece-2', "We'll use", 75000, null, false],
         ['piece-2', "We'll use it.", 75000, 75300, true],
         [75600],

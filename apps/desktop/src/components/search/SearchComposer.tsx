@@ -490,11 +490,11 @@ export const SearchComposer = forwardRef<SearchComposerHandle, SearchComposerPro
           {asking && <ToolsToggle {...toolsProps} />}
           {asking && picker}
         </div>
-        <span className="gx-composer-hint" id={hintId} role={invalid || dictation.error ? "alert" : undefined}>
-          {invalid ?? dictation.error ?? (dictating ? <DictationStatus state={dictation.state} level={dictation.level} /> : hint)}
+        <span className="gx-composer-hint" id={hintId} role={invalid || (!dictating && dictation.error) ? "alert" : undefined}>
+          {invalid ?? (dictating ? <DictationStatus state={dictation.state} subscribeLevel={dictation.subscribeLevel} warning={dictation.error} onFinishNow={dictation.finishNow} /> : dictation.error ?? hint)}
         </span>
         <div className="gx-composer-actions">
-          <button type="button" className={`gx-tool gx-tool-icon gx-mic ${dictating ? "is-on" : ""} is-${dictation.state}`} onClick={dictation.toggle} aria-pressed={listening} aria-label={listening ? "Stop voice input" : "Voice input"} title={withShortcut(listening ? "Stop voice input" : "Speak instead of typing", "dictate")}>
+          <button type="button" className={`gx-tool gx-tool-icon gx-mic ${dictating ? "is-on" : ""} is-${dictation.state}`} onClick={dictation.toggle} aria-pressed={listening} aria-label={dictation.state === "finishing" ? "Finishing voice input" : listening ? "Stop voice input" : "Voice input"} title={withShortcut(dictation.state === "finishing" ? "Finishing voice input" : listening ? "Stop voice input" : "Speak instead of typing", "dictate")}>
             <MicGlyph state={dictation.state} />
           </button>
           {canClear && (

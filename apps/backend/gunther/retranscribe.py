@@ -89,17 +89,6 @@ def transcript_section(content: str) -> tuple[str, str, str] | None:
     return content[: match.start()], match.group(0), content[match.end() :].lstrip("\n").rstrip()
 
 
-def recording_terms(head: str) -> list[str]:
-    """The ``Terms:`` line a saved summary may carry (``parseRecordingContent`` reads the same)."""
-
-    terms: list[str] = []
-    for line in head.splitlines():
-        match = re.match(r"^Terms:\s*(.+)$", line)
-        if match:
-            terms.extend(term.strip() for term in match.group(1).split("·") if term.strip())
-    return terms
-
-
 # Text ---------------------------------------------------------------------------------
 
 
@@ -196,10 +185,10 @@ class Stretch:
     windows: list[Window] = field(default_factory=list)
 
 
-# ``hear(start_ms, end_ms, before)`` answers like ``relisten_audio``: ``{"text", "sentences"}``,
+# ``hear(start_ms, end_ms)`` answers like ``relisten_audio``: ``{"text", "sentences"}``,
 # the sentences being ``{start_ms, end_ms, text}`` on the recording clock (none without word
 # times). The runner supplies the model, the terms and the audio.
-Hear = Callable[[int, int, str], Awaitable[dict[str, Any]]]
+Hear = Callable[[int, int], Awaitable[dict[str, Any]]]
 
 
 def stretches(total_ms: int) -> list[tuple[int, int]]:
@@ -227,11 +216,21 @@ def _timed(
     An answer with text but no sentences is one sentence that fills the window.
     """
 
-    heard = [
-        Heard(int(item["start_ms"]), int(item["end_ms"]), str(item["text"]).strip(), window)
-        for item in answer.get("sentences") or []
-        if str(item.get("text", "")).strip() and int(item["end_ms"]) > start_ms
-    ]
+    heard: list[Heard] = []
+    for item in answer.get("sentences") or []:
+        item_text = str(item.get("text", "")).strip()
+        if not item_text:
+            continue
+        item_start = int(item["start_ms"])
+        item_end = int(item["end_ms"])
+        if item_end <= start_ms or item_start >= end_ms or item_end <= item_start:
+            continue
+        # Clamp provider timestamps to the requested window so bogus times cannot skip ahead.
+        clamped_start = max(start_ms, item_start)
+        clamped_end = min(end_ms, item_end)
+        if clamped_end <= clamped_start:
+            continue
+        heard.append(Heard(clamped_start, clamped_end, item_text, window))
     if heard:
         return sorted(heard, key=lambda item: item.start_ms), True
     text = str(answer.get("text") or "").strip()
@@ -242,34 +241,31 @@ async def hear_stretch(
     hear: Hear,
     start_ms: int,
     end_ms: int,
-    context: str = "",
     progress: Callable[[int], Awaitable[None]] | None = None,
 ) -> Stretch:
     """Windows of two minutes one after another, as the minute check does.
 
-    Each window is heard with the confirmed text before it as context. All its sentences
-    but the last are kept and the next window starts where the kept ones end, so the last
-    sentence is heard again with what follows it. The stretch's last window keeps
-    everything. A one-sentence answer for a window that is not the last is asked once
-    more with a longer window; if it is still one sentence it is kept. The confirmed point
-    always moves forward. Silence (an empty answer) just moves on.
+    All a window's sentences but the last are kept and the next window starts where the
+    kept ones end, so the last sentence is heard again with what follows it. The stretch's
+    last window keeps everything. A one-sentence answer for a window that is not the last
+    is asked once more with a longer window; if it is still one sentence it is kept. The
+    confirmed point always moves forward. Silence (an empty answer) just moves on.
     """
 
     result = Stretch()
     confirmed = start_ms
-    kept_text = context
     while confirmed < end_ms:
         window_end = min(confirmed + WINDOW_MS, end_ms)
         if end_ms - window_end < TAIL_MS:
             window_end = end_ms
         window_id = f"w-{confirmed}"
-        answer = await hear(confirmed, window_end, _tail(kept_text))
+        answer = await hear(confirmed, window_end)
         sentences, timed = _timed(answer, confirmed, window_end, window_id)
         if timed and len(sentences) == 1 and window_end < end_ms:
             longer = min(confirmed + MAX_WINDOW_MS, end_ms)
             if longer > window_end:
                 window_end = longer
-                answer = await hear(confirmed, window_end, _tail(kept_text))
+                answer = await hear(confirmed, window_end)
                 sentences, timed = _timed(answer, confirmed, window_end, window_id)
         result.windows.append(Window(window_id, confirmed, window_end))
         last = window_end >= end_ms
@@ -278,8 +274,7 @@ async def hear_stretch(
         else:
             kept = sentences if last or not timed or len(sentences) == 1 else sentences[:-1]
             result.sentences.extend(kept)
-            kept_text = join_sentences([kept_text, *(item.text for item in kept)])
-            confirmed = window_end if last else kept[-1].end_ms
+            confirmed = window_end if last else min(kept[-1].end_ms, window_end)
             if confirmed <= result.windows[-1].start_ms:
                 confirmed = window_end
         if progress:
@@ -304,8 +299,7 @@ async def mend_seams(hear: Hear, heard: list[Stretch]) -> Stretch:
             before_seam, after_seam = merged.sentences[-1], incoming[0]
             start, end = before_seam.start_ms, after_seam.end_ms
             if 0 < end - start <= MAX_SEAM_MS:
-                context = join_sentences([item.text for item in merged.sentences[:-1]])
-                answer = await hear(start, end, _tail(context))
+                answer = await hear(start, end)
                 taken = {window.id for window in merged.windows}
                 window_id = f"w-{start}"
                 while window_id in taken:
@@ -355,21 +349,18 @@ def text_windows(
 async def hear_text_run(
     hear: Hear,
     windows: list[tuple[int, int]],
-    context: str = "",
     progress: Callable[[int], Awaitable[None]] | None = None,
 ) -> Stretch:
     """Windows that were cut at pauses, heard one after another: each is one sentence."""
 
     result = Stretch()
-    kept_text = context
     for start, end in windows:
         window_id = f"w-{start}"
-        answer = await hear(start, end, _tail(kept_text))
+        answer = await hear(start, end)
         text = str(answer.get("text") or "").strip()
         result.windows.append(Window(window_id, start, end))
         if text:
             result.sentences.append(Heard(start, end, text, window_id))
-            kept_text = join_sentences([kept_text, text])
         if progress:
             await progress(end - windows[0][0])
     return result
@@ -708,11 +699,18 @@ class Retranscriber:
         Raises ``RecordingNotFound``, or ``RetranscribeError`` when it can't be done now.
         """
 
-        job = self.jobs.get(recording_id)
-        if job is not None and job.state in ("waiting", "running"):
-            return job.out()
-        plan = await asyncio.to_thread(self._plan, recording_id)
-        job = Job(recording_id)
+        existing = self.jobs.get(recording_id)
+        if existing is not None and existing.state in ("waiting", "running"):
+            return existing.out()
+        # Reserve the slot synchronously before awaiting _plan() so concurrent clicks coalesce.
+        job = Job(recording_id, state="waiting")
+        self.jobs[recording_id] = job
+        try:
+            plan = await asyncio.to_thread(self._plan, recording_id)
+        except BaseException:
+            if self.jobs.get(recording_id) is job:
+                del self.jobs[recording_id]
+            raise
         activity = getattr(self.state, "activity", None)
         if activity is not None:
             job.tracked = activity.track(
@@ -769,7 +767,9 @@ class Retranscriber:
         await asyncio.gather(*list(self._tasks), return_exceptions=True)
 
     def _plan(self, recording_id: str) -> dict[str, Any]:
-        choice, problem = speech_registry.resolve(self.state.speech_registry, "recording")
+        # Snapshot one registry so model resolution and vocabulary share the same view.
+        registry = self.state.speech_registry
+        choice, problem = speech_registry.resolve(registry, "recording")
         if choice is None:
             raise RetranscribeError(
                 f"Set a Recording model in Settings → Transcription first ({problem})."
@@ -784,13 +784,8 @@ class Retranscriber:
                 raise RetranscribeError("This recording hasn't finished yet.")
             path, _ = recording_file_paths(self.recordings_dir, recording.file_name)
             sources = _sources(session, recording_id)
-            terms = []
-            source_id = None
-            if sources:
-                source, reference = sources[0]
-                source_id = source.id
-                if not reference.at_end and (section := transcript_section(source.content)):
-                    terms = recording_terms(section[0])
+            source_id = sources[0][0].id if sources else None
+            terms = list(registry.vocabulary)
             title = recording.title
         if not path.is_file() or path.stat().st_size == 0:
             raise RetranscribeError("The audio of this recording isn't saved.")
@@ -875,7 +870,7 @@ class Retranscriber:
         job.total_ms = total_ms
         job.note_heard()
 
-        async def hear(start_ms: int, end_ms: int, before: str) -> dict[str, Any]:
+        async def hear(start_ms: int, end_ms: int) -> dict[str, Any]:
             end_ms = min(end_ms, total_ms)
             padded = max(0, start_ms - RELISTEN_PAD_MS)
             pcm, _held = await asyncio.to_thread(
@@ -894,8 +889,7 @@ class Retranscriber:
                     start_ms=start_ms,
                     end_ms=end_ms,
                     terms=plan["terms"],
-                    before=before,
-                    after="",
+                    title=plan["title"],
                     timeout=HEAR_TIMEOUT,
                 )
 
@@ -919,7 +913,7 @@ class Retranscriber:
 
         if choice.kind == "qwen":
             works = [
-                hear_stretch(hear, start, end, "", reporter(number))
+                hear_stretch(hear, start, end, reporter(number))
                 for number, (start, end) in enumerate(stretches(total_ms))
             ]
         else:
@@ -933,7 +927,7 @@ class Retranscriber:
                 else:
                     runs.append([window])
             works = [
-                hear_text_run(hear, run, "", reporter(number)) for number, run in enumerate(runs)
+                hear_text_run(hear, run, reporter(number)) for number, run in enumerate(runs)
             ]
         jobs = [asyncio.ensure_future(limited(work)) for work in works]
         try:

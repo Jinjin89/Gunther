@@ -175,7 +175,7 @@ def test_the_segmented_path_keeps_a_copy_at_the_right_offsets_and_says_it_can_ch
 ) -> None:
     answer_text(monkeypatch)
     with TestClient(create_app(settings_for(tmp_path))) as client:
-        with_provider(client)
+        with_provider(client, check_again=True)
         recording_id = start_recording(client)
         with client.websocket_connect(live_url(recording_id), headers=SIDECAR) as socket:
             ready = socket.receive_json()
@@ -205,7 +205,7 @@ def test_reconnect_with_a_stale_url_preserves_the_stamped_audio_and_flush_clock(
     rate = mobile_live_v2["sample_rate"]
     covered = []
     with TestClient(create_app(settings_for(tmp_path))) as client:
-        with_provider(client)
+        with_provider(client, check_again=True)
         recording_id = start_recording(client)
         for chunk in mobile_live_v2["chunks"]:
             start, duration = chunk["offset_ms"], chunk["duration_ms"]
@@ -326,8 +326,33 @@ def test_no_copy_and_no_checking_without_a_capturing_recording_or_with_the_switc
         assert not list((tmp_path / "recordings").glob("*.listen.*"))
 
         capturing = start_recording(client)
-        with_provider_off = client.get("/api/settings/speech", headers=SIDECAR).json()
-        assert next(r for r in with_provider_off["roles"] if r["id"] == "recording")["checkAgain"]
+        # Recording check_again defaults to False (opt-in).
+        default_speech = client.get("/api/settings/speech", headers=SIDECAR).json()
+        assert (
+            next(r for r in default_speech["roles"] if r["id"] == "recording")["checkAgain"]
+            is False
+        )
+        with client.websocket_connect(live_url(capturing), headers=SIDECAR) as socket:
+            assert socket.receive_json()["check_again"] is False
+        # Explicitly turning it on enables it; omitting the switch preserves the saved value.
+        enabled = client.put(
+            "/api/settings/speech/roles",
+            headers=SIDECAR,
+            json={
+                "roles": {
+                    "recording": {
+                        "model": "compatible/whisper-1",
+                        "stream": True,
+                        "language": "",
+                        "check_again": True,
+                    }
+                }
+            },
+        )
+        assert enabled.status_code == 200
+        assert next(r for r in enabled.json()["roles"] if r["id"] == "recording")["checkAgain"]
+        with client.websocket_connect(live_url(capturing), headers=SIDECAR) as socket:
+            assert socket.receive_json()["check_again"] is True
         roles = {
             "recording": {
                 "model": "compatible/whisper-1",
@@ -371,6 +396,22 @@ def test_the_socket_defaults_to_v2_and_rejects_v1(tmp_path: Path, monkeypatch) -
 def test_the_live_stream_keeps_a_copy_too(tmp_path: Path, fake) -> None:  # noqa: F811
     server = fake()
     with make_app(tmp_path, server, "qwen-audio-3.1-asr-flash") as client:
+        current = client.get("/api/settings/speech", headers=SIDECAR).json()
+        rec_role = next(r for r in current["roles"] if r["id"] == "recording")
+        client.put(
+            "/api/settings/speech/roles",
+            headers=SIDECAR,
+            json={
+                "roles": {
+                    "recording": {
+                        "model": rec_role["model"],
+                        "stream": rec_role["stream"],
+                        "language": rec_role["language"],
+                        "check_again": True,
+                    }
+                }
+            },
+        )
         recording_id = start_recording(client)
         with client.websocket_connect(live_url(recording_id), headers=SIDECAR) as socket:
             ready = socket.receive_json()
@@ -483,13 +524,11 @@ def test_qwen_gets_context_before_the_audio_and_sentences_on_the_recording_clock
     messages = request["input"]["messages"]
     assert [m["content"][0]["type"] for m in messages] == [
         "input_text",
-        "input_text",
-        "input_text",
         "input_audio",
     ]
     assert messages[0]["content"][0]["text"] == "Lecture"
-    assert messages[1]["content"][0]["text"] == "x" * 400
-    assert messages[2]["content"][0]["text"] == "after text"
+    assert "x" * 10 not in str(messages)
+    assert "after text" not in str(messages)
     assert request["model"] == "qwen-audio-3.1-asr-flash"
     assert abs(seen[0]["seconds"] - 4.9) < 0.01  # 4.3 s asked for, 300 ms of padding each side
 
@@ -557,7 +596,7 @@ def test_a_check_that_times_out_fails_once_and_a_dropped_connection_is_tried_aga
             raise httpx.WriteTimeout("slow link", request=request)
         if failure == "dropped":
             raise httpx.ConnectError("no route", request=request)
-        return httpx.Response(200, json={"output": {"text": "ok"}})
+        return qwen_answer([word("ok", 100, 300)], "ok")
 
     real = httpx.AsyncClient
     monkeypatch.setattr(
@@ -577,7 +616,7 @@ def test_a_check_that_times_out_fails_once_and_a_dropped_connection_is_tried_aga
         assert attempts == ["timeout", "dropped", "None"]
 
 
-def test_the_prompt_for_an_openai_style_server_is_terms_then_the_end_of_before(
+def test_the_prompt_for_an_openai_style_server_is_terms_only_without_before(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seen = answer_text(monkeypatch, "words")
@@ -597,7 +636,8 @@ def test_the_prompt_for_an_openai_style_server_is_terms_then_the_end_of_before(
     assert response.status_code == 200 and response.json()["text"] == "words"
     form = seen[0].read()
     prompt = form.split(b'name="prompt"\r\n\r\n', 1)[1].split(b"\r\n", 1)[0].decode()
-    assert prompt.startswith("Gradient, Adam ") and len(prompt) == 800 and prompt.endswith("a")
+    assert prompt == "Gradient, Adam"
+    assert "a" * 20 not in prompt
 
 
 def test_audio_with_no_speech_is_empty_text_not_an_error(

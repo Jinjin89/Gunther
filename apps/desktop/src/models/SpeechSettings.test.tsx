@@ -144,6 +144,117 @@ describe("SpeechSettings", () => {
     expect(api.updateSpeechProvider.mock.calls.map(([, body]) => body.apiKey)).toEqual(["", ""]);
   });
 
+  it("loads, edits, saves, validates, and clears Vocabulary & terms while preserving undefined compatibility", async () => {
+    const withVocab = overview({ vocabulary: ["git", "Worktree"] });
+    api.speechOverview.mockResolvedValueOnce(withVocab);
+    api.saveSpeechRoles.mockImplementation(async (_roles: Record<string, unknown>, vocabulary?: string[]) =>
+      overview({ vocabulary: vocabulary ?? [] }),
+    );
+    const onNotify = vi.fn();
+    render(<SpeechSettings onNotify={onNotify} />);
+    const field = await screen.findByLabelText("Custom terms");
+    expect(field).toHaveValue("git, Worktree");
+    expect(screen.getByText("2 / 60 terms")).toBeVisible();
+    expect(screen.getByText(/SenseVoice ignores prompts/)).toBeVisible();
+
+    await userEvent.clear(field);
+    await userEvent.type(field, "FastAPI, scRNA-seq\ngit, FastAPI");
+    await userEvent.click(screen.getByRole("button", { name: "Save terms" }));
+    expect(api.saveSpeechRoles).toHaveBeenCalledWith({}, ["FastAPI", "scRNA-seq", "git"]);
+    expect(onNotify).toHaveBeenCalledWith("Vocabulary saved.");
+    expect(field).toHaveValue("FastAPI, scRNA-seq, git");
+
+    // Clearing saves an empty array via blur.
+    await userEvent.clear(field);
+    await userEvent.tab();
+    expect(api.saveSpeechRoles).toHaveBeenLastCalledWith({}, []);
+    expect(onNotify).toHaveBeenLastCalledWith("Vocabulary cleared.");
+  });
+
+  it("defaults to empty vocabulary when overview.vocabulary is omitted and keeps Check each minute again opt-in off", async () => {
+    const withSwitch = overview();
+    withSwitch.roles[0]!.model = "qwen/qwen-audio-3.1-asr-flash";
+    withSwitch.roles[0]!.checkAgain = false;
+    api.speechOverview.mockResolvedValue(withSwitch);
+    render(<SpeechSettings onNotify={() => undefined} />);
+    const field = await screen.findByLabelText("Custom terms");
+    expect(field).toHaveValue("");
+    const toggle = screen.getByRole("switch", { name: "Check each minute again" });
+    expect(toggle).not.toBeChecked();
+  });
+
+  it("rejects more than 60 vocabulary terms without calling saveSpeechRoles", async () => {
+    render(<SpeechSettings onNotify={vi.fn()} />);
+    const field = await screen.findByLabelText("Custom terms");
+    const many = Array.from({ length: 61 }, (_, i) => `term${i}`).join(", ");
+    await userEvent.clear(field);
+    await userEvent.type(field, many);
+    expect(screen.getByText(/Keep vocabulary to 60 terms or fewer/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save terms" })).toBeDisabled();
+    await userEvent.tab();
+    expect(api.saveSpeechRoles).not.toHaveBeenCalled();
+  });
+
+  it("counts vocabulary term length by Unicode code points, matching Python len()", async () => {
+    render(<SpeechSettings onNotify={vi.fn()} />);
+    const field = await screen.findByLabelText("Custom terms");
+    // 80 astral emoji characters = 160 UTF-16 code units, 80 Unicode code points (valid).
+    await userEvent.clear(field);
+    await userEvent.type(field, "😀".repeat(80));
+    expect(screen.queryByText(/Each term must be 80 characters or fewer/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save terms" })).toBeEnabled();
+
+    // 81st code point exceeds the limit.
+    await userEvent.type(field, "😀");
+    expect(screen.getByText(/Each term must be 80 characters or fewer/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save terms" })).toBeDisabled();
+  });
+
+  it("keeps textarea enabled during blur-triggered save so keyboard focus is not dropped", async () => {
+    let finish!: (value: SpeechOverview) => void;
+    api.saveSpeechRoles.mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    render(<SpeechSettings onNotify={vi.fn()} />);
+    const field = await screen.findByLabelText("Custom terms");
+    await userEvent.type(field, "FastAPI");
+    await userEvent.tab();
+    expect(api.saveSpeechRoles).toHaveBeenCalledWith({}, ["FastAPI"]);
+    expect(field).not.toBeDisabled();
+    expect(document.activeElement).not.toBe(document.body);
+    await act(async () => { finish(overview({ vocabulary: ["FastAPI"] })); });
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
+  });
+
+  it("preserves newer typing during an in-flight save and serializes a follow-up save", async () => {
+    let finishFirst!: (value: SpeechOverview) => void;
+    let finishSecond!: (value: SpeechOverview) => void;
+    api.saveSpeechRoles
+      .mockReturnValueOnce(new Promise((resolve) => { finishFirst = resolve; }))
+      .mockReturnValueOnce(new Promise((resolve) => { finishSecond = resolve; }));
+    render(<SpeechSettings onNotify={vi.fn()} />);
+    const field = await screen.findByLabelText("Custom terms");
+
+    await userEvent.type(field, "alpha");
+    await userEvent.tab();
+    expect(api.saveSpeechRoles).toHaveBeenCalledTimes(1);
+    expect(api.saveSpeechRoles).toHaveBeenLastCalledWith({}, ["alpha"]);
+
+    // Continue editing and blur while PUT #1 is still in flight.
+    await userEvent.type(field, ", beta");
+    await userEvent.tab();
+    expect(api.saveSpeechRoles).toHaveBeenCalledTimes(1);
+
+    // Resolving PUT #1 must NOT clobber ", beta" or show premature "Saved", and must trigger PUT #2.
+    await act(async () => { finishFirst(overview({ vocabulary: ["alpha"] })); });
+    expect(field).toHaveValue("alpha, beta");
+    expect(screen.queryByText("Saved")).not.toBeInTheDocument();
+    expect(api.saveSpeechRoles).toHaveBeenCalledTimes(2);
+    expect(api.saveSpeechRoles).toHaveBeenLastCalledWith({}, ["alpha", "beta"]);
+
+    await act(async () => { finishSecond(overview({ vocabulary: ["alpha", "beta"] })); });
+    expect(field).toHaveValue("alpha, beta");
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
+  });
+
   it("discards a late test result when its model has been changed", async () => {
     let finish!: (value: unknown) => void;
     api.testSpeechProvider.mockReturnValue(new Promise((resolve) => { finish = resolve; }));

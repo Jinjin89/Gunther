@@ -265,7 +265,7 @@ def test_only_sensevoice_gets_drafts_in_segmented_mode(
         assert [e["final"] for e in events if e["type"] == "transcript.piece"] == [True]
 
 
-def test_an_empty_answer_clears_a_draft_that_was_on_screen(
+def test_an_empty_answer_promotes_visible_draft_without_emitting_blank_final(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pauses: None
 ) -> None:
     answers = iter(["something", ""])
@@ -285,9 +285,77 @@ def test_an_empty_answer_clears_a_draft_that_was_on_screen(
             talk(socket, tone(2400))
             draft = socket.receive_json()
             talk(socket, tone(200), silence(800), start_ms=2400)
-            final = socket.receive_json()
+            socket.send_json({"type": "input_audio_buffer.commit"})
+            events = until(socket, "transcript.flushed")
     assert draft["final"] is False and draft["text"] == "something"
-    assert final["id"] == draft["id"] and final["final"] is True and final["sentences"] == []
+    pieces = [e for e in events if e["type"] == "transcript.piece"]
+    assert len(pieces) == 1
+    assert pieces[0]["id"] == draft["id"] and pieces[0]["final"] is True
+    assert pieces[0]["text"] == "something"
+
+
+def test_segment_failure_emits_error_and_promotes_visible_draft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pauses: None
+) -> None:
+    count = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal count
+        if request.url.path.endswith(("/health", "/reset")):
+            return httpx.Response(200, json={"ok": True})
+        count += 1
+        if count == 1:
+            return httpx.Response(200, json={"text": "kept draft"})
+        return httpx.Response(500, json={"message": "boom"})
+
+    monkeypatch.setattr("gunther.main.AsrHttpTransport", lambda: httpx.MockTransport(handler))
+    with TestClient(create_app(settings_for(tmp_path))) as client:
+        use(client, "sensevoice")
+        with client.websocket_connect(url(), headers=SIDECAR) as socket:
+            socket.receive_json()
+            talk(socket, tone(2400))
+            draft = socket.receive_json()
+            talk(socket, tone(200), silence(800), start_ms=2400)
+            socket.send_json({"type": "input_audio_buffer.commit"})
+            events = until(socket, "transcript.flushed")
+    assert draft["final"] is False and draft["text"] == "kept draft"
+    assert any(e["type"] == "service.error" and e["code"] == "segment_failed" for e in events)
+    pieces = [e for e in events if e["type"] == "transcript.piece"]
+    assert len(pieces) == 1
+    assert pieces[0]["id"] == draft["id"] and pieces[0]["final"] is True
+    assert pieces[0]["text"] == "kept draft"
+
+
+def test_malformed_http_200_null_text_emits_segment_failed_and_promotes_draft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pauses: None
+) -> None:
+    count = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal count
+        if request.url.path.endswith(("/health", "/reset")):
+            return httpx.Response(200, json={"ok": True})
+        count += 1
+        if count == 1:
+            return httpx.Response(200, json={"text": "kept draft"})
+        return httpx.Response(200, json={"text": None})
+
+    monkeypatch.setattr("gunther.main.AsrHttpTransport", lambda: httpx.MockTransport(handler))
+    with TestClient(create_app(settings_for(tmp_path))) as client:
+        use(client, "sensevoice")
+        with client.websocket_connect(url(), headers=SIDECAR) as socket:
+            socket.receive_json()
+            talk(socket, tone(2400))
+            draft = socket.receive_json()
+            talk(socket, tone(200), silence(800), start_ms=2400)
+            socket.send_json({"type": "input_audio_buffer.commit"})
+            events = until(socket, "transcript.flushed")
+    assert draft["final"] is False and draft["text"] == "kept draft"
+    assert any(e["type"] == "service.error" and e["code"] == "segment_failed" for e in events)
+    pieces = [e for e in events if e["type"] == "transcript.piece"]
+    assert len(pieces) == 1
+    assert pieces[0]["id"] == draft["id"] and pieces[0]["final"] is True
+    assert pieces[0]["text"] == "kept draft"
 
 
 def test_commit_starts_the_full_final_while_the_provider_is_still_computing_a_draft(
@@ -298,12 +366,13 @@ def test_commit_starts_the_full_final_while_the_provider_is_still_computing_a_dr
     )
     allow_response = asyncio.Event()
     uploads: list[httpx.Request] = []
-    context: list[tuple[str, str]] = []
+    context: list[tuple[str, tuple[str, ...]]] = []
     transcribe = realtime.transcribe_segment
 
-    async def record_context(client, choice, pcm, *, title, recent=""):
-        context.append((title, recent))
-        return await transcribe(client, choice, pcm, title=title, recent=recent)
+    async def record_context(client, choice, pcm, *, title="", vocabulary=(), recent=""):
+        assert recent == ""
+        context.append((title, tuple(vocabulary)))
+        return await transcribe(client, choice, pcm, title=title, vocabulary=vocabulary)
 
     async def finish_remote_draft() -> httpx.Response:
         draft_started.set()
@@ -360,7 +429,7 @@ def test_commit_starts_the_full_final_while_the_provider_is_still_computing_a_dr
     body = uploads[2].read()
     with wave.open(BytesIO(body[body.index(b"RIFF") :])) as wav:
         assert wav.readframes(wav.getnframes()) == pcm
-    assert context == [("Terms", ""), ("Terms", ""), ("Terms", "earlier speech")]
+    assert context == [("Terms", ()), ("Terms", ()), ("Terms", ())]
     assert len(uploads) == 3
 
 
@@ -425,7 +494,7 @@ def test_obsolete_drafts_are_cancelled_when_their_piece_is_closed(
     assert events[-1]["until_ms"] == end
 
 
-def test_the_provider_gets_the_title_and_the_recent_text_as_context(
+def test_the_provider_gets_only_title_and_vocabulary_never_prior_transcript(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pauses: None
 ) -> None:
     provider = Provider(monkeypatch)
@@ -440,10 +509,10 @@ def test_the_provider_gets_the_title_and_the_recent_text_as_context(
             until(socket, "transcript.flushed")
     first, second = (r.read() for r in provider.uploads())
     assert b"Optimisation" in first and b"text 1" not in first
-    assert b"Optimisation" in second and b"text 1" in second
+    assert b"Optimisation" in second and b"text 1" not in second
 
 
-def test_qwen_upload_gets_the_context_as_messages_cut_from_the_front() -> None:
+def test_qwen_upload_gets_vocabulary_and_title_and_ignores_recent() -> None:
     seen: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -470,14 +539,16 @@ def test_qwen_upload_gets_the_context_as_messages_cut_from_the_front() -> None:
                 choice,
                 bytes(3200),
                 title="A title",
-                recent="old " * 300 + "the newest words",
+                vocabulary=("Gunther", "DashScope"),
+                recent="prior machine transcript",
             )
             assert text == "ok"
 
     asyncio.run(go())
     messages = seen[0]["input"]["messages"]
     texts = [m["content"][0].get("text") for m in messages[:-1]]
-    assert texts[0] == "A title" and texts[1].endswith("the newest words") and len(texts[1]) <= 400
+    assert texts == ["Gunther, DashScope", "A title"]
+    assert all("prior machine transcript" not in t for t in texts)
     assert seen[0]["parameters"]["sample_rate"] == "16000"
 
 
@@ -515,7 +586,7 @@ def test_without_the_model_file_fixed_blocks_are_used_and_said_once(
     assert len(warnings) == 1
 
 
-def test_the_minute_check_is_off_for_sensevoice_and_on_for_others(
+def test_the_minute_check_is_off_by_default_and_can_be_enabled_for_recording(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pauses: None
 ) -> None:
     Provider(monkeypatch)
@@ -526,5 +597,18 @@ def test_the_minute_check_is_off_for_sensevoice_and_on_for_others(
         with client.websocket_connect(url(extra=extra), headers=SIDECAR) as socket:
             assert socket.receive_json()["check_again"] is False
         use(client, "compatible")
+        with client.websocket_connect(url(extra=extra), headers=SIDECAR) as socket:
+            assert socket.receive_json()["check_again"] is False
+        saved = client.get("/api/settings/speech", headers=SIDECAR).json()
+        roles = {
+            "recording": {**saved["roles"][0], "check_again": True},
+            "dictation": saved["roles"][1],
+        }
+        roles["recording"].pop("id", None)
+        roles["dictation"].pop("id", None)
+        saved_roles = client.put(
+            "/api/settings/speech/roles", headers=SIDECAR, json={"roles": roles}
+        )
+        assert saved_roles.status_code == 200
         with client.websocket_connect(url(extra=extra), headers=SIDECAR) as socket:
             assert socket.receive_json()["check_again"] is True

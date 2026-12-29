@@ -38,4 +38,17 @@ describe("pcm16", () => {
     const values = new Int16Array(new Uint8Array(decoded).buffer);
     expect(Math.min(...values)).toBeGreaterThan(16_000);
   });
+
+  it("encodes multi-chunk buffers (>32 KiB PCM) without truncating or corrupting samples", () => {
+    const samples = 24_000; // 48,000 PCM bytes (> 0x8000 chunk boundary)
+    const block = new Float32Array(samples).fill(0.25);
+    const encoded = encodePcm16(block, 16_000, 16_000, 0);
+    const raw = window.atob(encoded);
+    expect(raw.length).toBe(samples * 2);
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
+    const values = new Int16Array(bytes.buffer);
+    expect(values[0]).toBeGreaterThan(8_000);
+    expect(values[values.length - 1]).toBeGreaterThan(8_000);
+  });
 });

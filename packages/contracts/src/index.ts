@@ -615,6 +615,9 @@ export interface SpeechPreset {
   note: string;
 }
 
+export const SPEECH_VOCABULARY_MAX_TERMS = 60;
+export const SPEECH_VOCABULARY_MAX_TERM_CHARS = 80;
+
 export interface SpeechOverview {
   persisted: boolean;
   /** Providers come from STT_* settings until some are saved here. */
@@ -622,6 +625,7 @@ export interface SpeechOverview {
   providers: SpeechProvider[];
   roles: SpeechRole[];
   presets: SpeechPreset[];
+  vocabulary?: string[];
 }
 
 export interface SpeechProviderInput {

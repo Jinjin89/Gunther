@@ -175,8 +175,13 @@ def _connect_models(
             key_results.requeue_needs_model(session)
     application.state.models = models
     application.state.model_registry = registry
+    saved_speech_providers, saved_speech_roles, saved_speech_vocabulary = store.speech_snapshot()
     application.state.speech_registry = speech_registry.effective(
-        *store.speech(), settings, _shared_speech_keys(registry, store.tts())
+        saved_speech_providers,
+        saved_speech_roles,
+        settings,
+        _shared_speech_keys(registry, store.tts()),
+        saved_vocabulary=saved_speech_vocabulary,
     )
     application.state.topic_writer = create_topic_writer(models)
     application.state.online_search = online_search

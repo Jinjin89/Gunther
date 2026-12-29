@@ -255,8 +255,9 @@ async def live_recording(
     if not await _authorize_websocket(websocket):
         return
     state = websocket.app.state
+    registry = state.speech_registry
     role = "dictation" if purpose == "dictation" else "recording"
-    choice, problem = speech_registry.resolve(state.speech_registry, role)
+    choice, problem = speech_registry.resolve(registry, role)
     # Desktop text fields request live dictation explicitly for this socket.
     if purpose == "dictation" and stream and choice is not None:
         choice = replace(choice, stream=True)
@@ -281,9 +282,11 @@ async def live_recording(
             and choice is not None
             # SenseVoice can't use what was said before: hearing it again gains nothing.
             and choice.kind != "sensevoice"
-            and speech_registry.check_again(state.speech_registry)
+            and speech_registry.check_again(registry)
         ),
         group_paragraphs=state.models.for_role("analysis") is not None,
+        purpose=purpose,
+        vocabulary=getattr(registry, "vocabulary", ()),
         transport=getattr(state, "asr_http_transport", None),
     )
 
@@ -322,7 +325,8 @@ async def relisten_recording(
             status_code=422,
             detail=f"Choose a stretch of up to {MAX_RELISTEN_MS // 1000} seconds.",
         )
-    choice, _problem = speech_registry.resolve(request.app.state.speech_registry, "recording")
+    registry = request.app.state.speech_registry
+    choice, _problem = speech_registry.resolve(registry, "recording")
     if choice is None:
         raise HTTPException(
             status_code=424, detail="Choose a Recording model in Settings → Transcription."
@@ -337,6 +341,16 @@ async def relisten_recording(
             status_code=409,
             detail=f"No audio was kept for {start / 1000:.1f}\u2013{end / 1000:.1f} s.",
         )
+    merged_terms: list[str] = []
+    seen_terms: set[str] = set()
+    for raw_term in (
+        *getattr(registry, "vocabulary", ()),
+        *payload.context.terms,
+    ):
+        term = raw_term.strip()
+        if term and term not in seen_terms:
+            seen_terms.add(term)
+            merged_terms.append(term)
     try:
         heard = await relisten_audio(
             choice,
@@ -344,9 +358,9 @@ async def relisten_recording(
             audio_start_ms=padded_start,
             start_ms=start,
             end_ms=end,
-            terms=payload.context.terms,
-            before=payload.context.before,
-            after=payload.context.after,
+            terms=merged_terms,
+            before="",
+            after="",
         )
     except ListenError as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
@@ -386,7 +400,7 @@ async def transcribe_recording_again(recording_id: str, request: Request) -> dic
 class ParagraphsInput(ApiModel):
     sentences: list[Annotated[str, Field(max_length=2_000)]] = Field(min_length=1, max_length=300)
     before: str = Field(default="", max_length=4_000)
-    pass_: Literal["live", "regroup"] = Field(default="live", alias="pass")
+    pass_: Literal["live"] = Field(default="live", alias="pass")
 
 
 @router.post("/recordings/{recording_id}/paragraphs")

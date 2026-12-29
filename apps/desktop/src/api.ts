@@ -936,8 +936,8 @@ export const knowledgeApi = {
   speechScript: (source: { clipId: string } | { jobId: string }) =>
     request<{ script: string }>("clipId" in source ? `/speech/clips/${encodeURIComponent(source.clipId)}/script` : `/speech/jobs/${encodeURIComponent(source.jobId)}/script`),
   speechAudio: (clipId: string) => requestBlob(`/speech/clips/${encodeURIComponent(clipId)}/audio`),
-  saveSpeechRoles: (roles: Partial<Record<SpeechRole["id"], { model: string | null; stream: boolean; language: string; check_again?: boolean }>>) =>
-    request<SpeechOverview>("/settings/speech/roles", { method: "PUT", body: JSON.stringify({ roles }) }),
+  saveSpeechRoles: (roles: Partial<Record<SpeechRole["id"], { model: string | null; stream: boolean; language: string; check_again?: boolean }>>, vocabulary?: string[]) =>
+    request<SpeechOverview>("/settings/speech/roles", { method: "PUT", body: JSON.stringify({ roles, ...(vocabulary !== undefined ? { vocabulary } : {}) }) }),
   /** Listen again to a stretch of a recording that is being captured (the backend keeps a copy of its audio). */
   relistenRecording: (id: string, body: {
     startMs: number;
@@ -953,7 +953,7 @@ export const knowledgeApi = {
       missing: [number, number][];
     }>(`/recordings/${encodeURIComponent(id)}/relisten`, { method: "POST", body: JSON.stringify(body), signal: signal ?? null }),
   /** Where paragraphs start among these sentences, by content (the Analysis model). Whole numbers only: no text comes back. */
-  groupParagraphs: (id: string, body: { sentences: string[]; before: string; pass: "live" | "regroup" }, signal?: AbortSignal) =>
+  groupParagraphs: (id: string, body: { sentences: string[]; before: string; pass: "live" }, signal?: AbortSignal) =>
     request<{ starts: number[]; model: string }>(`/recordings/${encodeURIComponent(id)}/paragraphs`, { method: "POST", body: JSON.stringify(body), signal: signal ?? null }),
   /** How transcribing a recording again stands. */
   transcribeAgainStatus: (recordingId: string) => request<TranscribeAgainStatus>(`/recordings/${encodeURIComponent(recordingId)}/transcribe-again`),

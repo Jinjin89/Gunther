@@ -33,12 +33,15 @@ from gunther.main import create_app
 from gunther.qwen_stream import (
     BYTES_PER_MS,
     Pcm16Resampler,
-    context_turns,
+    format_context_turns,
+    join_sentences_text,
     resample_pcm16,
+    run_task_message,
     split_sentences,
     stream_url,
 )
 from gunther.speech_registry import is_duplex_stream, qwen_live_id, qwen_upload_id
+from gunther.transcription import build_asr_hints
 
 SIDECAR_TOKEN = "sidecar-token-for-tests"
 SIDECAR = {"X-Gunther-Token": SIDECAR_TOKEN}
@@ -438,8 +441,8 @@ def test_an_expired_unused_task_restarts_only_when_pcm_arrives(
     retired = threading.Event()
     settle = realtime._LiveStream._settle
 
-    async def track_retirement(self, task):
-        await settle(self, task)
+    async def track_retirement(self, task, *args, **kwargs):
+        await settle(self, task, *args, **kwargs)
         retired.set()
 
     monkeypatch.setattr(realtime._LiveStream, "_settle", track_retirement)
@@ -516,24 +519,36 @@ def test_overflowing_the_early_input_buffer_reports_an_error_and_closes(
         server.wait_closed(server.tasks[0])
 
 
-def test_audio_without_a_finish_acknowledgment_fails_instead_of_flushing(
+def test_audio_without_finish_ack_promotes_draft_and_fails_when_empty(
     tmp_path: Path, fake, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(realtime, "TASK_END_TIMEOUT", 0.6)
+    monkeypatch.setattr(realtime, "TASK_END_TIMEOUT", 0.4)
     server = fake(finals=False, never_finish=True)
-    app = make_app(tmp_path, server, "qwen-audio-3.1-asr-flash")
     with (
-        app as client,
+        make_app(tmp_path, server, "qwen-audio-3.1-asr-flash") as client,
         client.websocket_connect(V2.format(offset=0), headers=SIDECAR) as socket,
     ):
         socket.receive_json()
         socket.send_json({"type": "input_audio_buffer.append", "audio": audio(400), "offset_ms": 0})
-        socket.receive_json()  # the draft after the 2nd frame
+        draft = socket.receive_json()
         socket.send_json({"type": "input_audio_buffer.commit"})
         wait_for(lambda: server.real_tasks()[0]["finished"])
-        # Resume and stop while the prior pause is still awaiting the upstream reply.
+        promoted = socket.receive_json()
+        flushed = socket.receive_json()
+        assert promoted["id"] == draft["id"] and promoted["final"] is True
+        assert promoted["text"] == draft["text"]
+        assert flushed == {"type": "transcript.flushed", "until_ms": 400}
+
+    no_draft_dir = tmp_path / "no_draft"
+    no_draft_dir.mkdir()
+    no_draft_server = fake(draft_at=None, finals=False, never_finish=True)
+    with (
+        make_app(no_draft_dir, no_draft_server, "qwen-audio-3.1-asr-flash") as client,
+        client.websocket_connect(V2.format(offset=0), headers=SIDECAR) as socket,
+    ):
+        socket.receive_json()
         socket.send_json(
-            {"type": "input_audio_buffer.append", "audio": audio(600), "offset_ms": 400}
+            {"type": "input_audio_buffer.append", "audio": audio(400), "offset_ms": 0}
         )
         socket.send_json({"type": "input_audio_buffer.commit"})
         error = socket.receive_json()
@@ -541,7 +556,6 @@ def test_audio_without_a_finish_acknowledgment_fails_instead_of_flushing(
         with pytest.raises(WebSocketDisconnect) as disconnected:
             socket.receive_json()
         assert disconnected.value.code == 1011
-    assert len(server.tasks) == 1
 
 
 @pytest.mark.parametrize("omitted", [None, ""])
@@ -597,15 +611,11 @@ def test_finish_timeout_recovers_unconfirmed_audio_via_upload(
         draft = socket.receive_json()
         assert draft["type"] == "transcript.piece" and draft["final"] is False
         socket.send_json({"type": "input_audio_buffer.commit"})
-        retracted = socket.receive_json()
-        assert retracted["type"] == "transcript.piece"
-        assert retracted["id"] == draft["id"] and retracted["final"] is True
-        assert retracted["text"] == ""
-        if reply_text:
-            final = socket.receive_json()
-            assert final["type"] == "transcript.piece" and final["final"] is True
-            assert final["text"] == reply_text
-            assert final["start_ms"] == 0 and final["end_ms"] == 400
+        final = socket.receive_json()
+        assert final["type"] == "transcript.piece" and final["final"] is True
+        assert final["id"] == draft["id"]
+        assert final["text"] == (reply_text or draft["text"])
+        assert final["start_ms"] == 0 and final["end_ms"] == 400
         assert socket.receive_json() == {"type": "transcript.flushed", "until_ms": 400}
         server.wait_closed(first_task)
     assert [item["model"] for item in uploads] == ["qwen-audio-3.1-asr-flash"]
@@ -634,9 +644,13 @@ def test_finish_wait_resets_on_results_and_skips_upload_for_duplex_only_model(
         wait_for(lambda: task["finished"])
         time.sleep(0.2)
         server.send(task, server.result(task["id"], {"sentence_id": 1, "text": "still going"}))
-        assert socket.receive_json()["text"] == "still going"
+        draft = socket.receive_json()
+        assert draft["text"] == "still going" and draft["final"] is False
         time.sleep(0.2)
         server.end(task)
+        promoted = socket.receive_json()
+        assert promoted["id"] == draft["id"] and promoted["final"] is True
+        assert promoted["text"] == "still going"
         assert socket.receive_json() == {"type": "transcript.flushed", "until_ms": 100}
 
     duplex_dir = tmp_path / "duplex"
@@ -690,7 +704,7 @@ def test_late_results_and_task_completion_precede_flush_after_exact_coverage(
                 socket.receive_json()
 
 
-def test_qwen_empty_final_retracts_a_published_draft(tmp_path: Path, fake) -> None:
+def test_qwen_empty_final_promotes_draft_and_clears_slot(tmp_path: Path, fake) -> None:
     server = fake(empty_final=True)
     with (
         make_app(tmp_path, server, "qwen-audio-3.1-asr-flash") as client,
@@ -698,17 +712,30 @@ def test_qwen_empty_final_retracts_a_published_draft(tmp_path: Path, fake) -> No
     ):
         socket.receive_json()
         socket.send_json({"type": "input_audio_buffer.append", "audio": audio(400)})
-        draft, final = socket.receive_json(), socket.receive_json()
+        draft = socket.receive_json()
+        promoted = socket.receive_json()
         assert draft["text"] and draft["final"] is False
-        assert final == {
-            "type": "transcript.piece",
-            "id": draft["id"],
-            "start_ms": 8_000,
-            "end_ms": 8_300,
-            "text": "",
-            "final": True,
-            "sentences": [],
-        }
+        assert promoted["id"] == draft["id"] and promoted["final"] is True
+        assert promoted["text"] == draft["text"]
+        # Subsequent sentence with a different sid gets a brand-new monotonic ID.
+        task = server.tasks[0]
+        server.send(
+            task,
+            server.result(
+                task["id"],
+                {
+                    "sentence_id": 2,
+                    "sentence_end": True,
+                    "text": "next sentence",
+                    "begin_time": 300,
+                    "end_time": 400,
+                },
+            ),
+        )
+        second = socket.receive_json()
+        assert second["id"] != draft["id"] and second["text"] == "next sentence"
+        socket.send_json({"type": "input_audio_buffer.commit"})
+        assert socket.receive_json() == {"type": "transcript.flushed", "until_ms": 8_400}
 
 
 def test_early_frames_go_onto_the_only_live_startup_task_in_order(tmp_path: Path, fake) -> None:
@@ -728,7 +755,9 @@ def test_early_frames_go_onto_the_only_live_startup_task_in_order(tmp_path: Path
         socket.send_json({"type": "input_audio_buffer.commit"})
         wait_for(lambda: len(server.tasks) == 1)
         (task,) = server.tasks
-        assert task["payload"]["input"]["context"] == context_turns("Terms", "")
+        assert task["payload"]["input"]["context"] == format_context_turns(
+            build_asr_hints((), "Terms")[1]
+        )
         assert task["bytes"] == 0 and not task["finished"]
         server.loop.call_soon_threadsafe(server.start_gate.set)
         ready = socket.receive_json()
@@ -781,17 +810,16 @@ def test_a_dropped_task_starts_again_where_the_last_final_ended(tmp_path: Path, 
         socket.send_json(
             {"type": "input_audio_buffer.append", "audio": audio(600), "offset_ms": 60_000}
         )
-        draft, retraction, replacement, final = [socket.receive_json() for _ in range(4)]
+        draft, replacement, final = [socket.receive_json() for _ in range(3)]
     assert draft["final"] is False and draft["text"]
-    assert retraction["id"] == draft["id"] and retraction["final"] and retraction["text"] == ""
-    assert retraction["start_ms"] == draft["start_ms"]
-    assert replacement["id"] != draft["id"] and replacement["id"] == final["id"]
+    assert replacement["id"] == draft["id"] and replacement["final"] is False
+    assert final["id"] == draft["id"]
     assert final["final"] is True and final["sentences"][0]["start_ms"] == 60_000
     assert server.connections == 2
     assert server.real_tasks()[1]["bytes"] == 6 * FRAME  # all of it was sent again
 
 
-def test_late_draft_retraction_does_not_confirm_unheard_audio(tmp_path: Path, fake) -> None:
+def test_disconnect_keeps_draft_visible_and_replays_unheard_audio(tmp_path: Path, fake) -> None:
     server = fake(draft_at=None, finals=False)
     pcm = b"\x01\x00\x02\x00" * 8_000
     with (
@@ -810,22 +838,16 @@ def test_late_draft_retraction_does_not_confirm_unheard_audio(tmp_path: Path, fa
         assert preview["final"] is False and preview["start_ms"] == 650
         server.disconnect(task)
 
-        assert socket.receive_json() == {
-            "type": "transcript.piece",
-            "id": preview["id"],
-            "start_ms": 0,
-            "end_ms": 0,
-            "text": "",
-            "final": True,
-            "sentences": [],
-        }
         wait_for(lambda: len(server.tasks) == 2 and server.tasks[1]["bytes"] == len(pcm))
         assert server.tasks[1]["pcm"] == pcm
         socket.send_json({"type": "input_audio_buffer.commit"})
+        promoted = socket.receive_json()
+        assert promoted["id"] == preview["id"] and promoted["final"] is True
+        assert promoted["text"] == "late speech"
         assert socket.receive_json() == {"type": "transcript.flushed", "until_ms": 1_000}
 
 
-def test_retraction_after_a_word_timed_final_preserves_the_clients_replay(
+def test_disconnect_after_a_word_timed_final_preserves_the_clients_replay(
     tmp_path: Path, fake
 ) -> None:
     server = fake(draft_at=None, finals=False)
@@ -859,18 +881,6 @@ def test_retraction_after_a_word_timed_final_preserves_the_clients_replay(
                 preview = socket.receive_json()
                 assert preview["final"] is False and preview["start_ms"] == 950
                 server.disconnect(task)
-                retraction = socket.receive_json()
-                assert retraction == {
-                    "type": "transcript.piece",
-                    "id": preview["id"],
-                    "start_ms": 300,
-                    "end_ms": 300,
-                    "text": "",
-                    "final": True,
-                    "sentences": [],
-                }
-                # A recording client discards PCM through the end of each published final.
-                retained_ms = max(retained_ms, retraction["end_ms"])
                 wait_for(
                     lambda next_index=index + 1: (
                         len(server.tasks) == next_index + 1
@@ -954,7 +964,7 @@ def test_final_on_fractional_origin_requires_finish_confirmation(
     assert len(server.tasks) == 2
 
 
-def test_draft_retraction_after_queue_eviction_stays_at_last_acknowledged_boundary(
+def test_disconnect_after_queue_eviction_never_emits_blank_final(
     tmp_path: Path, fake, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(realtime, "RETAIN_SECONDS", 0.2)
@@ -990,12 +1000,10 @@ def test_draft_retraction_after_queue_eviction_stays_at_last_acknowledged_bounda
         draft = socket.receive_json()
         assert draft["type"] == "transcript.piece" and not draft["final"]
         server.disconnect(server.tasks[1])
-
-        retracted = socket.receive_json()
-        assert retracted["type"] == "transcript.piece"
-        assert retracted["id"] == draft["id"]
-        assert retracted["final"] is True and retracted["text"] == ""
-        assert retracted["start_ms"] == 100 and retracted["end_ms"] == 100
+        wait_for(lambda: len(server.tasks) == 3)
+        socket.send_json({"type": "input_audio_buffer.commit"})
+        event = socket.receive_json()
+        assert not (event["type"] == "transcript.piece" and event["text"] == "")
 
 
 @pytest.mark.parametrize("next_event", ["audio", "commit"])
@@ -1132,7 +1140,7 @@ def test_audio_dropped_from_the_kept_copy_is_a_gap_when_a_task_has_to_start_agai
     ]
 
 
-def test_run_task_carries_the_title_and_what_was_said_before_each_within_400_chars(
+def test_run_task_carries_only_title_and_vocabulary_never_prior_transcript(
     tmp_path: Path, fake
 ) -> None:
     server = fake()
@@ -1154,7 +1162,8 @@ def test_run_task_carries_the_title_and_what_was_said_before_each_within_400_cha
     first, second = (task["payload"]["input"]["context"] for task in server.real_tasks())
     texts = [[turn["content"][0]["text"] for turn in turns] for turns in (first, second)]
     assert texts[0] == ["x" * 400]
-    assert texts[1] == ["x" * 400, "We'll use it."]
+    assert texts[1] == ["x" * 400]
+    assert all("We'll use it." not in t for t in texts[1])
 
 
 @pytest.mark.parametrize("mode", ["refuse", "silent", "connect-error", "connect-timeout"])
@@ -1432,10 +1441,671 @@ def test_sentences_come_from_word_times_and_ending_marks() -> None:
     assert split_sentences([{"text": "", "punctuation": "", "begin_time": 0}]) == []
 
 
-def test_context_turns_keep_the_first_terms_and_the_newest_words() -> None:
-    turns = context_turns("a" * 500, "b" * 100 + "c" * 400)
-    assert [turn["content"][0]["text"] for turn in turns] == ["a" * 400, "c" * 400]
-    assert context_turns("", "  ") == []
+def test_build_asr_hints_and_format_context_turns_pack_whole_terms() -> None:
+    _, title_turns = build_asr_hints((), "a" * 500)
+    assert [t["content"][0]["text"] for t in format_context_turns(title_turns)] == ["a" * 400]
+    assert format_context_turns([]) == []
+    _, vocab_turns = build_asr_hints(["alpha", "beta", "gamma" * 16], title="My Lecture")
+    texts = [turn["content"][0]["text"] for turn in format_context_turns(vocab_turns)]
+    assert texts == ["alpha, beta, " + "gamma" * 16, "My Lecture"]
+    assert all(len(text) <= 400 for text in texts)
+
+
+def test_canonical_text_fallback_preserves_spaces_when_words_merge(tmp_path: Path, fake) -> None:
+    server = fake(draft_at=None, finals=False)
+    with (
+        make_app(tmp_path, server, "qwen-audio-3.1-asr-flash") as client,
+        client.websocket_connect(V2.format(offset=0), headers=SIDECAR) as socket,
+    ):
+        socket.receive_json()
+        (task,) = server.tasks
+        socket.send_json({"type": "input_audio_buffer.append", "audio": audio(400)})
+        wait_for(lambda: task["bytes"] == 4 * FRAME)
+        server.send(
+            task,
+            server.result(
+                task["id"],
+                {
+                    "sentence_id": 1,
+                    "sentence_end": True,
+                    "text": "ice cream",
+                    "begin_time": 0,
+                    "end_time": 400,
+                    "words": [
+                        {"text": "ice", "begin_time": 0, "end_time": 200},
+                        {"text": "cream", "begin_time": 200, "end_time": 400},
+                    ],
+                },
+            ),
+        )
+        final = socket.receive_json()
+    assert final["text"] == "ice cream"
+    assert final["sentences"] == [{"start_ms": 0, "end_ms": 400, "text": "ice cream"}]
+
+
+def test_duplicate_final_is_suppressed_and_replay_keeps_longer_draft(tmp_path: Path, fake) -> None:
+    server = fake(draft_at=None, finals=False)
+    with (
+        make_app(tmp_path, server, "qwen-audio-3.1-asr-flash") as client,
+        client.websocket_connect(V2.format(offset=0), headers=SIDECAR) as socket,
+    ):
+        socket.receive_json()
+        (task1,) = server.tasks
+        socket.send_json({"type": "input_audio_buffer.append", "audio": audio(400)})
+        wait_for(lambda: task1["bytes"] == 4 * FRAME)
+        dup_final = {
+            "sentence_id": 1,
+            "sentence_end": True,
+            "text": "once only",
+            "begin_time": 0,
+            "end_time": 200,
+        }
+        server.send(task1, server.result(task1["id"], dup_final))
+        server.send(task1, server.result(task1["id"], dup_final))
+        first = socket.receive_json()
+        assert first["final"] is True and first["text"] == "once only"
+
+        # Publish a long draft on task 1, drop, send a shorter replay partial, then catch up.
+        server.send(
+            task1,
+            server.result(
+                task1["id"],
+                {"sentence_id": 2, "text": "longer live draft text", "begin_time": 200},
+            ),
+        )
+        long_draft = socket.receive_json()
+        assert long_draft["text"] == "longer live draft text"
+        server.disconnect(task1)
+        wait_for(lambda: len(server.tasks) == 2 and server.tasks[1]["bytes"] == 2 * FRAME)
+        task2 = server.tasks[1]
+        server.send(
+            task2,
+            server.result(task2["id"], {"sentence_id": 1, "text": "short", "begin_time": 0}),
+        )
+        server.send(
+            task2,
+            server.result(
+                task2["id"],
+                {"sentence_id": 1, "text": "longer live draft text complete", "begin_time": 0},
+            ),
+        )
+        caught_up = socket.receive_json()
+        assert caught_up["id"] == long_draft["id"]
+        assert caught_up["text"] == "longer live draft text complete"
+
+
+def test_buffered_audio_over_ten_seconds_plus_commit_rotates_at_cap(
+    tmp_path: Path, fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(realtime.vad, "new_detector", lambda path=None: None)
+    server = fake(draft_at=None, finals=False)
+    with (
+        make_app(tmp_path, server, "qwen-audio-3.1-asr-flash") as client,
+        client.websocket_connect(V2.format(offset=0), headers=SIDECAR) as socket,
+    ):
+        socket.receive_json()
+        socket.send_json({"type": "input_audio_buffer.append", "audio": audio(11_500)})
+        socket.send_json({"type": "input_audio_buffer.commit"})
+        event = socket.receive_json()
+    assert event == {"type": "transcript.flushed", "until_ms": 11_500}
+    first, second = server.real_tasks()
+    assert first["bytes"] == 10_000 * BYTES_PER_MS
+    assert second["bytes"] == 1_500 * BYTES_PER_MS
+
+
+def test_clock_gap_never_emits_spurious_flushed(tmp_path: Path, fake) -> None:
+    server = fake(draft_at=None, finals=False)
+    with (
+        make_app(tmp_path, server, "qwen-audio-3.1-asr-flash") as client,
+        client.websocket_connect(V2.format(offset=0), headers=SIDECAR) as socket,
+    ):
+        socket.receive_json()
+        socket.send_json({"type": "input_audio_buffer.append", "audio": audio(200), "offset_ms": 0})
+        wait_for(lambda: bool(server.real_tasks()) and server.real_tasks()[0]["frames"] == 2)
+        socket.send_json(
+            {"type": "input_audio_buffer.append", "audio": audio(200), "offset_ms": 2_000}
+        )
+        gap = socket.receive_json()
+        assert gap == {
+            "type": "transcript.gap",
+            "start_ms": 200,
+            "end_ms": 2_000,
+            "reason": "missing",
+        }
+        wait_for(lambda: len(server.real_tasks()) == 2 and server.real_tasks()[1]["frames"] == 2)
+        socket.send_json({"type": "input_audio_buffer.commit"})
+        flushed = socket.receive_json()
+    assert flushed == {"type": "transcript.flushed", "until_ms": 2_200}
+
+
+def test_qwen_streaming_params_and_cjk_sentence_joining() -> None:
+    qwen_msg = json.loads(run_task_message("t1", "qwen-audio-3.1-asr-flash-streaming", []))
+    assert qwen_msg["payload"]["parameters"]["max_sentence_silence"] == 500
+    assert qwen_msg["payload"]["parameters"]["multi_threshold_mode_enabled"] is True
+
+    fun_msg = json.loads(run_task_message("t2", "fun-asr-realtime", []))
+    assert "max_sentence_silence" not in fun_msg["payload"]["parameters"]
+    assert "multi_threshold_mode_enabled" not in fun_msg["payload"]["parameters"]
+
+    assert join_sentences_text(["你好。", "世界！"]) == "你好。世界！"
+    assert join_sentences_text(["Hello.", "World!"]) == "Hello. World!"
+
+
+def test_canonical_text_fallback_when_words_are_incomplete(tmp_path: Path, fake) -> None:
+    server = fake(draft_at=None, finals=False)
+    with (
+        make_app(tmp_path, server, "qwen-audio-3.1-asr-flash") as client,
+        client.websocket_connect(V2.format(offset=0), headers=SIDECAR) as socket,
+    ):
+        socket.receive_json()
+        (task,) = server.tasks
+        socket.send_json({"type": "input_audio_buffer.append", "audio": audio(600)})
+        wait_for(lambda: task["bytes"] == 6 * FRAME)
+        server.send(
+            task,
+            server.result(
+                task["id"],
+                {
+                    "sentence_id": 1,
+                    "sentence_end": True,
+                    "text": "We'll keep every single word.",
+                    "begin_time": 0,
+                    "end_time": 600,
+                    "words": [{"text": "We'll", "begin_time": 0, "end_time": 200}],
+                },
+            ),
+        )
+        final = socket.receive_json()
+    assert final["final"] is True
+    assert final["text"] == "We'll keep every single word."
+    assert final["sentences"] == [
+        {"start_ms": 0, "end_ms": 600, "text": "We'll keep every single word."}
+    ]
+
+
+def test_missing_and_reused_sentence_ids_get_monotonic_server_ids(tmp_path: Path, fake) -> None:
+    server = fake(draft_at=None, finals=False)
+    with (
+        make_app(tmp_path, server, "qwen-audio-3.1-asr-flash") as client,
+        client.websocket_connect(V2.format(offset=0), headers=SIDECAR) as socket,
+    ):
+        socket.receive_json()
+        (task,) = server.tasks
+        socket.send_json({"type": "input_audio_buffer.append", "audio": audio(600)})
+        wait_for(lambda: task["bytes"] == 6 * FRAME)
+        # Reused sentence_id=1 across two finals: second gets a brand-new server ID.
+        for idx, (end_ms, text) in enumerate(((200, "first"), (400, "second")), start=1):
+            server.send(
+                task,
+                server.result(
+                    task["id"],
+                    {"sentence_id": 1, "sentence_end": True, "text": text, "end_time": end_ms},
+                ),
+            )
+            assert idx in (1, 2)
+        # Omitted sentence_id draft followed by omitted sentence_id final share one new ID.
+        server.send(task, server.result(task["id"], {"text": "third draft", "begin_time": 400}))
+        server.send(
+            task,
+            server.result(
+                task["id"],
+                {"sentence_end": True, "text": "third final", "begin_time": 400, "end_time": 600},
+            ),
+        )
+        e1, e2, e3, e4 = (socket.receive_json() for _ in range(4))
+    assert e1["id"] != e2["id"]
+    assert e3["id"] == e4["id"] and e3["id"] not in (e1["id"], e2["id"])
+    assert [e1["text"], e2["text"], e4["text"]] == ["first", "second", "third final"]
+    assert [int(e["id"].rsplit("-", 1)[1]) for e in (e1, e2, e4)] == [1, 2, 3]
+
+
+def test_continuous_speech_rotates_qwen_task_at_ten_seconds_without_flushed(
+    tmp_path: Path, fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(realtime.vad, "new_detector", lambda path=None: None)
+    server = fake(draft_at=None, finals=False)
+    with (
+        make_app(tmp_path, server, "qwen-audio-3.1-asr-flash") as client,
+        client.websocket_connect(V2.format(offset=0), headers=SIDECAR) as socket,
+    ):
+        socket.receive_json()
+        # Send 11 s in 1 s bursts; rotation must trigger at 10 s with no transcript.flushed.
+        for second in range(11):
+            socket.send_json(
+                {
+                    "type": "input_audio_buffer.append",
+                    "audio": audio(1_000),
+                    "offset_ms": second * 1_000,
+                }
+            )
+        wait_for(lambda: len(server.real_tasks()) == 2 and server.real_tasks()[1]["frames"] == 10)
+        socket.send_json({"type": "input_audio_buffer.commit"})
+        event = socket.receive_json()
+    assert event == {"type": "transcript.flushed", "until_ms": 11_000}
+    first, second = server.real_tasks()
+    assert first["bytes"] == 10_000 * BYTES_PER_MS
+    assert second["bytes"] == 1_000 * BYTES_PER_MS
+
+
+def test_vad_silence_rotation_fires_without_emitting_flushed(
+    tmp_path: Path, fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class ScriptedDetector:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __call__(self, _frame: bytes) -> float:
+            self.calls += 1
+            # First ~512 ms speech (16 frames), then quiet.
+            return 0.9 if self.calls <= 16 else 0.05
+
+        def reset(self) -> None:
+            pass
+
+    monkeypatch.setattr(realtime.vad, "new_detector", lambda path=None: ScriptedDetector())
+    server = fake(draft_at=None, finals=False)
+    with (
+        make_app(tmp_path, server, "qwen-audio-3.1-asr-flash") as client,
+        client.websocket_connect(V2.format(offset=0), headers=SIDECAR) as socket,
+    ):
+        socket.receive_json()
+        # Send speech first so task 1 starts, then 1400 ms silence triggers internal rotation.
+        socket.send_json({"type": "input_audio_buffer.append", "audio": audio(500)})
+        wait_for(lambda: bool(server.real_tasks()) and server.real_tasks()[0]["frames"] == 5)
+        socket.send_json(
+            {"type": "input_audio_buffer.append", "audio": audio(1_400), "offset_ms": 500}
+        )
+        wait_for(lambda: bool(server.real_tasks()) and server.real_tasks()[0]["finished"])
+        socket.send_json(
+            {"type": "input_audio_buffer.append", "audio": audio(200), "offset_ms": 1_900}
+        )
+        wait_for(lambda: len(server.real_tasks()) == 2 and server.real_tasks()[1]["frames"] == 2)
+        socket.send_json({"type": "input_audio_buffer.commit"})
+        assert socket.receive_json() == {"type": "transcript.flushed", "until_ms": 2_100}
+
+
+def test_dictation_finish_stalled_promotes_visible_draft_and_flushes_promptly(
+    tmp_path: Path, fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(realtime, "TASK_END_TIMEOUT", 0.3)
+
+    def fail_upload(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"message": "upload failed"})
+
+    server = fake(finals=False, never_finish=True)
+    monkeypatch.setattr("gunther.main.AsrHttpTransport", lambda: httpx.MockTransport(fail_upload))
+    with (
+        make_app(tmp_path, server, "qwen-audio-3.1-asr-flash") as client,
+        client.websocket_connect(
+            V2.format(offset=0) + "&purpose=dictation&stream=true", headers=SIDECAR
+        ) as socket,
+    ):
+        assert socket.receive_json()["live"] == "stream"
+        socket.send_json({"type": "input_audio_buffer.append", "audio": audio(400)})
+        draft = socket.receive_json()
+        assert draft["final"] is False and draft["text"] == "We'll use"
+        started = time.monotonic()
+        socket.send_json({"type": "input_audio_buffer.commit"})
+        promoted = socket.receive_json()
+        flushed = socket.receive_json()
+        elapsed = time.monotonic() - started
+    assert promoted["id"] == draft["id"] and promoted["final"] is True
+    assert promoted["text"] == "We'll use"
+    assert flushed == {"type": "transcript.flushed", "until_ms": 400}
+    assert elapsed < 3.0
+
+
+def test_dictation_finish_is_immediate_when_exact_coverage_confirmed(
+    tmp_path: Path, fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(realtime, "TASK_END_TIMEOUT", 5.0)
+    server = fake(draft_at=None, finals=False, never_finish=True)
+    with (
+        make_app(tmp_path, server, "qwen-audio-3.1-asr-flash") as client,
+        client.websocket_connect(
+            V2.format(offset=0) + "&purpose=dictation&stream=true", headers=SIDECAR
+        ) as socket,
+    ):
+        assert socket.receive_json()["live"] == "stream"
+        (task,) = server.tasks
+        socket.send_json({"type": "input_audio_buffer.append", "audio": audio(400)})
+        wait_for(lambda: task["bytes"] == 4 * FRAME)
+        server.send(
+            task,
+            server.result(
+                task["id"],
+                {"sentence_id": 1, "sentence_end": True, "text": "done", "end_time": 400},
+            ),
+        )
+        assert socket.receive_json()["final"] is True
+        started = time.monotonic()
+        socket.send_json({"type": "input_audio_buffer.commit"})
+        flushed = socket.receive_json()
+        assert time.monotonic() - started < 1.0
+    assert flushed == {"type": "transcript.flushed", "until_ms": 400}
+
+
+def test_dictation_finish_immediate_on_confirmed_silent_tail_only(
+    tmp_path: Path, fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class SilentDetector:
+        def __call__(self, _frame: bytes) -> float:
+            return 0.05
+
+        def reset(self) -> None:
+            pass
+
+    monkeypatch.setattr(realtime, "TASK_END_TIMEOUT", 5.0)
+    monkeypatch.setattr(realtime.vad, "new_detector", lambda path=None: SilentDetector())
+    server = fake(draft_at=None, finals=False, never_finish=True)
+    with (
+        make_app(tmp_path, server, "qwen-audio-3.1-asr-flash") as client,
+        client.websocket_connect(
+            V2.format(offset=0) + "&purpose=dictation&stream=true", headers=SIDECAR
+        ) as socket,
+    ):
+        socket.receive_json()
+        (task,) = server.tasks
+        # 416 ms is 13 whole 32 ms frames: final confirms 0..288 ms, leaving 128 ms silent tail.
+        socket.send_json({"type": "input_audio_buffer.append", "audio": audio(416)})
+        wait_for(lambda: task["bytes"] == 416 * BYTES_PER_MS)
+        server.send(
+            task,
+            server.result(
+                task["id"],
+                {"sentence_id": 1, "sentence_end": True, "text": "hi", "end_time": 288},
+            ),
+        )
+        assert socket.receive_json()["final"] is True
+        started = time.monotonic()
+        socket.send_json({"type": "input_audio_buffer.commit"})
+        assert socket.receive_json() == {"type": "transcript.flushed", "until_ms": 416}
+        assert time.monotonic() - started < 1.0
+
+
+def test_dictation_finish_does_not_skip_voiced_short_tail(
+    tmp_path: Path, fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class VoicedDetector:
+        def __call__(self, _frame: bytes) -> float:
+            return 0.9
+
+        def reset(self) -> None:
+            pass
+
+    monkeypatch.setattr(realtime, "TASK_END_TIMEOUT", 0.3)
+    monkeypatch.setattr(realtime.vad, "new_detector", lambda path=None: VoicedDetector())
+    server = fake(draft_at=None, finals=False, never_finish=True)
+    with (
+        make_app(tmp_path, server, "qwen-audio-3.1-asr-flash") as client,
+        client.websocket_connect(
+            V2.format(offset=0) + "&purpose=dictation&stream=true", headers=SIDECAR
+        ) as socket,
+    ):
+        socket.receive_json()
+        (task,) = server.tasks
+        socket.send_json({"type": "input_audio_buffer.append", "audio": audio(416)})
+        wait_for(lambda: task["bytes"] == 416 * BYTES_PER_MS)
+        server.send(
+            task,
+            server.result(
+                task["id"],
+                {"sentence_id": 1, "sentence_end": True, "text": "hi", "end_time": 288},
+            ),
+        )
+        assert socket.receive_json()["final"] is True
+        socket.send_json({"type": "input_audio_buffer.commit"})
+        wait_for(lambda: task["finished"])
+        server.send(
+            task,
+            server.result(
+                task["id"],
+                {
+                    "sentence_id": 2,
+                    "sentence_end": True,
+                    "text": "there",
+                    "begin_time": 288,
+                    "end_time": 416,
+                },
+            ),
+        )
+        assert socket.receive_json()["text"] == "there"
+        server.end(task)
+        assert socket.receive_json() == {"type": "transcript.flushed", "until_ms": 416}
+
+
+def test_qwen_vocabulary_forwarded_and_no_recent_leaked(tmp_path: Path, fake) -> None:
+    server = fake()
+    with make_app(tmp_path, server, "qwen-audio-3.1-asr-flash") as client:
+        saved = client.put(
+            "/api/settings/speech/roles",
+            headers=SIDECAR,
+            json={
+                "roles": {
+                    "recording": {"model": "qwen/qwen-audio-3.1-asr-flash", "stream": True},
+                    "dictation": {"model": "qwen/qwen-audio-3.1-asr-flash", "stream": False},
+                },
+                "vocabulary": ["Gunther", "DashScope"],
+            },
+        )
+        assert saved.status_code == 200
+        with client.websocket_connect(
+            V2.format(offset=0) + "&context=Lecture", headers=SIDECAR
+        ) as socket:
+            socket.receive_json()
+            socket.send_json({"type": "input_audio_buffer.append", "audio": audio(600)})
+            socket.receive_json()
+            socket.receive_json()
+            socket.send_json({"type": "input_audio_buffer.commit"})
+            wait_for(lambda: server.real_tasks()[0]["finished"])
+            socket.send_json(
+                {"type": "input_audio_buffer.append", "audio": audio(100), "offset_ms": 700}
+            )
+            wait_for(lambda: len(server.real_tasks()) == 2)
+    second_ctx = [
+        turn["content"][0]["text"] for turn in server.real_tasks()[1]["payload"]["input"]["context"]
+    ]
+    assert second_ctx == ["Gunther, DashScope", "Lecture"]
+    assert all("We'll use it." not in text for text in second_ctx)
+
+
+def test_empty_upload_recovery_promotes_draft_and_clears_slot_before_resume(
+    tmp_path: Path, fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(realtime, "TASK_END_TIMEOUT", 0.25)
+
+    def empty_upload(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, text="ASR_RESPONSE_HAVE_NO_WORDS")
+
+    server = fake(finals=False, never_finish=True)
+    monkeypatch.setattr("gunther.main.AsrHttpTransport", lambda: httpx.MockTransport(empty_upload))
+    with (
+        make_app(tmp_path, server, "qwen-audio-3.1-asr-flash") as client,
+        client.websocket_connect(V2.format(offset=0), headers=SIDECAR) as socket,
+    ):
+        socket.receive_json()
+        socket.send_json({"type": "input_audio_buffer.append", "audio": audio(400)})
+        draft_a = socket.receive_json()
+        socket.send_json({"type": "input_audio_buffer.commit"})
+        promoted_a = socket.receive_json()
+        flushed_a = socket.receive_json()
+        assert promoted_a["id"] == draft_a["id"] and promoted_a["final"] is True
+        assert promoted_a["text"] == draft_a["text"]
+        assert flushed_a == {"type": "transcript.flushed", "until_ms": 400}
+
+        # Resume and receive direct final B: must allocate a fresh piece ID != draft_a["id"].
+        server.draft_at = None
+        socket.send_json(
+            {"type": "input_audio_buffer.append", "audio": audio(300), "offset_ms": 400}
+        )
+        wait_for(lambda: len(server.real_tasks()) == 2 and server.real_tasks()[1]["frames"] == 3)
+        task2 = server.real_tasks()[1]
+        server.send(
+            task2,
+            server.result(
+                task2["id"],
+                {
+                    "sentence_id": 1,
+                    "sentence_end": True,
+                    "text": "final B",
+                    "begin_time": 0,
+                    "end_time": 300,
+                },
+            ),
+        )
+        final_b = socket.receive_json()
+        assert final_b["final"] is True and final_b["text"] == "final B"
+        assert final_b["id"] != draft_a["id"]
+
+
+def test_shifted_start_replay_partial_stays_bound_to_original_draft_id(
+    tmp_path: Path, fake
+) -> None:
+    server = fake(draft_at=None, finals=False)
+    with (
+        make_app(tmp_path, server, "qwen-audio-3.1-asr-flash") as client,
+        client.websocket_connect(V2.format(offset=0), headers=SIDECAR) as socket,
+    ):
+        socket.receive_json()
+        (task1,) = server.tasks
+        socket.send_json({"type": "input_audio_buffer.append", "audio": audio(1_000)})
+        wait_for(lambda: task1["bytes"] == 10 * FRAME)
+        server.send(
+            task1,
+            server.result(
+                task1["id"],
+                {"sentence_id": 1, "text": "hello world", "begin_time": 650},
+            ),
+        )
+        draft1 = socket.receive_json()
+        assert draft1["final"] is False and draft1["start_ms"] == 650
+        server.disconnect(task1)
+        wait_for(lambda: len(server.tasks) == 2 and server.tasks[1]["bytes"] == 10 * FRAME)
+        task2 = server.tasks[1]
+        # Replay shifts start_ms slightly from 650 ms -> 670 ms.
+        server.send(
+            task2,
+            server.result(
+                task2["id"],
+                {"sentence_id": 1, "text": "hello world today", "begin_time": 670},
+            ),
+        )
+        replay_draft = socket.receive_json()
+        assert replay_draft["id"] == draft1["id"]
+        assert replay_draft["final"] is False
+        assert replay_draft["text"] == "hello world today"
+
+
+def test_discarded_vad_score_prevents_silent_tail_fast_finish_shortcut(
+    tmp_path: Path, fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stream_ref: list[realtime._LiveStream] = []
+    orig_init = realtime._LiveStream.__init__
+
+    def capture_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        stream_ref.append(self)
+
+    class SilentDetector:
+        def __call__(self, _frame: bytes) -> float:
+            return 0.05
+
+        def reset(self) -> None:
+            pass
+
+    monkeypatch.setattr(realtime._LiveStream, "__init__", capture_init)
+    monkeypatch.setattr(realtime, "TASK_END_TIMEOUT", 0.3)
+    monkeypatch.setattr(realtime.vad, "new_detector", lambda path=None: SilentDetector())
+    server = fake(draft_at=None, finals=False, never_finish=True)
+    with (
+        make_app(tmp_path, server, "qwen-audio-3.1-asr-flash") as client,
+        client.websocket_connect(
+            V2.format(offset=0) + "&purpose=dictation&stream=true", headers=SIDECAR
+        ) as socket,
+    ):
+        socket.receive_json()
+        (task,) = server.tasks
+        socket.send_json({"type": "input_audio_buffer.append", "audio": audio(416)})
+        wait_for(lambda: task["bytes"] == 416 * BYTES_PER_MS)
+        server.send(
+            task,
+            server.result(
+                task["id"],
+                {"sentence_id": 1, "sentence_end": True, "text": "hi", "end_time": 288},
+            ),
+        )
+        assert socket.receive_json()["final"] is True
+        # Reset VAD state (simulating an invalidated/discarded epoch).
+        stream_ref[0]._reset_vad_state()
+        socket.send_json({"type": "input_audio_buffer.commit"})
+        # Must NOT take the silent-tail fast finish shortcut; must send finish-task.
+        wait_for(lambda: task["finished"])
+        server.end(task)
+        assert socket.receive_json() == {"type": "transcript.flushed", "until_ms": 416}
+
+
+def test_word_end_time_past_submitted_until_falls_back_to_canonical_span(
+    tmp_path: Path, fake
+) -> None:
+    server = fake(draft_at=None, finals=False)
+    with (
+        make_app(tmp_path, server, "qwen-audio-3.1-asr-flash") as client,
+        client.websocket_connect(V2.format(offset=0), headers=SIDECAR) as socket,
+    ):
+        socket.receive_json()
+        (task,) = server.tasks
+        socket.send_json({"type": "input_audio_buffer.append", "audio": audio(400)})
+        wait_for(lambda: task["bytes"] == 4 * FRAME)
+        server.send(
+            task,
+            server.result(
+                task["id"],
+                {
+                    "sentence_id": 1,
+                    "sentence_end": True,
+                    "text": "short clip",
+                    "begin_time": 0,
+                    "end_time": 400,
+                    "words": [
+                        {"text": "short", "begin_time": 0, "end_time": 200},
+                        {"text": " clip", "begin_time": 200, "end_time": 900},
+                    ],
+                },
+            ),
+        )
+        final = socket.receive_json()
+    assert final["text"] == "short clip"
+    assert final["start_ms"] == 0 and final["end_ms"] == 400
+    assert final["sentences"] == [{"start_ms": 0, "end_ms": 400, "text": "short clip"}]
+
+
+def test_dictation_unified_2_2s_deadline_caps_finish_and_settle_upload(
+    tmp_path: Path, fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def slow_upload(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(5.0)
+        return httpx.Response(200, json={"output": {"text": "too late"}})
+
+    server = fake(finals=False, never_finish=True)
+    monkeypatch.setattr("gunther.main.AsrHttpTransport", lambda: httpx.MockTransport(slow_upload))
+    with (
+        make_app(tmp_path, server, "qwen-audio-3.1-asr-flash") as client,
+        client.websocket_connect(
+            V2.format(offset=0) + "&purpose=dictation&stream=true", headers=SIDECAR
+        ) as socket,
+    ):
+        socket.receive_json()
+        socket.send_json({"type": "input_audio_buffer.append", "audio": audio(400)})
+        draft = socket.receive_json()
+        started = time.monotonic()
+        socket.send_json({"type": "input_audio_buffer.commit"})
+        promoted = socket.receive_json()
+        flushed = socket.receive_json()
+        elapsed = time.monotonic() - started
+    assert promoted["id"] == draft["id"] and promoted["final"] is True
+    assert promoted["text"] == draft["text"]
+    assert flushed == {"type": "transcript.flushed", "until_ms": 400}
+    assert elapsed < 2.8
 
 
 def test_the_live_address_is_on_the_same_host_as_the_saved_one() -> None:

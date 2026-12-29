@@ -586,6 +586,7 @@ class ServiceSettingsStore:
         # Transcription providers and jobs, the same way.
         self._speech_providers: list[dict[str, Any]] | None = None
         self._speech_roles: dict[str, dict[str, Any]] | None = None
+        self._speech_vocabulary: list[str] | None = None
         # Read-aloud settings (see tts_service); None until someone saves them.
         self._tts: dict[str, Any] | None = None
         self._developer = {"traces": False}
@@ -699,6 +700,13 @@ class ServiceSettingsStore:
                 self._speech_roles = speech_registry.clean_roles(payload["speechRoles"])
         except (speech_registry.SpeechError, TypeError, AttributeError):
             logger.warning("Saved transcription providers could not be read; using the defaults")
+        try:
+            if payload.get("speechVocabulary") is not None:
+                self._speech_vocabulary = speech_registry.clean_vocabulary(
+                    payload["speechVocabulary"]
+                )
+        except (speech_registry.SpeechError, TypeError):
+            logger.warning("Saved transcription vocabulary could not be read; using none")
 
     def _write(self, changes: dict[str, Any] | None = None) -> None:
         if self.path is None:
@@ -715,6 +723,7 @@ class ServiceSettingsStore:
             "roles": changes.get("_roles", self._roles),
             "speechProviders": changes.get("_speech_providers", self._speech_providers),
             "speechRoles": changes.get("_speech_roles", self._speech_roles),
+            "speechVocabulary": changes.get("_speech_vocabulary", self._speech_vocabulary),
             "tts": changes.get("_tts", self._tts),
             "developer": changes.get("_developer", self._developer),
             "feeds": changes.get("_feeds", self._feeds),
@@ -838,17 +847,106 @@ class ServiceSettingsStore:
         with self._lock:
             return copy.deepcopy(self._speech_providers), copy.deepcopy(self._speech_roles)
 
+    def speech_vocabulary(self) -> list[str] | None:
+        """Saved transcription vocabulary terms, or None when never saved."""
+
+        with self._lock:
+            return copy.deepcopy(self._speech_vocabulary)
+
+    def speech_snapshot(
+        self,
+    ) -> tuple[
+        list[dict[str, Any]] | None,
+        dict[str, dict[str, Any]] | None,
+        list[str] | None,
+    ]:
+        """Atomically read saved providers, roles and vocabulary under one lock."""
+
+        with self._lock:
+            return (
+                copy.deepcopy(self._speech_providers),
+                copy.deepcopy(self._speech_roles),
+                copy.deepcopy(self._speech_vocabulary),
+            )
+
     def save_speech(
         self,
         providers: list[dict[str, Any]] | None = None,
         roles: dict[str, dict[str, Any]] | None = None,
+        vocabulary: list[str] | None = None,
     ) -> None:
-        """Save transcription providers and/or jobs, already checked (see speech_registry)."""
+        """Save transcription providers, jobs and/or vocabulary (see speech_registry)."""
 
         self._save_provider_settings(
-            {"_speech_providers": providers, "_speech_roles": roles},
+            {
+                "_speech_providers": providers,
+                "_speech_roles": roles,
+                "_speech_vocabulary": vocabulary,
+            },
             speech_registry.LEGACY_KEYS if providers is not None else (),
         )
+
+    def save_speech_roles(
+        self,
+        changes: dict[str, dict[str, Any]],
+        *,
+        fallback_providers: list[dict[str, Any]],
+        fallback_roles: dict[str, dict[str, Any]],
+        vocabulary: list[str] | None = None,
+    ) -> None:
+        """Atomically validate and merge role (+ optional vocabulary) changes under lock.
+
+        Prevents a stale pre-lock registry snapshot from resurrecting a concurrently
+        deleted provider.
+        """
+
+        with self._lock:
+            from_env = self._speech_providers is None
+            current_providers = (
+                copy.deepcopy(fallback_providers)
+                if from_env
+                else copy.deepcopy(self._speech_providers)
+            )
+            current_roles = (
+                copy.deepcopy(fallback_roles)
+                if self._speech_roles is None
+                else copy.deepcopy(self._speech_roles)
+            )
+            refs = {
+                speech_registry.model_ref(p, m)
+                for p in current_providers
+                for m in p["models"]
+            }
+            merged_changes: dict[str, dict[str, Any]] = {}
+            for role_id, choice in changes.items():
+                if choice["model"] is not None and choice["model"] not in refs:
+                    label = speech_registry.ROLE_BY_ID[role_id].label
+                    raise speech_registry.SpeechError(f"{label}: that model is not set up.")
+                updated = dict(choice)
+                previous = (current_roles.get(role_id) or {}).get("check_again")
+                if (
+                    role_id == "recording"
+                    and "check_again" not in updated
+                    and previous is not None
+                ):
+                    updated["check_again"] = previous
+                merged_changes[role_id] = updated
+            merged_roles = {**current_roles, **merged_changes}
+            commit_changes: dict[str, Any] = {
+                "_speech_providers": current_providers,
+                "_speech_roles": merged_roles,
+            }
+            if vocabulary is not None:
+                commit_changes["_speech_vocabulary"] = copy.deepcopy(vocabulary)
+            if from_env:
+                commit_changes["_values"] = {
+                    key: value
+                    for key, value in self._values.items()
+                    if key not in speech_registry.LEGACY_KEYS
+                }
+            listeners = self._commit_settings(commit_changes)
+        for listener in listeners:
+            listener()
 
     def tts(self) -> dict[str, Any] | None:
         """Saved read-aloud settings, or None when never saved."""

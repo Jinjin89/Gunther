@@ -22,4 +22,18 @@ describe("audio queue", () => {
     const queue: number[] = [];
     expect(flushAudio(queue, () => { throw new Error("nothing to send"); })).toBe(0);
   });
+
+  it("keeps the failed chunk and remaining chunks when send throws", () => {
+    const queue = [10, 20, 30, 40];
+    const sent: number[] = [];
+    expect(() => flushAudio(queue, (item) => {
+      if (item === 30) throw new Error("backpressure");
+      sent.push(item);
+    })).toThrow("backpressure");
+    expect(sent).toEqual([10, 20]);
+    expect(queue).toEqual([30, 40]);
+    expect(flushAudio(queue, (item) => sent.push(item))).toBe(2);
+    expect(sent).toEqual([10, 20, 30, 40]);
+    expect(queue).toEqual([]);
+  });
 });

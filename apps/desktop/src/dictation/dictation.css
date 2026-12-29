@@ -14,6 +14,7 @@
 .dictation-stop:active, .dictation-retry:active { background: var(--gx-line-2); }
 .dictation-stop:focus-visible, .dictation-retry:focus-visible { outline: 2px solid var(--gx-ink); outline-offset: 2px; }
 .dictation-preview { flex: 1; min-height: 0; overflow: auto; scrollbar-width: none; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; margin-top: 7px; font-size: calc(16px * var(--gx-fs, 1)); line-height: 1.375; font-weight: 400; letter-spacing: .005em; }
+.dictation-draft { color: var(--gx-muted); }
 .dictation-preview::-webkit-scrollbar { display: none; }
 .dictation-preview.is-empty { color: var(--gx-faint); }
 @media (prefers-reduced-motion: reduce) {

@@ -32,7 +32,10 @@ export function encodePcm16(samples: Float32Array, sourceRate: number, targetRat
     pcm[index] = normalized < 0 ? normalized * 0x8000 : normalized * 0x7fff;
   }
   const bytes = new Uint8Array(pcm.buffer);
-  let binary = "";
-  for (let index = 0; index < bytes.length; index += 1) binary += String.fromCharCode(bytes[index]!);
-  return window.btoa(binary);
+  const chunks: string[] = [];
+  const chunkSize = 0x8000;
+  for (let index = 0; index < bytes.length; index += chunkSize) {
+    chunks.push(String.fromCharCode(...bytes.subarray(index, index + chunkSize)));
+  }
+  return window.btoa(chunks.join(""));
 }

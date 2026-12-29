@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Square, X } from "lucide-react";
+import { dictationText, splitDictationParts } from "../services/dictationText";
 import { useDictation } from "../services/useDictation";
 import { formatCombo } from "../shortcuts/shortcuts";
 import {
@@ -38,6 +39,7 @@ export default function DictationWindowApp() {
   const [displayedRequest, setDisplayedRequest] = useState<DictationEvent | null>(null);
   const [commandError, setCommandError] = useState<string | null>(null);
   const [outcomeReadFailed, setOutcomeReadFailed] = useState(false);
+  const [slowFinish, setSlowFinish] = useState(false);
   const alive = useRef(true);
   const lastRequest = useRef<DictationRequest | null>(null);
   const pendingNotice = useRef<PendingNotice | null>(null);
@@ -45,6 +47,7 @@ export default function DictationWindowApp() {
   const pendingOutcome = useRef<PendingOutcome | null>(null);
   const capturedText = useRef("");
   const preview = useRef<HTMLDivElement>(null);
+  const signalRef = useRef<HTMLSpanElement>(null);
   const followTail = useRef(true);
   const latest = useRef<ReturnType<typeof useDictation> | null>(null);
 
@@ -104,8 +107,11 @@ export default function DictationWindowApp() {
     }
   }
 
-  const dictation = useDictation((text) => {
-    if (captureTakeId.current !== null) capturedText.current = text;
+  const dictation = useDictation((text, pieces) => {
+    const resolved = pieces?.length ? dictationText(pieces) : text;
+    if (captureTakeId.current !== null && resolved.trim()) {
+      capturedText.current = resolved;
+    }
   }, {
     onComplete: (text, outcome) =>
       finishCapture(outcome === "completed" ? { kind: outcome, text } : { kind: outcome }),
@@ -243,6 +249,8 @@ export default function DictationWindowApp() {
   async function stopPanel(request: DictationEvent) {
     const { takeId, revision } = request;
     const dismissing = request.action === "outcome";
+    const wasCancelling = request.action === "stop" && captureTakeId.current === takeId;
+    if (wasCancelling) cancelCapture();
     setCommandError(null);
     try {
       await stopDictation(takeId, revision);
@@ -256,7 +264,7 @@ export default function DictationWindowApp() {
       const restoredOutcome = dismissing
         && latestRequest?.action === "outcome" && latestRequest.takeId === takeId;
       if (latestRevision !== revision && !restoredOutcome) return;
-      if (dismissing || (request.action === "stop" && captureTakeId.current === takeId)) {
+      if (dismissing || wasCancelling) {
         setCommandError("Could not close voice input. Try again.");
       } else if (captureTakeId.current === takeId) {
         setCommandError("Voice input is still running. Try stopping again.");
@@ -269,7 +277,8 @@ export default function DictationWindowApp() {
   const active = presentation.phase === "active";
   const listening = active && dictation.state === "listening";
   const starting = active && dictation.state === "starting";
-  const finishing = presentation.phase === "finishing" || (active && dictation.state === "finishing");
+  const waitingLiveFlush = active && dictation.state === "finishing";
+  const finishing = presentation.phase === "finishing" || waitingLiveFlush;
   const outcome = presentation.phase === "outcome" ? presentation.outcome : null;
   const copyText = outcome?.kind === "copy_failed"
     ? outcome.text ?? null
@@ -277,26 +286,59 @@ export default function DictationWindowApp() {
       ? outcome.text
       : null;
   const copyLabel = outcome?.kind === "copy_failed" ? "Retry copy" : "Copy";
-  const message = commandError ?? outcome?.message;
+  const message = commandError ?? outcome?.message ?? (active && !waitingLiveFlush ? dictation.error : null);
   const shortcut = formatCombo("alt+space");
   const dismissing = Boolean(outcome || displayedRequest?.action === "outcome");
-  const cancelling = !dismissing && presentation.phase === "active"
-    && dictation.state === "finishing" && displayedRequest?.action === "stop";
+  const cancelling = !dismissing && waitingLiveFlush && displayedRequest?.action === "stop";
   const closing = dismissing || cancelling;
   const buttonLabel = dismissing ? "Dismiss voice input" : cancelling ? "Cancel voice input" : "Stop voice input";
 
   let text = "";
   let placeholder = "Starting…";
+  let showLiveParts = false;
   if (outcome) {
     text = outcome.text ?? "";
     placeholder = "";
   } else if (listening) {
     text = dictation.transcript;
     placeholder = "Listening…";
+    showLiveParts = true;
   } else if (finishing) {
-    text = (presentation.phase === "finishing" ? presentation.text : undefined) ?? dictation.transcript;
+    const fixedText = presentation.phase === "finishing" ? presentation.text : undefined;
+    text = fixedText ?? dictation.transcript;
     placeholder = "Finishing…";
+    showLiveParts = fixedText === undefined;
   }
+
+  const liveParts = showLiveParts && dictation.pieces.length
+    ? splitDictationParts(dictation.pieces)
+    : null;
+  const draftTail = liveParts && liveParts.draft ? text.slice(liveParts.committed.length) : "";
+
+  useEffect(() => {
+    const el = signalRef.current;
+    if (!el) return;
+    if (!listening) {
+      el.style.opacity = "";
+      el.style.transform = "";
+      return;
+    }
+    const apply = (value: number) => {
+      el.style.opacity = String(0.45 + value * 0.55);
+      el.style.transform = `scale(${1 + value * 0.35})`;
+    };
+    apply(dictation.levelRef.current);
+    return dictation.subscribeLevel(apply);
+  }, [listening, dictation.subscribeLevel, dictation.levelRef]);
+
+  useEffect(() => {
+    if (!waitingLiveFlush) {
+      setSlowFinish(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setSlowFinish(true), 600);
+    return () => window.clearTimeout(timer);
+  }, [waitingLiveFlush]);
 
   useEffect(() => {
     const pane = preview.current;
@@ -311,16 +353,22 @@ export default function DictationWindowApp() {
         }
       }}>
         <span
+          ref={signalRef}
           className={`dictation-signal${listening ? " is-listening" : starting ? " is-starting" : ""}`}
           aria-hidden
-          style={listening ? {
-            opacity: 0.45 + dictation.level * 0.55,
-            transform: `scale(${1 + dictation.level * 0.35})`,
-          } : undefined}
         />
         <span className="dictation-label" role={message ? "alert" : "status"} title={message ?? undefined}>
           {message ?? (finishing ? "Finishing…" : "Voice input")}
         </span>
+        {slowFinish && copyText === null && text.trim() && (
+          <button
+            type="button"
+            className="dictation-retry"
+            onClick={() => latest.current?.finishNow()}
+          >
+            Copy now
+          </button>
+        )}
         {copyText !== null && (
           <button type="button" className="dictation-retry" onClick={() => {
             if (displayedRequest && !pendingNotice.current
@@ -357,7 +405,11 @@ export default function DictationWindowApp() {
           followTail.current = pane.scrollHeight - pane.scrollTop - pane.clientHeight <= pane.clientHeight / 2;
         }}
       >
-        {text || placeholder}
+        {!text
+          ? placeholder
+          : liveParts
+            ? <>{liveParts.committed}{draftTail && <span className="dictation-draft">{draftTail}</span>}</>
+            : text}
       </div>
     </main>
   );

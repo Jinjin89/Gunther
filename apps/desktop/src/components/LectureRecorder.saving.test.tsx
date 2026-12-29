@@ -651,4 +651,73 @@ describe("saving a recording independently of transcript processing", () => {
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: /Save recording/ })); });
     expect(onCaptured.mock.calls[0]?.[2]).toContain("Duration: 00:18");
   });
+
+  it("slices a sent frame that straddles heardUntil when reconnecting so the heard prefix is not replayed", async () => {
+    const { socket } = await startCapture(false, false);
+    const audio = RecordingAudioContext.latest;
+    audio.sampleRate = 44_100;
+    const captureBlock = () => audio.capture(4096 / audio.sampleRate);
+    act(captureBlock);
+    // Boundary lands mid-frame inside block 0 (0..92 ms).
+    piece(socket, "heard", 0, 50, "Partial block.");
+    act(() => {
+      socket.close();
+      captureBlock();
+      vi.advanceTimersByTime(750);
+    });
+    const resumed = RecordingSocket.latest;
+    expect(resumed).not.toBe(socket);
+    act(() => {
+      resumed.onopen?.();
+    });
+    const frames = resumed.send.mock.calls.map(([frame]) => JSON.parse(frame));
+    expect(frames.map((frame) => frame.offset_ms)).toEqual([50, 92]);
+    // 1486 total 16 kHz samples minus 800 heard samples (50 ms * 16) = 686 samples (1372 bytes).
+    expect(window.atob(frames[0].audio).length).toBe(1372);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Finish" }));
+      resumed.receive({ type: "transcript.flushed", until_ms: 185 });
+    });
+  });
+
+  it("matches transcript.flushed FIFO with tight tolerance and ignores a stale Pause flush after Resume", async () => {
+    const relisten = vi.spyOn(knowledgeApi, "relistenRecording").mockResolvedValue({ text: "Before pause.", sentences: [], model: "m", provider: "p", missing: [] });
+    const { socket } = await startCapture(true, false);
+    const audio = RecordingAudioContext.latest;
+    act(() => { audio.capture(1.0); });
+    piece(socket, "p1", 0, 1_000, "Before pause.");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Pause" }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    });
+    // Record 85 ms more and Finish before the delayed 1000 ms Pause ack arrives.
+    act(() => { audio.capture(0.085); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Finish" }));
+    });
+    await act(async () => {
+      socket.receive({ type: "transcript.flushed", until_ms: 1_000 });
+    });
+    // Delayed Pause ack (1000 ms) satisfies only waiter 1; Stop waiter (1085 ms) stays open.
+    expect(relisten).not.toHaveBeenCalled();
+    expect(socket.close).not.toHaveBeenCalled();
+    await act(async () => {
+      socket.receive({ type: "transcript.flushed", until_ms: 1_085 });
+    });
+    expect(socket.close).toHaveBeenCalledTimes(1);
+    expect(relisten).toHaveBeenCalledTimes(1);
+  });
+
+  it("still stops the recorder and closes audio if the transcription socket throws on Finish", async () => {
+    const { socket } = await startCapture(false, false);
+    const audio = RecordingAudioContext.latest;
+    act(() => { audio.capture(1); });
+    socket.send.mockImplementation(() => { throw new Error("Socket closed mid-send"); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Finish" }));
+    });
+    expect(screen.getByRole("button", { name: /Save recording/ })).toBeVisible();
+  });
 });

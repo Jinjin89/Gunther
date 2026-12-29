@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -19,7 +20,16 @@ LIVE_RATE = 16_000
 BYTES_PER_MS = 32
 # Qwen keeps at most 5 context turns of 400 characters each and cuts longer ones silently.
 CONTEXT_TURN_CHARS = 400
+MAX_CONTEXT_TURNS = 5
 SENTENCE_END = tuple("。！？!?.；;")
+# Documented DashScope Qwen-Audio streaming endpointing parameters.
+QWEN_MAX_SENTENCE_SILENCE_MS = 500
+
+
+def is_qwen_audio_streaming_model(model: str) -> bool:
+    """Whether ``model`` is a Qwen-Audio streaming model supporting silence/threshold controls."""
+
+    return model.startswith("qwen-audio-") and model.endswith("-streaming")
 
 
 def stream_url(base_url: str) -> str:
@@ -30,18 +40,14 @@ def stream_url(base_url: str) -> str:
     return f"{scheme}://{parts.netloc}/api-ws/v1/inference"
 
 
-def context_turns(terms: str, recent: str) -> list[dict[str, Any]]:
-    """Context turns for ``run-task``: a terms turn, then what was said just before.
+def format_context_turns(texts: Sequence[str]) -> list[dict[str, Any]]:
+    """Wrap bounded hint strings as Qwen ``run-task`` user context turns."""
 
-    Qwen cuts turns over 400 characters, so the terms keep their start (the first
-    terms matter most) and the recent text keeps its end (the newest words).
-    """
-
-    turns = []
-    for text in (terms.strip()[:CONTEXT_TURN_CHARS], recent.strip()[-CONTEXT_TURN_CHARS:]):
-        if text:
-            turns.append({"role": "user", "content": [{"type": "input_text", "text": text}]})
-    return turns
+    return [
+        {"role": "user", "content": [{"type": "input_text", "text": text[:CONTEXT_TURN_CHARS]}]}
+        for text in texts
+        if text.strip()
+    ][:MAX_CONTEXT_TURNS]
 
 
 def run_task_message(
@@ -50,6 +56,10 @@ def run_task_message(
     payload_input: dict[str, Any] = {}
     if context:
         payload_input["context"] = context
+    parameters: dict[str, Any] = {"format": "pcm", "sample_rate": sample_rate}
+    if is_qwen_audio_streaming_model(model):
+        parameters["max_sentence_silence"] = QWEN_MAX_SENTENCE_SILENCE_MS
+        parameters["multi_threshold_mode_enabled"] = True
     return json.dumps(
         {
             "header": {"action": "run-task", "task_id": task_id, "streaming": "duplex"},
@@ -58,7 +68,7 @@ def run_task_message(
                 "task": "asr",
                 "function": "recognition",
                 "model": model,
-                "parameters": {"format": "pcm", "sample_rate": sample_rate},
+                "parameters": parameters,
                 "input": payload_input,
             },
         }
@@ -77,6 +87,24 @@ def finish_task_message(task_id: str) -> str:
 # Full-width punctuation already carries its own spacing; Qwen sometimes adds a space after it.
 _WIDE = r"[\u3000-\u303f\uff00-\uffef]"
 _SPACE_AT_WIDE_PUNCTUATION = re.compile(rf"(?<={_WIDE})\s+|\s+(?={_WIDE})")
+
+
+def _is_cjk(character: str) -> bool:
+    return bool(character) and ord(character) >= 0x2E80
+
+
+def join_sentences_text(parts: Sequence[str]) -> str:
+    """Join sentence texts with spaces only where neither side is CJK or whitespace."""
+
+    out = ""
+    for raw in parts:
+        part = raw.strip()
+        if not part:
+            continue
+        if out and not (_is_cjk(out[-1]) or _is_cjk(part[0]) or out[-1].isspace()):
+            out += " "
+        out += part
+    return out
 
 
 def _sentence(words: list[dict[str, Any]], offset_ms: int) -> dict[str, Any]:

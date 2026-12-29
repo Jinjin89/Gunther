@@ -4,18 +4,23 @@ from __future__ import annotations
 
 import base64
 import io
+import unicodedata
 import wave
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 from httpx import AsyncClient
 
-from gunther.qwen_stream import CONTEXT_TURN_CHARS, LIVE_RATE, split_sentences
+from gunther.qwen_stream import (
+    BYTES_PER_MS,
+    CONTEXT_TURN_CHARS,
+    LIVE_RATE,
+    join_sentences_text,
+    split_sentences,
+)
 from gunther.speech_registry import Choice, qwen_upload_id
-
-# The recent text sent to OpenAI-style servers as context.
-CONTEXT_CHARS = 800
 
 
 class AsrHttpConfigurationError(httpx.TransportError):
@@ -62,6 +67,73 @@ def asr_http_client(timeout: float, transport: httpx.AsyncBaseTransport | None) 
     if transport is None:
         return httpx.AsyncClient(timeout=timeout)
     return AsyncClient(timeout=timeout, transport=_BorrowedTransport(transport))
+
+
+def _normalize_terms(vocabulary: Sequence[str]) -> list[str]:
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for raw in vocabulary:
+        if not isinstance(raw, str):
+            continue
+        term = unicodedata.normalize("NFC", raw).strip()
+        if not term or term in seen:
+            continue
+        seen.add(term)
+        cleaned.append(term)
+    return cleaned
+
+
+def build_asr_hints(
+    vocabulary: Sequence[str] = (), title: str = ""
+) -> tuple[str, list[str]]:
+    """Build bounded provider hints solely from user-owned vocabulary and optional title.
+
+    Never accepts or forwards machine-generated prior transcript text.
+    Returns ``(openai_prompt, qwen_context_turns)``.
+    """
+
+    terms = _normalize_terms(vocabulary)
+    clean_title = unicodedata.normalize("NFC", title).strip() if isinstance(title, str) else ""
+
+    qwen_title = clean_title[:CONTEXT_TURN_CHARS]
+    max_term_turns = 4 if qwen_title else 5
+    qwen_turns: list[str] = []
+    current = ""
+    for term in terms:
+        if len(term) > CONTEXT_TURN_CHARS:
+            continue
+        candidate = f"{current}, {term}" if current else term
+        if len(candidate) <= CONTEXT_TURN_CHARS:
+            current = candidate
+        else:
+            qwen_turns.append(current)
+            if len(qwen_turns) >= max_term_turns:
+                current = ""
+                break
+            current = term
+    if current and len(qwen_turns) < max_term_turns:
+        qwen_turns.append(current)
+    if qwen_title:
+        qwen_turns.append(qwen_title)
+
+    prompt_parts: list[str] = []
+    used = 0
+    term_prompt = ""
+    for term in terms:
+        candidate = f"{term_prompt}, {term}" if term_prompt else term
+        if len(candidate) <= RELISTEN_PROMPT_CHARS:
+            term_prompt = candidate
+        else:
+            break
+    if term_prompt:
+        prompt_parts.append(term_prompt)
+        used = len(term_prompt)
+    prompt_title = clean_title[:200]
+    if prompt_title:
+        extra = (1 if prompt_parts else 0) + len(prompt_title)
+        if used + extra <= RELISTEN_PROMPT_CHARS:
+            prompt_parts.append(prompt_title)
+    return "\n".join(prompt_parts), qwen_turns
 
 
 def sensevoice_root(url: str) -> str:
@@ -111,8 +183,8 @@ def qwen_request(
 ) -> dict[str, object]:
     """Qwen-Audio takes the audio as a data URI inside a message.
 
-    ``context`` (terms, then what came before and after) goes first, one user message
-    each, at most 400 characters; Qwen uses it to hear the same words again.
+    ``context`` (user vocabulary terms and optional title) goes first, one user message
+    each, at most 400 characters.
     """
 
     encoded = base64.b64encode(wav).decode("ascii")
@@ -144,13 +216,36 @@ def qwen_request(
     }
 
 
+def _parse_qwen_text(payload: object) -> str:
+    """Extract Qwen-Audio text, distinguishing legitimate '' from malformed payloads."""
+
+    if not isinstance(payload, dict):
+        raise ListenError("The transcription server returned an unexpected response.")
+    output = payload.get("output")
+    if isinstance(output, dict):
+        if "text" in output:
+            raw_text = output["text"]
+            if isinstance(raw_text, str):
+                return raw_text.strip()
+            raise ListenError("The transcription server returned an unexpected response.")
+        sentence = output.get("sentence")
+        if isinstance(sentence, dict) and isinstance(sentence.get("text"), str):
+            return sentence["text"].strip()
+        choices = output.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            message = choices[0].get("message")
+            if isinstance(message, dict) and isinstance(message.get("content"), str):
+                return message["content"].strip()
+    raise ListenError("The transcription server returned an unexpected response.")
+
+
 def qwen_text(payload: object) -> str:
     """The words in a Qwen-Audio reply: ``output.text``."""
 
-    output = payload.get("output") if isinstance(payload, dict) else None
-    if isinstance(output, dict) and isinstance(output.get("text"), str):
-        return output["text"].strip()
-    return ""
+    try:
+        return _parse_qwen_text(payload)
+    except ListenError:
+        return ""
 
 
 def qwen_heard_nothing(response: httpx.Response) -> bool:
@@ -277,19 +372,30 @@ async def transcribe_upload(
     response.raise_for_status()
     payload = response.json()
     if choice.kind == "qwen":
-        return UploadedTranscript(qwen_text(payload), _qwen_words(payload))
-    return UploadedTranscript(str(payload.get("text", "")).strip())
+        return UploadedTranscript(_parse_qwen_text(payload), _qwen_words(payload))
+    raw_text = payload.get("text") if isinstance(payload, dict) else None
+    if not isinstance(raw_text, str):
+        raise ListenError("The transcription server returned an unexpected response.")
+    return UploadedTranscript(raw_text.strip())
 
 
 async def transcribe_segment(
-    client: httpx.AsyncClient, choice: Choice, pcm: bytes, *, title: str, recent: str = ""
+    client: httpx.AsyncClient,
+    choice: Choice,
+    pcm: bytes,
+    *,
+    title: str = "",
+    vocabulary: Sequence[str] = (),
+    recent: str = "",
 ) -> str:
+    del recent  # Never feed machine-generated prior transcript back into ASR.
+    prompt, context = build_asr_hints(vocabulary, title)
     heard = await transcribe_upload(
         client,
         choice,
         pcm,
-        prompt=f"{title.strip()[:200]}\n{recent[-CONTEXT_CHARS:]}".strip(),
-        context=[title.strip()[:CONTEXT_TURN_CHARS], recent.strip()[-CONTEXT_TURN_CHARS:]],
+        prompt=prompt,
+        context=context,
     )
     return heard.text
 
@@ -344,19 +450,23 @@ def _qwen_words(payload: object) -> list[dict[str, Any]]:
     return found
 
 
-def _join_text(parts: list[str]) -> str:
-    """Sentences back into text: a space between words, none where either side is CJK."""
+def _canonical_text(text: str) -> str:
+    """Normalize runs of whitespace while preserving word boundaries."""
 
-    out = ""
-    for part in parts:
-        if out and not (_is_cjk(out[-1]) or _is_cjk(part[:1])):
-            out += " "
-        out += part
-    return out
+    return " ".join(text.split())
 
 
-def _is_cjk(character: str) -> bool:
-    return bool(character) and ord(character) >= 0x2E80
+def _unpadded_slice(
+    pcm: bytes, audio_start_ms: int, start_ms: int, end_ms: int
+) -> tuple[bytes, int]:
+    """Slice ``pcm`` to ``[start_ms, end_ms]`` when padded; return ``(slice, slice_start_ms)``."""
+
+    start_byte = max(0, start_ms - audio_start_ms) * BYTES_PER_MS
+    end_byte = min(len(pcm), max(0, end_ms - audio_start_ms) * BYTES_PER_MS)
+    end_byte -= end_byte % 2
+    if end_byte <= start_byte:
+        return b"", start_ms
+    return pcm[start_byte:end_byte], audio_start_ms + start_byte // BYTES_PER_MS
 
 
 async def relisten_audio(
@@ -366,32 +476,52 @@ async def relisten_audio(
     audio_start_ms: int,
     start_ms: int,
     end_ms: int,
-    terms: list[str],
-    before: str,
-    after: str,
+    terms: Sequence[str],
+    before: str = "",
+    after: str = "",
+    title: str = "",
     timeout: httpx.Timeout = RELISTEN_TIMEOUT,
 ) -> dict[str, Any]:
-    """Have a job's model write the words of ``pcm`` (16 kHz) again, with context.
+    """Have a job's model write the words of ``pcm`` (16 kHz) again, with user hints.
 
     ``audio_start_ms`` is where ``pcm`` begins on the recording clock; ``start_ms`` and
-    ``end_ms`` are the range asked for, the rest being padding. Qwen answers with word
-    times, which become sentences on the recording clock (those lying only in the
-    padding are dropped); other providers answer text only, with no sentences.
+    ``end_ms`` are the range asked for, the rest being padding. Machine-generated
+    ``before`` / ``after`` transcript text is intentionally ignored so errors never
+    reinforce themselves. Qwen answers with word times, which become sentences on the
+    recording clock when they cover the canonical text; on padded audio with missing or
+    incomplete word timings, retry once on the exact unpadded slice so edge words never
+    duplicate into adjacent windows.
     """
 
-    term_text = ", ".join(term.strip() for term in terms if term.strip())
-    prompt = term_text
-    room = RELISTEN_PROMPT_CHARS - len(prompt) - 1
-    if before.strip() and room > 0:
-        prompt = f"{prompt} {before.strip()[-room:]}".strip()
+    del before, after
+    prompt, context = build_asr_hints(terms, title)
+    audio_end_ms = audio_start_ms + len(pcm) // BYTES_PER_MS
+    is_padded = audio_start_ms < start_ms or audio_end_ms > end_ms
     async with httpx.AsyncClient(timeout=timeout) as client:
         try:
+            if choice.kind != "qwen":
+                # Text-only adapters have no word timestamps to trim padding, so send the
+                # exact unpadded [start_ms, end_ms] slice once (no double upload, no bleed).
+                target_pcm = pcm
+                if is_padded:
+                    sliced, _ = _unpadded_slice(pcm, audio_start_ms, start_ms, end_ms)
+                    if sliced:
+                        target_pcm = sliced
+                heard = await transcribe_upload(
+                    client,
+                    choice,
+                    target_pcm,
+                    prompt=prompt,
+                    context=context,
+                    retry_connection=True,
+                )
+                return {"text": heard.text, "sentences": []}
             heard = await transcribe_upload(
                 client,
                 choice,
                 pcm,
-                prompt=prompt[:RELISTEN_PROMPT_CHARS],
-                context=[term_text, before.strip()[-CONTEXT_TURN_CHARS:], after.strip()],
+                prompt=prompt,
+                context=context,
                 retry_connection=True,
             )
             timed = split_sentences(heard.words, audio_start_ms)
@@ -401,9 +531,34 @@ async def relisten_audio(
                 if sentence["end_ms"] > start_ms and sentence["start_ms"] < end_ms
             ]
             text = heard.text
-            if len(sentences) != len(timed):
-                # Words that lie only in the padding are not part of the answer.
-                text = _join_text([sentence["text"] for sentence in sentences])
-            return {"text": text, "sentences": sentences}
+            timed_text = join_sentences_text([sentence["text"] for sentence in timed])
+            if timed and _canonical_text(timed_text) == _canonical_text(heard.text):
+                if len(sentences) != len(timed):
+                    # Words that lie only in the padding are not part of the answer.
+                    text = join_sentences_text([sentence["text"] for sentence in sentences])
+                return {"text": text, "sentences": sentences}
+            if heard.text and is_padded:
+                unpadded_pcm, unpadded_start_ms = _unpadded_slice(
+                    pcm, audio_start_ms, start_ms, end_ms
+                )
+                if unpadded_pcm:
+                    retried = await transcribe_upload(
+                        client,
+                        choice,
+                        unpadded_pcm,
+                        prompt=prompt,
+                        context=context,
+                        retry_connection=True,
+                    )
+                    retried_timed = split_sentences(retried.words, unpadded_start_ms)
+                    retried_text = join_sentences_text(
+                        [sentence["text"] for sentence in retried_timed]
+                    )
+                    if retried_timed and (
+                        _canonical_text(retried_text) == _canonical_text(retried.text)
+                    ):
+                        return {"text": retried.text, "sentences": retried_timed}
+                    return {"text": retried.text, "sentences": []}
+            return {"text": text, "sentences": []}
         except (httpx.HTTPError, ValueError, TypeError, AttributeError) as error:
             raise ListenError(_provider_message(error, choice.provider)) from error

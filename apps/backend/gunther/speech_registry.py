@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import re
 import secrets
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -198,6 +199,41 @@ def clean_provider(raw: dict[str, Any], existing_ids: set[str] = frozenset()) ->
     }
 
 
+# User-owned vocabulary limits (mirrors relisten's 60-term ceiling).
+MAX_VOCABULARY_TERMS = 60
+MAX_TERM_CHARS = 80
+
+
+def clean_vocabulary(raw: Any) -> list[str]:
+    """Normalize, deduplicate and bound user-owned transcription vocabulary terms."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        parts = re.split(r"[,，;；\n]+", raw)
+    elif isinstance(raw, list):
+        if any(not isinstance(item, str) for item in raw):
+            raise SpeechError("Vocabulary: each term must be text.")
+        parts = raw
+    else:
+        raise SpeechError("Vocabulary: enter a list of terms or text.")
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        term = unicodedata.normalize("NFC", part).strip()
+        if not term:
+            continue
+        if len(term) > MAX_TERM_CHARS:
+            raise SpeechError(
+                f"Vocabulary: each term must be at most {MAX_TERM_CHARS} characters."
+            )
+        if term not in seen:
+            seen.add(term)
+            cleaned.append(term)
+    if len(cleaned) > MAX_VOCABULARY_TERMS:
+        raise SpeechError(f"Vocabulary: enter at most {MAX_VOCABULARY_TERMS} terms.")
+    return cleaned
+
+
 def clean_language(value: Any, label: str) -> str:
     text = str(value or "").strip()
     if text and not re.fullmatch(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?", text):
@@ -322,6 +358,8 @@ class Registry:
     from_environment: bool
     # By kind: keys saved elsewhere that a provider without its own key uses.
     shared: dict[str, SharedKey] = field(default_factory=dict)
+    # User-owned words and names shared across transcription requests.
+    vocabulary: tuple[str, ...] = ()
 
 
 def effective(
@@ -329,6 +367,7 @@ def effective(
     saved_roles: dict | None,
     settings: Settings,
     shared: dict[str, SharedKey] | None = None,
+    saved_vocabulary: list[str] | None = None,
 ) -> Registry:
     """What is in use: saved providers, or the environment's; saved jobs over defaults."""
 
@@ -341,7 +380,8 @@ def effective(
     for role_id, choice in (saved_roles or {}).items():
         if role_id in roles:
             roles[role_id] = dict(choice)
-    return Registry(providers, roles, from_environment, shared)
+    vocabulary = tuple(clean_vocabulary(saved_vocabulary))
+    return Registry(providers, roles, from_environment, shared, vocabulary)
 
 
 @dataclass(frozen=True)
@@ -382,9 +422,9 @@ def problem_with(
 
 
 def check_again(registry: Registry) -> bool:
-    """The "Check each minute again" switch under the Recording job; on unless turned off."""
+    """The "Check each minute again" switch under the Recording job; off unless turned on."""
 
-    return (registry.roles.get("recording") or {}).get("check_again") is not False
+    return (registry.roles.get("recording") or {}).get("check_again") is True
 
 
 def resolve(registry: Registry, role_id: str) -> tuple[Choice | None, str | None]:
