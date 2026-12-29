@@ -196,11 +196,14 @@ export function useAnswerRun(options: AnswerRunOptions) {
   }, [clear]);
 
   const send = useCallback(async (
-    target: string | ((signal: AbortSignal) => Promise<string>), payload: CreateSessionMessageInput,
+    target: string | ((signal: AbortSignal) => Promise<string>),
+    payload: CreateSessionMessageInput,
+    requiredWorkspaceId?: string,
   ) => {
     if (current.current?.pending || operation.current) return;
     detach();
-    const listener = newListener(typeof target === "string" ? target : null, latest.current.expectedWorkspaceId);
+    const boundWorkspace = requiredWorkspaceId ?? latest.current.expectedWorkspaceId;
+    const listener = newListener(typeof target === "string" ? target : null, boundWorkspace);
     current.current = listener;
     show(listener, { question: payload.content, skill: payload.skill ?? null });
     await listen(listener, async () => {
@@ -208,11 +211,11 @@ export function useAnswerRun(options: AnswerRunOptions) {
       const id = typeof target === "string" ? target : await target(signal);
       if (current.current !== listener) return null;
       listener.sessionId = id;
-      if (payload.useTools && !listener.workspace.length) {
-        // Library Chat normally has no workspace header. Tool sends require one.
+      if ((payload.useTools || payload.feedContext) && !listener.workspace.length) {
+        // Library Chat normally has no workspace header. Tools and feedContext require one.
         const { workspaceId } = await knowledgeApi.workspaceBootstrap();
         if (current.current !== listener) return null;
-        if (!workspaceId) throw new Error("Connect to a workspace before using tools.");
+        if (!workspaceId) throw new Error("Connect to a workspace before using tools or feed excerpts.");
         listener.workspace = [workspaceId];
       }
       return knowledgeApi.sendMessageStream(id, payload, (event) => hear(listener, event), signal, ...listener.workspace);

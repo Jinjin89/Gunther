@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, fields, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.message import Message
 from email.utils import parsedate_to_datetime
 from functools import partial
@@ -90,6 +90,7 @@ DC = "{http://purl.org/dc/elements/1.1/}"
 CONTENT = "{http://purl.org/rss/1.0/modules/content/}encoded"
 MEDIA = "{http://search.yahoo.com/mrss/}"
 ITUNES = "{http://www.itunes.com/dtds/podcast-1.0.dtd}"
+GOOGLE_TRENDS_NS = "{https://trends.google.com/trending/rss}"
 MAX_ENTRIES = 500
 MAX_SUMMARY = 4000
 MAX_TITLE = 500
@@ -111,6 +112,9 @@ MAX_MEMBERS = 50_000
 MAX_NAMESPACE_BYTES = 2048
 MAX_XML_NAME_BYTES = 256 * 1024
 MAX_OPML_SUBSCRIPTIONS = 200
+MAX_OPML_DEPTH = 8
+MAX_RELATED_LINKS = 4
+MAX_TRENDING_WIKIMEDIA = 25
 # One poll per host at a time, at the most restrictive preset's 3-second cadence.
 HOST_INTERVAL = 3.0
 _network_slots = BoundedSemaphore(2)
@@ -308,6 +312,7 @@ class FeedHttp:
     etag: str | None = None
     last_modified: str | None = None
     bridge: FeedBridgeConfig | None = None
+    bridge_rev: int | None = None
     # Standalone clients without a workspace get an isolated cache scope, kept on replace().
     workspace_key: str = field(default_factory=lambda: uuid4().hex, repr=False, compare=False)
     _preview: object | None = field(default=None, repr=False, compare=False)
@@ -459,17 +464,48 @@ class _Text(_Visible):
             self.parts.append(data)
 
 
-def _plain(value, limit: int = MAX_SUMMARY) -> str:
+_MIN_TRAILING_PREFIX = 12
+
+
+def _mask_trailing_endpoint_prefix(text: str, endpoints: Sequence[str]) -> str:
+    """Mask a trailing truncated prefix of any known endpoint when parser input was clipped."""
+    if not text or not endpoints:
+        return text
+    best = 0
+    text_len = len(text)
+    for ep in endpoints:
+        if not ep:
+            continue
+        max_check = min(len(ep) - 1, text_len)
+        if max_check < _MIN_TRAILING_PREFIX:
+            continue
+        scheme_end = ep.find("://")
+        min_prefix = max(_MIN_TRAILING_PREFIX, (scheme_end + 4) if scheme_end >= 0 else 0)
+        for length in range(max_check, max(best, min_prefix - 1), -1):
+            if text.endswith(ep[:length]):
+                best = length
+                break
+    return text[:-best] + ("█" * best) if best else text
+
+
+def _plain(value, limit: int = MAX_SUMMARY, *, redact_endpoints: Sequence[str] = ()) -> str:
     if not isinstance(value, str):
         return ""
+    parse_limit = limit * 8
+    truncated_input = len(value) > parse_limit
     parser = _Text()
     # Keep a bounded markup allowance even for a single multi-megabyte field.
     try:
-        parser.feed(value[:limit * 8])
+        parser.feed(value[:parse_limit])
         parser.close()
     except (AssertionError, ValueError):
         return ""
-    lines = (_squash(line, limit) for line in "".join(parser.parts).splitlines())
+    decoded = "".join(parser.parts)
+    if redact_endpoints:
+        decoded = redact_endpoint_text(decoded, redact_endpoints)
+        if truncated_input:
+            decoded = _mask_trailing_endpoint_prefix(decoded, redact_endpoints)
+    lines = (_squash(line, limit) for line in decoded.splitlines())
     return "\n".join(filter(None, lines))[:limit]
 
 
@@ -1258,11 +1294,13 @@ def _duration(value) -> int | None:
     return sum(unit * 60**i for i, unit in enumerate(reversed(units)))
 
 
-def _metadata_text(value, limit: int, access_key: str | None) -> str:
+def _metadata_text(
+    value, limit: int, access_key: str | None, *, redact_endpoints: Sequence[str] = (),
+) -> str:
     """Check the complete field, including text joined across markup, before clipping."""
     if access_key:
         value = _bridge_text(value, access_key)
-    return _squash(_plain(value, limit), limit)
+    return _squash(_plain(value, limit, redact_endpoints=redact_endpoints), limit)
 
 
 def _attachments(attachments, reading: _Blocks, access_key: str | None):
@@ -1304,15 +1342,147 @@ def _xml_attachments(item, base):
         }
 
 
+def _url_pair_exposes(target: str, endpoint: str) -> bool:
+    if not target or not endpoint:
+        return False
+    t_parts = urlsplit(target)
+    e_parts = urlsplit(endpoint)
+    if not e_parts.scheme or not e_parts.netloc:
+        return False
+    t_origin = (t_parts.scheme.lower(), t_parts.netloc.lower())
+    e_origin = (e_parts.scheme.lower(), e_parts.netloc.lower())
+    # (a) Exact match ignoring fragment.
+    if t_origin == e_origin and t_parts.path == e_parts.path and t_parts.query == e_parts.query:
+        return True
+    # (b) Credential/query-bearing endpoint extension on the same origin and path.
+    if (
+        e_parts.query
+        and t_origin == e_origin
+        and t_parts.path == e_parts.path
+        and (
+            t_parts.query.startswith(e_parts.query + "&")
+            or f"&{e_parts.query}&" in f"&{t_parts.query}&"
+        )
+    ):
+        return True
+    # (c) Endpoint embedded inside the target's query or fragment (raw or percent-decoded).
+    e_base = endpoint.partition("#")[0]
+    for part in (t_parts.query, t_parts.fragment):
+        if not part:
+            continue
+        if e_base in part:
+            return True
+        if "%" in part or "+" in part:
+            decoded = unquote_plus(part)
+            if e_base in decoded:
+                return True
+            if "%" in decoded and e_base in unquote(decoded):
+                return True
+    return False
+
+
+def url_exposes_endpoint(value: str | None, endpoints: Iterable[str]) -> bool:
+    """URL-aware match: exact, query-bearing extension, or embedded in query/fragment.
+
+    Allows ordinary child paths of public listing pages (e.g. /archive/ -> /archive/dispatch).
+    """
+    if not value or not endpoints:
+        return False
+    raw_value = value.partition("#")[0]
+    norm_value = None
+    with suppress(WebCaptureValidationError, ValueError):
+        norm_value = normalize_web_url(raw_value).url
+    targets = (value, norm_value) if norm_value and norm_value != value else (value,)
+    for ep in endpoints:
+        if not ep:
+            continue
+        ep_base = ep.partition("#")[0]
+        ep_norm = None
+        with suppress(WebCaptureValidationError, ValueError):
+            ep_norm = normalize_web_url(ep_base).url
+        ep_variants = (ep_base, ep_norm) if ep_norm and ep_norm != ep_base else (ep_base,)
+        for target in targets:
+            for variant in ep_variants:
+                if _url_pair_exposes(target, variant):
+                    return True
+    return False
+
+
+def redact_endpoint_text(text: str | None, endpoints: Iterable[str]) -> str:
+    """Mask every occurrence of any polling endpoint string in plain decoded text."""
+    if not text or not endpoints:
+        return text or ""
+    valid = sorted({ep for ep in endpoints if ep}, key=len, reverse=True)
+    if not valid:
+        return text
+    pattern = re.compile("|".join(map(re.escape, valid)))
+    return pattern.sub(lambda match: "█" * len(match[0]), text)
+
+
+def _redact_block_text(block: dict, endpoints: Sequence[str]) -> dict:
+    """Redact visible text fields inside an already-parsed block without mutating URLs."""
+    if not endpoints:
+        return block
+    out = dict(block)
+    if isinstance(out.get("text"), str):
+        out["text"] = redact_endpoint_text(out["text"], endpoints)
+    if isinstance(out.get("caption"), str):
+        out["caption"] = redact_endpoint_text(out["caption"], endpoints)
+    if isinstance(out.get("items"), list):
+        out["items"] = [
+            redact_endpoint_text(v, endpoints) if isinstance(v, str) else v
+            for v in out["items"]
+        ]
+    if isinstance(out.get("headers"), list):
+        out["headers"] = [
+            redact_endpoint_text(v, endpoints) if isinstance(v, str) else v
+            for v in out["headers"]
+        ]
+    if isinstance(out.get("rows"), list):
+        out["rows"] = [
+            [redact_endpoint_text(cell, endpoints) if isinstance(cell, str) else cell for cell in r]
+            if isinstance(r, list) else r
+            for r in out["rows"]
+        ]
+    if isinstance(out.get("links"), list):
+        out["links"] = [
+            {**lnk, "text": redact_endpoint_text(lnk["text"], endpoints)}
+            if isinstance(lnk, dict) and isinstance(lnk.get("text"), str) else lnk
+            for lnk in out["links"]
+        ]
+    return out
+
+
+def _endpoint_variants(*urls: str | None) -> tuple[str, ...]:
+    variants: set[str] = set()
+    for url in urls:
+        if not url:
+            continue
+        base = url.partition("#")[0]
+        if base:
+            variants.add(base)
+            if normalized := _url(base):
+                variants.add(normalized)
+    return tuple(sorted(variants, key=len, reverse=True))
+
+
 def _entry(
     url, *, title, guid="", summary="", authors=(), date="", identifiers=(),
     venue=None, pdf_url=None, categories=(), content="", base="", attachments=(), access_key=None,
-    depth=None, language=None, metadata=None,
+    depth=None, language=None, metadata=None, redact_endpoints: Sequence[str] = (),
 ) -> FeedEntry | None:
     if not url:
         return None
+    if redact_endpoints:
+        date = redact_endpoint_text(date, redact_endpoints) if isinstance(date, str) else date
+        categories = tuple(
+            redact_endpoint_text(c, redact_endpoints) if isinstance(c, str) else c
+            for c in categories
+        )
     raw_date = _squash(date, 160)
-    names = tuple(filter(None, (_metadata_text(a, 240, access_key) for a in authors)))
+    names = tuple(filter(None, (
+        _metadata_text(a, 240, access_key, redact_endpoints=redact_endpoints) for a in authors
+    )))
     tags = list(dict.fromkeys(filter(None, (_squash(c, 160) for c in categories))))
     keys = normalize_feed_identifiers(
         [url, pdf_url] if pdf_url else [url],
@@ -1323,9 +1493,31 @@ def _entry(
         body = ""
     else:
         body = content if isinstance(content, str) and content else escape(summary)
+    # Parse HTML intact so href/src attributes stay valid URLs for URL-aware filtering.
+    body_truncated = len(body) > MAX_CONTENT * 8
     reading = _parse_blocks(body, base or url)
     media = _attachments(attachments, reading, access_key)
     blocks, images, text, minutes, truncated = reading.reading()
+    if redact_endpoints:
+        blocks = tuple(_redact_block_text(block, redact_endpoints) for block in blocks)
+        text = redact_endpoint_text(text, redact_endpoints)
+        if (truncated or body_truncated) and text:
+            text = _mask_trailing_endpoint_prefix(text, redact_endpoints)
+            if blocks and isinstance(blocks[-1].get("text"), str):
+                blocks = (
+                    *blocks[:-1],
+                    {
+                        **blocks[-1],
+                        "text": _mask_trailing_endpoint_prefix(
+                            blocks[-1]["text"], redact_endpoints,
+                        ),
+                    },
+                )
+        summary_text = redact_endpoint_text(summary or text, redact_endpoints)
+        if (truncated or body_truncated) and not summary:
+            summary_text = _mask_trailing_endpoint_prefix(summary_text, redact_endpoints)
+    else:
+        summary_text = summary or text
     extra = dict(metadata or {})
     if tags:
         extra["categories"] = tags
@@ -1342,12 +1534,17 @@ def _entry(
         extra["truncated"] = True
     return FeedEntry(
         guid=local_id or url,
-        url=url, pdf_url=pdf_url, title=_squash(_plain(title, MAX_TITLE), MAX_TITLE) or url,
-        summary=(summary or text)[:MAX_SUMMARY], authors=names,
+        url=url, pdf_url=pdf_url,
+        title=_squash(
+            _plain(title, MAX_TITLE, redact_endpoints=redact_endpoints), MAX_TITLE,
+        ) or url,
+        summary=summary_text[:MAX_SUMMARY], authors=names,
         identifiers=tuple(key for key in keys if not key.startswith("url:")) + (
             ("pmcid:" + extra["pmcid"],) if extra.get("pmcid") else ()
         ),
-        venue=_metadata_text(venue, MAX_TITLE, access_key) or None,
+        venue=_metadata_text(
+            venue, MAX_TITLE, access_key, redact_endpoints=redact_endpoints,
+        ) or None,
         published_at=_date(raw_date) if raw_date else None, published_text=raw_date or None,
         extra=extra,
         blocks=blocks, images=images, media=media, reading_minutes=minutes,
@@ -1463,12 +1660,14 @@ def _text(node: ET.Element, path: str) -> str:
     return "".join(found.itertext()).strip()
 
 
-def _content(node: ET.Element, path: str, *, access_key=None) -> str:
+def _content(
+    node: ET.Element, path: str, *, access_key=None, redact_endpoints: Sequence[str] = (),
+) -> str:
     found = node.find(path)
     if found is None or _Visible.is_hidden("", found.attrib):
         return ""
     if not len(found):
-        return _plain(found.text)
+        return _plain(found.text, redact_endpoints=redact_endpoints)
     # Preserve block separation and suppress active elements in inline XHTML too.
     def visible(part):
         tag = part.tag.rpartition("}")[2].casefold()
@@ -1486,7 +1685,10 @@ def _content(node: ET.Element, path: str, *, access_key=None) -> str:
     # A credential may span several inline XML nodes. Check the complete visible
     # field before _plain applies the summary limit.
     text = "".join(visible(found))
-    return _plain(_bridge_text(text, access_key) if access_key else text)
+    return _plain(
+        _bridge_text(text, access_key) if access_key else text,
+        redact_endpoints=redact_endpoints,
+    )
 
 
 def _markup(item, base, *paths, access_key=None):
@@ -1629,6 +1831,17 @@ def arxiv_html_url(identifiers: Sequence[str], extra: Mapping[str, Any]) -> str 
     return None
 
 
+def is_google_news_wrapper_url(url: str) -> bool:
+    """Return True when a URL points to Google News's interstitial wrapper host."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    try:
+        host = (urlsplit(url).hostname or "").rstrip(".").casefold()
+    except ValueError:
+        return False
+    return host == "news.google.com"
+
+
 def reader_capability_for(
     url: str, identifiers: Sequence[str], extra: Mapping[str, Any],
 ) -> Literal["none", "web", "arxiv_html", "pmc_jats"]:
@@ -1636,6 +1849,8 @@ def reader_capability_for(
         return "pmc_jats"
     if arxiv_html_url(identifiers, extra):
         return "arxiv_html"
+    if is_google_news_wrapper_url(url):
+        return "none"
     return "web" if _url(url) else "none"
 
 
@@ -1648,8 +1863,10 @@ def infer_category(
         return "papers"
     if adapter == "sec_edgar":
         return "releases"
-    if adapter == "web_watch":
+    if adapter in {"web_watch", "google_news"}:
         return "news"
+    if adapter == "trending":
+        return "trending"
     if media:
         return "media"
     if sum(key.casefold().startswith(_ACADEMIC) for key in identifiers) * 2 > len(identifiers):
@@ -1701,14 +1918,17 @@ def _filter_resources(entry: FeedEntry, keep) -> FeedEntry:
 
 def _resolved(result, adapter, config, method, *, category=None):
     # Both the original endpoint and a transient redirect can carry private tokens.
-    # Resources and endpoints go through _url, which normalizes away fragments.
-    endpoints = {_url(config.get("url")), _url(result.final_url)} - {None}
+    # Use URL-aware matching so child paths of public listings (e.g. /archive/ ->
+    # /archive/dispatch) stay intact while exact, query-extended, or embedded URLs are dropped.
+    endpoints = set(_endpoint_variants(config.get("url"), result.final_url))
     if endpoints:
         def keep(resource):
-            return resource["url"] not in endpoints
+            return not url_exposes_endpoint(resource.get("url"), endpoints)
 
         entries = tuple(
-            _filter_resources(entry, keep) for entry in result.entries if entry.url not in endpoints
+            _filter_resources(entry, keep)
+            for entry in result.entries
+            if not url_exposes_endpoint(entry.url, endpoints)
         )
         result = replace(
             result, entries=entries,
@@ -1997,9 +2217,9 @@ def _arxiv_number(guid: str) -> str | None:
     return arxiv_resolver_number(link) if (link := _url(guid)) else None
 
 
-def _atom(root, final, access_key=None):
+def _atom(root, final, access_key=None, *, redact_endpoints: Sequence[str] = ()):
     base = _base(final, root)
-    read = partial(_content, access_key=access_key)
+    read = partial(_content, access_key=access_key, redact_endpoints=redact_endpoints)
 
     def decode(item):
         guid = _text(item, ATOM + "id")
@@ -2026,20 +2246,22 @@ def _atom(root, final, access_key=None):
             identifiers=chain((guid,), _explicit(item)), metadata=metadata,
             language="en" if paper else item.get(XML_LANG) or root.get(XML_LANG),
             depth="abstract" if paper else None,
+            redact_endpoints=redact_endpoints,
         )
 
+    feed_title = redact_endpoint_text(read(root, ATOM + "title"), redact_endpoints)
     return _entries(
         root.iterfind(ATOM + "entry"), decode,
-        title=_squash(read(root, ATOM + "title"), 160),
+        title=_squash(feed_title, 160),
         site_url=_atom_link(root, base),
     )
 
 
-def _rdf(root, channel, final, access_key=None):
+def _rdf(root, channel, final, access_key=None, *, redact_endpoints: Sequence[str] = ()):
     """RSS 1.0 items are siblings of the channel, identified by rdf:about."""
     root_base = _base(final, root)
     base = _base(root_base, channel)
-    read = partial(_content, access_key=access_key)
+    read = partial(_content, access_key=access_key, redact_endpoints=redact_endpoints)
 
     def subject(node, attribute, parent):
         reference = node.get(RDF + attribute, node.get(attribute))
@@ -2099,17 +2321,19 @@ def _rdf(root, channel, final, access_key=None):
             venue=_text(item, DC + "publisher") or prism.get("publicationName"),
             identifiers=identifiers,
             language=_text(item, DC + "language") or _text(channel, DC + "language"),
+            redact_endpoints=redact_endpoints,
         )
 
+    channel_title = redact_endpoint_text(read(channel, RSS1 + "title"), redact_endpoints)
     return _entries(
-        ordered_items(), decode, title=_squash(read(channel, RSS1 + "title"), 160),
+        ordered_items(), decode, title=_squash(channel_title, 160),
         site_url=_url(_text(channel, RSS1 + "link"), base),
     )
 
 
-def _rss(root, channel, final, access_key=None):
+def _rss(root, channel, final, access_key=None, *, redact_endpoints: Sequence[str] = ()):
     base = _base(_base(final, root), channel)
-    read = partial(_content, access_key=access_key)
+    read = partial(_content, access_key=access_key, redact_endpoints=redact_endpoints)
 
     def decode(item):
         permalink = item.find("guid")
@@ -2126,18 +2350,24 @@ def _rss(root, channel, final, access_key=None):
             date=_text(item, "pubDate") or _text(item, DC + "date"),
             authors=("".join(a.itertext()) for a in item if a.tag in {"author", DC + "creator"}),
             categories=(c.text for c in item.findall("category")),
-            venue=_text(item, DC + "publisher") or _text(item, "{*}publicationName"),
+            venue=(
+                _text(item, DC + "publisher")
+                or _text(item, "{*}publicationName")
+                or _text(item, "source")
+            ),
             language=_text(item, DC + "language") or _text(channel, "language"),
             identifiers=_explicit(item),
+            redact_endpoints=redact_endpoints,
         )
 
+    channel_title = redact_endpoint_text(read(channel, "title"), redact_endpoints)
     return _entries(
-        channel.iterfind("item"), decode, title=_squash(read(channel, "title"), 160),
+        channel.iterfind("item"), decode, title=_squash(channel_title, 160),
         site_url=_url(_text(channel, "link"), base),
     )
 
 
-def _json_feed(body, final, *, bridge=False, access_key=None):
+def _json_feed(body, final, *, bridge=False, access_key=None, redact_endpoints: Sequence[str] = ()):
     data = _json(body)
     version = data.get("version")
     raw_title = data.get("title")
@@ -2146,7 +2376,7 @@ def _json_feed(body, final, *, bridge=False, access_key=None):
         raw_title = _bridge_text(raw_title, access_key)
         if _reflects_key(home, access_key):
             home = None
-    title = _squash(_plain(raw_title, 160), 160)
+    title = _squash(_plain(raw_title, 160, redact_endpoints=redact_endpoints), 160)
     items = data.get("items", data.get("item") if bridge else None)
     versioned = isinstance(version, str) and version.startswith("https://jsonfeed.org/version/")
     withheld = access_key and raw_title is None and isinstance(data.get("title"), str)
@@ -2189,10 +2419,11 @@ def _json_feed(body, final, *, bridge=False, access_key=None):
         pictures = ({"url": item.get(key), "medium": "image"} for key in ("image", "banner_image"))
         attachments = item.get("attachments")
         resources = chain(pictures, attachments if isinstance(attachments, list) else ())
-        plain = _plain(raw_text, MAX_CONTENT)
+        plain = _plain(raw_text, MAX_CONTENT, redact_endpoints=redact_endpoints)
         return _entry(
             url, guid=guid, title=raw_title, access_key=access_key,
-            summary=plain or _plain(html), content=html or escape(plain), base=url,
+            summary=plain or _plain(html, redact_endpoints=redact_endpoints),
+            content=html or escape(plain), base=url,
             attachments=(
                 resource for resource in resources
                 if not access_key or not _reflects_key(resource, access_key)
@@ -2201,6 +2432,7 @@ def _json_feed(body, final, *, bridge=False, access_key=None):
             if isinstance(authors, list) else (),
             date=item.get("date_published"), identifiers=[guid],
             language=item.get("language") or data.get("language"),
+            redact_endpoints=redact_endpoints,
         )
 
     return _entries(items, decode, title=title, site_url=_url(home, final))
@@ -2221,10 +2453,14 @@ def _validated(result: FetchResult, response: WebFetchResponse, final: str) -> F
     )
 
 
-def _decode_feed(body: bytes, final: str, *, bridge=False, access_key=None) -> FetchResult:
+def _decode_feed(
+    body: bytes, final: str, *, bridge=False, access_key=None, redact_endpoints: Sequence[str] = (),
+) -> FetchResult:
     # The decoder, not a publisher's possibly incorrect Content-Type, owns the format.
     if re.match(rb"(?:\xef\xbb\xbf)?\s*\{", body):
-        return _json_feed(body, final, bridge=bridge, access_key=access_key)
+        return _json_feed(
+            body, final, bridge=bridge, access_key=access_key, redact_endpoints=redact_endpoints,
+        )
     if _HTML_ROOT.match(body):
         raise ValueError("The publisher returned a website instead of a feed.")
     root = _xml(body)
@@ -2238,16 +2474,17 @@ def _decode_feed(body: bytes, final: str, *, bridge=False, access_key=None) -> F
                 if _reflects_key(value, access_key):
                     del node.attrib[name]
     if root.tag == ATOM + "feed":
-        return _atom(root, final, access_key)
+        return _atom(root, final, access_key, redact_endpoints=redact_endpoints)
     if root.tag == RDF + "RDF" and (channel := root.find(RSS1 + "channel")) is not None:
-        return _rdf(root, channel, final, access_key)
+        return _rdf(root, channel, final, access_key, redact_endpoints=redact_endpoints)
     if root.tag == "rss" and (channel := root.find("channel")) is not None:
-        return _rss(root, channel, final, access_key)
+        return _rss(root, channel, final, access_key, redact_endpoints=redact_endpoints)
     raise ValueError("Expected RSS 1.0/2.0, Atom 1.0 or a JSON Feed.")
 
 
 def _syndication(response, final, requested, *, method="direct", category=None):
-    decoded = _decode_feed(response.body, final)
+    endpoints = _endpoint_variants(requested, final)
+    decoded = _decode_feed(response.body, final, redact_endpoints=endpoints)
     return _resolved(
         _validated(decoded, response, final), "rss_atom", {"url": requested}, method,
         category=category,
@@ -2620,7 +2857,7 @@ class BridgeHttp:
         self.base_path = _bridge_path(urlsplit(base).path)
         self.key = bridge.access_key
         self.resolver = policy.resolver if policy else SystemWebResolver()
-        self.fetcher = fetcher or PinnedHttpFetcher()
+        self.fetcher = fetcher or PinnedHttpFetcher(use_system_proxy=False)
 
     def _address(self, host, port):
         if host == "localhost":
@@ -2748,8 +2985,9 @@ class BridgeHttp:
 
 
 def _bridge(http: FeedHttp, *, bridge_rev: int | None = None):
+    effective_rev = http.bridge_rev if bridge_rev is None else bridge_rev
     return BridgeHttp(
-        http.bridge, policy=http.policy, fetcher=http.fetcher, bridge_rev=bridge_rev,
+        http.bridge, policy=http.policy, fetcher=http.fetcher, bridge_rev=effective_rev,
     )
 
 
@@ -2812,6 +3050,17 @@ _RadarRules = dict[tuple[str, bool], list[_RadarRule]]
 _radar_cache: dict[tuple[str, str, str], tuple[float, _RadarRules]] = {}
 _radar_lock = RLock()
 _bridge_revision: int = 0
+
+
+def bridge_lock() -> RLock:
+    """Serialize bridge settings updates with atomic (config, revision) snapshots."""
+    return _radar_lock
+
+
+def snapshot_bridge(getter):
+    """Read live bridge config and revision atomically under one lock."""
+    with _radar_lock:
+        return getter(), _bridge_revision
 
 
 def get_bridge_revision() -> int:
@@ -2978,7 +3227,7 @@ def _literal_target(pattern, target, parts):
 
 def _radar_candidates(url, http, deadline, *, bridge_rev: int | None = None):
     if bridge_rev is None:
-        bridge_rev = get_bridge_revision()
+        bridge_rev = http.bridge_rev if http.bridge_rev is not None else get_bridge_revision()
     if not http.bridge or not http.bridge.radar_enabled or not http.bridge.url:
         return []
     parts = urlsplit(url)
@@ -3037,7 +3286,7 @@ def discover_and_preview(
     allow_bridge_radar: bool = False,
 ) -> FetchResult:
     """Resolve the pasted source once, under a single wall-clock and network budget."""
-    bridge_rev = get_bridge_revision()
+    bridge_rev = http.bridge_rev if http.bridge_rev is not None else get_bridge_revision()
     deadline = time.monotonic() + TOTAL_TIMEOUT_SECONDS
     http = replace(http, _preview=object(), final_url=None, etag=None, last_modified=None)
     if isinstance(url, str) and url.lower().startswith("rsshub://"):
@@ -3657,11 +3906,611 @@ class _WebWatch:
         return _resolved(entries, "web_watch", config, "web_watch")
 
 
+GOOGLE_NEWS_EDITIONS: Mapping[str, Mapping[str, str]] = {
+    "en-US": {"hl": "en-US", "gl": "US", "ceid": "US:en"},
+    "zh-TW": {"hl": "zh-TW", "gl": "TW", "ceid": "TW:zh-Hant"},
+    "zh-HK": {"hl": "zh-HK", "gl": "HK", "ceid": "HK:zh-Hant"},
+    "zh-CN": {"hl": "zh-CN", "gl": "CN", "ceid": "CN:zh-Hans"},
+}
+GOOGLE_NEWS_TOPICS = ("BUSINESS", "TECHNOLOGY", "SCIENCE", "HEALTH")
+
+
+class _GoogleNewsAdapter:
+    _allowed_keys = frozenset({"mode", "topic", "query", "edition"})
+
+    def normalize(self, config):
+        if not isinstance(config, dict):
+            raise ValueError("Enter valid Google News settings.")
+        if config.keys() - self._allowed_keys:
+            raise ValueError("Google News only accepts mode, topic, query and edition.")
+        mode = config.get("mode")
+        if not isinstance(mode, str) or mode not in {"topic", "search"}:
+            raise ValueError("Choose topic or search mode for Google News.")
+        edition = config.get("edition", "en-US")
+        if not isinstance(edition, str) or edition not in GOOGLE_NEWS_EDITIONS:
+            raise ValueError("Choose a supported Google News edition.")
+        if mode == "topic":
+            if config.get("query") not in (None, ""):
+                raise ValueError("Topic mode does not accept a search query.")
+            raw_topic = config.get("topic")
+            if not isinstance(raw_topic, str):
+                raise ValueError("Choose a Google News topic.")
+            topic = raw_topic.strip().upper()
+            if topic not in GOOGLE_NEWS_TOPICS:
+                raise ValueError("Choose a supported Google News topic.")
+            return {"mode": "topic", "topic": topic, "edition": edition}
+        if config.get("topic") not in (None, ""):
+            raise ValueError("Search mode does not accept a topic.")
+        raw_query = config.get("query")
+        if not isinstance(raw_query, str):
+            raise ValueError("Enter a news watch query of 1 to 200 characters.")
+        query = raw_query.strip()
+        if not 1 <= len(query) <= 200:
+            raise ValueError("Enter a news watch query of 1 to 200 characters.")
+        return {"mode": "search", "query": query, "edition": edition}
+
+    def fetch(self, config, http, *, discover=False):
+        cfg = self.normalize(config)
+        params = dict(GOOGLE_NEWS_EDITIONS[cfg["edition"]])
+        if cfg["mode"] == "topic":
+            url = (
+                f"https://news.google.com/rss/headlines/section/topic/{cfg['topic']}"
+                f"?{urlencode(params)}"
+            )
+            title = f"Google News · {cfg['topic'].title()}"
+        else:
+            url = f"https://news.google.com/rss/search?{urlencode({'q': cfg['query'], **params})}"
+            title = f"News watch · {cfg['query']}"
+
+        def decode(response, final, _requested):
+            decoded = _decode_feed(response.body, final)
+            validated = _validated(replace(decoded, title=title[:160]), response, final)
+            return _resolved(validated, "google_news", cfg, "google_news", category="news")
+
+        return _poll(url, http, decode)
+
+
+def _optional_int(value) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _parse_traffic_int(raw: str | None) -> int | None:
+    if not isinstance(raw, str):
+        return None
+    match = re.fullmatch(r"([0-9][0-9,]*(?:\.[0-9]+)?)\s*([KMB])?\+?", raw.strip(), re.IGNORECASE)
+    if not match:
+        return None
+    number = float(match.group(1).replace(",", ""))
+    suffix = (match.group(2) or "").upper()
+    multiplier = {"": 1, "K": 1_000, "M": 1_000_000, "B": 1_000_000_000}[suffix]
+    return int(number * multiplier)
+
+
+def _trending_meta(
+    *,
+    rank: int | None,
+    heat_label: str | None,
+    heat_value: int | None,
+    heat_kind: str | None,
+    discussion_url: str | None = None,
+    related_links: Sequence[dict[str, str]] = (),
+) -> dict[str, Any]:
+    links = []
+    for item in related_links:
+        if len(links) >= MAX_RELATED_LINKS:
+            break
+        if not isinstance(item, dict):
+            continue
+        link_url = _url(item.get("url"))
+        if not link_url:
+            continue
+        links.append({
+            "text": _squash(_plain(item.get("text"), MAX_TITLE), MAX_TITLE) or link_url,
+            "url": link_url,
+        })
+    return {
+        "rank": rank,
+        "heat_label": _squash(heat_label, 120) or None if isinstance(heat_label, str) else None,
+        "heat_value": heat_value,
+        "heat_kind": heat_kind,
+        "discussion_url": _url(discussion_url) if discussion_url else None,
+        "related_links": links,
+    }
+
+
+def _epoch_iso(value) -> str:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return ""
+    try:
+        return datetime.fromtimestamp(value, UTC).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def _parse_hacker_news(body: bytes, _cfg: dict, _final: str) -> FetchResult:
+    data = _json(body)
+    hits = data.get("hits")
+    if not isinstance(hits, list):
+        raise ValueError("Hacker News did not return a hit list.")
+    entries = []
+    skipped = 0
+    for hit in _objects(hits):
+        if len(entries) >= MAX_ENTRIES:
+            break
+        object_id = str(hit.get("objectID") or "").strip()
+        if not object_id or not re.fullmatch(r"\d+", object_id):
+            skipped += 1
+            continue
+        discussion_url = f"https://news.ycombinator.com/item?id={object_id}"
+        url = _url(hit.get("url")) or discussion_url
+        title = hit.get("title") or hit.get("story_title") or ""
+        points = _optional_int(hit.get("points"))
+        comments = _optional_int(hit.get("num_comments"))
+        heat_parts = []
+        if points is not None:
+            heat_parts.append(f"{points} pts")
+        if comments is not None:
+            heat_parts.append(f"{comments} comments")
+        author = hit.get("author")
+        venue = urlsplit(url).hostname if url != discussion_url else "Hacker News"
+        entry = _entry(
+            url,
+            guid=f"hn:{object_id}",
+            title=title,
+            authors=(author,) if isinstance(author, str) and author.strip() else (),
+            venue=venue,
+            date=_epoch_iso(hit.get("created_at_i")) or hit.get("created_at") or "",
+            depth="link",
+            metadata={"_trending": _trending_meta(
+                rank=len(entries) + 1,
+                heat_label=" · ".join(heat_parts) or None,
+                heat_value=points,
+                heat_kind="points" if points is not None else None,
+                discussion_url=discussion_url,
+            )},
+        )
+        if entry is None:
+            skipped += 1
+        else:
+            entries.append(entry)
+    return FetchResult(title="Hacker News", entries=tuple(entries), skipped_count=skipped)
+
+
+def _parse_hf_papers(body: bytes, _cfg: dict, _final: str) -> FetchResult:
+    rows = _json(body, allow_array=True)
+    if not isinstance(rows, list):
+        raise ValueError("Hugging Face daily papers did not return a list.")
+    entries = []
+    skipped = 0
+    for row in _objects(rows):
+        if len(entries) >= MAX_ENTRIES:
+            break
+        paper = _object(row.get("paper"))
+        paper_id = _squash(paper.get("id"), 64)
+        if not paper_id:
+            skipped += 1
+            continue
+        is_arxiv = bool(ARXIV_NUMBER.fullmatch(paper_id))
+        discussion_url = f"https://huggingface.co/papers/{quote(paper_id, safe='.')}"
+        url = f"https://arxiv.org/abs/{paper_id}" if is_arxiv else discussion_url
+        title = paper.get("title") or row.get("title") or ""
+        summary = paper.get("summary") or row.get("summary") or ""
+        upvotes = _optional_int(paper.get("upvotes"))
+        authors = tuple(
+            a.get("name") for a in _objects(paper.get("authors"))
+            if isinstance(a.get("name"), str)
+        )
+        identifiers = (f"arxiv:{paper_id}",) if is_arxiv else ()
+        date = row.get("publishedAt") or paper.get("publishedAt") or ""
+        entry = _entry(
+            url,
+            guid=f"hf_papers:{paper_id}",
+            title=title,
+            summary=summary if isinstance(summary, str) else "",
+            authors=authors,
+            venue="Hugging Face Papers",
+            date=date if isinstance(date, str) else "",
+            identifiers=identifiers,
+            depth="abstract" if summary else "link",
+            language="en",
+            metadata={"_trending": _trending_meta(
+                rank=len(entries) + 1,
+                heat_label=f"{upvotes} upvotes" if upvotes is not None else None,
+                heat_value=upvotes,
+                heat_kind="upvotes" if upvotes is not None else None,
+                discussion_url=discussion_url,
+            )},
+        )
+        if entry is None:
+            skipped += 1
+        else:
+            entries.append(entry)
+    return FetchResult(
+        title="Hugging Face Daily Papers", entries=tuple(entries), skipped_count=skipped,
+    )
+
+
+def _parse_google_trends(body: bytes, cfg: dict, _final: str) -> FetchResult:
+    root = _xml(body)
+    channel = root.find("channel")
+    if root.tag != "rss" or channel is None:
+        raise ValueError("Google Trends did not return an RSS document.")
+    geo = cfg["geo"]
+    entries = []
+    skipped = 0
+    for item in channel.iterfind("item"):
+        if len(entries) >= MAX_ENTRIES:
+            break
+        title = _squash(_plain(_text(item, "title"), MAX_TITLE), MAX_TITLE)
+        if not title:
+            skipped += 1
+            continue
+        traffic = _squash(_text(item, GOOGLE_TRENDS_NS + "approx_traffic"), 64)
+        heat_value = _parse_traffic_int(traffic)
+        related_links: list[dict[str, str]] = []
+        for news in item.findall(GOOGLE_TRENDS_NS + "news_item"):
+            if len(related_links) >= MAX_RELATED_LINKS:
+                break
+            news_url = _url(_text(news, GOOGLE_TRENDS_NS + "news_item_url"))
+            if not news_url:
+                continue
+            news_title = _squash(
+                _plain(_text(news, GOOGLE_TRENDS_NS + "news_item_title"), MAX_TITLE), MAX_TITLE,
+            )
+            news_source = _squash(
+                _plain(_text(news, GOOGLE_TRENDS_NS + "news_item_source"), 80), 80,
+            )
+            related_links.append({
+                "text": news_title or news_source or news_url,
+                "url": news_url,
+            })
+        explore_url = f"https://trends.google.com/trends/explore?q={quote(title)}&geo={geo}"
+        url = related_links[0]["url"] if related_links else explore_url
+        pub_date = _text(item, "pubDate")
+        parsed_date = _date(pub_date) if pub_date else None
+        day = (
+            parsed_date.date().isoformat()
+            if parsed_date
+            else datetime.now(UTC).date().isoformat()
+        )
+        guid = f"gtrends:{geo}:{day}:{title.casefold()}"
+        summary = related_links[0]["text"] if related_links else ""
+        entry = _entry(
+            url,
+            guid=guid,
+            title=title,
+            summary=summary,
+            venue="Google Trends",
+            date=pub_date,
+            depth="link",
+            metadata={"_trending": _trending_meta(
+                rank=len(entries) + 1,
+                heat_label=f"{traffic} searches" if traffic else None,
+                heat_value=heat_value,
+                heat_kind="searches" if heat_value is not None else None,
+                discussion_url=explore_url,
+                related_links=related_links,
+            )},
+        )
+        if entry is None:
+            skipped += 1
+        else:
+            entries.append(entry)
+    return FetchResult(
+        title=f"Google Trends · {geo}", entries=tuple(entries), skipped_count=skipped,
+    )
+
+
+def _parse_lobsters(body: bytes, _cfg: dict, _final: str) -> FetchResult:
+    rows = _json(body, allow_array=True)
+    if not isinstance(rows, list):
+        raise ValueError("Lobsters did not return a story list.")
+    entries = []
+    skipped = 0
+    for row in _objects(rows):
+        if len(entries) >= MAX_ENTRIES:
+            break
+        short_id = _squash(row.get("short_id"), 64)
+        if not short_id:
+            skipped += 1
+            continue
+        discussion_url = (
+            _url(row.get("comments_url"))
+            or f"https://lobste.rs/s/{quote(short_id, safe='')}"
+        )
+        url = _url(row.get("url")) or discussion_url
+        score = _optional_int(row.get("score"))
+        comments = _optional_int(row.get("comment_count"))
+        heat_parts = []
+        if score is not None:
+            heat_parts.append(f"{score} pts")
+        if comments is not None:
+            heat_parts.append(f"{comments} comments")
+        submitter = row.get("submitter_user")
+        description = row.get("description_plain") or row.get("description") or ""
+        venue = urlsplit(url).hostname if url != discussion_url else "Lobsters"
+        entry = _entry(
+            url,
+            guid=f"lobsters:{short_id}",
+            title=row.get("title") or "",
+            summary=_plain(description) if isinstance(description, str) else "",
+            authors=(submitter,) if isinstance(submitter, str) and submitter.strip() else (),
+            venue=venue,
+            date=row.get("created_at") if isinstance(row.get("created_at"), str) else "",
+            depth="summary" if description else "link",
+            metadata={"_trending": _trending_meta(
+                rank=len(entries) + 1,
+                heat_label=" · ".join(heat_parts) or None,
+                heat_value=score,
+                heat_kind="points" if score is not None else None,
+                discussion_url=discussion_url,
+            )},
+        )
+        if entry is None:
+            skipped += 1
+        else:
+            entries.append(entry)
+    return FetchResult(title="Lobsters", entries=tuple(entries), skipped_count=skipped)
+
+
+def _parse_v2ex_hot(body: bytes, _cfg: dict, _final: str) -> FetchResult:
+    rows = _json(body, allow_array=True)
+    if not isinstance(rows, list):
+        raise ValueError("V2EX did not return a topic list.")
+    entries = []
+    skipped = 0
+    for row in _objects(rows):
+        if len(entries) >= MAX_ENTRIES:
+            break
+        topic_id = row.get("id")
+        if isinstance(topic_id, bool) or not isinstance(topic_id, int):
+            skipped += 1
+            continue
+        url = _url(row.get("url")) or f"https://www.v2ex.com/t/{topic_id}"
+        content = row.get("content") if isinstance(row.get("content"), str) else ""
+        replies = _optional_int(row.get("replies"))
+        member = _object(row.get("member"))
+        author = member.get("username")
+        node = _object(row.get("node"))
+        venue = node.get("title") or "V2EX"
+        entry = _entry(
+            url,
+            guid=f"v2ex:{topic_id}",
+            title=row.get("title") or "",
+            summary=_plain(content, MAX_SUMMARY) if content else "",
+            content=escape(content[:MAX_CONTENT]) if content else "",
+            authors=(author,) if isinstance(author, str) and author.strip() else (),
+            venue=venue,
+            date=_epoch_iso(row.get("created")),
+            language="zh",
+            metadata={"_trending": _trending_meta(
+                rank=len(entries) + 1,
+                heat_label=f"{replies} replies" if replies is not None else None,
+                heat_value=replies,
+                heat_kind="replies" if replies is not None else None,
+                discussion_url=url,
+            )},
+        )
+        if entry is None:
+            skipped += 1
+        else:
+            entries.append(entry)
+    return FetchResult(title="V2EX Hot", entries=tuple(entries), skipped_count=skipped)
+
+
+_WIKIMEDIA_SKIP_NAMESPACES = (
+    "special:", "wikipedia:", "file:", "template:", "category:", "help:", "portal:", "talk:",
+    "user:", "module:", "mediawiki:",
+)
+
+
+def _wikimedia_top_urls(cfg: dict) -> tuple[str, ...]:
+    today = datetime.now(UTC).date()
+    return tuple(
+        "https://wikimedia.org/api/rest_v1/metrics/pageviews/top/"
+        f"{cfg['project']}/all-access/{d.year:04d}/{d.month:02d}/{d.day:02d}"
+        for d in (today - timedelta(days=offset) for offset in range(1, 5))
+    )
+
+
+def _wikimedia_top_url(cfg: dict) -> str:
+    return _wikimedia_top_urls(cfg)[0]
+
+
+def _wikimedia_item_date(item: dict, final: str) -> str:
+    year = item.get("year")
+    month = item.get("month")
+    day = item.get("day")
+    if (
+        isinstance(year, str | int)
+        and isinstance(month, str | int)
+        and isinstance(day, str | int)
+        and not isinstance(year, bool)
+        and not isinstance(month, bool)
+        and not isinstance(day, bool)
+    ):
+        ys, ms, ds = str(year).strip(), str(month).strip(), str(day).strip()
+        if ys.isdigit() and ms.isdigit() and ds.isdigit():
+            try:
+                return datetime(int(ys), int(ms), int(ds)).date().isoformat()
+            except ValueError:
+                pass
+    match = re.search(r"/all-access/(\d{4})/(\d{2})/(\d{2})(?:/|$)", urlsplit(final).path)
+    if match:
+        return f"{match.group(1)}-{match.group(2)}-{match.group(3)}"
+    return (datetime.now(UTC).date() - timedelta(days=1)).isoformat()
+
+
+def _parse_wikimedia_top(body: bytes, cfg: dict, final: str) -> FetchResult:
+    data = _json(body)
+    items = data.get("items")
+    if not isinstance(items, list) or not items:
+        raise ValueError("Wikimedia did not return pageview items.")
+    first_item = _object(items[0])
+    articles = first_item.get("articles")
+    if not isinstance(articles, list):
+        raise ValueError("Wikimedia did not return an article list.")
+    project = cfg["project"]
+    item_date = _wikimedia_item_date(first_item, final)
+    lang = project.split(".", 1)[0].split("-", 1)[0]
+    entries = []
+    skipped = 0
+    for row in _objects(articles):
+        if len(entries) >= MAX_TRENDING_WIKIMEDIA:
+            break
+        article = row.get("article")
+        if not isinstance(article, str) or not article.strip():
+            skipped += 1
+            continue
+        cleaned = article.strip()
+        if cleaned in {"Main_Page", "-"} or cleaned.casefold().startswith(
+            _WIKIMEDIA_SKIP_NAMESPACES
+        ):
+            continue
+        title = cleaned.replace("_", " ")
+        url = f"https://{project}.org/wiki/{quote(cleaned, safe='(),-._~')}"
+        views = _optional_int(row.get("views"))
+        entry = _entry(
+            url,
+            guid=f"wikimedia:{project}:{cleaned}",
+            title=title,
+            venue=project,
+            date=item_date,
+            language=lang,
+            depth="link",
+            metadata={"_trending": _trending_meta(
+                rank=len(entries) + 1,
+                heat_label=f"{views:,} views" if views is not None else None,
+                heat_value=views,
+                heat_kind="views" if views is not None else None,
+            )},
+        )
+        if entry is None:
+            skipped += 1
+        else:
+            entries.append(entry)
+    return FetchResult(
+        title=f"Wikipedia Top · {project}", entries=tuple(entries), skipped_count=skipped,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _TrendingSource:
+    url: Callable[[dict], str]
+    accept: str
+    parser: Callable[[bytes, dict, str], FetchResult]
+
+
+TRENDING_SOURCES: Mapping[str, _TrendingSource] = {
+    "hacker_news": _TrendingSource(
+        url=lambda _cfg: "https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=30",
+        accept="application/json",
+        parser=_parse_hacker_news,
+    ),
+    "hf_papers": _TrendingSource(
+        url=lambda _cfg: "https://huggingface.co/api/daily_papers",
+        accept="application/json",
+        parser=_parse_hf_papers,
+    ),
+    "google_trends": _TrendingSource(
+        url=lambda cfg: f"https://trends.google.com/trending/rss?geo={cfg['geo']}",
+        accept="application/rss+xml, application/xml, text/xml",
+        parser=_parse_google_trends,
+    ),
+    "lobsters": _TrendingSource(
+        url=lambda _cfg: "https://lobste.rs/hottest.json",
+        accept="application/json",
+        parser=_parse_lobsters,
+    ),
+    "v2ex_hot": _TrendingSource(
+        url=lambda _cfg: "https://www.v2ex.com/api/topics/hot.json",
+        accept="application/json",
+        parser=_parse_v2ex_hot,
+    ),
+    "wikimedia_top": _TrendingSource(
+        url=_wikimedia_top_url,
+        accept="application/json",
+        parser=_parse_wikimedia_top,
+    ),
+}
+
+
+class _TrendingAdapter:
+    _allowed_keys = frozenset({"source", "geo", "project"})
+
+    def normalize(self, config):
+        if not isinstance(config, dict):
+            raise ValueError("Enter valid trending source settings.")
+        if config.keys() - self._allowed_keys:
+            raise ValueError("Trending only accepts source, geo and project.")
+        source = config.get("source")
+        if not isinstance(source, str) or source not in TRENDING_SOURCES:
+            raise ValueError("Choose a supported trending source.")
+        if source == "google_trends":
+            if config.get("project") not in (None, ""):
+                raise ValueError("Google Trends does not accept a project.")
+            raw_geo = config.get("geo", "US")
+            if not isinstance(raw_geo, str):
+                raise ValueError("Enter a 2-letter ISO country code.")
+            geo = raw_geo.strip().upper()
+            if not re.fullmatch(r"[A-Z]{2}", geo):
+                raise ValueError("Enter a 2-letter ISO country code.")
+            return {"source": source, "geo": geo}
+        if source == "wikimedia_top":
+            if config.get("geo") not in (None, ""):
+                raise ValueError("Wikimedia top does not accept a geo code.")
+            raw_project = config.get("project", "en.wikipedia")
+            if not isinstance(raw_project, str):
+                raise ValueError("Enter a valid Wikipedia project host (e.g. en.wikipedia).")
+            project = raw_project.strip().lower()
+            if not re.fullmatch(r"[a-z-]+\.wikipedia", project):
+                raise ValueError("Enter a valid Wikipedia project host (e.g. en.wikipedia).")
+            return {"source": source, "project": project}
+        if config.get("geo") not in (None, "") or config.get("project") not in (None, ""):
+            raise ValueError("This trending source does not accept geo or project.")
+        return {"source": source}
+
+    def fetch(self, config, http, *, discover=False):
+        cfg = self.normalize(config)
+        spec = TRENDING_SOURCES[cfg["source"]]
+
+        def decode(response, final, _requested):
+            parsed = spec.parser(response.body, cfg, final)
+            validated = _validated(parsed, response, final)
+            return _resolved(validated, "trending", cfg, "trending", category="trending")
+
+        if cfg["source"] == "wikimedia_top":
+            candidates = _wikimedia_top_urls(cfg)
+            deadline = time.monotonic() + TOTAL_TIMEOUT_SECONDS
+            for idx, candidate_url in enumerate(candidates):
+                req_http = (
+                    http
+                    if http.final_url == candidate_url
+                    else replace(http, final_url=None, etag=None, last_modified=None)
+                )
+                try:
+                    response, final = req_http.get(
+                        candidate_url, accept=spec.accept, deadline=deadline,
+                    )
+                    if response is None:
+                        return FetchResult(final_url=final, not_modified=True)
+                    return decode(response, final, candidate_url)
+                except WebCaptureFetchError as exc:
+                    if exc.status in {404, 410} and idx < len(candidates) - 1:
+                        continue
+                    raise
+        url = spec.url(cfg)
+        return _poll(url, http, decode)
+
+
 ADAPTERS: Mapping[str, FeedAdapter] = {
     "auto": _Auto(), "rss_atom": _Syndication(), "page_links": _PageLinks(),
     "sitemap": _Sitemap(), "rsshub": _Rsshub(), "arxiv": _Arxiv(),
     "pubmed": _Pubmed(), "web_watch": _WebWatch(),
     "europe_pmc": _EuropePmc(), "openalex": _OpenAlex(), "sec_edgar": _SecEdgar(),
+    "google_news": _GoogleNewsAdapter(), "trending": _TrendingAdapter(),
 }
 
 
@@ -3672,27 +4521,71 @@ def parse_opml(xml: str) -> list[dict[str, str]]:
     root = _xml(data)
     if root.tag != "opml" or (body := root.find("body")) is None:
         raise ValueError("Expected an OPML document with a body.")
-    subscriptions = []
-    for node in body.iter("outline"):
-        if "xmlUrl" not in node.attrib and len(node):
-            continue
-        if len(subscriptions) >= MAX_OPML_SUBSCRIPTIONS:
-            raise ValueError(f"Import at most {MAX_OPML_SUBSCRIPTIONS} subscriptions at a time.")
-        subscriptions.append({
-            "title": _squash(node.get("title") or node.get("text"), 160),
-            "url": node.get("xmlUrl", ""),
-        })
+    subscriptions: list[dict[str, str]] = []
+
+    def walk(parent: ET.Element, group_name: str | None, depth: int) -> None:
+        if depth > MAX_OPML_DEPTH:
+            raise ValueError(f"OPML folders must be nested at most {MAX_OPML_DEPTH} levels deep.")
+        for node in parent:
+            if node.tag != "outline":
+                continue
+            label = _squash(node.get("title") or node.get("text"), 160)
+            xml_url = node.get("xmlUrl")
+            if xml_url is None and len(node):
+                next_group = label[:80].strip() if label else group_name
+                walk(node, next_group or None, depth + 1)
+                continue
+            if xml_url is None:
+                continue
+            if len(subscriptions) >= MAX_OPML_SUBSCRIPTIONS:
+                raise ValueError(
+                    f"Import at most {MAX_OPML_SUBSCRIPTIONS} subscriptions at a time."
+                )
+            entry: dict[str, str] = {"title": label, "url": xml_url}
+            if group_name:
+                entry["group_name"] = group_name
+            subscriptions.append(entry)
+
+    walk(body, None, 0)
     return subscriptions
 
 
-def export_opml(subscriptions: Iterable) -> str:
+def export_opml(subscriptions: Iterable, groups: Iterable | None = None) -> str:
     """Export portable feed endpoints only. Search queries can contain private text."""
     root = ET.Element("opml", version="2.0")
     ET.SubElement(ET.SubElement(root, "head"), "title").text = "Gunther feeds"
     body = ET.SubElement(root, "body")
+    group_names: dict[str, str] = {}
+    grouped: dict[str, list] = {}
+    if groups is not None:
+        for group in groups:
+            gid = getattr(group, "id", None)
+            gname = getattr(group, "name", None)
+            if isinstance(gid, str) and isinstance(gname, str) and gname.strip():
+                group_names[gid] = gname.strip()
+                grouped.setdefault(gname.strip(), [])
+    ungrouped = []
     for sub in subscriptions:
         if sub.adapter != "rss_atom":
             continue
+        raw_name = getattr(sub, "group_name", None)
+        if not raw_name:
+            raw_name = group_names.get(getattr(sub, "group_id", None) or "")
+        name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+        if name:
+            grouped.setdefault(name, []).append(sub)
+        else:
+            ungrouped.append(sub)
+    for name, members in grouped.items():
+        if not members:
+            continue
+        folder = ET.SubElement(body, "outline", text=name, title=name)
+        for sub in members:
+            ET.SubElement(
+                folder, "outline",
+                text=sub.title, title=sub.title, type="rss", xmlUrl=sub.config["url"],
+            )
+    for sub in ungrouped:
         ET.SubElement(
             body, "outline", text=sub.title, title=sub.title, type="rss", xmlUrl=sub.config["url"],
         )

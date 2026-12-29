@@ -64,8 +64,7 @@ export const audioFile = {
     const response = await fetch(sourceAssetUrl(asset));
     if (!response.ok) throw new Error("The recording could not be downloaded.");
     const name = `audio-overview-v${artifact.versionNumber}.wav`;
-    saveBlob(await response.blob(), name);
-    return name;
+    return (await saveBlob(await response.blob(), name)) ? name : null;
   },
 } as const;
 

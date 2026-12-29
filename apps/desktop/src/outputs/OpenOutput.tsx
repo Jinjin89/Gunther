@@ -25,6 +25,7 @@ import { parseSlides, splitDocument, withAccent, withTheme, type DeckStyle, type
 import { StudioWebSwitch } from "./StudioWebSwitch";
 import { type OutputListener, type OutputTarget, type OutputTrashTarget, type SourceState, type useStudio } from "./useStudio";
 import { isImeEvent } from "../shortcuts/ime";
+import { saveBlob } from "../saveBlob";
 import "./outputs.css";
 
 const message = (reason: unknown) => reason instanceof Error ? reason.message : "The request could not be completed.";
@@ -418,18 +419,21 @@ export function OpenOutput({ baseId, workspaceId, target, studio, scope, sourceS
       setError(message(reason));
     }
   };
-  const exportFile = (make: (version: Artifact) => Promise<string>) =>
-    void withSavedVersion(async (version) => onNotify(`Downloaded ${await make(version)}.`));
+  const exportFile = (make: (version: Artifact) => Promise<string | null>) =>
+    void withSavedVersion(async (version) => {
+      const name = await make(version);
+      if (name) onNotify(`Downloaded ${name}.`);
+    });
   const print = async (version: Artifact) => {
     const done = await prepareForPrint(version.id);
     try { if ("__TAURI_INTERNALS__" in window && /Mac/i.test(navigator.userAgent)) await invoke("print_output"); else window.print(); }
     finally { done(); }
   };
   const download = (version: Artifact) => {
-    const url = URL.createObjectURL(new Blob([version.content], { type: "text/markdown;charset=utf-8" }));
-    const link = document.createElement("a");
-    link.href = url; link.download = `${baseId}-${version.kind}-v${version.versionNumber}.md`; link.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    void saveBlob(
+      new Blob([version.content], { type: "text/markdown;charset=utf-8" }),
+      `${baseId}-${version.kind}-v${version.versionNumber}.md`,
+    );
   };
   const openRefine = (returnTo: HTMLElement | null) => {
     refineOrigin.current = { part: partInView.current, returnTo };

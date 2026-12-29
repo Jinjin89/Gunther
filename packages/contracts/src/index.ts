@@ -1328,6 +1328,8 @@ export const createSessionMessageSchema = z.object({
   skill: z.string().max(40).optional(),
   /** Which of the skill's budgets to use; its first when left out. */
   budget: z.enum(["standard", "deep"]).optional(),
+  /** Server-built untrusted feed excerpts and related links (never enters given_urls). */
+  feedContext: z.string().max(16_000).nullable().optional(),
 });
 export type CreateSessionMessageInput = z.infer<typeof createSessionMessageSchema>;
 export type AskRetryOptions = Omit<CreateSessionMessageInput, "content" | "model" | "effort">;
@@ -2290,17 +2292,34 @@ export type FeedAdapterKind =
   | "web_watch"
   | "europe_pmc"
   | "openalex"
-  | "sec_edgar";
+  | "sec_edgar"
+  | "google_news"
+  | "trending";
 export type FeedPreviewAdapterKind = "auto" | FeedAdapterKind;
-export type FeedCategory = "articles" | "news" | "papers" | "media" | "discussions" | "releases";
+export type FeedCategory =
+  | "articles"
+  | "news"
+  | "papers"
+  | "trending"
+  | "media"
+  | "discussions"
+  | "releases";
 export type FeedItemState = "unread" | "read" | "dismissed";
 export type FeedLanguage = "zh" | "en" | "other";
 export type FeedTargetLanguage = "zh" | "en";
 export type FeedDisplayMode = "original" | "bilingual" | "translated";
+export type FeedViewMode = "magazine" | "split";
+export type FeedRetryKind = "publisher" | "automatic";
+export type FeedHeatKind = "points" | "comments" | "replies" | "upvotes" | "searches" | "views";
 export type FeedDepth = "unknown" | "link" | "snippet" | "summary" | "abstract" | "body" | "record";
 export type FeedReaderCapability = "none" | "web" | "arxiv_html" | "pmc_jats";
 export type FeedReaderPolicy = "manual" | "on_open";
-export type FeedDomain = "medicine" | "research_ai" | "finance_macro" | "chinese_finance_tech";
+export type FeedDomain =
+  | "medicine"
+  | "research_ai"
+  | "finance_macro"
+  | "chinese_finance_tech"
+  | "trending";
 export type FeedAuthority = "primary" | "journal" | "index" | "newsroom";
 export type FeedRunMark = "strong" | "em" | "code" | "sub" | "sup";
 
@@ -2378,12 +2397,51 @@ export interface FeedArticleTranslationInput {
 export interface FeedPreferencesOut {
   readingLanguage: FeedTargetLanguage | null;
   displayMode: FeedDisplayMode;
+  viewMode: FeedViewMode;
 }
 
 export interface FeedPreferencesInput {
   readingLanguage?: FeedTargetLanguage | null;
   displayMode?: FeedDisplayMode | null;
+  viewMode?: FeedViewMode | null;
   clearReadingLanguage?: boolean;
+}
+
+export interface FeedGroupOut {
+  id: string;
+  name: string;
+  position: number;
+  knowledgeBaseId: string | null;
+  libraryTitle: string | null;
+  focus: string | null;
+  subscriptionCount: number;
+  unreadCount: number;
+  errorCount: number;
+  createdAt: string;
+}
+
+export interface FeedGroupCreateInput {
+  name: string;
+  knowledgeBaseId?: string | null;
+  focus?: string | null;
+}
+
+export interface FeedGroupUpdateInput {
+  name?: string | null;
+  position?: number | null;
+  knowledgeBaseId?: string | null;
+  clearKnowledgeBase?: boolean;
+  focus?: string | null;
+  clearFocus?: boolean;
+}
+
+export interface FeedTrendingOut {
+  rank: number | null;
+  heatLabel: string | null;
+  heatValue: number | null;
+  heatKind: FeedHeatKind | null;
+  discussionUrl: string | null;
+  relatedLinks: FeedInlineLinkOut[];
 }
 
 export interface FeedCatalogEntryOut {
@@ -2438,6 +2496,8 @@ export interface FeedSubscriptionInput {
   config: Record<string, unknown>;
   catalogId?: string | null;
   domain?: FeedDomain | null;
+  groupId?: string | null;
+  createGroup?: FeedGroupCreateInput | null;
   readerPolicy?: FeedReaderPolicy;
   title?: string | null;
   category?: FeedCategory | null;
@@ -2449,8 +2509,13 @@ export interface FeedSubscriptionUpdateInput {
   title?: string | null;
   readerPolicy?: FeedReaderPolicy | null;
   category?: FeedCategory | null;
+  groupId?: string | null;
+  clearGroup?: boolean;
   knowledgeBaseId?: string | null;
   clearKnowledgeBase?: boolean;
+  config?: Record<string, unknown> | null;
+  expectedRevision?: number | null;
+  confirmReplace?: boolean;
   refreshIntervalMinutes?: number | null;
   enabled?: boolean | null;
 }
@@ -2461,6 +2526,8 @@ export interface FeedSubscriptionOut {
   category: FeedCategory;
   catalogId: string | null;
   domain: FeedDomain | null;
+  groupId: string | null;
+  groupName: string | null;
   language: FeedLanguage | null;
   readerPolicy: FeedReaderPolicy;
   title: string;
@@ -2472,6 +2539,8 @@ export interface FeedSubscriptionOut {
   refreshIntervalMinutes: number;
   lastFetchedAt: string | null;
   retryAfter: string | null;
+  retryKind: FeedRetryKind | null;
+  editVersion: number;
   lastStatus: "idle" | "ok" | "error";
   lastError: string | null;
   skippedEntriesCount: number;
@@ -2505,6 +2574,7 @@ export interface FeedPreviewEntryOut {
   identifiers: string[];
   media: FeedMediaOut[];
   readingMinutes: number | null;
+  trending?: FeedTrendingOut | null;
 }
 
 export interface FeedPreviewOut {
@@ -2574,6 +2644,7 @@ export interface FeedRefreshResultOut {
   newUnread: number;
   error: string | null;
   retryAfter: string | null;
+  retryKind?: FeedRetryKind | null;
 }
 
 export interface FeedRefreshOut {
@@ -2632,7 +2703,12 @@ export interface FeedItemImportOut {
 export interface FeedItemsAskInput {
   itemIds: string[];
   knowledgeBaseId?: string | null;
+  subscriptionId?: string | null;
+  groupId?: string | null;
+  mode?: "summarize" | "investigate";
+  fromBrief?: boolean;
   prompt?: string | null;
+  expectedVersions?: Record<string, string> | null;
 }
 
 export interface FeedItemsAskOut {
@@ -2640,6 +2716,7 @@ export interface FeedItemsAskOut {
   prompt: string;
   sourceIds: string[];
   urls: string[];
+  feedContext?: string | null;
 }
 
 export interface FeedOpmlImportInput {
@@ -2673,6 +2750,85 @@ export interface FeedBridgeTestOut {
   ok: boolean;
   message: string;
   radarAvailable: boolean;
+}
+
+export type FeedSignalLevel = "high" | "normal" | "low";
+
+export interface FeedGroupBriefInput {
+  language?: FeedTargetLanguage;
+  force?: boolean;
+}
+
+export interface FeedBriefClusterOut {
+  id: string;
+  headline: string;
+  summary: string;
+  whyItMatters: string;
+  itemIds: string[];
+}
+
+export interface FeedBriefCitationOut {
+  id: string;
+  title: string;
+  publisher: string | null;
+  url: string;
+  publishedAt: string | null;
+  versionDigest?: string | null;
+}
+
+export interface FeedGroupBriefOut {
+  groupId: string;
+  generatedAt: string;
+  fromCache: boolean;
+  model: string;
+  language: FeedTargetLanguage;
+  itemCount: number;
+  overview: string;
+  clusters: FeedBriefClusterOut[];
+  citations: FeedBriefCitationOut[];
+}
+
+export interface FeedSetupPlanInput {
+  goal: string;
+  language?: FeedTargetLanguage;
+}
+
+export interface FeedSetupPlanItemOut {
+  kind: "catalog" | "watch";
+  catalogId: string | null;
+  adapter: FeedAdapterKind;
+  config: Record<string, unknown>;
+  title: string;
+  category: FeedCategory;
+  reason: string;
+  alreadyFollowed: boolean;
+}
+
+export interface FeedSetupPlanOut {
+  model: string;
+  groupName: string;
+  groupFocus: string | null;
+  items: FeedSetupPlanItemOut[];
+}
+
+export interface FeedGroupTriageInput {
+  itemIds: string[];
+  language?: FeedTargetLanguage;
+  cachedOnly?: boolean;
+}
+
+export interface FeedItemSignalOut {
+  itemId: string;
+  signal: FeedSignalLevel;
+  reason: string;
+  fromCache: boolean;
+}
+
+export interface FeedGroupTriageOut {
+  groupId: string;
+  model: string | null;
+  scoredAt: string | null;
+  scores: FeedItemSignalOut[];
 }
 
 export interface LectureSummary {

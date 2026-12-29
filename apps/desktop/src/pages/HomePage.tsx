@@ -325,6 +325,8 @@ export function HomePage({
   const [mode, setMode] = useState<HomeComposerMode>(initialFeedAsk ? "ask" : "search");
   const [feedDraft, setFeedDraft] = useState(initialFeedAsk);
   const [feedSelection, setFeedSelection] = useState<string[] | null>(null);
+  const [pendingFeedContext, setPendingFeedContext] = useState<string | null>(null);
+  const inFlightFeedContext = useRef<{ question: string; feedContext: string } | null>(null);
   const [searchDraft, setSearchDraft] = useState("");
   const [searchKind, setSearchKind] = useState<HomeSearchKind>("all");
   const [searchIds, setSearchIds] = useState<string[]>([]);
@@ -383,10 +385,11 @@ export function HomePage({
       onNotify("The workspace changed. Choose the entries again in Feeds.");
       return;
     }
-    const { prompt, knowledgeBaseId, sourceIds } = feedDraft;
+    const { prompt, knowledgeBaseId, sourceIds, feedContext } = feedDraft;
     setMode("ask");
     setDraftState({ text: prompt, mentionIds: knowledgeBaseId ? [knowledgeBaseId] : [], skill: null, budget: "standard" });
     setFeedSelection([...new Set(sourceIds)]);
+    setPendingFeedContext(feedContext?.trim() || null);
   }, [checking, feedDraft, onNotify, setDraftState, workspaceId]);
 
   const clearSearch = useCallback(() => {
@@ -403,6 +406,8 @@ export function HomePage({
     setMatch(null);
     queued.current = false;
     setFeedSelection(null);
+    setPendingFeedContext(null);
+    inFlightFeedContext.current = null;
     resetAccess();
     setMode("search");
     clearSearch();
@@ -484,10 +489,18 @@ export function HomePage({
   const lastMessage = messages.at(-1);
   const wasPending = useRef(false);
   useEffect(() => {
-    if (!checking && wasPending.current && pending === null && shown && lastMessage) refresh();
+    if (!checking && wasPending.current && pending === null) {
+      if (shown && lastMessage) refresh();
+      const pendingCtx = inFlightFeedContext.current;
+      const draftText = homeAsk.draft.trim();
+      if (pendingCtx && homeAsk.error && (!draftText || draftText === pendingCtx.question)) {
+        setPendingFeedContext(pendingCtx.feedContext);
+      }
+      inFlightFeedContext.current = null;
+    }
     if (pending === null) setPendingScope(null);
     wasPending.current = pending !== null;
-  }, [checking, pending, shown, lastMessage, refresh]);
+  }, [checking, pending, shown, lastMessage, refresh, homeAsk.error, homeAsk.draft]);
 
   // Only seed a clarification when the user has no edits to restore.
   useEffect(() => {
@@ -503,6 +516,8 @@ export function HomePage({
     homeAsk.close();
     queued.current = false;
     setMatch(null);
+    setPendingFeedContext(null);
+    inFlightFeedContext.current = null;
     resetAccess();
     setMode("search");
     composer.current?.focus();
@@ -531,6 +546,8 @@ export function HomePage({
     resetAccess();
     if (asking) {
       setFeedSelection([]);
+      setPendingFeedContext(null);
+      inFlightFeedContext.current = null;
       setDraftState({ text: "", mentionIds: [], skill: null, budget: "standard" });
     } else clearSearch();
   };
@@ -559,8 +576,14 @@ export function HomePage({
     wasPending.current = true;
     setMatch(null);
     setPendingScope(options.knowledgeBaseIds ?? []);
+    const feedContextToSend = !retry ? pendingFeedContext : null;
+    if (feedContextToSend) {
+      inFlightFeedContext.current = { question: text, feedContext: feedContextToSend };
+      setPendingFeedContext(null);
+    }
     void homeAsk.ask(text, {
       ...options,
+      ...(feedContextToSend ? { feedContext: feedContextToSend } : {}),
       useTools: access.tools,
       attachedFolderIds: access.attachedFolderIds,
       enabledMcpServerIds: access.enabledMcpIds,
@@ -707,13 +730,17 @@ export function HomePage({
       bases={bases}
       value={asking ? homeAsk.draft : searchDraft}
       onValueChange={asking ? (text) => {
-        if (!text && feedSources.length) setFeedSelection([]);
+        if (!text) {
+          if (feedSources.length) setFeedSelection([]);
+          setPendingFeedContext(null);
+        }
         homeAsk.setDraft(text);
       } : setSearchDraft}
       mentionIds={mentionIds}
       onMentionsChange={(ids) => {
         if (!asking) return changeFilters(ids, searchKind);
         if (feedSources.length) setFeedSelection([]);
+        setPendingFeedContext(null);
         setDraftState({ mentionIds: ids });
       }}
       {...access}
@@ -735,11 +762,15 @@ export function HomePage({
       onArrowDown={hasResults ? focusFirstResult : undefined}
       picker={<ModelPicker menu={menu} choice={choice} onChange={setDeviceChoice} placement={shown ? "up" : "down"} />}
     />
-    {asking && feedSources.length > 0 && <div className="feed-ask-scope">
-      <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" onClick={() => setFeedSelection([])}
+    {asking && (feedSources.length > 0 || Boolean(pendingFeedContext)) && <div className="feed-ask-scope">
+      {feedSources.length > 0 && <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" onClick={() => { setFeedSelection([]); setPendingFeedContext(null); }}
         title="Clear source selection" aria-label={`Clear selection of ${plural(feedSources.length, "source")} from Feeds`}>
         <Rss size={13} />{plural(feedSources.length, "source")} from Feeds<X size={12} />
-      </button>
+      </button>}
+      {pendingFeedContext && <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" onClick={() => setPendingFeedContext(null)}
+        title="Remove attached feed excerpts" aria-label="Remove attached feed excerpts">
+        <Rss size={13} />Feed excerpts attached<X size={12} />
+      </button>}
     </div>}
     {unavailable && <div className="gx-inline-alert" role="alert">
       <CircleAlert size={14} />Unavailable library — remove or choose another
@@ -768,6 +799,8 @@ export function HomePage({
       onBackToSearch={returnToSearch}
       onNew={() => {
         setFeedSelection(null);
+        setPendingFeedContext(null);
+        inFlightFeedContext.current = null;
         homeAsk.fresh();
         setMatch(null);
         resetAccess();

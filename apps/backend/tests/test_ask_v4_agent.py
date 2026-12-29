@@ -448,3 +448,65 @@ def test_brief_retries_a_missing_analysis_role_and_excludes_computed_claims(
     assert refreshed.settled == []
     with service.sessions() as db:
         assert answer["id"] not in load(db.get(KnowledgeSession, sid).brief_json).gaps
+
+
+def test_mixed_library_and_web_approval_resume_preserves_hits_and_key_result_leads(
+    client, service, fake, searches, monkeypatch,
+):
+    from gunther.artifact_workspace import evidence_from_citation
+    from gunther.evidence import KeyResultMatch, Tool
+    from gunther.models import SourceIndexHead
+    from gunther.schemas import ConversationCitationOut
+
+    sid, created_sources = session(client, READING)
+    real_source = created_sources[0]
+    with service.sessions() as db:
+        real_rev = db.get(SourceIndexHead, real_source).revision_id
+    monkeypatch.setattr(service, "preload_scope_evidence", lambda *a, **kw: ([], None))
+
+    def lib_hit(n):
+        return evidence_from_citation(ConversationCitationOut(
+            id=f"p_{n}", source_id=real_source, source_title=f"Mix hit {n}",
+            quote=f"Observation {n}", locator=f"Para {n}", status="provisional", confidence=1,
+            block_id=f"b_{n}", source_revision_id=real_rev,
+        ))
+
+    first, second = lib_hit(1), lib_hit(2)
+    lib_tool = Tool(
+        "search_library", "Recorded passages", lambda _: [first, second], "library",
+        key_results=lambda _: [
+            KeyResultMatch("lead_1", "Saved key result sentence.", ((first,),)),
+        ],
+    )
+    monkeypatch.setattr(service, "_library_tool", lambda *args, **kwargs: lib_tool)
+    fake.replies[:] = [agent_replies(
+        "Claim from passage [1] and web [3].",
+        {"action": "search_library", "query": "mixed trial"},
+        SEARCH,
+        ANSWER,
+    )]
+    events, paused = turn(client, sid, web=True, useTools=False)
+    [card] = [data["approval"] for name, data in events if name == "approval"]
+    assert card["kind"] == "web_search"
+
+    client.post(f"/api/tools/approvals/{card['id']}/decision", json={
+        "decision": "approve", "expectedDigest": card["payloadDigest"],
+        "approvedQueries": card["payload"]["queries"],
+    }).raise_for_status()
+    resumed = read_events(
+        client.post(f"/api/sessions/{sid}/approvals/{card['id']}/resume").raise_for_status(),
+    )
+    assert resumed[-1][0] == "done", resumed
+    answer = resumed[-1][1]["assistantMessage"]
+    searched_titles = [h["title"] for h in answer["context"]["searched"]]
+    assert "Mix hit 2" in searched_titles
+    assert any(t in QUERIES for t in searched_titles)
+    assert answer["context"]["keyResultsUsed"] == [
+        {"id": "lead_1", "text": "Saved key result sentence.", "refs": [1]},
+    ]
+    reopened = client.get(f"/api/sessions/{sid}").raise_for_status().json()
+    assert reopened["messages"][-1]["context"]["searched"] == answer["context"]["searched"]
+    assert reopened["messages"][-1]["context"]["keyResultsUsed"] == (
+        answer["context"]["keyResultsUsed"]
+    )
+

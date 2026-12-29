@@ -246,7 +246,7 @@ async def stream_session_message(
     ``POST .../answer/stop`` ends it early, keeping the question marked stopped.
     """
 
-    if payload.use_tools:
+    if payload.use_tools or payload.feed_context:
         require_sidecar_principal(request)
     return _stream_turn(session_id, payload, request)
 

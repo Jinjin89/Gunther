@@ -345,11 +345,22 @@ def test_delete_removes_the_subtree_and_keeps_every_source(client):
         assert session.scalar(select(func.count()).select_from(Source)) == 3
         assert session.get(KnowledgeSession, asked["id"]).focus_chapter_id is None
         assert session.get(KnowledgeSession, kept_session["id"]).focus_chapter_id == keep
-    # Asking a session that still points at a vanished section does not break.
-    with session_scope(client.app.state.knowledge_service.sessions) as session:
-        session.get(KnowledgeSession, asked["id"]).focus_chapter_id = sub
+    # Deletion cleared focus_chapter_id, so Ask succeeds normally.
     reply = ask_from_search(client, asked["id"], {"content": "anything?"})
     assert reply["assistantMessage"]["role"] == "assistant"
+    # Injecting a vanished section fails explicitly with 409 rather than widening scope.
+    from evals.sse import AnswerStreamError
+
+    with session_scope(client.app.state.knowledge_service.sessions) as session:
+        session.get(KnowledgeSession, asked["id"]).focus_chapter_id = sub
+    with pytest.raises(AnswerStreamError) as exc_info:
+        ask_from_search(client, asked["id"], {"content": "anything?"})
+    assert exc_info.value.status == 409
+    # Explicitly clearing focus restores Ask.
+    with session_scope(client.app.state.knowledge_service.sessions) as session:
+        session.get(KnowledgeSession, asked["id"]).focus_chapter_id = None
+    recovered = ask_from_search(client, asked["id"], {"content": "anything?"})
+    assert recovered["assistantMessage"]["role"] == "assistant"
     assert client.delete(f"/api/knowledge-bases/{base}/topics/{part}").status_code == 404
     assert client.delete(f"/api/knowledge-bases/{other}/topics/{keep}").status_code == 404
 

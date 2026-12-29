@@ -20,6 +20,7 @@ The development API listens on `127.0.0.1:8787`. Run `npm run models:fetch` to i
 | Topic | Guide |
 | --- | --- |
 | Find, file and read sources | [Library](docs/LIBRARY.md) |
+| Follow streams, groups and radar | [Feeds](docs/FEEDS.md) |
 | Save material and record audio | [Capture](docs/CAPTURE.md) |
 | Ask with evidence | [Ask](docs/ASK.md) |
 | Make, revise and check reports and decks | [Outputs](docs/OUTPUTS.md) |

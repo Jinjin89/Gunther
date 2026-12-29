@@ -114,13 +114,16 @@ def test_bundled_catalog_and_preferences_persist_without_network(client):
     client.put(bridge, json={"url": "http://127.0.0.1:1200"}).raise_for_status()
     assert client.get(ROOT + "/catalog").json()["bridgeConfigured"]
     prefs = ROOT + "/preferences"
-    assert client.get(prefs).json() == {"readingLanguage": None, "displayMode": "original"}
+    assert client.get(prefs).json() == {
+        "readingLanguage": None, "displayMode": "original", "viewMode": "magazine",
+    }
     chosen = {"readingLanguage": "zh", "displayMode": "bilingual"}
-    assert client.put(prefs, json=chosen).raise_for_status().json() == chosen
-    assert client.get(prefs).json() == chosen
+    expected = {**chosen, "viewMode": "magazine"}
+    assert client.put(prefs, json=chosen).raise_for_status().json() == expected
+    assert client.get(prefs).json() == expected
     assert client.put(prefs, json={"displayMode": "translated"}).json()["readingLanguage"] == "zh"
     assert client.put(prefs, json={"clearReadingLanguage": True}).json() == {
-        "readingLanguage": None, "displayMode": "translated",
+        "readingLanguage": None, "displayMode": "translated", "viewMode": "magazine",
     }
     assert not transport(client).calls
 
@@ -676,7 +679,7 @@ def test_arxiv_rejects_wrong_route_work_and_version(client, route):
 
 
 @pytest.mark.parametrize("failure,status", [
-    ("wrong_id", 422), ("missing_id", 422), ("abstract_only", 422), (429, 429), (500, 502),
+    ("wrong_id", 422), ("missing_id", 422), ("abstract_only", 200), (429, 429), (500, 502),
 ])
 def test_pmc_rejects_unverified_xml_and_propagates_temporary_failures(client, failure, status):
     http = transport(client)
@@ -696,10 +699,19 @@ def test_pmc_rejects_unverified_xml_and_propagates_temporary_failures(client, fa
             f"<article><front><article-meta>{identity}<abstract><p>Abstract.</p></abstract>"
             f"</article-meta></front>{body}</article>"
         )
+        if failure == "abstract_only":
+            http.responses[PAPER] = html_response(
+                b"<html><main><p>Landing page fallback.</p></main></html>"
+            )
     path = f"{ROOT}/items/{item['id']}/reader"
-    assert client.post(path, json={}).status_code == status
-    assert client.post(path, json={"mode": "cache_only"}).status_code == 404
-    assert [call[0] for call in http.calls] == [FEED, xml]
+    reply = client.post(path, json={})
+    assert reply.status_code == status
+    if failure == "abstract_only":
+        assert reply.json()["sourceKind"] == "web"
+        assert [call[0] for call in http.calls] == [FEED, xml, PAPER]
+    else:
+        assert client.post(path, json={"mode": "cache_only"}).status_code == 404
+        assert [call[0] for call in http.calls] == [FEED, xml]
 
 
 @pytest.mark.parametrize("available", [True, False])

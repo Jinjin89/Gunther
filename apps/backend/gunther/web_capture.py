@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import http.client
+import importlib.util
 import ipaddress
 import json
 import re
@@ -10,6 +11,7 @@ import socket
 import ssl
 import tempfile
 import time
+import urllib.request
 import zlib
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -27,6 +29,7 @@ from typing import Protocol
 from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
 from uuid import uuid4
 
+import httpx
 from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -117,6 +120,15 @@ _BLOCKED_IPV6_TRANSITION_NETWORKS = tuple(
         "2002::/16",  # 6to4 embeds an IPv4 destination in an IPv6 address.
     )
 )
+# RFC 2544 benchmarking range used by local TUN Fake-IP resolvers (e.g. Clash/Surge/Mihomo).
+_FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+_PROXY_SCHEMES = frozenset({"http", "https"})
+_SOCKS_PROXY_SCHEMES = frozenset({"socks", "socks4", "socks4a", "socks5", "socks5h"})
+_UNSUPPORTED_SOCKS_MESSAGE = (
+    "System SOCKS proxy is configured, but SOCKS proxy support is unavailable. "
+    "Enable HTTP proxy mode."
+)
+_NUMERIC_OR_HEX_LABEL = re.compile(r"(?:0[xX][0-9a-fA-F]+|[0-9]+)")
 _capture_locks_guard = Lock()
 _capture_locks: dict[str, tuple[Lock, int]] = {}
 _RequestSlot = Callable[[str, float], AbstractContextManager[None]]
@@ -168,6 +180,7 @@ class ResolvedWebTarget:
     max_response_bytes: int | None = None
     user_agent: str | None = None
     addresses: tuple[str, ...] = ()
+    via_proxy: bool = False
 
     def __post_init__(self):
         if self.user_agent is not None and (
@@ -259,11 +272,84 @@ def is_blocked_ipv6(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> b
     )
 
 
-def _public_address(value: str) -> str:
+def _socks_proxy_supported() -> bool:
+    return importlib.util.find_spec("socksio") is not None
+
+
+def _is_legacy_ip_literal(host: str) -> bool:
+    """Detect hex, octal, shorthand or integer IPv4/numeric literals rejected by ipaddress."""
+    labels = host.split(".")
+    if all(_NUMERIC_OR_HEX_LABEL.fullmatch(label) for label in labels):
+        return True
+    with suppress(OSError):
+        socket.inet_aton(host)
+        return True
+    with suppress(OSError):
+        socket.getaddrinfo(host, None, flags=socket.AI_NUMERICHOST)
+        return True
+    return False
+
+
+def system_proxy_for(scheme: str, host: str) -> str | None:
+    """Return the OS or environment proxy URL for a public scheme and host, if usable."""
+    normalized_scheme = scheme.casefold()
+    normalized_host = host.rstrip(".").casefold()
+    if normalized_scheme not in {"http", "https"} or not normalized_host:
+        return None
+    if urllib.request.proxy_bypass(normalized_host):
+        return None
+    raw_proxies = urllib.request.getproxies()
+    if not raw_proxies:
+        return None
+    proxies = {str(key).casefold(): value for key, value in raw_proxies.items()}
+    # Check scheme and catch-all before macOS _scproxy's separate "socks" key so
+    # HTTP/HTTPS mixed-port setups never trip the SOCKS-only error.
+    keys = ("https", "all", "socks") if normalized_scheme == "https" else ("http", "all", "socks")
+    saw_socks = False
+    for key in keys:
+        candidate = proxies.get(key)
+        if not isinstance(candidate, str):
+            continue
+        candidate = candidate.strip()
+        if not candidate:
+            continue
+        if key == "socks" and "://" not in candidate:
+            candidate = f"socks5h://{candidate}"
+        try:
+            parts = urlsplit(candidate)
+            proxy_scheme = parts.scheme.casefold()
+            has_host = bool(parts.hostname)
+            _ = parts.port
+        except ValueError:
+            continue
+        if not has_host:
+            continue
+        if key == "socks" or proxy_scheme in _SOCKS_PROXY_SCHEMES:
+            saw_socks = True
+            if _socks_proxy_supported():
+                if proxy_scheme in {"socks5", "socks5h"}:
+                    return candidate
+                if key == "socks" and proxy_scheme == "http":
+                    return f"socks5h://{parts.netloc}"
+            continue
+        if proxy_scheme in _PROXY_SCHEMES:
+            return candidate
+    if saw_socks:
+        raise WebCaptureValidationError(_UNSUPPORTED_SOCKS_MESSAGE)
+    return None
+
+
+def _public_address(value: str, *, allow_fake_ip: bool = False) -> str:
     try:
         address = ipaddress.ip_address(value)
     except ValueError as error:
         raise WebCaptureValidationError("The URL resolved to an invalid address") from error
+    if (
+        allow_fake_ip
+        and isinstance(address, ipaddress.IPv4Address)
+        and address in _FAKE_IP_NETWORK
+    ):
+        return str(address)
     if (
         not address.is_global
         or address.is_private
@@ -318,7 +404,7 @@ def normalize_web_url(raw_url: str) -> _NormalizedWebUrl:
         if (
             len(labels) < 2
             or len(normalized_host) > 253
-            or all(label.isdecimal() for label in labels)
+            or _is_legacy_ip_literal(normalized_host)
             or any(
                 not label
                 or len(label) > 63
@@ -385,8 +471,9 @@ def _capture_intent(payload: WebCaptureInput) -> _WebCaptureIntent:
 class PublicWebUrlPolicy:
     """Validate the URL and every resolved address before a network connection."""
 
-    def __init__(self, resolver: WebResolver) -> None:
+    def __init__(self, resolver: WebResolver, *, use_system_proxy: bool = True) -> None:
         self.resolver = resolver
+        self.use_system_proxy = use_system_proxy
 
     def resolve(self, raw_url: str) -> ResolvedWebTarget:
         normalized = normalize_web_url(raw_url)
@@ -396,8 +483,20 @@ class PublicWebUrlPolicy:
             literal_address = None
 
         if literal_address is not None:
-            addresses = [_public_address(str(literal_address))]
+            addresses = [_public_address(str(literal_address), allow_fake_ip=False)]
         else:
+            if self.use_system_proxy and system_proxy_for(normalized.scheme, normalized.host):
+                return ResolvedWebTarget(
+                    url=normalized.url,
+                    scheme=normalized.scheme,
+                    host=normalized.host,
+                    port=normalized.port,
+                    address="",
+                    addresses=(),
+                    request_target=normalized.request_target,
+                    host_header=normalized.host_header,
+                    via_proxy=True,
+                )
             try:
                 addresses = list(self.resolver.resolve(normalized.host, normalized.port))
             except WebCaptureError:
@@ -408,7 +507,7 @@ class PublicWebUrlPolicy:
                 raise WebCaptureFetchError("The web host could not be resolved") from error
             if not addresses:
                 raise WebCaptureFetchError("The web host did not resolve to an address")
-            addresses = [_public_address(address) for address in addresses]
+            addresses = [_public_address(address, allow_fake_ip=True) for address in addresses]
         return ResolvedWebTarget(
             url=normalized.url,
             scheme=normalized.scheme,
@@ -601,11 +700,67 @@ def _check_request_headers(accept: str | None, headers: Mapping[str, str] | None
         raise WebCaptureValidationError("Invalid Accept header value")
 
 
+class _HttpxRawStream:
+    """Adapt uncoalesced httpx raw chunks to _decode_transfer_body's reader interface."""
+
+    def __init__(
+        self,
+        response: httpx.Response,
+        raw_iter: Iterable[bytes],
+        *,
+        deadline: float | None = None,
+        stop_event: Event | None = None,
+    ) -> None:
+        self.status = response.status_code
+        self._response = response
+        self._headers = response.headers
+        self._chunks = iter(raw_iter)
+        self._buffer = bytearray()
+        self._deadline = deadline
+        self._stop_event = stop_event
+
+    def getheader(self, name: str) -> str | None:
+        values = self._headers.get_list(name)
+        return ", ".join(values) if values else None
+
+    def _check_active(self) -> None:
+        if self._stop_event and self._stop_event.is_set():
+            self._response.close()
+            raise WebCaptureFetchError("Web request stopped")
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            self._response.close()
+            raise WebCaptureTimeoutError("The web response timed out")
+
+    def read(self, size: int) -> bytes:
+        self._check_active()
+        while not self._buffer:
+            self._check_active()
+            try:
+                chunk = next(self._chunks)
+            except StopIteration:
+                break
+            if chunk:
+                self._buffer.extend(chunk)
+        out = bytes(self._buffer[:size])
+        del self._buffer[:size]
+        return out
+
+
+class _NullSocketConnection:
+    sock = None
+
+
 class PinnedHttpFetcher:
     """Connect to policy-approved IPs while keeping Host and TLS SNI intact."""
 
-    def __init__(self, ssl_context: ssl.SSLContext | None = None) -> None:
+    def __init__(
+        self,
+        ssl_context: ssl.SSLContext | None = None,
+        *,
+        use_system_proxy: bool = True,
+    ) -> None:
         self.ssl_context = ssl_context or ssl.create_default_context()
+        self.use_system_proxy = use_system_proxy
 
     def _connect(self, target: ResolvedWebTarget, deadline: float) -> http.client.HTTPConnection:
         addresses = target.addresses or (target.address,)
@@ -634,6 +789,76 @@ class PinnedHttpFetcher:
                     raise
         raise WebCaptureTimeoutError("The web connection timed out")
 
+    def _fetch_via_proxy(
+        self,
+        target: ResolvedWebTarget,
+        *,
+        proxy_url: str,
+        deadline: float,
+        accept: str,
+        headers: Mapping[str, str] | None,
+    ) -> WebFetchResponse:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise WebCaptureTimeoutError("The web connection timed out")
+        if target.stop_event and target.stop_event.is_set():
+            raise WebCaptureFetchError("Web request stopped")
+        request_headers = {
+            "User-Agent": target.user_agent or "Gunther-WebCapture/1.0",
+            "Accept": accept,
+            "Accept-Encoding": "gzip, deflate",
+            "Connection": "close",
+            **(headers or {}),
+        }
+        timeout = httpx.Timeout(
+            connect=min(CONNECT_TIMEOUT_SECONDS, remaining),
+            read=remaining,
+            write=remaining,
+            pool=remaining,
+        )
+        try:
+            with httpx.Client(
+                proxy=proxy_url,
+                follow_redirects=False,
+                trust_env=False,
+                verify=self.ssl_context,
+                timeout=timeout,
+            ) as client, client.stream("GET", target.url, headers=request_headers) as response:
+                response_headers: dict[str, str] = {}
+                for name, value in response.headers.raw:
+                    key = name.decode("latin-1").casefold()
+                    decoded_value = value.decode("latin-1")
+                    if key in response_headers:
+                        decoded_value = f"{response_headers[key]}, {decoded_value}"
+                    response_headers[key] = decoded_value
+                if not 200 <= response.status_code < 300:
+                    return WebFetchResponse(
+                        status=response.status_code, headers=response_headers, body=b"",
+                    )
+                adapter = _HttpxRawStream(
+                    response,
+                    response.iter_raw(),
+                    deadline=deadline,
+                    stop_event=target.stop_event,
+                )
+                body = _decode_transfer_body(
+                    adapter, _NullSocketConnection(),  # type: ignore[arg-type]
+                    deadline=deadline,
+                    allow_pdf=target.allow_pdf,
+                    stop_event=target.stop_event,
+                    max_wire_bytes=target.max_wire_bytes,
+                    max_response_bytes=target.max_response_bytes,
+                )
+                return WebFetchResponse(
+                    status=response.status_code, headers=response_headers, body=body,
+                )
+        except WebCaptureError:
+            raise
+        except (httpx.TimeoutException, TimeoutError) as error:
+            raise WebCaptureTimeoutError("The web response timed out") from error
+        except (httpx.HTTPError, OSError, ssl.SSLError, zlib.error) as error:
+            raise WebCaptureFetchError("The web page could not be fetched") from error
+
     def fetch(
         self,
         target: ResolvedWebTarget,
@@ -648,6 +873,15 @@ class PinnedHttpFetcher:
             accept = "text/html, application/xhtml+xml, text/plain;q=0.9"
             if target.allow_pdf:
                 accept += f", {PDF_MEDIA_TYPE}"
+        if target.via_proxy:
+            if not self.use_system_proxy:
+                raise WebCaptureFetchError("System proxy is disabled for this request")
+            proxy_url = system_proxy_for(target.scheme, target.host)
+            if not proxy_url:
+                raise WebCaptureFetchError("The configured system proxy is unavailable")
+            return self._fetch_via_proxy(
+                target, proxy_url=proxy_url, deadline=deadline, accept=accept, headers=headers,
+            )
         connection = None
         try:
             connection = self._connect(target, deadline)

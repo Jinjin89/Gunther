@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 import secrets
+import unicodedata
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -890,7 +891,9 @@ def _tool_run_save_origin(connection: Connection, metadata: MetaData) -> None:
     connection.exec_driver_sql(f"DROP TABLE {quote(legacy)}")
 
 
-_FEED_TABLES = ("feed_subscriptions", "feed_items", "feed_entries", "feed_item_keys")
+_FEED_TABLES = (
+    "feed_groups", "feed_subscriptions", "feed_items", "feed_entries", "feed_item_keys",
+)
 
 
 def _ensure_feed_table(connection: Connection, table: Table) -> None:
@@ -942,16 +945,147 @@ def _feed_checks_match(connection: Connection, table: Table) -> bool:
     return stored == expected
 
 
+def _feed_group_checks_ok(connection: Connection, table: Table) -> tuple[bool, bool]:
+    inspector = inspect(connection)
+    columns = {col["name"]: col for col in inspector.get_columns(table.name)}
+    expected_cols = set(table.columns.keys())
+    cols_ok = (
+        set(columns) == expected_cols
+        and all(columns[col.name]["nullable"] == col.nullable for col in table.columns)
+    )
+    fks = inspector.get_foreign_keys(table.name)
+    fk_ok = any(
+        fk["constrained_columns"] == ["knowledge_base_id"]
+        and fk["referred_table"] == "knowledge_bases"
+        and fk["referred_columns"] == ["id"]
+        and (fk.get("options", {}).get("ondelete") or "").upper() == "SET NULL"
+        for fk in fks
+    )
+    unique_cols = {
+        tuple(idx["column_names"])
+        for idx in inspector.get_indexes(table.name)
+        if idx.get("unique")
+    }
+    unique_cols.update(
+        tuple(uc["column_names"]) for uc in inspector.get_unique_constraints(table.name)
+    )
+    # SQLite reflects inline column UNIQUE constraints as autoindexes; also check DDL fallback.
+    has_unique_name_key = ("name_key",) in unique_cols
+    return cols_ok and fk_ok, has_unique_name_key
+
+
+def _parse_migration_datetime(raw: object) -> datetime | None:
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw.replace(tzinfo=None) if raw.tzinfo is not None else raw
+    if isinstance(raw, str):
+        text_value = raw.strip()
+        if not text_value:
+            return None
+        if text_value.endswith("Z"):
+            text_value = text_value[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text_value)
+        except ValueError:
+            return None
+        return parsed.replace(tzinfo=None) if parsed.tzinfo is not None else parsed
+    return None
+
+
+def _ensure_feed_groups(connection: Connection, metadata: MetaData) -> None:
+    if "feed_groups" not in metadata.tables:
+        return
+    table = metadata.tables["feed_groups"]
+    inspector = inspect(connection)
+    if not inspector.has_table(table.name):
+        _ensure_feed_table(connection, table)
+        return
+    structure_ok, has_unique = _feed_group_checks_ok(connection, table)
+    if structure_ok and has_unique:
+        _ensure_feed_table(connection, table)
+        return
+    quote = connection.dialect.identifier_preparer.quote
+    stored = {col["name"] for col in inspector.get_columns(table.name)}
+    recoverable = {"id", "name"}.issubset(stored)
+    rows_to_copy: list[dict[str, object]] = []
+    seen_name_keys: dict[str, str] = {}
+    if recoverable:
+        selected = [col.name for col in table.columns if col.name in stored]
+        select_sql = ", ".join(quote(name) for name in selected)
+        for row in connection.exec_driver_sql(
+            f"SELECT {select_sql} FROM {quote(table.name)}",
+        ).mappings():
+            gid = row.get("id")
+            name = row.get("name")
+            if not gid or not isinstance(name, str) or not name.strip():
+                continue
+            raw_key = row.get("name_key") if "name_key" in stored else None
+            name_key = (
+                raw_key.strip()
+                if isinstance(raw_key, str) and raw_key.strip()
+                else unicodedata.normalize("NFKC", name.strip()).casefold()
+            )
+            if name_key in seen_name_keys:
+                raise MigrationError(
+                    f"Duplicate normalized feed group name {name_key!r} "
+                    f"for groups {seen_name_keys[name_key]!r} and {gid!r}"
+                )
+            seen_name_keys[name_key] = str(gid)
+            rows_to_copy.append({
+                "id": gid,
+                "name": name.strip(),
+                "name_key": name_key,
+                "position": 0 if row.get("position") is None else row["position"],
+                "knowledge_base_id": row.get("knowledge_base_id"),
+                "focus": row.get("focus"),
+                "created_at": _parse_migration_datetime(row.get("created_at")),
+            })
+    expected_ids = {str(row["id"]) for row in rows_to_copy}
+    with _replace_feed_table(connection, table):
+        if not rows_to_copy:
+            return
+        for row in rows_to_copy:
+            if row["created_at"] is None:
+                connection.execute(
+                    table.insert().values(
+                        id=row["id"], name=row["name"], name_key=row["name_key"],
+                        position=row["position"],
+                        knowledge_base_id=row["knowledge_base_id"],
+                        focus=row["focus"],
+                    )
+                )
+            else:
+                connection.execute(table.insert().values(**row))
+        copied_ids = {
+            str(gid) for gid in connection.execute(select(table.c.id)).scalars().all()
+        }
+        if not expected_ids.issubset(copied_ids):
+            missing = sorted(expected_ids - copied_ids)
+            raise MigrationError(f"Failed to copy legacy feed groups: {missing}")
+
+
 def _ensure_feed_subscriptions(connection: Connection, metadata: MetaData) -> None:
     table = metadata.tables["feed_subscriptions"]
     inspector = inspect(connection)
+    if "feed_groups" in metadata.tables:
+        _ensure_feed_groups(connection, metadata)
     if not set(_FEED_TABLES).issubset(inspector.get_table_names()):
         _create_knowledge_feeds(connection, metadata)
     columns = {column["name"]: column for column in inspector.get_columns(table.name)}
+    fks = inspector.get_foreign_keys(table.name)
+    has_group_fk = any(
+        fk["constrained_columns"] == ["group_id"]
+        and fk["referred_table"] == "feed_groups"
+        and fk["referred_columns"] == ["id"]
+        and (fk.get("options", {}).get("ondelete") or "").upper() == "SET NULL"
+        for fk in fks
+    )
     current = (
         _feed_checks_match(connection, table)
         and set(columns) == set(table.columns.keys())
         and all(columns[col.name]["nullable"] == col.nullable for col in table.columns)
+        and has_group_fk
         and "reader_policy" in columns
         and columns["reader_policy"]["default"] == "'manual'"
         and connection.exec_driver_sql(
@@ -996,12 +1130,21 @@ def _rebuild_feed_subscriptions(connection: Connection, table: Table, stored: se
     # A partial upgrade may have allowed NULL or unknown categories.
     category = '"category"' if "category" in stored else "NULL"
     expressions["category"] = (
-        f"CASE WHEN {category} IN ('articles', 'news', 'papers', 'media', 'discussions', "
-        f"'releases') THEN {category} "
+        f"CASE WHEN {category} IN ('articles', 'news', 'papers', 'trending', 'media', "
+        f"'discussions', 'releases') THEN {category} "
         "WHEN adapter IN ('arxiv', 'pubmed') THEN 'papers' "
+        "WHEN adapter = 'trending' THEN 'trending' "
         "WHEN adapter = 'web_watch' THEN 'news' ELSE 'articles' END"
     )
-    expressions.setdefault("retry_after", "NULL")
+    for col_name, default_sql in (
+        ("retry_after", "NULL"),
+        ("group_id", "NULL"),
+        ("retry_kind", "NULL"),
+        ("edit_version", "0"),
+        ("config_generation", "0"),
+    ):
+        if col_name in table.columns:
+            expressions.setdefault(col_name, default_sql)
     if "reader_policy" in stored:
         expressions["reader_policy"] = (
             "CASE WHEN reader_policy = 'on_open' THEN 'on_open' ELSE 'manual' END"
@@ -1233,6 +1376,91 @@ def _create_source_text_snapshots(connection: Connection, metadata: MetaData) ->
             index.create(bind=connection, checkfirst=True)
 
 
+def _upgrade_feeds_v4(connection: Connection, metadata: MetaData) -> None:
+    """Add feed groups, per-entry trending metadata, retry_kind, and edit revisions."""
+    if connection.dialect.name != "sqlite" or "feed_subscriptions" not in metadata.tables:
+        return
+    _ensure_feed_groups(connection, metadata)
+    _ensure_feed_subscriptions(connection, metadata)
+    if inspect(connection).has_table("feed_entries"):
+        add_column_if_missing(connection, "feed_entries", "trending_json", "TEXT")
+    _check_feed_references(connection, (*_FEED_TABLES, "feed_item_translations"))
+
+
+def _has_unique_column(inspector, table_name: str, col_name: str) -> bool:
+    unique_cols = {
+        tuple(idx["column_names"])
+        for idx in inspector.get_indexes(table_name)
+        if idx.get("unique")
+    }
+    unique_cols.update(
+        tuple(uc["column_names"]) for uc in inspector.get_unique_constraints(table_name)
+    )
+    return (col_name,) in unique_cols
+
+
+def _has_fk(inspector, table_name: str, col: str, ref_table: str, ondelete: str) -> bool:
+    return any(
+        fk["constrained_columns"] == [col]
+        and fk["referred_table"] == ref_table
+        and fk["referred_columns"] == ["id"]
+        and (fk.get("options", {}).get("ondelete") or "").upper() == ondelete
+        for fk in inspector.get_foreign_keys(table_name)
+    )
+
+
+def _table_columns_match(inspector, table: Table) -> bool:
+    columns = {col["name"]: col for col in inspector.get_columns(table.name)}
+    return (
+        set(columns) == set(table.columns.keys())
+        and all(columns[col.name]["nullable"] == col.nullable for col in table.columns)
+    )
+
+
+def _ensure_derived_feed_cache(
+    connection: Connection, table: Table, *, unique_col: str,
+    fks: Sequence[tuple[str, str, str]], check_constraints: bool = False,
+) -> None:
+    inspector = inspect(connection)
+    if not inspector.has_table(table.name):
+        _ensure_feed_table(connection, table)
+        return
+    pk_cols = inspector.get_pk_constraint(table.name).get("constrained_columns") or []
+    valid = (
+        _table_columns_match(inspector, table)
+        and pk_cols == ["id"]
+        and _has_unique_column(inspector, table.name, unique_col)
+        and all(_has_fk(inspector, table.name, c, rt, od) for c, rt, od in fks)
+        and (not check_constraints or _feed_checks_match(connection, table))
+    )
+    if valid:
+        _ensure_feed_table(connection, table)
+        return
+    # Derived AI cache tables can be rebuilt cleanly from scratch.
+    quote = connection.dialect.identifier_preparer.quote
+    connection.exec_driver_sql(f"DROP TABLE {quote(table.name)}")
+    _ensure_feed_table(connection, table)
+
+
+def _create_feed_intelligence_caches(connection: Connection, metadata: MetaData) -> None:
+    """Idempotently create or repair on-demand brief and signal score cache tables."""
+    specs = (
+        ("feed_briefs", "cache_key", (("group_id", "feed_groups", "CASCADE"),), False),
+        (
+            "feed_signal_scores", "score_key",
+            (("group_id", "feed_groups", "CASCADE"), ("item_id", "feed_items", "CASCADE")),
+            True,
+        ),
+    )
+    for name, unique_col, fks, checks in specs:
+        if (table := metadata.tables.get(name)) is not None:
+            _ensure_derived_feed_cache(
+                connection, table, unique_col=unique_col, fks=fks, check_constraints=checks,
+            )
+    if connection.dialect.name == "sqlite":
+        _check_feed_references(connection, ("feed_briefs", "feed_signal_scores"))
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "baseline_current_schema", _create_current_schema),
     Migration(2, "durable_recording_lifecycle", _create_recording_lifecycle_tables),
@@ -1277,6 +1505,9 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(41, "feeds_pro", _upgrade_feeds_pro, rebuilds_parent=True),
     Migration(42, "ask_v4_transcript", _m42_ask_v4_transcript),
     Migration(43, "source_text_snapshots", _create_source_text_snapshots),
+    Migration(44, "feeds_v4_groups_trending_and_editing", _upgrade_feeds_v4, rebuilds_parent=True),
+    Migration(45, "feeds_v4_intelligence_caches", _create_feed_intelligence_caches),
+    Migration(46, "feeds_v4_intelligence_context_hashes", _create_feed_intelligence_caches),
 )
 
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1].version

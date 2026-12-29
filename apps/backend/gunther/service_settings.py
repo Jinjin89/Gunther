@@ -381,6 +381,7 @@ SERVICE_BY_ID = {service.id: service for service in SERVICES}
 FIELD_BY_KEY = {item.key: item for service in SERVICES for item in service.fields}
 
 # Only the workspace-bound Feeds endpoints may configure and probe the bridge.
+_FEED_VIEW_MODES = ("magazine", "split")
 _FEED_BRIDGE_FIELDS = (
     ServiceField("feed_bridge_url", "Bridge URL", "url", normalize_url=normalize_feed_bridge_url),
     ServiceField(
@@ -588,7 +589,12 @@ class ServiceSettingsStore:
         # Read-aloud settings (see tts_service); None until someone saves them.
         self._tts: dict[str, Any] | None = None
         self._developer = {"traces": False}
-        self._feeds = FeedPreferencesOut().model_dump()
+        self._feeds = {
+            "reading_language": None,
+            "display_mode": "original",
+            "view_mode": "magazine",
+            **FeedPreferencesOut().model_dump(),
+        }
         self._relay: dict[str, str | None] | None = None
         self._relay_error: str | None = None
         self._invalid_relay: object = None
@@ -645,6 +651,10 @@ class ServiceSettingsStore:
         if isinstance(feeds, dict):
             # A retired preference must not discard the other saved fields.
             for key in self._feeds.keys() & feeds.keys():
+                if key == "view_mode":
+                    if feeds[key] in _FEED_VIEW_MODES:
+                        self._feeds["view_mode"] = feeds[key]
+                    continue
                 with suppress(ValidationError):
                     saved = FeedPreferencesOut.model_validate({key: feeds[key]}, strict=True)
                     self._feeds.update(saved.model_dump(exclude_unset=True))
@@ -915,19 +925,23 @@ class ServiceSettingsStore:
 
     def save_feeds_preferences(
         self, *, reading_language: str | None = None, display_mode: str | None = None,
-        clear_reading_language: bool = False,
+        view_mode: str | None = None, clear_reading_language: bool = False,
     ) -> dict[str, str | None]:
         """Apply a partial update. Only an explicit clear resets the reading language."""
         if not isinstance(clear_reading_language, bool):
             raise ServiceSettingsError("clear_reading_language", "Expected a boolean.")
         if clear_reading_language and reading_language is not None:
             raise ServiceSettingsError("reading_language", "Choose a language or clear it.")
+        if view_mode is not None and view_mode not in _FEED_VIEW_MODES:
+            raise ServiceSettingsError("view_mode", "Choose a supported option.")
         with self._lock:
             candidate = self._feeds.copy()
             if reading_language is not None or clear_reading_language:
                 candidate["reading_language"] = reading_language
             if display_mode is not None:
                 candidate["display_mode"] = display_mode
+            if view_mode is not None:
+                candidate["view_mode"] = view_mode
             try:
                 FeedPreferencesOut.model_validate(candidate, strict=True)
             except ValidationError as error:

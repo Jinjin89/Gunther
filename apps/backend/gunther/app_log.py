@@ -165,7 +165,8 @@ def configure(folder: Path | None, *, level: int = logging.INFO) -> None:
     root = logging.getLogger()
     root.addHandler(handler)
     root.setLevel(level)
-    # httpx names each call to a model or supplier (useful); httpcore repeats it in detail.
+    # Suppress request URLs (feeds, tokens, queries) from desktop logs.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     logging.getLogger("multipart").setLevel(logging.WARNING)
     logging.captureWarnings(True)

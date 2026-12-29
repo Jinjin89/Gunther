@@ -32,6 +32,7 @@ fn workspace_entry(key: &str) -> bool {
         "gunther:local-captures",
         "gunther:recording",
         "gunther:ask-draft:",
+        "gunther:ask-feed-context:",
         "gunther:workspace-id",
         "gunther:active-session:",
         "gunther:open-source:",
@@ -71,6 +72,12 @@ pub fn desktop_storage_load(
         }
         atomic_json(&preferences, &settings)?;
         atomic_json(&drafts, &pending)?;
+    }
+    // Purge any legacy unscoped feed-context keys from global preferences.
+    let before = settings.len();
+    settings.retain(|key, _| !key.starts_with("gunther:ask-feed-context:"));
+    if settings.len() != before {
+        atomic_json(&preferences, &settings)?;
     }
     settings.extend(pending);
     Ok(settings)

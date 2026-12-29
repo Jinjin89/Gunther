@@ -65,7 +65,7 @@ export function PictureCard({ code, language, closed }: CodeBlockProps) {
         </div>
         <div className="gx-md-picture-actions">
           <CopyCodeButton code={code} label="Copy source" />
-          <button type="button" aria-label="Save SVG" title="Save SVG" disabled={!picture} onClick={() => { if (picture) saveBlob(picture.blob, FILENAME); }}>
+          <button type="button" aria-label="Save SVG" title="Save SVG" disabled={!picture} onClick={() => { if (picture) void saveBlob(picture.blob, FILENAME); }}>
             <Download size={12} />
           </button>
           <button type="button" aria-label="Expand" title="Expand" disabled={!picture} onClick={() => setExpanded(true)}>

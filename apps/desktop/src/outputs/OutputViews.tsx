@@ -43,7 +43,7 @@ type OutputView = {
     format: OutputExport;
     label: string;
     available: (artifact: Artifact, working: boolean) => boolean;
-    download: (artifact: Artifact) => Promise<string>;
+    download: (artifact: Artifact) => Promise<string | null>;
   };
   Review?: typeof SlideReviewPanel;
 };

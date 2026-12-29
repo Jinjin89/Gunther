@@ -158,8 +158,8 @@ def engine(tmp_path: Path) -> Iterator[Engine]:
 
 def test_new_feed_schema_and_translation_identity_and_cascade(engine: Engine) -> None:
     history = run_migrations(engine, Base.metadata)
-    assert LATEST_SCHEMA_VERSION == get_schema_version(engine) == 41
-    assert history[-1].name == "feeds_pro"
+    assert LATEST_SCHEMA_VERSION == get_schema_version(engine) == 46
+    assert history[-1].name == "feeds_v4_intelligence_context_hashes"
     assert run_migrations(engine, Base.metadata) == history
     inspector = inspect(engine)
     assert inspector.get_pk_constraint("feed_item_translations")["constrained_columns"] == [
@@ -283,7 +283,7 @@ def _legacy_feeds(engine: Engine, version: int) -> None:
 def test_upgrades_preserve_feed_content_and_backfill_language(engine: Engine, version: int) -> None:
     _legacy_feeds(engine, version)
     run_migrations(engine, Base.metadata)
-    assert get_schema_version(engine) == 41
+    assert get_schema_version(engine) == 46
     with engine.begin() as db:
         assert db.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
         assert db.exec_driver_sql("PRAGMA legacy_alter_table").scalar_one() == 0
@@ -510,7 +510,9 @@ def test_feed_preferences_are_atomic_and_do_not_reconnect_models(
     path = tmp_path / "settings.json"
     path.write_text(json.dumps({"values": {}, "developer": {"traces": True}}))
     store = ServiceSettingsStore(path)
-    assert store.feeds_preferences() == {"reading_language": None, "display_mode": "original"}
+    assert store.feeds_preferences() == {
+        "reading_language": None, "display_mode": "original", "view_mode": "magazine",
+    }
     updates, reconnects = [], []
     store.subscribe(
         lambda: updates.append(store.feeds_preferences()),
@@ -518,7 +520,9 @@ def test_feed_preferences_are_atomic_and_do_not_reconnect_models(
     )
     store.save_feeds_preferences(reading_language="zh")
     saved = store.save_feeds_preferences(display_mode="bilingual")
-    assert saved == {"reading_language": "zh", "display_mode": "bilingual"}
+    assert saved == {
+        "reading_language": "zh", "display_mode": "bilingual", "view_mode": "magazine",
+    }
     assert ServiceSettingsStore(path).feeds_preferences() == saved
     assert json.loads(path.read_text())["developer"] == {"traces": True}
     previous = path.read_bytes()
@@ -542,7 +546,7 @@ def test_feed_preferences_are_atomic_and_do_not_reconnect_models(
     assert len(updates) == 2 and not reconnects
     store.save_feeds_preferences(clear_reading_language=True)
     assert ServiceSettingsStore(path).feeds_preferences() == {
-        "reading_language": None, "display_mode": "bilingual",
+        "reading_language": None, "display_mode": "bilingual", "view_mode": "magazine",
     }
     assert len(updates) == 3 and not reconnects
 
@@ -551,10 +555,107 @@ def test_feed_preferences_recover_valid_fields_and_fill_missing_defaults(tmp_pat
     path = tmp_path / "settings.json"
     path.write_text(json.dumps({"feeds": {"reading_language": "en"}}))
     store = ServiceSettingsStore(path)
-    assert store.feeds_preferences() == {"reading_language": "en", "display_mode": "original"}
+    assert store.feeds_preferences() == {
+        "reading_language": "en", "display_mode": "original", "view_mode": "magazine",
+    }
     invalid = {"reading_language": "unknown", "display_mode": "translated"}
     path.write_text(json.dumps({"feeds": invalid}))
     store = ServiceSettingsStore(path)
-    assert store.feeds_preferences() == {"reading_language": None, "display_mode": "translated"}
+    assert store.feeds_preferences() == {
+        "reading_language": None, "display_mode": "translated", "view_mode": "magazine",
+    }
     store.save_developer(traces=True)
     assert ServiceSettingsStore(path).feeds_preferences() == store.feeds_preferences()
+
+
+def test_migration_44_parses_string_timestamps_and_rejects_duplicate_name_keys(
+    tmp_path: Path,
+) -> None:
+    from gunther.migrations import MIGRATION_TABLE
+    from gunther.models import FeedGroup
+
+    engine = create_database_engine(f"sqlite+pysqlite:///{tmp_path / 'm44_ts.sqlite'}")
+    try:
+        run_migrations(engine, Base.metadata)
+        with engine.begin() as db:
+            db.exec_driver_sql("PRAGMA foreign_keys = OFF")
+            db.exec_driver_sql("PRAGMA legacy_alter_table = ON")
+            db.exec_driver_sql("DROP TABLE feed_groups")
+            db.exec_driver_sql(
+                "CREATE TABLE feed_groups (id VARCHAR(40) PRIMARY KEY, name TEXT, "
+                "created_at TEXT)"
+            )
+            db.exec_driver_sql(
+                "INSERT INTO feed_groups (id, name, created_at) VALUES "
+                "('g1', '  Alpha  ', '2026-05-01T12:30:45Z')"
+            )
+            db.exec_driver_sql(f"DELETE FROM {MIGRATION_TABLE} WHERE version >= 44")
+        run_migrations(engine, Base.metadata)
+        with create_session_factory(engine)() as session:
+            group = session.get(FeedGroup, "g1")
+            assert group is not None
+            assert group.name == "Alpha"
+            assert group.name_key == "alpha"
+            assert group.created_at == datetime(2026, 5, 1, 12, 30, 45)
+
+        # Duplicate normalized name_key must fail explicitly instead of silently dropping rows.
+        with engine.begin() as db:
+            db.exec_driver_sql("PRAGMA foreign_keys = OFF")
+            db.exec_driver_sql("PRAGMA legacy_alter_table = ON")
+            db.exec_driver_sql("DROP TABLE feed_groups")
+            db.exec_driver_sql(
+                "CREATE TABLE feed_groups (id VARCHAR(40) PRIMARY KEY, name TEXT)"
+            )
+            db.exec_driver_sql(
+                "INSERT INTO feed_groups (id, name) VALUES ('a', 'Macro'), ('b', 'ｍacro')"
+            )
+            db.exec_driver_sql(f"DELETE FROM {MIGRATION_TABLE} WHERE version >= 44")
+        with pytest.raises(MigrationError, match="Duplicate normalized"):
+            run_migrations(engine, Base.metadata)
+    finally:
+        engine.dispose()
+
+
+def test_migration_46_upgrades_v45_intelligence_caches_with_context_hashes(tmp_path: Path) -> None:
+    from gunther.migrations import MIGRATION_TABLE
+
+    engine = create_database_engine(f"sqlite+pysqlite:///{tmp_path / 'v45_to_v46.sqlite'}")
+    try:
+        run_migrations(engine, Base.metadata)
+        with engine.begin() as db:
+            db.exec_driver_sql("PRAGMA foreign_keys = OFF")
+            db.exec_driver_sql("DROP TABLE feed_briefs")
+            db.exec_driver_sql(
+                "CREATE TABLE feed_briefs (id VARCHAR(40) PRIMARY KEY, "
+                "cache_key VARCHAR(64) NOT NULL UNIQUE, group_id VARCHAR(40), "
+                "scope_key VARCHAR(40) NOT NULL, language VARCHAR(16) NOT NULL, "
+                "model_label TEXT NOT NULL, payload_json TEXT NOT NULL, "
+                "generated_at DATETIME NOT NULL)"
+            )
+            db.exec_driver_sql("DROP TABLE feed_signal_scores")
+            db.exec_driver_sql(
+                "CREATE TABLE feed_signal_scores (id VARCHAR(40) PRIMARY KEY, "
+                "group_id VARCHAR(40) NOT NULL, item_id VARCHAR(40) NOT NULL, "
+                "score_key VARCHAR(64) NOT NULL UNIQUE, signal VARCHAR(16) NOT NULL, "
+                "reason TEXT NOT NULL, model_label TEXT NOT NULL, created_at DATETIME NOT NULL)"
+            )
+            db.exec_driver_sql(f"DELETE FROM {MIGRATION_TABLE} WHERE version >= 46")
+        history = run_migrations(engine, Base.metadata)
+        assert LATEST_SCHEMA_VERSION == get_schema_version(engine) == 46
+        assert history[-1].name == "feeds_v4_intelligence_context_hashes"
+        inspector = inspect(engine)
+        assert "context_hash" in {c["name"] for c in inspector.get_columns("feed_briefs")}
+        sig_cols = {c["name"] for c in inspector.get_columns("feed_signal_scores")}
+        assert {"context_hash", "language"}.issubset(sig_cols)
+        assert any(
+            fk["referred_table"] == "feed_groups"
+            and (fk.get("options", {}).get("ondelete") or "").upper() == "CASCADE"
+            for fk in inspector.get_foreign_keys("feed_briefs")
+        )
+        assert any(
+            fk["referred_table"] == "feed_items"
+            and (fk.get("options", {}).get("ondelete") or "").upper() == "CASCADE"
+            for fk in inspector.get_foreign_keys("feed_signal_scores")
+        )
+    finally:
+        engine.dispose()

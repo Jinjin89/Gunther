@@ -183,6 +183,8 @@ class ActionCheckpoint(BaseModel):
     exhausted: list[str] = Field(default_factory=list)
     fingerprints: list[tuple[str, str]] = Field(default_factory=list)
     held_keys: dict[int, tuple[str, str, str]] = Field(default_factory=dict)
+    saved_hits: list[dict[str, Any]] = Field(default_factory=list)
+    saved_matches: list[dict[str, Any]] = Field(default_factory=list)
 
 
 DEFAULT_STYLE = "balanced"
@@ -1757,6 +1759,42 @@ class AskAgent(ClaimChecks):
         state.closed_brief = brief
         state.closed_deps, state.covered_message_id = closed_prefix(transcript_records)
         if resume:
+            # Restore pre-approval search hits and Key Result leads only for eligible evidence.
+            by_key = {item.key: item for item in ledger.by_ref.values()}
+            for saved_hit in cp.saved_hits:
+                ref = saved_hit.get("ref")
+                raw_key = saved_hit.get("key")
+                item = ledger.by_ref.get(ref) if isinstance(ref, int) else None
+                if item is None or not isinstance(raw_key, list) or tuple(raw_key) != item.key:
+                    continue
+                state.hits.append(SearchHit(
+                    item, str(saved_hit.get("query") or ""), saved_hit.get("kept"),
+                ))
+            for saved_match in cp.saved_matches:
+                match_id = saved_match.get("id")
+                sentence = saved_match.get("sentence")
+                raw_groups = saved_match.get("groups")
+                if (
+                    not isinstance(match_id, str)
+                    or not isinstance(sentence, str)
+                    or not isinstance(raw_groups, list)
+                ):
+                    continue
+                groups = []
+                for raw_group in raw_groups:
+                    if not isinstance(raw_group, list):
+                        continue
+                    members = []
+                    for raw_key in raw_group:
+                        item = by_key.get(tuple(raw_key)) if isinstance(raw_key, list) else None
+                        if item is None:
+                            members = []
+                            break
+                        members.append(item)
+                    if members:
+                        groups.append(tuple(members))
+                if groups:
+                    state.matches[match_id] = KeyResultMatch(match_id, sentence, tuple(groups))
             # The eligible approval suffix can also contain a reading before its open call.
             for record in transcript_records:
                 if record.deps and record.turn_message_id == transcript_records[-1].turn_message_id:
@@ -1970,6 +2008,29 @@ class AskAgent(ClaimChecks):
             if row.deps and row.deps.refs - cited else row
             for row in state.records
         )
+        if paused:
+            cp.saved_hits = [
+                {
+                    "ref": ref,
+                    "key": list(hit.item.key),
+                    "query": hit.query[:400],
+                    "kept": hit.kept,
+                }
+                for hit in state.hits[:60]
+                if (ref := ledger.refs.get(hit.item.key)) is not None
+            ]
+            cp.saved_matches = [
+                {
+                    "id": match.id,
+                    "sentence": match.sentence[:600],
+                    "groups": [
+                        [list(member.key) for member in group]
+                        for group in match.groups
+                        if all(member.key in ledger.refs for member in group)
+                    ],
+                }
+                for match in list(state.matches.values())[:40]
+            ]
         combined_notes = tuple(dict.fromkeys([*cp.notes, *(result.notes if result else ())]))
         return AgentResult(
             content=published, evidence=evidence, steps=cp.steps, model=state.model,

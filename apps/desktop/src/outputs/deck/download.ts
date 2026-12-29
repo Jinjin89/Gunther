@@ -22,21 +22,19 @@ async function imageData(assetId: string): Promise<string | null> {
   }
 }
 
-/** The deck as a PowerPoint file, saved. Returns the file's name. */
-export async function downloadPptx(artifact: Artifact): Promise<string> {
+/** The deck as a PowerPoint file, saved. Returns the file's name, or null when cancelled or failed. */
+export async function downloadPptx(artifact: Artifact): Promise<string | null> {
   const { pptxBytes } = await import("./exportPptx");
   // The designed slides are drawn by the browser (fonts, charts, a picture without text); the module loads only for a deck that has them.
   const designed = artifact.content.includes(":::design") ? (await import("./exportDesigned")).captureDesignedSlides : undefined;
   const bytes = await pptxBytes(artifact.content, { sources: sourcesOf(artifact), resolveImage: imageData, brand: getBrandTheme(), ...(designed ? { designed } : {}) });
   const name = `${fileBase(artifact)}.pptx`;
-  saveBlob(new Blob([bytes as BlobPart], { type: "application/vnd.openxmlformats-officedocument.presentationml.presentation" }), name);
-  return name;
+  return (await saveBlob(new Blob([bytes as BlobPart], { type: "application/vnd.openxmlformats-officedocument.presentationml.presentation" }), name)) ? name : null;
 }
 
-/** The report as a Word file, saved. Returns the file's name. */
-export async function downloadDocx(artifact: Artifact): Promise<string> {
+/** The report as a Word file, saved. Returns the file's name, or null when cancelled or failed. */
+export async function downloadDocx(artifact: Artifact): Promise<string | null> {
   const { docxBlob } = await import("./exportDocx");
   const name = `${fileBase(artifact)}.docx`;
-  saveBlob(await docxBlob(artifact.content, { sources: sourcesOf(artifact), title: artifact.title }), name);
-  return name;
+  return (await saveBlob(await docxBlob(artifact.content, { sources: sourcesOf(artifact), title: artifact.title }), name)) ? name : null;
 }

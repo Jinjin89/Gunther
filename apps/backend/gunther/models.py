@@ -222,17 +222,76 @@ class WebSnapshot(Base):
     source: Mapped[Source] = relationship(back_populates="web_snapshot")
 
 
+class FeedGroup(Base):
+    """User-defined folder for grouping feed subscriptions."""
+
+    __tablename__ = "feed_groups"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    name: Mapped[str] = mapped_column(Text)
+    name_key: Mapped[str] = mapped_column(Text, unique=True)
+    position: Mapped[int] = mapped_column(default=0)
+    knowledge_base_id: Mapped[str | None] = mapped_column(
+        ForeignKey("knowledge_bases.id", ondelete="SET NULL"), nullable=True
+    )
+    focus: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(default=utc_now)
+
+
+class FeedBrief(Base):
+    """Cached on-demand group or All Sources brief."""
+
+    __tablename__ = "feed_briefs"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    cache_key: Mapped[str] = mapped_column(String(64), unique=True)
+    group_id: Mapped[str | None] = mapped_column(
+        ForeignKey("feed_groups.id", ondelete="CASCADE"), nullable=True, index=True,
+    )
+    scope_key: Mapped[str] = mapped_column(String(40), index=True)
+    context_hash: Mapped[str] = mapped_column(String(64), default="", server_default="", index=True)
+    language: Mapped[str] = mapped_column(String(16))
+    model_label: Mapped[str] = mapped_column(Text)
+    payload_json: Mapped[str] = mapped_column(Text)
+    generated_at: Mapped[datetime] = mapped_column(default=utc_now, index=True)
+
+
+class FeedSignalScore(Base):
+    """Cached per-group signal score for a feed item relative to group focus."""
+
+    __tablename__ = "feed_signal_scores"
+    __table_args__ = (CheckConstraint("signal IN ('high', 'normal', 'low')"),)
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    group_id: Mapped[str] = mapped_column(
+        ForeignKey("feed_groups.id", ondelete="CASCADE"), index=True,
+    )
+    item_id: Mapped[str] = mapped_column(
+        ForeignKey("feed_items.id", ondelete="CASCADE"), index=True,
+    )
+    score_key: Mapped[str] = mapped_column(String(64), unique=True)
+    context_hash: Mapped[str] = mapped_column(String(64), default="", server_default="", index=True)
+    language: Mapped[str] = mapped_column(String(16), default="", server_default="")
+    signal: Mapped[str] = mapped_column(String(16))
+    reason: Mapped[str] = mapped_column(Text, default="")
+    model_label: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(default=utc_now, index=True)
+
+
 class FeedSubscription(Base):
     __tablename__ = "feed_subscriptions"
     __table_args__ = (
         CheckConstraint(
             "adapter IN ('rss_atom', 'page_links', 'sitemap', 'rsshub', "
-            "'arxiv', 'pubmed', 'web_watch', 'europe_pmc', 'openalex', 'sec_edgar')"
+            "'arxiv', 'pubmed', 'web_watch', 'europe_pmc', 'openalex', 'sec_edgar', "
+            "'google_news', 'trending')"
         ),
         CheckConstraint("reader_policy IN ('manual', 'on_open')"),
         CheckConstraint(
-            "category IN ('articles', 'news', 'papers', 'media', 'discussions', 'releases')"
+            "category IN ('articles', 'news', 'papers', 'trending', "
+            "'media', 'discussions', 'releases')"
         ),
+        CheckConstraint("retry_kind IS NULL OR retry_kind IN ('publisher', 'automatic')"),
         CheckConstraint("last_status IN ('idle', 'ok', 'error')"),
     )
 
@@ -241,6 +300,9 @@ class FeedSubscription(Base):
     category: Mapped[str] = mapped_column(String(24), default="articles")
     catalog_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
     domain: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    group_id: Mapped[str | None] = mapped_column(
+        ForeignKey("feed_groups.id", ondelete="SET NULL"), nullable=True, index=True,
+    )
     reader_policy: Mapped[str] = mapped_column(
         String(16), default="manual", server_default="manual",
     )
@@ -257,6 +319,9 @@ class FeedSubscription(Base):
     last_modified: Mapped[str | None] = mapped_column(Text)
     last_fetched_at: Mapped[datetime | None]
     retry_after: Mapped[datetime | None] = mapped_column(nullable=True)
+    retry_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    edit_version: Mapped[int] = mapped_column(default=0, server_default="0")
+    config_generation: Mapped[int] = mapped_column(default=0, server_default="0")
     last_status: Mapped[str] = mapped_column(String(16), default="idle")
     last_error: Mapped[str | None] = mapped_column(Text)
     skipped_entries_count: Mapped[int] = mapped_column(default=0)
@@ -337,6 +402,7 @@ class FeedEntry(Base):
     )
     first_seen_at: Mapped[datetime] = mapped_column(default=utc_now)
     absent_since: Mapped[datetime | None] = mapped_column(nullable=True)
+    trending_json: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class FeedItemKey(Base):

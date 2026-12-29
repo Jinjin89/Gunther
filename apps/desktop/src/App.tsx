@@ -36,6 +36,7 @@ import { itemKey, sameItem, type ItemRef } from "./items/itemRef";
 import { ShortcutSheet } from "./shortcuts/ShortcutSheet";
 import { formatCombo, useShortcut } from "./shortcuts/shortcuts";
 import { moveToTrash, restoreFromTrash, trashedMessage } from "./trash/trash";
+import { saveBlob } from "./saveBlob";
 import "./atlas.css";
 
 type RecordingContext = "lecture" | "meeting" | "memo";
@@ -442,6 +443,16 @@ export default function App() {
       persistentStorage.removeItem(`gunther:selected-message:${id}`);
       persistentStorage.removeItem(`gunther:open-source:${id}`);
       persistentStorage.setItem(`gunther:ask-draft:${id}`, handoff.prompt);
+      const feedContextKey = `gunther:ask-feed-context:${id}`;
+      if (handoff.feedContext?.trim()) {
+        persistentStorage.setItem(feedContextKey, JSON.stringify({
+          workspaceId,
+          sessionId: session.id,
+          feedContext: handoff.feedContext,
+        }));
+      } else {
+        persistentStorage.removeItem(feedContextKey);
+      }
       setOutputActivity(null);
       openBase(id);
       return;
@@ -530,14 +541,8 @@ export default function App() {
         reviewModel: "durable-unified-inbox",
       };
       const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `${activeBase.id}.gunther.json`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+      const saved = await saveBlob(blob, `${activeBase.id}.gunther.json`);
+      if (!saved) return;
       const plural = (count: number, singular: string) => `${count} ${singular}${count === 1 ? "" : "s"}`;
       notify(`Exported ${plural(indexedSources.length, "source")}, ${plural(sessions.length, "session")}, ${plural(knowledgeUnits.length, "knowledge unit")}, and ${plural(artifacts.length, "Artifact version")}.`);
     } catch (reason) {

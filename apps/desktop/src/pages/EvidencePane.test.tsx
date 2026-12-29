@@ -269,7 +269,7 @@ describe("Run evidence", () => {
     const sourceRead = vi.spyOn(knowledgeApi, "source");
     const file = new Blob(["total\n42"]);
     const download = vi.spyOn(toolsApi, "downloadDeliverable").mockResolvedValue(file);
-    const save = vi.spyOn(downloads, "saveBlob").mockImplementation(() => {});
+    const save = vi.spyOn(downloads, "saveBlob").mockResolvedValue(true);
     const values = props();
     const showInAnswer = vi.fn();
     render(<AnswerCitationNavigation.Provider value={{ detailIndex: 1, showInAnswer }}>

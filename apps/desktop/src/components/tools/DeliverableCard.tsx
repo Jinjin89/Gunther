@@ -176,7 +176,7 @@ export function DeliverableCard({ deliverable, onInspectRun, onDownload, onNotif
     setDownloading(true);
     try {
       if (onDownload) await onDownload(deliverable);
-      else saveBlob(await loadBlob(runId, name), name);
+      else await saveBlob(await loadBlob(runId, name), name);
     } catch {
       notify(`Couldn’t download ${name}. Try again.`);
     } finally {

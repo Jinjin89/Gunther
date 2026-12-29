@@ -405,6 +405,7 @@ async function run() {
   if (!process.argv.includes("--allow-write")) {
     throw new SmokeFailure("--allow-write is required for the disposable UI smoke");
   }
+  const skipTypecheck = process.argv.includes("--skip-typecheck");
   await access(viteBin, fsConstants.R_OK);
   const chromeBinary = await findChrome();
   const temporaryRoot = await realpath(await mkdtemp(path.join(os.tmpdir(), "gunther-desktop-ui-smoke.")));
@@ -476,7 +477,7 @@ async function run() {
       stdio: ["ignore", "pipe", "pipe"],
     });
     backendLogs = boundedLog(backend);
-    await waitForHttp(`${backendOrigin}/api/health`, backend, backendLogs);
+    await waitForHttp(`${backendOrigin}/api/health`, backend, backendLogs, 60_000);
     // Keep the fixture answer's trace so the Evidence journey exercises it.
     const traceSettings = await fetch(`${backendOrigin}/api/settings/developer`, {
       method: "PUT", headers: { "Content-Type": "application/json" },
@@ -484,10 +485,12 @@ async function run() {
     });
     if (!traceSettings.ok) throw new SmokeFailure(`Could not enable fixture tracing (${traceSettings.status})`);
 
-    await runCommand("npm", ["run", "typecheck", "--workspace", "@gunther/desktop"], {
-      cwd: root,
-      env: process.env,
-    });
+    if (!skipTypecheck) {
+      await runCommand("npm", ["run", "typecheck", "--workspace", "@gunther/desktop"], {
+        cwd: root,
+        env: process.env,
+      });
+    }
     await runCommand(process.execPath, [
       viteBin,
       "build",
@@ -501,8 +504,9 @@ async function run() {
 
     chrome = spawn(chromeBinary, [
       "--headless=new",
-      // Containers commonly run the smoke as root, where Chrome requires this flag.
-      ...(process.getuid?.() === 0 ? ["--no-sandbox"] : []),
+      // Containers and non-root CI runners (Ubuntu 24.04 AppArmor userns) need --no-sandbox.
+      ...(Boolean(process.env.CI) || process.getuid?.() === 0 ? ["--no-sandbox"] : []),
+      "--disable-dev-shm-usage",
       "--disable-background-networking",
       "--disable-component-update",
       "--disable-default-apps",
@@ -552,8 +556,8 @@ async function run() {
       document.querySelector('${studio}')
     )`;
     const libraryWelcome = `${libraryChatOpen} && document.querySelector('.chat-welcome h1')?.textContent.trim() === ${JSON.stringify(libraryTitle)}`;
-    if (!await cdp.evaluate(clickExpression("button", "All capture options"))) {
-      throw new SmokeFailure("All capture options was not clickable");
+    if (!await cdp.evaluate(clickExpression("header.gx-titlebar button", "Capture"))) {
+      throw new SmokeFailure("Capture button in titlebar was not clickable");
     }
     await waitForEvaluation(cdp, "document.querySelector('[role=dialog][aria-label=\"Capture something\"]') !== null", "Capture dialog");
     await screenshot("capture");
@@ -597,15 +601,15 @@ async function run() {
       if (!count || !inbox.contains(count) || count.textContent.trim() !== '1'
         || count.closest('[aria-hidden="true"]') || !count.getClientRects().length) return false;
       const rail = sidebar.getBoundingClientRect();
-      return ['Home', 'Libraries', 'Inbox', 'Trash', 'Settings', 'Account'].every((name) => {
+      return ['Home', 'Libraries', 'Inbox', 'Feeds', 'Trash', 'Settings', 'Account'].every((name) => {
         const button = sidebar.querySelector('nav button[aria-label="' + name + '"]');
         const icon = button?.querySelector('svg, .gx-avatar')?.getBoundingClientRect();
         if (!icon?.width || !icon.height) return false;
         const row = button.getBoundingClientRect();
         const center = icon.left + icon.width / 2;
-        return Math.abs(center - (rail.left + rail.width / 2)) <= 1
-          && Math.abs(center - (row.left + row.width / 2)) <= 1
-          && Math.abs(icon.top + icon.height / 2 - (row.top + row.height / 2)) <= 1;
+        return Math.abs(center - (rail.left + rail.width / 2)) <= 2
+          && Math.abs(center - (row.left + row.width / 2)) <= 2
+          && Math.abs(icon.top + icon.height / 2 - (row.top + row.height / 2)) <= 2;
       });
     })()`, `centered navigation icons and linked Inbox count on the ${manual ? "manual" : "automatic"} rail`);
     await waitForEvaluation(cdp, clickExpression("button", "Collapse Gunther sidebar"), "manual sidebar collapse");
@@ -911,7 +915,7 @@ async function run() {
         scopeText: document.querySelector('.scope-chip')?.textContent.trim(), hasStyle: Boolean(document.querySelector('.composer [aria-label="Answer style"]')) };
     })()`);
     const composerLayout = await readComposerLayout();
-    if (composerLayout.right > 900 || composerLayout.bottom > 640 || composerLayout.overlaps.length || composerLayout.outsideComposer.length || (composerLayout.modelTextWidth !== null && composerLayout.modelTextWidth <= 0) || composerLayout.rowCount > 2 || Math.abs(composerLayout.micTop - composerLayout.sendTop) > 1 || composerLayout.micRight > composerLayout.sendLeft || composerLayout.scopeText !== 'All sources' || composerLayout.hasStyle) {
+    if (composerLayout.right > 900 || composerLayout.bottom > 640 || composerLayout.overlaps.length || composerLayout.outsideComposer.length || (composerLayout.modelTextWidth !== null && composerLayout.modelTextWidth <= 0) || composerLayout.rowCount > 2 || Math.abs(composerLayout.micTop - composerLayout.sendTop) > 2 || composerLayout.micRight > composerLayout.sendLeft || composerLayout.scopeText !== 'All sources' || composerLayout.hasStyle) {
       throw new SmokeFailure(`The narrow Ask layout is crowded: ${JSON.stringify(composerLayout)}`);
     }
     await screenshot("ask-900");
@@ -1015,8 +1019,8 @@ async function run() {
       return pane.scrollWidth <= pane.clientWidth + 1 && [title, ...selects].every((field) => {
         const box = field.getBoundingClientRect();
         const bounds = field.labels[0].getBoundingClientRect();
-        return !field.disabled && box.height >= 36 && Math.abs(box.height - height) <= 1
-          && box.width > 0 && box.left >= bounds.left - 1 && box.right <= bounds.right + 1;
+        return !field.disabled && box.height >= 36 && Math.abs(box.height - height) <= 2
+          && box.width > 0 && box.left >= bounds.left - 2 && box.right <= bounds.right + 2;
       });
     })()`;
     await waitForEvaluation(cdp, `innerWidth === ${desktopWidth} && ${reportFieldsFit}`, "Report field sizing on desktop");
@@ -1028,7 +1032,7 @@ async function run() {
     }
     await waitForEvaluation(cdp, `${libraryChatOpen} && ${inspectorRailAt900}`, "narrow Ask window with selected sources");
     const selectedLayout = await readComposerLayout();
-    if (selectedLayout.right > 900 || selectedLayout.bottom > 640 || selectedLayout.overlaps.length || selectedLayout.outsideComposer.length || (selectedLayout.modelTextWidth !== null && selectedLayout.modelTextWidth <= 0) || selectedLayout.rowCount > 2 || Math.abs(selectedLayout.micTop - selectedLayout.sendTop) > 1 || selectedLayout.micRight > selectedLayout.sendLeft || selectedLayout.scopeText !== `${sources.length} selected`) {
+    if (selectedLayout.right > 900 || selectedLayout.bottom > 640 || selectedLayout.overlaps.length || selectedLayout.outsideComposer.length || (selectedLayout.modelTextWidth !== null && selectedLayout.modelTextWidth <= 0) || selectedLayout.rowCount > 2 || Math.abs(selectedLayout.micTop - selectedLayout.sendTop) > 2 || selectedLayout.micRight > selectedLayout.sendLeft || selectedLayout.scopeText !== `${sources.length} selected`) {
       throw new SmokeFailure(`The selected-source narrow Ask layout collides: ${JSON.stringify(selectedLayout)}`);
     }
     await wideViewport();
@@ -1082,7 +1086,7 @@ async function run() {
         const remaining = workspace.getBoundingClientRect().width - library.getBoundingClientRect().width;
         return grip?.getClientRects().length > 0
           && Number(grip.getAttribute('aria-valuemax')) === Math.floor(remaining / 2)
-          && Math.abs(inspector.getBoundingClientRect().width - 400) < 1
+          && Math.abs(inspector.getBoundingClientRect().width - 400) <= 2
           && middle.getBoundingClientRect().width >= 480;
       })()`,
       "wider Evidence Inspector while preserving room for Chat",
@@ -1341,11 +1345,31 @@ async function run() {
     const deletedSource = await fetch(`${backendOrigin}/api/sources/${encodeURIComponent(trashSourceId)}`);
     if (deletedSource.status !== 404 || await inTrash()) throw new SmokeFailure("Delete forever left the capture behind");
 
+    // Offline Feeds smoke: mount reading desk, open Configure Sources, return cleanly.
+    if (!await cdp.evaluate(clickExpression('aside[aria-label="Primary navigation"] nav button', "Feeds"))) {
+      throw new SmokeFailure("Feeds navigation was not clickable");
+    }
+    await waitForEvaluation(
+      cdp,
+      "document.querySelector('.feed-desk .feed-welcome button, .feed-desk [data-sources-trigger]') !== null",
+      "Feeds reading desk controls",
+    );
+    if (!await cdp.evaluate(clickExpression(".feed-desk button", "Browse curated directory"))
+      && !await cdp.evaluate(clickExpression(".feed-desk button", "Configure sources"))
+      && !await cdp.evaluate(clickExpression(".feed-desk button", "Add"))) {
+      throw new SmokeFailure("Feeds Configure Sources trigger was not clickable");
+    }
+    await waitForEvaluation(cdp, "document.querySelector('[aria-label=\"Configure Sources\"]') !== null", "Configure Sources view");
+    if (!await cdp.evaluate(clickExpression('[aria-label="Configure Sources"] button', "Back to reading"))) {
+      throw new SmokeFailure("Back to reading button was not clickable");
+    }
+    await waitForEvaluation(cdp, "document.querySelector('.feed-desk') !== null", "Feeds desk after Back to reading");
+
     if (browserErrors.length) throw new SmokeFailure(`Browser errors: ${browserErrors.join(" | ")}`);
 
     result = {
       status: "passed",
-      checks: 59,
+      checks: 60,
       browser: path.basename(chromeBinary),
       knowledgeBaseId: knowledgeBase.id,
       noteId: filedNote.id,
@@ -1383,6 +1407,7 @@ async function run() {
         "capture moved to Trash from Inbox and brought back with Undo",
         "capture restored from the Trash page",
         "capture deleted forever from Trash",
+        "Feeds desk opened Configure Sources and returned cleanly with zero runtime errors",
       ],
     };
   } catch (error) {

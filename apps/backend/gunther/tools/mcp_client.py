@@ -24,7 +24,12 @@ from gunther.models import McpServerConfig, ToolRun, utc_now
 from gunther.schemas import McpTestOut, ToolDeliverableOut
 from gunther.tools.python_tool import result_from_run
 from gunther.tools.registry import Reach, ToolResult, ToolSpec, check_schema_limits, validate_args
-from gunther.web_capture import PublicWebUrlPolicy, SystemWebResolver, normalize_web_url
+from gunther.web_capture import (
+    PublicWebUrlPolicy,
+    SystemWebResolver,
+    normalize_web_url,
+    system_proxy_for,
+)
 
 _PROTOCOL = "2025-06-18"
 # MCP carries small structured results and preview text. Binary bulk transfer
@@ -229,7 +234,7 @@ def _stdio(runtime, command, keys, pins, stop_event):
 
 
 class _Http:
-    def __init__(self, client, url, token, local_dev, stop_event):
+    def __init__(self, client, url, token, local_dev, stop_event, *, target=None):
         self.client = client
         self.stop_event = stop_event
         self.headers = {
@@ -243,10 +248,14 @@ class _Http:
         else:
             if parsed.scheme != "https":
                 raise ValueError("MCP requires a public HTTPS endpoint")
-            target = PublicWebUrlPolicy(SystemWebResolver()).resolve(url)
-            self.url = httpx.URL(target.url).copy_with(host=target.address)
-            self.headers["Host"] = target.host_header
-            self.extensions["sni_hostname"] = target.host
+            if target is None:
+                target = PublicWebUrlPolicy(SystemWebResolver()).resolve(url)
+            if target.via_proxy:
+                self.url = httpx.URL(target.url)
+            else:
+                self.url = httpx.URL(target.url).copy_with(host=target.address)
+                self.headers["Host"] = target.host_header
+                self.extensions["sni_hostname"] = target.host
         if token:
             self.headers["Authorization"] = f"Bearer {token}"
 
@@ -311,8 +320,31 @@ class McpClient:
     @contextmanager
     def connect(self):
         if self.url:
-            with httpx.Client(trust_env=False, follow_redirects=False, timeout=_TIMEOUT) as client:
-                yield _Http(client, self.url, self.token, self.local_dev, self.stop_event)
+            parsed = urlsplit(self.url)
+            local = (
+                self.local_dev
+                and parsed.hostname in {"127.0.0.1", "::1"}
+                and parsed.scheme == "http"
+            )
+            target = None
+            proxy_url = None
+            if not local:
+                if parsed.scheme != "https":
+                    raise ValueError("MCP requires a public HTTPS endpoint")
+                target = PublicWebUrlPolicy(SystemWebResolver()).resolve(self.url)
+                if target.via_proxy:
+                    proxy_url = system_proxy_for(target.scheme, target.host)
+                    if not proxy_url:
+                        raise ValueError("The configured system proxy is unavailable")
+            with httpx.Client(
+                proxy=proxy_url,
+                trust_env=False,
+                follow_redirects=False,
+                timeout=_TIMEOUT,
+            ) as client:
+                yield _Http(
+                    client, self.url, self.token, self.local_dev, self.stop_event, target=target,
+                )
         else:
             with _stdio(
                 self.runtime, self.command, self.keys, self.pins, self.stop_event

@@ -1024,4 +1024,84 @@ describe("Home row navigation", () => {
     expect(api.homeSummary).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole("complementary", { name: "Evidence" })).not.toBeInTheDocument();
   });
+
+  it("forwards initialFeedAsk.feedContext on the first turn only and leaves Web off", async () => {
+    const { user } = await renderHome({
+      initialFeedAsk: {
+        workspaceId,
+        knowledgeBaseId: null,
+        prompt: "Summarize these updates",
+        sourceIds: [],
+        urls: ["https://example.com/story"],
+        feedContext: "Quoted untrusted excerpt data",
+      },
+    });
+    expect(askBox()).toHaveValue("Summarize these updates");
+    expect(screen.getByRole("button", { name: "Remove attached feed excerpts" })).toBeVisible();
+    await user.click(askBox());
+    await user.keyboard("{Enter}");
+
+    await waitFor(() => expect(api.sendMessageStream).toHaveBeenCalledTimes(1));
+    const firstPayload = api.sendMessageStream.mock.calls[0]![1];
+    expect(firstPayload).toMatchObject({
+      content: "Summarize these updates",
+      feedContext: "Quoted untrusted excerpt data",
+    });
+    expect(firstPayload).not.toHaveProperty("web", true);
+
+    await user.type(followUpBox(), "Follow-up question{Enter}");
+
+    await waitFor(() => expect(api.sendMessageStream).toHaveBeenCalledTimes(2));
+    const secondPayload = api.sendMessageStream.mock.calls[1]![1];
+    expect(secondPayload).not.toHaveProperty("feedContext");
+  });
+
+  it("clears feedContext when the user removes the attached chip or clears the draft", async () => {
+    const { user } = await renderHome({
+      initialFeedAsk: {
+        workspaceId,
+        knowledgeBaseId: null,
+        prompt: "Summarize these updates",
+        sourceIds: [],
+        urls: ["https://example.com/story"],
+        feedContext: "Quoted untrusted excerpt data",
+      },
+    });
+    await user.click(screen.getByRole("button", { name: "Remove attached feed excerpts" }));
+    expect(screen.queryByRole("button", { name: "Remove attached feed excerpts" })).not.toBeInTheDocument();
+
+    await user.click(askBox());
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(api.sendMessageStream).toHaveBeenCalledTimes(1));
+    expect(api.sendMessageStream.mock.calls[0]![1]).not.toHaveProperty("feedContext");
+  });
+
+  it("restores pending feedContext on pre-save failure", async () => {
+    api.sendMessageStream
+      .mockRejectedValueOnce(new Error("Temporary failure"))
+      .mockImplementationOnce(async (id: string, input: CreateSessionMessageInput) => ({
+        session: { id, knowledgeBaseId: "@home", messageCount: 2 },
+        userMessage: { ...question, id: "q-1", content: input.content },
+        assistantMessage: { ...answer, id: "a-1" },
+      }));
+    const { user } = await renderHome({
+      initialFeedAsk: {
+        workspaceId,
+        knowledgeBaseId: null,
+        prompt: "Summarize these updates",
+        sourceIds: [],
+        urls: ["https://example.com/story"],
+        feedContext: "Retryable excerpt data",
+      },
+    });
+    await user.click(askBox());
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(screen.getByText("Temporary failure")).toBeVisible());
+    expect(screen.getByRole("button", { name: "Remove attached feed excerpts" })).toBeVisible();
+
+    await user.click(followUpBox());
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(api.sendMessageStream).toHaveBeenCalledTimes(2));
+    expect(api.sendMessageStream.mock.calls[1]![1]).toMatchObject({ feedContext: "Retryable excerpt data" });
+  });
 });

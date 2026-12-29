@@ -2,7 +2,7 @@
 
 import time
 from collections.abc import Iterator
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
@@ -29,6 +29,13 @@ from gunther.schemas import (
     FeedCatalogOut,
     FeedCategory,
     FeedDomain,
+    FeedGroupBriefInput,
+    FeedGroupBriefOut,
+    FeedGroupCreateInput,
+    FeedGroupOut,
+    FeedGroupTriageInput,
+    FeedGroupTriageOut,
+    FeedGroupUpdateInput,
     FeedItemImportInput,
     FeedItemImportOut,
     FeedItemsAskInput,
@@ -45,6 +52,8 @@ from gunther.schemas import (
     FeedReaderInput,
     FeedReaderOut,
     FeedRefreshOut,
+    FeedSetupPlanInput,
+    FeedSetupPlanOut,
     FeedSubscriptionInput,
     FeedSubscriptionOut,
     FeedSubscriptionUpdateInput,
@@ -84,10 +93,11 @@ def _feeds(request: Request) -> Iterator[FeedService]:
     state = request.app.state
     settings = state.settings
     workspace_root = str(settings.library_root or settings.assets_dir.parent)
+    bridge, bridge_rev = feed_adapters.snapshot_bridge(lambda: _active_bridge(state.settings))
     http = FeedHttp(
         captures.policy, captures.fetcher, state.online_search,
         getattr(settings, "ncbi_api_key", None),
-        bridge=_active_bridge(settings), workspace_key=workspace_root,
+        bridge=bridge, workspace_key=workspace_root, bridge_rev=bridge_rev,
     )
     try:
         yield FeedService(
@@ -125,7 +135,35 @@ def _desktop(request: Request, feeds: Reader) -> FeedService:
 
 
 Desktop = Annotated[FeedService, Depends(_desktop)]
+
+
+def _intelligence(request: Request) -> Iterator[Any]:
+    require_sidecar_principal(request)
+    from gunther.feed_intelligence import FeedIntelligenceService
+
+    state = request.app.state
+    search = getattr(state, "online_search", None)
+    search_enabled = bool(search is not None and search.available)
+    try:
+        yield FeedIntelligenceService(
+            _service(request).sessions,
+            getattr(state, "models", None),
+            bridge_provider=lambda: _active_bridge(state.settings),
+            web_search_available=search_enabled,
+        )
+    except (AnalysisNeedsModel, FeedConflict, WebCaptureConflictError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ModelError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+Intelligence = Annotated[Any, Depends(_intelligence)]
 SubscriptionId = Annotated[str | None, Query(alias="subscriptionId", min_length=1, max_length=40)]
+GroupId = Annotated[str | None, Query(alias="groupId", min_length=1, max_length=40)]
 TargetLanguage = Annotated[FeedTargetLanguage, Query(alias="targetLanguage")]
 
 
@@ -144,17 +182,76 @@ def save_preferences(payload: FeedPreferencesInput, feeds: Desktop) -> FeedPrefe
     return feeds.save_preferences(payload)
 
 
+@router.get("/groups")
+def groups(feeds: Desktop) -> list[FeedGroupOut]:
+    return feeds.list_groups()
+
+
+@router.post("/groups", status_code=201)
+def create_group(payload: FeedGroupCreateInput, feeds: Desktop) -> FeedGroupOut:
+    return feeds.create_group(payload)
+
+
+@router.patch("/groups/{group_id}")
+def update_group(
+    group_id: str, payload: FeedGroupUpdateInput, feeds: Desktop,
+) -> FeedGroupOut:
+    return feeds.update_group(group_id, payload)
+
+
+@router.delete("/groups/{group_id}", status_code=204)
+def delete_group(group_id: str, feeds: Desktop) -> Response:
+    feeds.delete_group(group_id)
+    return Response(status_code=204)
+
+
+@router.get("/groups/{group_id}/brief")
+def get_group_brief(
+    group_id: str, intelligence: Intelligence, response: Response,
+    language: FeedTargetLanguage = "en",
+) -> FeedGroupBriefOut | None:
+    response.headers["Cache-Control"] = "no-store"
+    return intelligence.get_cached_brief(group_id, language)
+
+
+@router.post("/groups/{group_id}/brief")
+def generate_group_brief(
+    group_id: str, payload: FeedGroupBriefInput, intelligence: Intelligence, response: Response,
+) -> FeedGroupBriefOut:
+    response.headers["Cache-Control"] = "no-store"
+    return intelligence.generate_brief(group_id, payload.language, force=payload.force)
+
+
+@router.post("/setup-plan")
+def draft_setup_plan(
+    payload: FeedSetupPlanInput, intelligence: Intelligence, response: Response,
+) -> FeedSetupPlanOut:
+    response.headers["Cache-Control"] = "no-store"
+    return intelligence.draft_setup_plan(payload.goal, payload.language)
+
+
+@router.post("/groups/{group_id}/triage")
+def triage_group_items(
+    group_id: str, payload: FeedGroupTriageInput, intelligence: Intelligence, response: Response,
+) -> FeedGroupTriageOut:
+    response.headers["Cache-Control"] = "no-store"
+    return intelligence.triage_items(
+        group_id, payload.item_ids, payload.language, cached_only=payload.cached_only,
+    )
+
+
 @router.get("")
 def subscriptions(request: Request, feeds: Reader) -> list[FeedSubscriptionOut]:
     rows = feeds.list_subscriptions()
     if _principal(request).kind == "device":
         # Default titles can contain a saved query. Expose only the public host
-        # or adapter name, never the polling address or raw provider errors.
+        # or adapter name, never the polling address, group labels or raw provider errors.
         for row in rows:
             host = urlsplit(row.config.get("url") or "").hostname
             row.title = host or row.adapter.replace("_", " ").title()
             row.config = {}
             row.site_url = row.final_url = row.last_error = None
+            row.group_id = row.group_name = None
     return rows
 
 
@@ -205,16 +302,17 @@ def save_bridge(
 ) -> FeedBridgeSettingsOut:
     if (payload.access_key or "").strip() and not payload.url.strip():
         raise HTTPException(422, "Set a bridge URL before saving an access key.")
-    previous = _active_bridge(request.app.state.settings)
-    try:
-        # The settings store refreshes the live Settings via its app listener.
-        service_settings(request).update(_bridge_changes(payload))
-    except OSError as exc:
-        raise HTTPException(503, "The feed bridge settings could not be saved.") from exc
-    current = _active_bridge(request.app.state.settings)
-    if current is None or previous != current:
-        feed_adapters.bump_bridge_revision()
-        feed_adapters.clear_radar_cache()
+    with feed_adapters.bridge_lock():
+        previous = _active_bridge(request.app.state.settings)
+        try:
+            # The settings store refreshes the live Settings via its app listener.
+            service_settings(request).update(_bridge_changes(payload))
+        except OSError as exc:
+            raise HTTPException(503, "The feed bridge settings could not be saved.") from exc
+        current = _active_bridge(request.app.state.settings)
+        if current is None or previous != current:
+            feed_adapters.bump_bridge_revision()
+            feed_adapters.clear_radar_cache()
     return _bridge_output(current)
 
 
@@ -222,15 +320,21 @@ def save_bridge(
 def check_bridge(
     request: Request, feeds: Desktop, payload: FeedBridgeSettingsInput | None = None,
 ) -> FeedBridgeTestOut:
-    config = feeds.http.bridge
     if payload and payload.model_fields_set:
-        settings = service_settings(request).apply(
-            request.app.state.base_settings, draft=_bridge_changes(payload),
-        )
-        config = _active_bridge(settings)
+        def read_draft():
+            settings = service_settings(request).apply(
+                request.app.state.base_settings, draft=_bridge_changes(payload),
+            )
+            return _active_bridge(settings)
+
+        config, bridge_rev = feed_adapters.snapshot_bridge(read_draft)
+    else:
+        config, bridge_rev = feeds.http.bridge, feeds.http.bridge_rev
     if not config or not config.url:
         return FeedBridgeTestOut(ok=False, message="Enter a feed bridge URL first.")
-    bridge = BridgeHttp(config, policy=feeds.http.policy, fetcher=feeds.http.fetcher)
+    bridge = BridgeHttp(
+        config, policy=feeds.http.policy, fetcher=feeds.http.fetcher, bridge_rev=bridge_rev,
+    )
     deadline = time.monotonic() + TOTAL_TIMEOUT_SECONDS
     for path in ("healthz", "api/namespace"):
         try:
@@ -268,10 +372,13 @@ def unsubscribe(subscription_id: str, feeds: Desktop) -> Response:
 @router.post("/refresh")
 def refresh(
     feeds: Desktop, subscription_id: SubscriptionId = None,
+    group_id: GroupId = None,
     due_only: Annotated[bool, Query(alias="dueOnly")] = False,
     category: FeedCategory | None = None,
 ) -> FeedRefreshOut:
-    return feeds.refresh_subscriptions(subscription_id, due_only=due_only, category=category)
+    return feeds.refresh_subscriptions(
+        subscription_id, due_only=due_only, category=category, group_id=group_id,
+    )
 
 
 @router.get("/items")
@@ -280,6 +387,7 @@ def items(
     feeds: Reader,
     tab: Literal["unread", "saved", "all"] = "unread",
     subscription_id: SubscriptionId = None,
+    group_id: GroupId = None,
     category: FeedCategory | None = None,
     language: FeedLanguage | None = None,
     domain: FeedDomain | None = None,
@@ -290,8 +398,11 @@ def items(
     limit: Annotated[int, Query(ge=1, le=100)] = 40,
 ) -> FeedItemsPageOut:
     paired_device = _principal(request).kind == "device"
+    if paired_device and group_id is not None:
+        raise HTTPException(403, "Feed groups are available on the desktop only.")
     page = feeds.list_items(
-        tab=tab, subscription_id=subscription_id, knowledge_base_id=knowledge_base_id,
+        tab=tab, subscription_id=subscription_id, group_id=group_id,
+        knowledge_base_id=knowledge_base_id,
         category=category, q=q, cursor=cursor, limit=limit, paired_device=paired_device,
         language=language, domain=domain, target_language=target_language,
     )

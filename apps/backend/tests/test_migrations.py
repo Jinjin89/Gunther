@@ -112,6 +112,9 @@ def test_empty_database_is_created_and_versioned(tmp_path: Path) -> None:
             (41, "feeds_pro"),
             (42, "ask_v4_transcript"),
             (43, "source_text_snapshots"),
+            (44, "feeds_v4_groups_trending_and_editing"),
+            (45, "feeds_v4_intelligence_caches"),
+            (46, "feeds_v4_intelligence_context_hashes"),
         ]
         assert get_schema_version(engine) == LATEST_SCHEMA_VERSION
     finally:
@@ -179,6 +182,7 @@ def test_v43_adds_note_snapshots_to_existing_sources(tmp_path: Path) -> None:
 def test_v37_upgrade_adds_feed_indexes_and_preserves_independent_items(tmp_path: Path) -> None:
     engine = make_engine(tmp_path)
     tables = {
+        "feed_groups", "feed_briefs", "feed_signal_scores",
         "feed_subscriptions", "feed_items", "feed_entries", "feed_item_keys",
         "feed_item_translations",
     }
@@ -713,6 +717,8 @@ def test_v10_upgrade_backfills_evidence_without_rewriting_original(tmp_path: Pat
         "artifact_audio",  # v34
         *ARTIFACT_CONVERSATION_TABLES,  # v27
         "source_text_snapshots",  # v43
+        "feed_briefs",  # v45
+        "feed_signal_scores",  # v45
     }
     legacy = MetaData()
     for table in Base.metadata.sorted_tables:

@@ -4,6 +4,7 @@ import type {
 import { BookOpen, Copy, ExternalLink, Rss } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { feedsApi } from "../feedsApi";
+import { persistentStorage } from "../persistentStorage";
 
 interface Props {
   onNotify: (message: string) => void;
@@ -238,10 +239,18 @@ function ReadingPreferences({ workspaceId, onNotify }: Props) {
     setSaving(true);
     try {
       const next = await feedsApi.savePreferences({
-        ...prefs, readingLanguage: prefs.readingLanguage ?? "zh",
+        displayMode: prefs.displayMode,
+        readingLanguage: prefs.readingLanguage ?? "zh",
       }, workspaceId);
       if (request !== revision.current) return;
       setPrefs(next);
+      if (workspaceId) {
+        try {
+          persistentStorage.setItem(`gunther:feeds-prefs:${workspaceId}`, JSON.stringify(next));
+        } catch {
+          // Storage cache is best-effort; server already accepted the preference patch.
+        }
+      }
       onNotify("Reading preferences saved.");
     } catch {
       if (request === revision.current) setError("Couldn’t save reading preferences. Try again.");

@@ -628,6 +628,7 @@ describe("Library Chat actions", () => {
     vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
       download(this.download);
     });
+    const timeoutSpy = vi.spyOn(window, "setTimeout");
     renderWorkspace(base);
     expect(await screen.findByText(first.title)).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Chat actions" }));
@@ -641,7 +642,10 @@ describe("Library Chat actions", () => {
     });
     expect(markdown).toContain("# Markers");
     expect(markdown).toContain("> CD3D is a T-cell marker.");
-    await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith("blob:session-export"), { timeout: 1500 });
+    const revokeTimer = timeoutSpy.mock.calls.find(([, delay]) => delay === 60_000);
+    expect(revokeTimer).toBeDefined();
+    (revokeTimer![0] as () => void)();
+    expect(revokeObjectURL).toHaveBeenCalledWith("blob:session-export");
   });
 
   it.each([1280, 1024])("focuses the cited sources heading from an answer at %dpx", async (width) => {
@@ -1100,5 +1104,191 @@ describe("Key results under a saved answer", () => {
     await userEvent.setup().click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("Checking key results…")).toBeVisible();
     expect(retry).toHaveBeenCalledExactlyOnceWith("biology", "job-1");
+  });
+});
+
+describe("Feeds feedContext handoff in Library Ask", () => {
+  const base = makeBase({ id: "lib_feeds", title: "Market Radar" });
+  const initialSession: KnowledgeSession = {
+    id: "ses_feeds", knowledgeBaseId: base.id, title: "Feed briefing", summary: "", focusChapterId: null,
+    selectedSourceIds: [], pinned: false, archived: false, parentSessionId: null, branchedFromMessageId: null,
+    messageCount: 0, createdAt: answer.createdAt, updatedAt: answer.createdAt,
+    brief: { goal: "", constraints: [], settled: [], open: [], edited: [], error: null },
+    messages: [],
+  };
+
+  function WorkspaceHarness() {
+    const chats = useLibraryChats(base.id, () => {}, () => {});
+    return <SessionWorkspace
+      base={base}
+      chats={chats}
+      onFocusSources={vi.fn()}
+      onNotify={vi.fn()}
+      onInspectSources={vi.fn()}
+      onInspectCitation={vi.fn()}
+    />;
+  }
+
+  beforeEach(() => {
+    forgetAskSkills();
+    persistentStorage.setItem(`gunther:active-session:${base.id}`, initialSession.id);
+    vi.spyOn(knowledgeApi, "sessions").mockResolvedValue([initialSession]);
+    vi.spyOn(knowledgeApi, "session").mockResolvedValue(initialSession);
+    vi.spyOn(knowledgeApi, "modelMenu").mockResolvedValue({ models: [], default: null, efforts: [] });
+    vi.spyOn(knowledgeApi, "health").mockResolvedValue({ webSearchMode: "tavily" } as Awaited<ReturnType<typeof knowledgeApi.health>>);
+    vi.spyOn(knowledgeApi, "askSkills").mockResolvedValue([]);
+    vi.spyOn(knowledgeApi, "followAnswer").mockResolvedValue(null);
+    vi.spyOn(knowledgeApi, "refreshBrief").mockResolvedValue(initialSession.brief!);
+    vi.spyOn(toolsApi, "listApprovals").mockResolvedValue([]);
+  });
+
+  it("consumes gunther:ask-feed-context once on the first send and omits it on follow-up turns", async () => {
+    const user = userEvent.setup();
+    persistentStorage.setItem("gunther:workspace-id", "ws_1");
+    persistentStorage.setItem(`gunther:ask-draft:${base.id}`, "Summarize these feed items");
+    persistentStorage.setItem(`gunther:ask-feed-context:${base.id}`, JSON.stringify({
+      workspaceId: "ws_1",
+      sessionId: initialSession.id,
+      feedContext: "Quoted untrusted library feed context",
+    }));
+    const send = vi.spyOn(knowledgeApi, "sendMessageStream").mockImplementation(async (id, input) => {
+      const n = send.mock.calls.length;
+      return {
+        session: { ...initialSession, id, messageCount: 2 * n },
+        userMessage: { ...answer, id: `q-${n}`, role: "user", content: input.content, citations: [] },
+        assistantMessage: { ...answer, id: `a-${n}`, content: `Reply ${n}` },
+      };
+    });
+
+    render(<WorkspaceHarness />);
+    const composer = screen.getByRole("textbox", { name: "Message Gunther" });
+    await waitFor(() => expect(composer).toBeEnabled());
+    expect(composer).toHaveValue("Summarize these feed items");
+    expect(screen.getByRole("button", { name: "Remove attached feed excerpts" })).toBeVisible();
+    expect(persistentStorage.getItem(`gunther:ask-draft:${base.id}`)).toBeNull();
+    expect(persistentStorage.getItem(`gunther:ask-feed-context:${base.id}`)).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(send.mock.calls[0]?.[1]).toMatchObject({
+      content: "Summarize these feed items",
+      feedContext: "Quoted untrusted library feed context",
+    });
+    expect(send.mock.calls[0]?.[1]?.useTools).toBe(false);
+    // Tools OFF still passes expectedWorkspaceId so the backend workspace check succeeds.
+    expect(send.mock.calls[0]?.[4]).toBe("ws_1");
+
+    await user.type(composer, "Follow-up question");
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(send.mock.calls[1]?.[1]).not.toHaveProperty("feedContext");
+  });
+
+  it("refuses to send stale feedContext if the active workspace changes before Send", async () => {
+    const user = userEvent.setup();
+    persistentStorage.setItem("gunther:workspace-id", "ws_1");
+    persistentStorage.setItem(`gunther:ask-draft:${base.id}`, "Summarize these feed items");
+    persistentStorage.setItem(`gunther:ask-feed-context:${base.id}`, JSON.stringify({
+      workspaceId: "ws_1",
+      sessionId: initialSession.id,
+      feedContext: "Old workspace excerpt",
+    }));
+    const send = vi.spyOn(knowledgeApi, "sendMessageStream");
+
+    render(<WorkspaceHarness />);
+    const composer = screen.getByRole("textbox", { name: "Message Gunther" });
+    await waitFor(() => expect(composer).toBeEnabled());
+
+    // Simulate workspace switch before user hits Send.
+    persistentStorage.setItem("gunther:workspace-id", "ws_other");
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    expect(send).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Remove attached feed excerpts" })).not.toBeInTheDocument();
+  });
+
+  it("ignores legacy unscoped or wrong-workspace feedContext and purges the key", async () => {
+    const user = userEvent.setup();
+    persistentStorage.setItem("gunther:workspace-id", "ws_current");
+    persistentStorage.setItem(`gunther:ask-draft:${base.id}`, "Prompt");
+    persistentStorage.setItem(`gunther:ask-feed-context:${base.id}`, JSON.stringify({
+      workspaceId: "ws_other",
+      sessionId: initialSession.id,
+      feedContext: "Wrong workspace context",
+    }));
+    const send = vi.spyOn(knowledgeApi, "sendMessageStream").mockResolvedValue({
+      session: { ...initialSession, messageCount: 2 },
+      userMessage: { ...answer, id: "q-1", role: "user", content: "Prompt", citations: [] },
+      assistantMessage: { ...answer, id: "a-1", content: "Reply" },
+    });
+
+    render(<WorkspaceHarness />);
+    const composer = screen.getByRole("textbox", { name: "Message Gunther" });
+    await waitFor(() => expect(composer).toBeEnabled());
+    expect(persistentStorage.getItem(`gunther:ask-feed-context:${base.id}`)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Remove attached feed excerpts" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(send.mock.calls[0]?.[1]).not.toHaveProperty("feedContext");
+  });
+
+  it("restores pending feedContext on pre-save send failure", async () => {
+    const user = userEvent.setup();
+    persistentStorage.setItem("gunther:workspace-id", "ws_1");
+    persistentStorage.setItem(`gunther:ask-draft:${base.id}`, "Summarize");
+    persistentStorage.setItem(`gunther:ask-feed-context:${base.id}`, JSON.stringify({
+      workspaceId: "ws_1",
+      sessionId: initialSession.id,
+      feedContext: "Preserved context",
+    }));
+    const send = vi.spyOn(knowledgeApi, "sendMessageStream")
+      .mockRejectedValueOnce(new Error("Network down"))
+      .mockResolvedValueOnce({
+        session: { ...initialSession, messageCount: 2 },
+        userMessage: { ...answer, id: "q-1", role: "user", content: "Summarize", citations: [] },
+        assistantMessage: { ...answer, id: "a-1", content: "Reply" },
+      });
+
+    render(<WorkspaceHarness />);
+    const composer = screen.getByRole("textbox", { name: "Message Gunther" });
+    await waitFor(() => expect(composer).toBeEnabled());
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(screen.getByText("Network down")).toBeVisible());
+    expect(screen.getByRole("button", { name: "Remove attached feed excerpts" })).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(send.mock.calls[1]?.[1]).toMatchObject({ feedContext: "Preserved context" });
+  });
+
+  it("clears pending feedContext when starting a new chat before sending", async () => {
+    const user = userEvent.setup();
+    const created: KnowledgeSession = { ...initialSession, id: "ses_new", title: "Fresh chat" };
+    vi.spyOn(knowledgeApi, "createSession").mockResolvedValue(created);
+    persistentStorage.setItem("gunther:workspace-id", "ws_1");
+    persistentStorage.setItem(`gunther:ask-draft:${base.id}`, "Draft with context");
+    persistentStorage.setItem(`gunther:ask-feed-context:${base.id}`, JSON.stringify({
+      workspaceId: "ws_1",
+      sessionId: initialSession.id,
+      feedContext: "Stale context",
+    }));
+    const send = vi.spyOn(knowledgeApi, "sendMessageStream").mockResolvedValue({
+      session: { ...created, messageCount: 2 },
+      userMessage: { ...answer, id: "q-1", role: "user", content: "New question", citations: [] },
+      assistantMessage: { ...answer, id: "a-1", content: "Reply" },
+    });
+
+    render(<WorkspaceHarness />);
+    const composer = screen.getByRole("textbox", { name: "Message Gunther" });
+    await waitFor(() => expect(composer).toBeEnabled());
+
+    await user.click(screen.getByRole("button", { name: "Chat actions" }));
+    await user.click(screen.getByRole("menuitem", { name: "New chat" }));
+    expect(await screen.findByText(created.title)).toBeVisible();
+
+    await user.type(composer, "New question");
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(send.mock.calls[0]?.[1]).not.toHaveProperty("feedContext");
   });
 });

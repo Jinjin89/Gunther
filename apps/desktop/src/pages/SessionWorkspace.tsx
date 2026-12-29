@@ -42,6 +42,7 @@ import { ServiceUnavailableError, knowledgeApi } from "../api";
 import { lastAnswerChoice, MODELS_CHANGED_EVENT, readAnswerStyle, usableChoice, useDeviceChoice, useModelMenu, useWebSearch, WEB_SEARCH_HINT, type AskChoice } from "../models/askModel";
 import { SpeakerButton } from "../speech/SpeakerButton";
 import { readAloud } from "../speech/readAloud";
+import { saveBlob } from "../saveBlob";
 import { AnswerBody, AnswerGaps, AnswerHistory, LiveAnswer, citationNumbers, noSourcesNeeded, usedSkill } from "./AnswerBody";
 import { useAnswerRun, type ApprovalActions } from "./useAnswerRun";
 import { KeyResultsStatus } from "../keyResults/KeyResultsStatus";
@@ -294,9 +295,48 @@ const startupReads = Object.keys(readLabels) as StartupRead[];
 // The current session supplies the durable destination for a send.
 const sendReads = ["models", "settings"] as const;
 
+interface ScopedFeedContext {
+  workspaceId: string;
+  sessionId: string;
+  feedContext: string;
+}
+
+function readScopedFeedContext(key: string): ScopedFeedContext | null {
+  const raw = persistentStorage.getItem(key);
+  if (!raw) return null;
+  persistentStorage.removeItem(key);
+  try {
+    const parsed = JSON.parse(raw) as Partial<ScopedFeedContext>;
+    if (
+      typeof parsed?.workspaceId !== "string"
+      || typeof parsed?.sessionId !== "string"
+      || typeof parsed?.feedContext !== "string"
+      || !parsed.feedContext.trim()
+    ) {
+      return null;
+    }
+    const storedWorkspace = persistentStorage.getItem("gunther:workspace-id");
+    if (storedWorkspace && parsed.workspaceId !== storedWorkspace) return null;
+    return {
+      workspaceId: parsed.workspaceId,
+      sessionId: parsed.sessionId,
+      feedContext: parsed.feedContext,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty = false, sourceScopeSelected = false, visible = true, onFocusSources, onClearSources, chatActions, onNotify, onInspectSources, onInspectCitation, onOpenTrace, traceEnabled = false, onOnlineStatus, onWebStatus }: SessionWorkspaceProps) {
   const { activeId, activeSession, selectedMessageId, setSelectedMessageId } = chats;
   const [draft, setDraft] = useState("");
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const activeIdRef = useRef(activeId);
+  activeIdRef.current = activeId;
+  const [pendingFeedContext, setPendingFeedContext] = useState<ScopedFeedContext | null>(null);
+  const inFlightFeedContext = useRef<ScopedFeedContext | null>(null);
+  const prevActiveId = useRef<string | null>(null);
   // The skill chosen with `/`; it applies to the next message only.
   const [skill, setSkill] = useState<string | null>(null);
   // How deep a skill that has budgets (research) goes; Standard unless the reader says Deep.
@@ -358,6 +398,7 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
     readSession: knowledgeApi.session,
     onStart() { followTail.current = true; },
     onSaved(id, turn, fresh) {
+      inFlightFeedContext.current = null;
       if (fresh) chats.mergeSession(fresh, fresh.messages);
       else if (turn) chats.saveTurn(turn);
       if (turn && !turn.assistantMessage.context.pendingApproval) void chats.refreshBrief(id);
@@ -368,8 +409,18 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
       if (stopped) onNotify(stopped.message);
       if (message) {
         setDraft((current) => current || question);
+        const pendingCtx = inFlightFeedContext.current;
+        const currentDraft = draftRef.current.trim();
+        if (
+          pendingCtx
+          && pendingCtx.sessionId === activeIdRef.current
+          && (!currentDraft || currentDraft === question.trim())
+        ) {
+          setPendingFeedContext(pendingCtx);
+        }
         setError(message);
       }
+      inFlightFeedContext.current = null;
     },
   });
   const sending = pending !== null;
@@ -398,11 +449,14 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
   useEffect(() => {
     mounted.current = true;
     const askDraftKey = `gunther:ask-draft:${base.id}`;
+    const feedContextKey = `gunther:ask-feed-context:${base.id}`;
     const handedOff = persistentStorage.getItem(askDraftKey);
+    const scopedContext = readScopedFeedContext(feedContextKey);
     if (handedOff) {
       persistentStorage.removeItem(askDraftKey);
       setDraft(handedOff);
     }
+    if (scopedContext) setPendingFeedContext(scopedContext);
     loadWorkspace();
     const refreshReads = (...updated: StartupRead[]) => {
       for (const read of updated) {
@@ -431,12 +485,21 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
   useEffect(() => {
     followTail.current = true;
     setRenameOpen(false);
-  }, [activeId]);
+    if (prevActiveId.current && prevActiveId.current !== activeId) {
+      setPendingFeedContext(null);
+      inFlightFeedContext.current = null;
+    } else if (activeId && pendingFeedContext && pendingFeedContext.sessionId !== activeId) {
+      setPendingFeedContext(null);
+    }
+    prevActiveId.current = activeId;
+  }, [activeId, pendingFeedContext]);
   useEffect(() => {
     if (!chats.newSessionId) return;
     setDraft("");
     setSkill(null);
     setBudget("standard");
+    setPendingFeedContext(null);
+    inFlightFeedContext.current = null;
   }, [chats.newSessionId]);
 
   const patchSession = chats.patchSession;
@@ -462,7 +525,25 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
     if (!question || !canAsk || !activeSession) return;
     const skillUsed = again === undefined ? skill : retry?.skill ?? null;
     const budgeted = skillUsed !== null && (askSkills.find((item) => item.command === skillUsed)?.budgets.length ?? 0) > 1;
-    if (again === undefined) { setDraft(""); setSkill(null); setBudget("standard"); }
+    const matchingContext = again === undefined && !retry && pendingFeedContext?.sessionId === activeSession.id
+      ? pendingFeedContext
+      : null;
+    if (matchingContext) {
+      const currentWorkspace = persistentStorage.getItem("gunther:workspace-id");
+      if (currentWorkspace && matchingContext.workspaceId !== currentWorkspace) {
+        setPendingFeedContext(null);
+        inFlightFeedContext.current = null;
+        onNotify("The workspace changed. Choose the entries again in Feeds.");
+        return;
+      }
+    }
+    if (again === undefined) {
+      setDraft("");
+      setSkill(null);
+      setBudget("standard");
+      if (matchingContext) inFlightFeedContext.current = matchingContext;
+      setPendingFeedContext(null);
+    }
     setError(null);
     const session = activeSession;
     const chosen = askChoice.model && modelMenu?.models.length ? { model: askChoice.model, effort: askChoice.effort } : {};
@@ -474,10 +555,15 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
       ...(retry?.fixMessageId ? { fixMessageId: retry.fixMessageId } : {}),
     };
     // Retries inherit this chat's current grants, including any revocations since the interruption.
-    await sendAnswer(session.id, {
-      content: question, ...chosen, ...options, selectedSourceIds: sourceIds, focusChapterId: null,
-      useTools: access.tools, attachedFolderIds: access.attachedFolderIds, enabledMcpServerIds: access.enabledMcpIds,
-    });
+    await sendAnswer(
+      session.id,
+      {
+        content: question, ...chosen, ...options, selectedSourceIds: sourceIds, focusChapterId: null,
+        ...(matchingContext ? { feedContext: matchingContext.feedContext } : {}),
+        useTools: access.tools, attachedFolderIds: access.attachedFolderIds, enabledMcpServerIds: access.enabledMcpIds,
+      },
+      matchingContext?.workspaceId,
+    );
   };
 
   useImperativeHandle(chatActions, () => ({
@@ -572,15 +658,10 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
     }).join("\n\n---\n\n");
     const markdown = `# ${activeSession.title}\n\n- Library: ${base.title}\n- Chapter focus: ${chapter?.title ?? "None"}\n- Source scope: ${scope}\n- Exported: ${new Date().toISOString()}\n\n${transcript || "_This session has no messages yet._"}\n`;
     const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `${activeSession.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "gunther-session"}.md`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
-    onNotify("Session exported with its citation trail.");
+    const filename = `${activeSession.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "gunther-session"}.md`;
+    if (await saveBlob(blob, filename)) {
+      onNotify("Session exported with its citation trail.");
+    }
   };
 
   const currentChat = activeSession?.id === activeId ? activeSession : null;
@@ -647,9 +728,17 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
           {sending && (live ? <LiveAnswer state={live} /> : <div className="thinking-row"><span className="assistant-mark"><BrandMark size={14} busy /></span><span><i /><i /><i /></span><small>Working out what to look up…</small></div>)}
           {live?.pendingApproval && <AnswerTools live={live} actions={actions} disabled onNotify={onNotify} />}
         </div>
+        {pendingFeedContext && pendingFeedContext.sessionId === activeId && (
+          <div className="feed-ask-scope" style={{ paddingInline: "var(--gx-space-4, 16px)", marginBottom: 6 }}>
+            <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" onClick={() => setPendingFeedContext(null)}
+              title="Remove attached feed excerpts" aria-label="Remove attached feed excerpts">
+              Feed excerpts attached<X size={12} />
+            </button>
+          </div>
+        )}
         <Composer access={access} deciding={deciding}
           activeModel={modelMenu?.models.find((model) => model.ref === askChoice.model)}
-          picker={<ModelPicker menu={modelMenu} choice={askChoice} onChange={chooseModel} disabled={sending || Boolean(activeSession?.archived)} />} web={{ available: webSearch.available, enabled: webSearch.enabled, onChange: webSearch.setEnabled }} value={draft} sending={sending} sourceCount={sourceIds.length} sourceScopeEmpty={sourceScopeEmpty} sourceScopeSelected={sourceScopeSelected} readOnly={Boolean(activeSession?.archived)} ready={ready} allowDraft={activeSession !== null} offline={!online} skill={skill} onSkillChange={setSkill} budget={budget} onBudgetChange={setBudget} stopLabel={stopLabel} onChange={setDraft} onSend={() => void send()} onStop={stopResponse} onSources={onFocusSources} onClearSources={onClearSources} />
+          picker={<ModelPicker menu={modelMenu} choice={askChoice} onChange={chooseModel} disabled={sending || Boolean(activeSession?.archived)} />} web={{ available: webSearch.available, enabled: webSearch.enabled, onChange: webSearch.setEnabled }} value={draft} sending={sending} sourceCount={sourceIds.length} sourceScopeEmpty={sourceScopeEmpty} sourceScopeSelected={sourceScopeSelected} readOnly={Boolean(activeSession?.archived)} ready={ready} allowDraft={activeSession !== null} offline={!online} skill={skill} onSkillChange={setSkill} budget={budget} onBudgetChange={setBudget} stopLabel={stopLabel} onChange={(value) => { setDraft(value); if (!value.trim()) setPendingFeedContext(null); }} onSend={() => void send()} onStop={stopResponse} onSources={onFocusSources} onClearSources={onClearSources} />
       </section>
     </div>
   );

@@ -1,3 +1,5 @@
+import hashlib
+import json
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -14,6 +16,7 @@ from test_device_pairing import SIDECAR_HEADERS, create_pairing, exchange_pairin
 
 from gunther.database import create_database_engine
 from gunther.main import create_app
+from gunther.models import FeedGroup, FeedSubscription, ToolRun
 from gunther.pairing_exchange_guard import PairingExchangeGuard
 from gunther.service_settings import ServiceSettingsStore
 
@@ -107,6 +110,97 @@ OWNER_ONLY_ROUTES = {
     ("GET", "/api/usage/summary"): OwnerRoute(),
     ("GET", "/api/usage/recent"): OwnerRoute(),
     ("DELETE", "/api/usage"): OwnerRoute(),
+    ("GET", "/api/feeds/groups/{group_id}/brief"): (
+        OwnerRoute(200, path_params={"group_id": "all"})
+    ),
+    ("POST", "/api/feeds/groups/{group_id}/brief"): (
+        OwnerRoute(200, body={"language": "en"}, path_params={"group_id": "all"})
+    ),
+    ("POST", "/api/feeds/setup-plan"): (
+        OwnerRoute(409, body={"goal": "Track AI systems papers", "language": "en"})
+    ),
+    ("POST", "/api/feeds/groups/{group_id}/triage"): (
+        OwnerRoute(
+            404,
+            body={"itemIds": ["item_missing"], "language": "en"},
+            path_params={"group_id": "missing"},
+        )
+    ),
+    ("GET", "/api/feeds/catalog"): OwnerRoute(),
+    ("GET", "/api/feeds/groups"): OwnerRoute(),
+    ("GET", "/api/feeds/bridge"): OwnerRoute(),
+    ("GET", "/api/feeds/opml/export"): OwnerRoute(),
+    ("PUT", "/api/feeds/preferences"): OwnerRoute(body={}),
+    ("PUT", "/api/feeds/bridge"): OwnerRoute(body={}),
+    ("POST", "/api/feeds/groups"): OwnerRoute(body={"name": "Research"}),
+    ("POST", "/api/feeds/preview"): (
+        OwnerRoute(body={"adapter": "rss_atom", "config": {"url": "https://example.org/feed.xml"}})
+    ),
+    ("POST", "/api/feeds"): (
+        OwnerRoute(body={"adapter": "rss_atom", "config": {"url": "https://example.org/feed.xml"}})
+    ),
+    ("POST", "/api/feeds/bridge/test"): OwnerRoute(body={}),
+    ("POST", "/api/feeds/refresh"): OwnerRoute(),
+    ("POST", "/api/feeds/items/state"): (
+        OwnerRoute(body={"itemIds": ["missing"], "bookmarked": True})
+    ),
+    ("POST", "/api/feeds/items/translations"): (
+        OwnerRoute(body={"itemIds": ["missing"], "targetLanguage": "en"})
+    ),
+    ("POST", "/api/feeds/items/{item_id}/translation"): (
+        OwnerRoute(body={"targetLanguage": "en"})
+    ),
+    ("POST", "/api/feeds/items/{item_id}/reader"): OwnerRoute(body={}),
+    ("POST", "/api/feeds/items/{item_id}/image"): (
+        OwnerRoute(body={"url": "https://example.org/image.png"})
+    ),
+    ("POST", "/api/feeds/items/{item_id}/import"): OwnerRoute(body={}),
+    ("POST", "/api/feeds/items/ask"): OwnerRoute(body={"itemIds": ["missing"]}),
+    ("POST", "/api/feeds/opml/import"): (
+        OwnerRoute(body={"xml": "<opml version='2.0'><body /></opml>"})
+    ),
+    ("PATCH", "/api/feeds/groups/{group_id}"): OwnerRoute(body={"name": "Renamed"}),
+    ("PATCH", "/api/feeds/{subscription_id}"): OwnerRoute(body={"enabled": False}),
+    ("DELETE", "/api/feeds/groups/{group_id}"): OwnerRoute(),
+    ("DELETE", "/api/feeds/{subscription_id}"): OwnerRoute(),
+    ("GET", "/api/tools/runtime"): OwnerRoute(),
+    ("GET", "/api/tools/runs/{run_id}"): OwnerRoute(),
+    ("GET", "/api/tools/approvals"): OwnerRoute(),
+    ("GET", "/api/tools/folders"): OwnerRoute(),
+    ("GET", "/api/tools/commands"): OwnerRoute(),
+    ("GET", "/api/tools/mcp"): OwnerRoute(),
+    ("GET", "/api/tools/skills"): OwnerRoute(),
+    ("POST", "/api/tools/runtime/setup"): OwnerRoute(),
+    ("POST", "/api/tools/runtime/clear-cache"): OwnerRoute(),
+    ("POST", "/api/tools/runs/{run_id}/rerun"): OwnerRoute(),
+    ("POST", "/api/tools/approvals/{approval_id}/decision"): (
+        OwnerRoute(body={"decision": "reject", "expectedDigest": "0" * 64})
+    ),
+    ("POST", "/api/tools/batches/{batch_id}/undo"): OwnerRoute(),
+    ("POST", "/api/tools/folders"): (
+        OwnerRoute(body={"alias": "Docs", "rootPath": "/tmp/docs"})
+    ),
+    ("POST", "/api/tools/commands"): (
+        OwnerRoute(body={"name": "Tool", "executablePath": "/bin/echo"})
+    ),
+    ("POST", "/api/tools/mcp"): (
+        OwnerRoute(body={"name": "Server", "transport": "http", "url": "https://example.org/mcp"})
+    ),
+    ("POST", "/api/tools/mcp/{server_id}/test"): OwnerRoute(),
+    ("DELETE", "/api/tools/folders/{folder_id}"): OwnerRoute(),
+    ("DELETE", "/api/tools/commands/{command_id}"): OwnerRoute(),
+    ("DELETE", "/api/tools/mcp/{server_id}"): OwnerRoute(),
+    ("POST", "/api/sessions/{session_id}/approvals/{approval_id}/resume"): OwnerRoute(),
+    ("PATCH", "/api/sources/{source_id}/content"): (
+        OwnerRoute(
+            body={
+                "content": "Updated note content.",
+                "expectedContentHash": "0" * 64,
+                "expectedTitle": "A note",
+            }
+        )
+    ),
+    ("POST", "/api/sources/{source_id}/refresh-derived"): OwnerRoute(),
 }
 
 # Review the audience of each registration when adding or moving a route.
@@ -117,8 +211,13 @@ ROUTE_AUDIENCES = {
         ("GET", "/api/assertions"),
         ("PATCH", "/api/assertions/{assertion_id}/status"),
         ("GET", "/api/assets/{asset_id}"),
+        ("POST", "/api/auth/media-ticket"),
         ("POST", "/api/captures/assets"),
         ("POST", "/api/captures/web"),
+        ("GET", "/api/feeds"),
+        ("GET", "/api/feeds/items"),
+        ("GET", "/api/feeds/items/{item_id}/translation"),
+        ("GET", "/api/feeds/preferences"),
         ("GET", "/api/graph"),
         ("GET", "/api/health"),
         ("GET", "/api/inbox"),
@@ -199,6 +298,7 @@ ROUTE_AUDIENCES = {
         ("PATCH", "/api/sessions/{session_id}"),
         ("POST", "/api/sessions/{session_id}/answer/stop"),
         ("GET", "/api/sessions/{session_id}/answer/stream"),
+        ("GET", "/api/sessions/{session_id}/brief"),
         ("PATCH", "/api/sessions/{session_id}/brief"),
         ("POST", "/api/sessions/{session_id}/brief/refresh"),
         ("POST", "/api/sessions/{session_id}/file"),
@@ -219,6 +319,7 @@ ROUTE_AUDIENCES = {
         ("GET", "/api/sources/{source_id}/processing"),
         ("GET", "/api/sources/{source_id}/structure"),
         ("POST", "/api/sources/{source_id}/trash"),
+        ("GET", "/api/tools/runs/{run_id}/files/{name}"),
         ("GET", "/api/trash"),
         ("POST", "/api/trash/{kind}/{item_id}/restore"),
         ("GET", "/api/workspace/bootstrap"),
@@ -312,10 +413,15 @@ def test_devices_cannot_run_desktop_administration(desktop_and_gateway, monkeypa
 
     path_params = {
         "activity_id": "running",
+        "approval_id": "missing",
         "artifact_id": "missing",
+        "batch_id": "missing",
         "clip_id": "missing",
+        "command_id": "missing",
         "conversation_id": "missing",
         "device_id": "missing",
+        "folder_id": "missing",
+        "group_id": "missing",
         "index": "0",
         "item_id": library_id,
         "job_id": "missing",
@@ -324,9 +430,12 @@ def test_devices_cannot_run_desktop_administration(desktop_and_gateway, monkeypa
         "library_id": library_id,
         "message_id": "missing",
         "provider_id": "missing",
+        "server_id": "missing",
         "service_id": "missing",
         "session_id": "missing",
         "source_id": source_id,
+        "subscription_id": "missing",
+        "run_id": "missing",
     }
     source_path = f"/api/sources/{source_id}"
     routes = [
@@ -512,3 +621,107 @@ def test_startup_restores_only_unexpired_unused_pairing_windows(tmp_path: Path) 
         assert [pairing_id for pairing_id, _ in windows] == [active["pairingId"]]
         exchange_pairing(gateway, active)
         assert not guard.has_open_window()
+
+
+def test_paired_device_cannot_supply_feed_context_on_ask(desktop_and_gateway) -> None:
+    desktop, gateway = desktop_and_gateway
+    credential = exchange_pairing(gateway, create_pairing(desktop))
+    workspace = {"X-Gunther-Workspace-Id": str(credential["workspaceId"])}
+    bearer = {**workspace, "Authorization": f"Bearer {credential['accessToken']}"}
+
+    response = gateway.post(
+        "/api/sessions/ses_missing/messages/stream",
+        headers=bearer,
+        json={"content": "Summarize this.", "feedContext": '[{"title":"x"}]'},
+    )
+    assert response.status_code == 403
+
+
+def test_paired_device_feed_redaction_and_unpublished_tool_file_denial(
+    desktop_and_gateway,
+) -> None:
+    desktop, gateway = desktop_and_gateway
+    credential = exchange_pairing(gateway, create_pairing(desktop))
+    workspace = {"X-Gunther-Workspace-Id": str(credential["workspaceId"])}
+    bearer = {**workspace, "Authorization": f"Bearer {credential['accessToken']}"}
+
+    secret = "secret-token-123"
+    poll_url = f"https://feeds.example.org/rss?token={secret}"
+    run_id = "run_unpublished"
+    payload = b"private tool output"
+    digest = hashlib.sha256(payload).hexdigest()
+
+    sessions = desktop.app.state.knowledge_service.sessions
+    with sessions() as db:
+        db.add(FeedGroup(id="grp_private", name="Private group", name_key="private group"))
+        db.flush()
+        db.add(
+            FeedSubscription(
+                id="sub_private",
+                adapter="rss_atom",
+                category="articles",
+                group_id="grp_private",
+                title=f"Feed {poll_url}",
+                config_json=json.dumps({"url": poll_url}),
+                config_fingerprint="a" * 64,
+                site_url=poll_url,
+                final_url=poll_url,
+                last_error=f"failed fetching {poll_url}",
+                last_status="error",
+            )
+        )
+        db.add(
+            ToolRun(
+                id=run_id,
+                tool_name="python",
+                origin_kind="python",
+                status="completed",
+                output_manifest_json=json.dumps(
+                    [
+                        {
+                            "name": "out.txt",
+                            "runId": run_id,
+                            "sha256": digest,
+                            "sizeBytes": len(payload),
+                            "mediaType": "text/plain",
+                        }
+                    ]
+                ),
+            )
+        )
+        db.commit()
+
+    runs_dir = desktop.app.state.settings.assets_dir.parent / "runs"
+    out_path = runs_dir / run_id / "outputs" / "out.txt"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(payload)
+
+    # Paired device cannot scope feeds by desktop-only groupId.
+    group_res = gateway.get("/api/feeds/items", params={"groupId": "missing"}, headers=bearer)
+    assert group_res.status_code == 403
+
+    # Paired device gets redacted subscription metadata with no secret URL, group, or error text.
+    feeds_res = gateway.get("/api/feeds", headers=bearer)
+    assert feeds_res.status_code == 200
+    assert secret not in feeds_res.text
+    rows = feeds_res.json()
+    assert len(rows) == 1
+    assert rows[0]["config"] == {}
+    assert rows[0]["siteUrl"] is None
+    assert rows[0]["finalUrl"] is None
+    assert rows[0]["lastError"] is None
+    assert rows[0]["groupId"] is None
+    assert rows[0]["groupName"] is None
+
+    # Cache-only translation lookup works on paired device without calling a model.
+    trans_res = gateway.get(
+        "/api/feeds/items/missing/translation",
+        params={"scope": "card", "targetLanguage": "en"},
+        headers=bearer,
+    )
+    assert trans_res.status_code == 404
+
+    # Paired device cannot download an unpublished completed tool output file.
+    file_res = gateway.get(f"/api/tools/runs/{run_id}/files/out.txt", headers=bearer)
+    assert file_res.status_code == 403
+    assert gateway.get("/api/tools/runs/missing/files/out.txt", headers=bearer).status_code == 404

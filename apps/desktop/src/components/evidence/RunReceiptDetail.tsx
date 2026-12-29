@@ -61,7 +61,7 @@ function OutputFile({ file, runId, onNotify }: {
     setBusy(true);
     setError(false);
     try {
-      saveBlob(await toolsApi.downloadDeliverable(runId, name), name);
+      await saveBlob(await toolsApi.downloadDeliverable(runId, name), name);
     } catch {
       setError(true);
       onNotify?.(`Could not download ${name}.`);

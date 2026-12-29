@@ -2,6 +2,7 @@ name: Product quality
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -13,10 +14,42 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  backend-and-desktop-web:
-    name: Backend, desktop web, and real-browser journey
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+  changes:
+    name: Detect changed areas
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      mobile: ${{ steps.filter.outputs.mobile }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: filter
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "mobile=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base='${{ github.event.pull_request.base.sha }}'
+            head='${{ github.event.pull_request.head.sha }}'
+          else
+            base='${{ github.event.before }}'
+            head='${{ github.sha }}'
+          fi
+          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] \
+            || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            echo "mobile=true" >> "$GITHUB_OUTPUT"
+          elif git diff --name-only "$base" "$head" | grep -Eq '^(apps/mobile/|packages/contracts/|\.github/workflows/quality\.yml$)'; then
+            echo "mobile=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "mobile=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  lint:
+    name: Lint, type-check, and script checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -28,29 +61,121 @@ jobs:
         with:
           enable-cache: true
           cache-local-path: ${{ github.workspace }}/.uv-cache
+          cache-dependency-glob: "apps/backend/uv.lock"
           python-version: "3.12"
       - name: Install JavaScript dependencies exactly
         run: npm ci
       - name: Lint and type-check
         run: npm run lint
-      - name: Test backend
-        run: npm run test:backend
-      - name: Test desktop
-        run: npm run test:desktop
-      - name: Build production desktop web bundle
-        run: npm run build:desktop:web
-      - name: Validate release scripts
+      - name: Validate release and smoke scripts
         run: |
           node --check scripts/build-backend-sidecar.mjs
           node --check scripts/smoke_desktop_ui.mjs
           node --test scripts/build-step.test.mjs scripts/parser-inputs.test.mjs
+
+  backend-tests:
+    name: Backend tests and Linux containment runner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          enable-cache: true
+          cache-local-path: ${{ github.workspace }}/.uv-cache
+          cache-dependency-glob: "apps/backend/uv.lock"
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/gunther-runner
+      - name: Build and verify Linux containment runner
+        run: |
+          set -eu
+          uname -r
+          cat /sys/kernel/security/lsm 2>/dev/null || true
+          cargo build --locked --release --manifest-path tools/gunther-runner/Cargo.toml
+          cargo test --locked --manifest-path tools/gunther-runner/Cargo.toml
+          env GUNTHER_DESKTOP_SIDECAR=1 UV_CACHE_DIR=.uv-cache uv run --frozen --project apps/backend pytest -q apps/backend/tests/test_actions_runtime.py::test_selftest
+      - name: Run backend test suite
+        run: env GUNTHER_DESKTOP_SIDECAR=1 UV_CACHE_DIR=.uv-cache uv run --frozen --project apps/backend pytest -q apps/backend
+
+  desktop-web:
+    name: Desktop web tests and production build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          package-manager-cache: false
+      - name: Install JavaScript dependencies exactly
+        run: npm ci
+      - name: Test desktop web
+        run: npm run test:desktop
+      - name: Build production desktop web bundle
+        run: npx -w @gunther/desktop vite build
+
+  desktop-rust:
+    name: Desktop Tauri Rust check and unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+      - name: Install Linux WebKitGTK and AppIndicator dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+            librsvg2-dev libxdo-dev libssl-dev patchelf file
+      - name: Create placeholder build inputs for Tauri codegen
+        run: |
+          mkdir -p apps/desktop/dist apps/backend/.pyinstaller/dist
+          printf '<!doctype html><title>CI</title>\n' > apps/desktop/dist/index.html
+          printf '#!/bin/sh\nexit 0\n' > apps/backend/.pyinstaller/dist/gunther-backend
+          chmod +x apps/backend/.pyinstaller/dist/gunther-backend
+      - name: Check and test desktop Rust library
+        run: |
+          cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets
+          cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --no-default-features --lib
+
+  desktop-smoke:
+    name: Real-browser Chrome journey
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          package-manager-cache: false
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          enable-cache: true
+          cache-local-path: ${{ github.workspace }}/.uv-cache
+          cache-dependency-glob: "apps/backend/uv.lock"
+          python-version: "3.12"
+      - name: Install JavaScript dependencies exactly
+        run: npm ci
+      - name: Sync backend environment
+        run: env UV_CACHE_DIR=.uv-cache uv sync --frozen --project apps/backend
+      - name: Verify headless Chrome is available
+        run: command -v google-chrome || command -v chromium
       - name: Exercise the complete product journey in Chrome
-        run: npm run smoke:desktop-ui
+        run: node scripts/smoke_desktop_ui.mjs --allow-write --skip-typecheck
 
   mobile:
     name: Flutter analysis, tests, and Android package
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
+    needs: changes
+    if: needs.changes.outputs.mobile == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: apps/mobile
@@ -77,9 +202,9 @@ jobs:
 
   macos-native-candidate:
     name: macOS native candidate
-    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -91,6 +216,7 @@ jobs:
         with:
           enable-cache: true
           cache-local-path: ${{ github.workspace }}/.uv-cache
+          cache-dependency-glob: "apps/backend/uv.lock"
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2

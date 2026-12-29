@@ -1184,3 +1184,308 @@ def test_https_connection_pins_tcp_ip_but_uses_hostname_for_tls(monkeypatch) -> 
     assert captured["tcp"][0] == (PUBLIC_IP, 443)  # type: ignore[index]
     assert captured["tls"] == (raw_socket, "example.com")
     assert connection.sock is wrapped_socket
+
+
+@pytest.mark.parametrize("url", [
+    "http://198.18.0.1/",
+    "https://198.19.255.254/",
+    "http://198.18.0.1/feed.xml",
+])
+def test_literal_fake_ip_urls_are_always_rejected(
+    url: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        web_capture.urllib.request,
+        "getproxies",
+        lambda: {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"},
+    )
+    policy = PublicWebUrlPolicy(FakeResolver(), use_system_proxy=True)
+    with pytest.raises(web_capture.WebCaptureValidationError):
+        policy.resolve(url)
+
+
+def test_fake_ip_dns_answer_is_allowed_for_public_domains(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(web_capture.urllib.request, "getproxies", lambda: {})
+    resolver = FakeResolver({"example.com": ["198.18.0.42", "198.19.1.7"]})
+    target = PublicWebUrlPolicy(resolver).resolve("https://example.com/rss")
+    assert target.address == "198.18.0.42"
+    assert target.addresses == ("198.18.0.42", "198.19.1.7")
+    assert target.via_proxy is False
+
+
+@pytest.mark.parametrize("private_ip", [
+    "127.0.0.1",
+    "10.0.0.1",
+    "172.16.0.1",
+    "192.168.1.1",
+    "169.254.169.254",
+    "::1",
+    "fe80::1",
+    "fc00::1",
+])
+def test_fake_ip_does_not_allow_private_or_metadata_dns_answers(
+    private_ip: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(web_capture.urllib.request, "getproxies", lambda: {})
+    resolver = FakeResolver({"example.com": ["198.18.0.42", private_ip]})
+    with pytest.raises(web_capture.WebCaptureValidationError):
+        PublicWebUrlPolicy(resolver).resolve("https://example.com/rss")
+
+
+def test_system_proxy_lookup_and_bypass(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        web_capture.urllib.request, "proxy_bypass", lambda host: host == "direct.example",
+    )
+    monkeypatch.setattr(
+        web_capture.urllib.request,
+        "getproxies",
+        lambda: {"https": "http://127.0.0.1:7890", "all": "http://127.0.0.1:7891"},
+    )
+    assert web_capture.system_proxy_for("https", "example.com") == "http://127.0.0.1:7890"
+    assert web_capture.system_proxy_for("http", "example.com") == "http://127.0.0.1:7891"
+    assert web_capture.system_proxy_for("https", "direct.example") is None
+    assert web_capture.system_proxy_for("ftp", "example.com") is None
+
+    monkeypatch.setattr(
+        web_capture.urllib.request, "getproxies", lambda: {"https": "socks5://127.0.0.1:7890"},
+    )
+    monkeypatch.setattr(web_capture, "_socks_proxy_supported", lambda: False)
+    with pytest.raises(web_capture.WebCaptureValidationError, match="SOCKS proxy"):
+        web_capture.system_proxy_for("https", "example.com")
+    monkeypatch.setattr(web_capture, "_socks_proxy_supported", lambda: True)
+    assert web_capture.system_proxy_for("https", "example.com") == "socks5://127.0.0.1:7890"
+
+    # macOS _scproxy separate "socks" key (with or without scheme).
+    monkeypatch.setattr(
+        web_capture.urllib.request, "getproxies", lambda: {"socks": "http://127.0.0.1:7891"},
+    )
+    monkeypatch.setattr(web_capture, "_socks_proxy_supported", lambda: False)
+    with pytest.raises(web_capture.WebCaptureValidationError, match="SOCKS proxy"):
+        web_capture.system_proxy_for("https", "example.com")
+    monkeypatch.setattr(web_capture, "_socks_proxy_supported", lambda: True)
+    assert web_capture.system_proxy_for("https", "example.com") == "socks5h://127.0.0.1:7891"
+
+    # When HTTP/HTTPS proxy is also present alongside macOS "socks", HTTP/HTTPS wins.
+    monkeypatch.setattr(
+        web_capture.urllib.request,
+        "getproxies",
+        lambda: {"https": "http://127.0.0.1:7890", "socks": "http://127.0.0.1:7891"},
+    )
+    monkeypatch.setattr(web_capture, "_socks_proxy_supported", lambda: False)
+    assert web_capture.system_proxy_for("https", "example.com") == "http://127.0.0.1:7890"
+
+
+def test_policy_routes_public_domains_via_system_proxy_without_dns_but_keeps_url_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(web_capture.urllib.request, "proxy_bypass", lambda _host: False)
+    monkeypatch.setattr(
+        web_capture.urllib.request,
+        "getproxies",
+        lambda: {"https": "http://127.0.0.1:7890"},
+    )
+    resolver = FakeResolver()
+    proxied = PublicWebUrlPolicy(resolver, use_system_proxy=True).resolve("https://example.com/feed")
+    assert proxied.via_proxy is True
+    assert proxied.address == ""
+    assert proxied.addresses == ()
+    assert resolver.calls == []
+
+    direct = PublicWebUrlPolicy(resolver, use_system_proxy=False).resolve("https://example.com/feed")
+    assert direct.via_proxy is False
+    assert direct.address == PUBLIC_IP
+    assert resolver.calls == [("example.com", 443)]
+
+    for unsafe in (
+        "http://127.0.0.1/",
+        "https://localhost/",
+        "https://printer.local/",
+        "https://service.internal/",
+        "https://router.home.arpa/",
+        "https://198.18.0.1/",
+        "https://example.com:8443/",
+        "https://user:pass@example.com/",
+    ):
+        with pytest.raises(web_capture.WebCaptureValidationError):
+            PublicWebUrlPolicy(resolver, use_system_proxy=True).resolve(unsafe)
+
+
+def test_fetcher_via_proxy_enforces_limits_gzip_redirects_and_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    monkeypatch.setattr(web_capture.urllib.request, "proxy_bypass", lambda _host: False)
+    monkeypatch.setattr(
+        web_capture.urllib.request,
+        "getproxies",
+        lambda: {"https": "http://127.0.0.1:7890"},
+    )
+    target = PublicWebUrlPolicy(FakeResolver(), use_system_proxy=True).resolve(
+        "https://example.com/feed",
+    )
+    with pytest.raises(WebCaptureFetchError, match="disabled"):
+        PinnedHttpFetcher(use_system_proxy=False).fetch(target, timeout_seconds=5.0)
+
+    captured_kwargs: list[dict[str, object]] = []
+    payload = b"<rss>ok</rss>"
+    wire = gzip.compress(payload)
+    next_response = [
+        httpx.Response(
+            200,
+            headers={
+                "Content-Type": "application/xml",
+                "Content-Encoding": "gzip",
+                "Content-Length": str(len(wire)),
+            },
+            stream=httpx.ByteStream(wire),
+        )
+    ]
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            captured_kwargs.append(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def stream(self, method: str, url: str, headers: dict[str, str]):
+            assert method == "GET"
+            assert url == "https://example.com/feed"
+            assert headers["Accept-Encoding"] == "gzip, deflate"
+            resp = next_response[0]
+
+            class Ctx:
+                def __enter__(self_inner):
+                    return resp
+
+                def __exit__(self_inner, *_args):
+                    return False
+
+            return Ctx()
+
+    monkeypatch.setattr(web_capture.httpx, "Client", FakeClient)
+    fetcher = PinnedHttpFetcher(use_system_proxy=True)
+    result = fetcher.fetch(target, timeout_seconds=5.0, accept="application/xml")
+    assert result.status == 200
+    assert result.body == payload
+    assert captured_kwargs[0]["proxy"] == "http://127.0.0.1:7890"
+    assert captured_kwargs[0]["follow_redirects"] is False
+    assert captured_kwargs[0]["trust_env"] is False
+
+    # 3xx redirect returns header-only so caller validates next hop through policy.
+    next_response[0] = httpx.Response(
+        302,
+        headers={"Location": "http://127.0.0.1/admin"},
+        stream=httpx.ByteStream(b"should not be read"),
+    )
+    redir = fetcher.fetch(target, timeout_seconds=5.0)
+    assert redir.status == 302
+    assert redir.header("location") == "http://127.0.0.1/admin"
+    assert redir.body == b""
+
+    # Oversize body is rejected with WebCaptureTooLargeError.
+    next_response[0] = httpx.Response(
+        200,
+        headers={"Content-Type": "text/plain", "Content-Length": "100"},
+        stream=httpx.ByteStream(b"x" * 100),
+    )
+    from dataclasses import replace
+
+    with pytest.raises(WebCaptureTooLargeError):
+        fetcher.fetch(
+            replace(target, max_wire_bytes=16, max_response_bytes=16), timeout_seconds=5.0,
+        )
+
+    # httpx timeouts map to WebCaptureTimeoutError.
+    class TimeoutClient(FakeClient):
+        def stream(self, method: str, url: str, headers: dict[str, str]):
+            raise httpx.ReadTimeout("slow")
+
+    monkeypatch.setattr(web_capture.httpx, "Client", TimeoutClient)
+    with pytest.raises(WebCaptureTimeoutError):
+        fetcher.fetch(target, timeout_seconds=5.0)
+
+
+@pytest.mark.parametrize("url", [
+    "http://0xc6.18.0.1/",
+    "https://0306.022.0.1/",
+    "http://3323068417/",
+    "http://198.18.1/",
+    "http://0x7f.0.0.1/",
+    "http://0xc6.0x12.0x0.0x1/",
+])
+def test_noncanonical_numeric_ip_literals_are_rejected_before_proxy_or_dns(
+    url: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(web_capture.urllib.request, "proxy_bypass", lambda _host: False)
+    monkeypatch.setattr(
+        web_capture.urllib.request,
+        "getproxies",
+        lambda: {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"},
+    )
+    resolver = FakeResolver()
+    with pytest.raises(web_capture.WebCaptureValidationError):
+        PublicWebUrlPolicy(resolver, use_system_proxy=True).resolve(url)
+    assert resolver.calls == []
+
+
+def test_httpx_raw_stream_yields_uncoalesced_and_closes_on_cancel() -> None:
+    import threading
+
+    closed = []
+
+    class FakeResponse:
+        status_code = 200
+        headers = web_capture.httpx.Headers({"Content-Type": "text/plain"})
+
+        def close(self) -> None:
+            closed.append(True)
+
+    stop = threading.Event()
+    chunks = iter([b"first", b"second"])
+    stream = web_capture._HttpxRawStream(
+        FakeResponse(), chunks, deadline=time.monotonic() + 5.0, stop_event=stop,
+    )
+    # Must yield the first small chunk immediately without waiting to fill 64 KiB.
+    assert stream.read(64) == b"first"
+    stop.set()
+    with pytest.raises(WebCaptureFetchError, match="stopped"):
+        stream.read(64)
+    assert closed == [True]
+
+    closed.clear()
+    expired = web_capture._HttpxRawStream(
+        FakeResponse(), iter([b"late"]), deadline=time.monotonic() - 1.0,
+    )
+    with pytest.raises(WebCaptureTimeoutError):
+        expired.read(64)
+    assert closed == [True]
+
+
+def test_app_log_suppresses_httpx_info_request_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+    import logging
+
+    from gunther import app_log
+
+    httpx_logger = logging.getLogger("httpx")
+    prev_level = httpx_logger.level
+    prev_configured = app_log._configured
+    root = logging.getLogger()
+    prev_handlers = list(root.handlers)
+    try:
+        httpx_logger.setLevel(logging.INFO)
+        app_log._configured = False
+        app_log.configure(None)
+        assert httpx_logger.level == logging.WARNING
+        assert logging.getLogger("httpcore").level == logging.WARNING
+    finally:
+        app_log._configured = prev_configured
+        httpx_logger.setLevel(prev_level)
+        for handler in list(root.handlers):
+            if handler not in prev_handlers:
+                root.removeHandler(handler)
+                handler.close()

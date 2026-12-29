@@ -742,7 +742,7 @@ def test_bundled_catalog_is_unique_bilingual_and_matches_the_registered_adapters
     assert entries and entries is load_catalog()
     assert len({entry.id for entry in entries}) == len(entries)
     assert {entry.domain for entry in entries} == {
-        "medicine", "research_ai", "finance_macro", "chinese_finance_tech",
+        "medicine", "research_ai", "finance_macro", "chinese_finance_tech", "trending",
     }
     for entry in entries:
         assert catalog_by_id(entry.id) is entry

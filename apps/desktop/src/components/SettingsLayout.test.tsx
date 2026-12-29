@@ -80,7 +80,7 @@ describe("Feeds settings", () => {
   const saved = { url: "http://127.0.0.1:1200", hasAccessKey: true, accessKeyHint: "6789", radarEnabled: true };
 
   beforeEach(() => {
-    vi.mocked(feedsApi.getPreferences).mockResolvedValue({ displayMode: "original", readingLanguage: "zh" });
+    vi.mocked(feedsApi.getPreferences).mockResolvedValue({ displayMode: "original", readingLanguage: "zh", viewMode: "magazine" });
     vi.mocked(feedsApi.savePreferences).mockReset();
     bridge.getBridgeSettings.mockResolvedValue(saved);
     bridge.saveBridgeSettings.mockReset();
@@ -90,7 +90,7 @@ describe("Feeds settings", () => {
   it("saves bilingual mode and the target language for the active workspace", async () => {
     const user = userEvent.setup();
     const onNotify = vi.fn();
-    const preferences = { displayMode: "bilingual", readingLanguage: "en" } as const;
+    const preferences = { displayMode: "bilingual", readingLanguage: "en", viewMode: "magazine" } as const;
     vi.mocked(feedsApi.savePreferences).mockResolvedValue(preferences);
     render(<FeedsSettings workspaceId="desk" onNotify={onNotify} />);
 
@@ -100,7 +100,10 @@ describe("Feeds settings", () => {
     await user.selectOptions(screen.getByLabelText("Target language"), "English");
     await user.click(screen.getByRole("button", { name: "Save reading preferences" }));
 
-    expect(feedsApi.savePreferences).toHaveBeenCalledWith(preferences, "desk");
+    expect(feedsApi.savePreferences).toHaveBeenCalledWith({
+      displayMode: "bilingual",
+      readingLanguage: "en",
+    }, "desk");
     expect(onNotify).toHaveBeenCalledWith("Reading preferences saved.");
   });
 

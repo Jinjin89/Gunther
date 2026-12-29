@@ -1228,3 +1228,37 @@ def test_schema_complexity_and_orphan_write_recovery(ctx):
         assert reconcile_abandoned_intents(db, ctx.store) == 0
         assert db.get(ToolRun, write).status == "uncertain"
         assert db.get(ToolRun, read).status == "running"
+
+
+def test_mcp_http_client_uses_system_proxy_without_corrupting_host(monkeypatch):
+    import gunther.tools.mcp_client as mcp_mod
+    from gunther import web_capture
+
+    monkeypatch.setattr(web_capture.urllib.request, "proxy_bypass", lambda _host: False)
+    monkeypatch.setattr(
+        web_capture.urllib.request,
+        "getproxies",
+        lambda: {"https": "http://127.0.0.1:7890"},
+    )
+    captured: dict[str, object] = {}
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            captured["client"] = kwargs
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(mcp_mod.httpx, "Client", FakeClient)
+    client = McpClient(url="https://mcp.example.org/endpoint", token="secret")
+    with client.connect() as http:
+        assert http.url.host == "mcp.example.org"
+        assert str(http.url) == "https://mcp.example.org/endpoint"
+        assert "Host" not in http.headers
+        assert "sni_hostname" not in http.extensions
+    assert captured["client"]["proxy"] == "http://127.0.0.1:7890"
+    assert captured["client"]["trust_env"] is False
+    assert captured["client"]["follow_redirects"] is False

@@ -153,7 +153,8 @@ def pair_reader(client):
 
 def category_counts(**values):
     return {
-        "articles": 0, "news": 0, "papers": 0, "media": 0, "discussions": 0, "releases": 0,
+        "articles": 0, "news": 0, "papers": 0, "trending": 0, "media": 0,
+        "discussions": 0, "releases": 0,
         **values,
     }
 
@@ -1434,8 +1435,10 @@ def test_import_captures_once_files_inbox_and_tracks_trash_visibility(client, mo
         "itemIds": [item["id"]], "knowledgeBaseId": base,
     }).raise_for_status().json()
     assert handoff["sourceIds"] == [source_id] and handoff["urls"] == [PAPER]
-    assert handoff["prompt"].startswith("Summarize this article and highlight its key findings.")
-    assert item["title"] in handoff["prompt"] and PAPER in handoff["prompt"]
+    assert handoff["prompt"] == "Summarize this article and highlight its key findings."
+    assert item["title"] not in handoff["prompt"] and PAPER not in handoff["prompt"]
+    assert item["title"] in handoff["feedContext"]
+    assert PAPER.replace("://", "∶//") in handoff["feedContext"]
     client.post(f"/api/sources/{source_id}/trash").raise_for_status()
     assert page(client, tab="all")["items"][0]["libraryMatches"] == []
     assert client.post(path, json={}).status_code == 409
@@ -1454,7 +1457,9 @@ def test_opml_is_local_deduplicated_and_safe(client):
     assert sub["refreshIntervalMinutes"] == 0 and sub["category"] == "articles"
     exported = client.get("/api/feeds/opml/export")
     assert exported.headers["content-type"].startswith("application/xml")
-    assert parse_opml(exported.text) == [{"url": FEED, "title": "Arts & Sciences"}]
+    assert parse_opml(exported.text) == [
+        {"url": FEED, "title": "Arts & Sciences", "group_name": "Group"},
+    ]
     repeated = client.post("/api/feeds/opml/import", json={"xml": exported.text}).json()
     assert repeated["added"] == 0 and repeated["existing"] == 1
     assert client.post("/api/feeds/opml/import", json={
@@ -1853,10 +1858,11 @@ def test_ask_preserves_question_quotes_publisher_data_and_selects_one_source(cli
     ids = [item["id"] for item in items]
     result = client.post("/api/feeds/items/ask", json={"itemIds": ids}).raise_for_status().json()
     assert result["sourceIds"] == ["first"]
-    assert result["prompt"].startswith("Summarize these articles and compare their main findings.")
+    assert result["prompt"] == "Summarize these articles and compare their main findings."
     assert "https://unselected" not in result["prompt"]
-    assert "External article references" in result["prompt"]
-    assert json.loads(result["prompt"].splitlines()[-2])["title"].startswith('Quoted "title"')
+    assert "https://unselected" not in result["feedContext"]
+    assert json.loads(result["feedContext"])[0]["title"].startswith('Quoted "title"')
     question = "Compare their methods."
     custom = client.post("/api/feeds/items/ask", json={"itemIds": ids, "prompt": question}).json()
-    assert custom["prompt"].splitlines()[0] == question
+    assert custom["prompt"] == question
+    assert json.loads(custom["feedContext"])[0]["title"].startswith('Quoted "title"')

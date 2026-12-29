@@ -903,6 +903,8 @@ class CreateSessionMessageInput(ApiModel):
     skill: str | None = Field(default=None, max_length=40)
     # Which of the skill's budgets to use; its first when left out.
     budget: Literal["standard", "deep"] | None = None
+    # Server-built untrusted feed excerpts and related links (never enters given_urls).
+    feed_context: str | None = Field(default=None, max_length=16_000)
 
 
 class AskSkillOut(ApiModel):
@@ -2333,17 +2335,20 @@ class HomeSearchResponseOut(ApiModel):
 
 FeedAdapterKind = Literal[
     "rss_atom", "page_links", "sitemap", "rsshub", "arxiv", "pubmed", "web_watch",
-    "europe_pmc", "openalex", "sec_edgar",
+    "europe_pmc", "openalex", "sec_edgar", "google_news", "trending",
 ]
 FeedPreviewAdapterKind = Literal["auto", FeedAdapterKind]
-FeedCategory = Literal["articles", "news", "papers", "media", "discussions", "releases"]
+FeedCategory = Literal["articles", "news", "papers", "trending", "media", "discussions", "releases"]
 FeedItemState = Literal["unread", "read", "dismissed"]
 FeedTargetLanguage = Literal["zh", "en"]
 FeedDisplayMode = Literal["original", "bilingual", "translated"]
+FeedViewMode = Literal["magazine", "split"]
+FeedRetryKind = Literal["publisher", "automatic"]
+FeedHeatKind = Literal["points", "comments", "replies", "upvotes", "searches", "views"]
 FeedDepth = Literal["unknown", "link", "snippet", "summary", "abstract", "body", "record"]
 FeedReaderCapability = Literal["none", "web", "arxiv_html", "pmc_jats"]
 FeedReaderPolicy = Literal["manual", "on_open"]
-FeedDomain = Literal["medicine", "research_ai", "finance_macro", "chinese_finance_tech"]
+FeedDomain = Literal["medicine", "research_ai", "finance_macro", "chinese_finance_tech", "trending"]
 FeedAuthority = Literal["primary", "journal", "index", "newsroom"]
 FeedRunMark = Literal["strong", "em", "code", "sub", "sup"]
 
@@ -2435,12 +2440,76 @@ class FeedArticleTranslationInput(ApiModel):
 class FeedPreferencesOut(ApiModel):
     reading_language: FeedTargetLanguage | None = None
     display_mode: FeedDisplayMode = "original"
+    view_mode: FeedViewMode = "magazine"
 
 
 class FeedPreferencesInput(ApiModel):
     reading_language: FeedTargetLanguage | None = None
     display_mode: FeedDisplayMode | None = None
+    view_mode: FeedViewMode | None = None
     clear_reading_language: bool = False
+
+
+class FeedGroupOut(ApiModel):
+    id: str
+    name: str
+    position: int = 0
+    knowledge_base_id: str | None = None
+    library_title: str | None = None
+    focus: str | None = None
+    subscription_count: int = 0
+    unread_count: int = 0
+    error_count: int = 0
+    created_at: datetime
+
+
+class FeedGroupCreateInput(ApiModel):
+    name: str
+    knowledge_base_id: str | None = Field(default=None, max_length=160)
+    focus: str | None = Field(default=None, max_length=500)
+
+    @model_validator(mode="after")
+    def check_name(self) -> "FeedGroupCreateInput":
+        trimmed = self.name.strip()
+        if not 1 <= len(trimmed) <= 80:
+            raise ValueError("Enter a group name between 1 and 80 characters.")
+        self.name = trimmed
+        if self.focus is not None:
+            self.focus = self.focus.strip() or None
+        return self
+
+
+class FeedGroupUpdateInput(ApiModel):
+    name: str | None = None
+    position: int | None = Field(default=None, ge=0)
+    knowledge_base_id: str | None = Field(default=None, max_length=160)
+    clear_knowledge_base: bool = False
+    focus: str | None = Field(default=None, max_length=500)
+    clear_focus: bool = False
+
+    @model_validator(mode="after")
+    def check_fields(self) -> "FeedGroupUpdateInput":
+        if self.name is not None:
+            trimmed = self.name.strip()
+            if not 1 <= len(trimmed) <= 80:
+                raise ValueError("Enter a group name between 1 and 80 characters.")
+            self.name = trimmed
+        if self.clear_knowledge_base and self.knowledge_base_id is not None:
+            raise ValueError("Choose a library or clear it.")
+        if self.clear_focus and self.focus is not None:
+            raise ValueError("Enter a focus note or clear it.")
+        if self.focus is not None:
+            self.focus = self.focus.strip() or None
+        return self
+
+
+class FeedTrendingOut(ApiModel):
+    rank: int | None = None
+    heat_label: str | None = None
+    heat_value: int | float | None = None
+    heat_kind: FeedHeatKind | None = None
+    discussion_url: str | None = None
+    related_links: list[FeedInlineLinkOut] = Field(default_factory=list, max_length=4)
 
 
 class FeedCatalogEntryOut(ApiModel):
@@ -2495,19 +2564,32 @@ class FeedSubscriptionInput(ApiModel):
     config: dict[str, Any]
     catalog_id: str | None = Field(default=None, max_length=120)
     domain: FeedDomain | None = None
+    group_id: str | None = Field(default=None, max_length=40)
+    create_group: FeedGroupCreateInput | None = None
     reader_policy: FeedReaderPolicy = "manual"
     title: str | None = None
     category: FeedCategory | None = None
     knowledge_base_id: str | None = Field(default=None, max_length=160)
     refresh_interval_minutes: int = Field(default=240, ge=0)
 
+    @model_validator(mode="after")
+    def check_group(self) -> "FeedSubscriptionInput":
+        if self.group_id is not None and self.create_group is not None:
+            raise ValueError("Choose either an existing group or a new group, not both.")
+        return self
+
 
 class FeedSubscriptionUpdateInput(ApiModel):
     title: str | None = None
     reader_policy: FeedReaderPolicy | None = None
     category: FeedCategory | None = None
+    group_id: str | None = Field(default=None, max_length=40)
+    clear_group: bool = False
     knowledge_base_id: str | None = Field(default=None, max_length=160)
     clear_knowledge_base: bool = False
+    config: dict[str, Any] | None = None
+    expected_revision: int | None = Field(default=None, ge=0)
+    confirm_replace: bool = False
     refresh_interval_minutes: int | None = Field(default=None, ge=0)
     enabled: bool | None = None
 
@@ -2518,6 +2600,8 @@ class FeedSubscriptionOut(ApiModel):
     category: FeedCategory = "articles"
     catalog_id: str | None = None
     domain: FeedDomain | None = None
+    group_id: str | None = None
+    group_name: str | None = None
     language: FeedLanguage | None = None
     reader_policy: FeedReaderPolicy = "manual"
     title: str
@@ -2529,6 +2613,8 @@ class FeedSubscriptionOut(ApiModel):
     refresh_interval_minutes: int
     last_fetched_at: datetime | None = None
     retry_after: datetime | None = None
+    retry_kind: FeedRetryKind | None = None
+    edit_version: int = 0
     last_status: Literal["idle", "ok", "error"]
     last_error: str | None = None
     skipped_entries_count: int = 0
@@ -2562,6 +2648,7 @@ class FeedPreviewEntryOut(ApiModel):
     identifiers: list[str] = Field(default_factory=list)
     media: list[FeedMediaOut] = Field(default_factory=list)
     reading_minutes: int | None = None
+    trending: FeedTrendingOut | None = None
 
 
 class FeedPreviewOut(ApiModel):
@@ -2631,6 +2718,7 @@ class FeedRefreshResultOut(ApiModel):
     new_unread: int = 0
     error: str | None = None
     retry_after: datetime | None = None
+    retry_kind: FeedRetryKind | None = None
 
 
 class FeedRefreshOut(ApiModel):
@@ -2689,7 +2777,12 @@ class FeedItemImportOut(ApiModel):
 class FeedItemsAskInput(ApiModel):
     item_ids: list[str] = Field(min_length=1, max_length=10)
     knowledge_base_id: str | None = Field(default=None, max_length=160)
+    subscription_id: str | None = Field(default=None, max_length=40)
+    group_id: str | None = Field(default=None, max_length=40)
+    mode: Literal["summarize", "investigate"] = "summarize"
     prompt: str | None = None
+    expected_versions: dict[str, str] | None = None
+    from_brief: bool = False
 
 
 class FeedItemsAskOut(ApiModel):
@@ -2697,6 +2790,7 @@ class FeedItemsAskOut(ApiModel):
     prompt: str
     source_ids: list[str]
     urls: list[str]
+    feed_context: str | None = None
 
 
 class FeedOpmlImportInput(ApiModel):
@@ -2730,6 +2824,86 @@ class FeedBridgeTestOut(ApiModel):
     ok: bool
     message: str
     radar_available: bool = False
+
+
+FeedSignalLevel = Literal["high", "normal", "low"]
+
+
+class FeedGroupBriefInput(ApiModel):
+    language: FeedTargetLanguage = "en"
+    force: bool = False
+
+
+class FeedBriefClusterOut(ApiModel):
+    id: str
+    headline: str = Field(max_length=160)
+    summary: str = Field(max_length=600)
+    why_it_matters: str = Field(max_length=300)
+    item_ids: list[str] = Field(min_length=1, max_length=6)
+
+
+class FeedBriefCitationOut(ApiModel):
+    id: str
+    title: str
+    publisher: str | None = None
+    url: str
+    published_at: datetime | None = None
+    version_digest: str | None = None
+
+
+class FeedGroupBriefOut(ApiModel):
+    group_id: str
+    generated_at: datetime
+    from_cache: bool = False
+    model: str
+    language: FeedTargetLanguage
+    item_count: int = Field(ge=0)
+    overview: str = Field(max_length=400)
+    clusters: list[FeedBriefClusterOut] = Field(default_factory=list, max_length=5)
+    citations: list[FeedBriefCitationOut] = Field(default_factory=list)
+
+
+class FeedSetupPlanInput(ApiModel):
+    goal: str = Field(min_length=3, max_length=1000)
+    language: FeedTargetLanguage = "en"
+
+
+class FeedSetupPlanItemOut(ApiModel):
+    kind: Literal["catalog", "watch"]
+    catalog_id: str | None = None
+    adapter: FeedAdapterKind
+    config: dict[str, Any]
+    title: str
+    category: FeedCategory
+    reason: str = Field(max_length=220)
+    already_followed: bool = False
+
+
+class FeedSetupPlanOut(ApiModel):
+    model: str
+    group_name: str = Field(min_length=1, max_length=80)
+    group_focus: str | None = Field(default=None, max_length=500)
+    items: list[FeedSetupPlanItemOut] = Field(default_factory=list, max_length=10)
+
+
+class FeedGroupTriageInput(ApiModel):
+    item_ids: list[str] = Field(min_length=1, max_length=25)
+    language: FeedTargetLanguage = "en"
+    cached_only: bool = False
+
+
+class FeedItemSignalOut(ApiModel):
+    item_id: str
+    signal: FeedSignalLevel
+    reason: str = Field(default="", max_length=140)
+    from_cache: bool = False
+
+
+class FeedGroupTriageOut(ApiModel):
+    group_id: str
+    model: str | None = None
+    scored_at: datetime | None = None
+    scores: list[FeedItemSignalOut] = Field(default_factory=list)
 
 
 class ToolRuntimeStatusOut(ApiModel):

@@ -1,9 +1,12 @@
 import type {
   FeedArticleTranslationInput, FeedBridgeSettingsInput, FeedBridgeSettingsOut, FeedBridgeTestOut,
   FeedCardTranslationBatchInput, FeedCardTranslationBatchOut, FeedCatalogOut, FeedCategory, FeedDomain,
+  FeedGroupBriefInput, FeedGroupBriefOut, FeedGroupCreateInput, FeedGroupOut, FeedGroupTriageInput,
+  FeedGroupTriageOut, FeedGroupUpdateInput,
   FeedItemImportInput, FeedItemImportOut, FeedItemsAskInput, FeedItemsAskOut, FeedItemsPageOut,
   FeedItemStateInput, FeedOpmlImportInput, FeedOpmlImportOut, FeedPreviewInput, FeedPreviewOut,
   FeedLanguage, FeedPreferencesInput, FeedPreferencesOut, FeedReaderInput, FeedReaderOut, FeedRefreshOut,
+  FeedSetupPlanInput, FeedSetupPlanOut,
   FeedSubscriptionInput, FeedSubscriptionOut, FeedSubscriptionUpdateInput, FeedTargetLanguage, FeedTranslationOut,
 } from "@gunther/contracts";
 import { isWorkspaceIdentityMismatch, knowledgeApi, requestResponse } from "./api";
@@ -15,6 +18,7 @@ interface FeedItemsParams {
   targetLanguage?: FeedTargetLanguage;
   category?: FeedCategory;
   subscriptionId?: string;
+  groupId?: string;
   knowledgeBaseId?: string;
   q?: string;
   cursor?: string;
@@ -66,11 +70,16 @@ function query(params: FeedItemsParams & { dueOnly?: boolean; scope?: "card" | "
 
 // A due-only check does not satisfy a manual refresh of the same stream.
 const refreshing = new Map<string, Promise<FeedRefreshOut>>();
-function refresh(workspaceId: string, subscriptionId?: string, opts?: { dueOnly?: boolean; category?: FeedCategory }) {
+function refresh(
+  workspaceId: string,
+  subscriptionId?: string,
+  opts?: { dueOnly?: boolean; category?: FeedCategory; groupId?: string },
+) {
   const suffix = query({
     ...(subscriptionId && { subscriptionId }),
     ...(opts?.dueOnly && { dueOnly: true }),
     ...(opts?.category && { category: opts.category }),
+    ...(opts?.groupId && { groupId: opts.groupId }),
   });
   const key = JSON.stringify([workspaceId, suffix]);
   const running = refreshing.get(key);
@@ -142,6 +151,25 @@ export const feedsApi = {
     scope: FeedTranslationOut["scope"]; targetLanguage: FeedTargetLanguage; source?: "feed" | "reader";
   }) => json<FeedTranslationOut>(workspaceId, `/feeds/items/${segment(itemId)}/translation${query(params)}`),
   listSubscriptions: (workspaceId: string) => json<FeedSubscriptionOut[]>(workspaceId, "/feeds"),
+  listGroups: (workspaceId: string) => json<FeedGroupOut[]>(workspaceId, "/feeds/groups"),
+  createGroup: (workspaceId: string, input: FeedGroupCreateInput) =>
+    json<FeedGroupOut>(workspaceId, "/feeds/groups", "POST", input),
+  updateGroup: (workspaceId: string, id: string, input: FeedGroupUpdateInput) =>
+    json<FeedGroupOut>(workspaceId, `/feeds/groups/${segment(id)}`, "PATCH", input),
+  async deleteGroup(workspaceId: string, id: string): Promise<void> {
+    await responseFor(workspaceId, `/feeds/groups/${segment(id)}`, "DELETE");
+  },
+  getGroupBrief: (workspaceId: string, groupId: string, language: FeedTargetLanguage) =>
+    json<FeedGroupBriefOut | null>(
+      workspaceId,
+      `/feeds/groups/${segment(groupId)}/brief?language=${encodeURIComponent(language)}`,
+    ),
+  generateGroupBrief: (workspaceId: string, groupId: string, input: FeedGroupBriefInput) =>
+    json<FeedGroupBriefOut>(workspaceId, `/feeds/groups/${segment(groupId)}/brief`, "POST", input),
+  draftSetupPlan: (workspaceId: string, input: FeedSetupPlanInput) =>
+    json<FeedSetupPlanOut>(workspaceId, "/feeds/setup-plan", "POST", input),
+  triageGroupItems: (workspaceId: string, groupId: string, input: FeedGroupTriageInput) =>
+    json<FeedGroupTriageOut>(workspaceId, `/feeds/groups/${segment(groupId)}/triage`, "POST", input),
   preview: (workspaceId: string, input: FeedPreviewInput) =>
     json<FeedPreviewOut>(workspaceId, "/feeds/preview", "POST", input),
   subscribe: (workspaceId: string, input: FeedSubscriptionInput) =>
