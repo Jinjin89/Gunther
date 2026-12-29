@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
-import unicodedata
 from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -16,7 +16,8 @@ from email.message import Message
 from hashlib import sha256
 from itertools import chain
 from threading import Lock
-from typing import TYPE_CHECKING, Literal, get_args
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, Literal, get_args
 from urllib.parse import urlsplit
 
 from sqlalchemy import (
@@ -35,7 +36,7 @@ from sqlalchemy import (
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, aliased, load_only
 
-from gunther import feed_adapters
+from gunther import feed_adapters, feed_pack
 from gunther.asset_service import _decode_text
 from gunther.database import session_scope
 from gunther.feed_adapters import (
@@ -56,13 +57,23 @@ from gunther.feed_adapters import (
     extract_structured_blocks_ex,
     filter_block_resources,
     infer_category,
-    parse_opml,
     pmc_fulltext_url,
     reader_capability_for,
     url_exposes_endpoint,
 )
 from gunther.feed_catalog import catalog_by_id, load_catalog
 from gunther.feed_language import detect_language_with_origin, item_language
+from gunther.feed_pack import (
+    DEFAULT_PACK_REFRESH_MINUTES,
+    MAX_PACK_SUBSCRIPTIONS,
+    PackDraft,
+    PackGroupDraft,
+    decode_import_content,
+    project_portable_config,
+)
+from gunther.feed_pack import (
+    group_name_key as _group_name_key,
+)
 from gunther.feed_translate import (
     FeedTranslator,
     article_source_digest,
@@ -98,6 +109,12 @@ from gunther.schemas import (
     FeedGroupCreateInput,
     FeedGroupOut,
     FeedGroupUpdateInput,
+    FeedImportCommitInput,
+    FeedImportCommitOut,
+    FeedImportGroupOut,
+    FeedImportItemOut,
+    FeedImportPreviewInput,
+    FeedImportPreviewOut,
     FeedInlineLinkOut,
     FeedItemImportInput,
     FeedItemImportOut,
@@ -115,6 +132,7 @@ from gunther.schemas import (
     FeedPreviewInput,
     FeedPreviewOut,
     FeedReaderOut,
+    FeedReaderPolicy,
     FeedRefreshOut,
     FeedRefreshResultOut,
     FeedSubscriptionInput,
@@ -181,10 +199,6 @@ def _validate_target(session, target):
         library = session.get(KnowledgeBaseRecord, target)
         if target == HOME_SCOPE or not library or library.trashed_at is not None:
             raise LookupError("Choose an available library.")
-
-
-def _group_name_key(name: str) -> str:
-    return unicodedata.normalize("NFKC", name.strip()).casefold()
 
 
 def _validate_group(session, group_id: str | None) -> FeedGroup | None:
@@ -389,11 +403,170 @@ def _new_subscription(payload, config, fingerprint, title, category=None):
     )
 
 
-def _check_duplicate(session, fingerprint, config, *, exclude_id: str | None = None):
-    fingerprints = [fingerprint]
-    if "bridgeOrigin" in config:
-        # A legacy route is bound on its first successful poll.
-        fingerprints.append(_fingerprint("rsshub", {"route": config["route"]}))
+def _bridge_revision(
+    bridge: FeedBridgeConfig | None, bridge_rev: int | None = None,
+) -> str | None:
+    if not bridge or not bridge.url:
+        return None
+    normalized = normalize_feed_bridge_url(bridge.url)
+    if not normalized:
+        return None
+    key_digest = _digest(bridge.access_key) if bridge.access_key else ""
+    return _digest(_dump([normalized, bool(bridge.access_key), key_digest, bridge_rev]))
+
+
+def _candidate_fingerprints(
+    adapter: str | None, config: dict, fingerprint: str,
+) -> set[str]:
+    fps = {fingerprint}
+    is_rsshub = adapter == "rsshub" or (adapter is None and "bridgeOrigin" in config)
+    if is_rsshub and "route" in config:
+        fps.add(_fingerprint("rsshub", {"route": config["route"]}))
+    is_epmc = adapter == "europe_pmc" or (adapter is None and "scope" in config)
+    if is_epmc and config.get("scope") == "exclude_preprints":
+        fps.add(_fingerprint("europe_pmc", {**config, "scope": "peer_reviewed"}))
+    elif is_epmc and config.get("scope") == "peer_reviewed":
+        fps.add(_fingerprint("europe_pmc", {**config, "scope": "exclude_preprints"}))
+    return fps
+
+
+def _has_selected_valid_rsshub(
+    draft: PackDraft, selected_indices: list[int] | None,
+) -> bool:
+    selected_set = set(selected_indices) if selected_indices is not None else None
+    for entry in draft.entries:
+        if selected_set is not None and entry.index not in selected_set:
+            continue
+        if entry.parse_error or entry.adapter != "rsshub":
+            continue
+        with suppress(ValueError, TypeError):
+            project_portable_config("rsshub", entry.config)
+            return True
+    return False
+
+
+def _validate_selected_indices(
+    selected_indices: list[int] | None, entry_count: int,
+) -> set[int] | None:
+    if selected_indices is None:
+        return None
+    if len(selected_indices) > MAX_PACK_SUBSCRIPTIONS:
+        raise ValueError(f"Select at most {MAX_PACK_SUBSCRIPTIONS} subscriptions at a time.")
+    seen: set[int] = set()
+    for idx in selected_indices:
+        if type(idx) is not int or not (0 <= idx < entry_count):
+            raise ValueError("Selected entry indices are out of range.")
+        if idx in seen:
+            raise ValueError("Selected entry indices must be unique.")
+        seen.add(idx)
+    return seen
+
+
+def _fallback_import_title(adapter: str, config: dict) -> str:
+    if config.get("url"):
+        title = urlsplit(config["url"]).hostname or adapter
+    elif config.get("route"):
+        title = f"RSSHub · {config['route']}"
+    elif config.get("query"):
+        title = f"{adapter.replace('_', ' ')} · {config['query']}"
+    else:
+        title = adapter.replace("_", " ").title()
+    return title[:MAX_TITLE]
+
+
+@dataclass
+class _PlannedImportItem:
+    out: FeedImportItemOut
+    fingerprint: str | None = None
+    canonical_config: dict[str, Any] | None = None
+    group_key: str | None = None
+    group_name: str | None = None
+    group_focus: str | None = None
+    is_rsshub: bool = False
+
+
+@dataclass
+class _ImportPlan:
+    format: Literal["gunther.feeds.pack", "opml"]
+    groups: list[FeedImportGroupOut]
+    planned: list[_PlannedImportItem]
+    warnings: list[str]
+    rsshub_configured: bool
+    bridge_revision: str | None
+
+
+def _export_selection(
+    session: Session, group_id: str | None,
+) -> tuple[list[SimpleNamespace], list[SimpleNamespace], list[str]]:
+    # Collect every historical bridgeOrigin across the workspace before projection.
+    historical_origins: list[str] = []
+    for raw_json in session.scalars(
+        select(FeedSubscription.config_json).where(FeedSubscription.adapter == "rsshub")
+    ):
+        with suppress(ValueError, TypeError):
+            parsed = json.loads(raw_json)
+            origin = parsed.get("bridgeOrigin") if isinstance(parsed, dict) else None
+            if isinstance(origin, str) and origin.strip():
+                historical_origins.append(origin.strip())
+
+    if group_id is not None:
+        group = session.get(FeedGroup, group_id)
+        if group is None:
+            raise LookupError("Group not found.")
+        group_rows = [group]
+        sub_query = (
+            select(FeedSubscription)
+            .where(FeedSubscription.group_id == group_id)
+            .order_by(
+                FeedSubscription.position, FeedSubscription.created_at, FeedSubscription.id,
+            )
+        )
+    else:
+        group_rows = list(
+            session.scalars(select(FeedGroup).order_by(FeedGroup.position, FeedGroup.id))
+        )
+        sub_query = select(FeedSubscription).order_by(
+            FeedSubscription.position, FeedSubscription.created_at, FeedSubscription.id,
+        )
+    sub_rows = list(session.scalars(sub_query))
+    group_by_id = {g.id: g for g in group_rows}
+    projected_subs: list[SimpleNamespace] = []
+    used_group_ids: set[str] = set()
+    for row in sub_rows:
+        config = _subscription_config(row)
+        catalog_id = row.catalog_id
+        if catalog_id is not None and not _matches_catalog_preset(
+            catalog_id, row.adapter, config,
+        ):
+            catalog_id = None
+        g = group_by_id.get(row.group_id) if row.group_id else None
+        if g is not None:
+            used_group_ids.add(g.id)
+        projected_subs.append(SimpleNamespace(
+            adapter=row.adapter,
+            title=row.title,
+            group_id=row.group_id,
+            group_name=g.name if g is not None else None,
+            category=row.category,
+            domain=row.domain,
+            catalog_id=catalog_id,
+            reader_policy=row.reader_policy,
+            refresh_interval_minutes=row.refresh_interval_minutes,
+            enabled=row.enabled,
+            config=config,
+        ))
+    projected_groups = [
+        SimpleNamespace(id=g.id, name=g.name, focus=g.focus)
+        for g in group_rows
+        if group_id is not None or g.id in used_group_ids
+    ]
+    return projected_subs, projected_groups, historical_origins
+
+
+def _check_duplicate(
+    session, fingerprint, config, *, exclude_id: str | None = None, adapter: str | None = None,
+):
+    fingerprints = list(_candidate_fingerprints(adapter, config, fingerprint))
     query = select(FeedSubscription.id).where(
         FeedSubscription.config_fingerprint.in_(fingerprints)
     )
@@ -2921,70 +3094,431 @@ class FeedService:
             urls=urls, feed_context=feed_context,
         )
 
-    def import_opml(self, payload: FeedOpmlImportInput) -> FeedOpmlImportOut:
-        # Import the list locally. A file must not trigger hundreds of outbound
-        # requests. The first explicit refresh uses the normal initial item cap.
-        outlines = parse_opml(payload.xml)
-        pending: dict[str, tuple[FeedSubscription, str | None]] = {}
-        errors = []
-        existing = 0
-        for index, outline in enumerate(outlines, 1):
-            request = FeedSubscriptionInput(
-                adapter="rss_atom", title=outline["title"], config={"url": outline["url"]},
-                knowledge_base_id=payload.knowledge_base_id,
-                refresh_interval_minutes=payload.refresh_interval_minutes,
+    def _export_secrets(
+        self, historical_bridge_origins: list[str] = (),
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        bridge, _ = self._snapshot_bridge()
+        keys: list[str] = []
+        bridge_urls: list[str] = list(historical_bridge_origins)
+        if bridge:
+            if bridge.access_key:
+                keys.append(bridge.access_key)
+            if bridge.url:
+                bridge_urls.append(bridge.url)
+        ncbi_resolver = getattr(feed_adapters, "effective_ncbi_api_key", None)
+        ncbi_key = (
+            ncbi_resolver(self.http)
+            if ncbi_resolver is not None
+            else (self.http.ncbi_api_key or os.environ.get("NCBI_API_KEY", "")).strip()
+        )
+        if ncbi_key:
+            keys.append(ncbi_key)
+        search_key = getattr(self.http.search, "api_key", None)
+        if isinstance(search_key, str) and search_key:
+            keys.append(search_key)
+        if self.settings_store is not None:
+            values = self.settings_store.values()
+            for key_name in ("feed_bridge_access_key", "tavily_api_key"):
+                val = values.get(key_name)
+                if isinstance(val, str) and val:
+                    keys.append(val)
+            saved_bridge = values.get("feed_bridge_url")
+            if isinstance(saved_bridge, str) and saved_bridge:
+                bridge_urls.append(saved_bridge)
+        return (
+            tuple(dict.fromkeys(k for k in keys if k)),
+            tuple(dict.fromkeys(u for u in bridge_urls if u)),
+        )
+
+    def _export_snapshot(self, group_id: str | None):
+        with self.sessions() as session:
+            if session.get_bind().dialect.name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN")
+            subs, groups, historical_origins = _export_selection(session, group_id)
+        blocked_keys, blocked_bridge_urls = self._export_secrets(historical_origins)
+        return subs, groups, blocked_keys, blocked_bridge_urls
+
+    def export_pack_result(self, group_id: str | None = None):
+        subs, groups, blocked_keys, blocked_bridge_urls = self._export_snapshot(group_id)
+        return feed_pack.build_pack_export(
+            subs, groups,
+            blocked_keys=blocked_keys, blocked_bridge_urls=blocked_bridge_urls,
+        )
+
+    def export_pack(self, group_id: str | None = None) -> dict[str, Any]:
+        return self.export_pack_result(group_id).payload
+
+    def export_opml_result(self, group_id: str | None = None):
+        subs, groups, blocked_keys, blocked_bridge_urls = self._export_snapshot(group_id)
+        return feed_pack.build_opml_export(
+            subs, groups,
+            blocked_keys=blocked_keys, blocked_bridge_urls=blocked_bridge_urls,
+        )
+
+    def export_opml(self, group_id: str | None = None) -> str:
+        return self.export_opml_result(group_id).xml
+
+    def _plan_import_draft(
+        self,
+        session: Session,
+        draft: PackDraft,
+        *,
+        selected_indices: list[int] | None = None,
+        bridge: FeedBridgeConfig | None = None,
+        bridge_rev: int | None = None,
+        knowledge_base_id: str | None = None,
+    ) -> _ImportPlan:
+        _validate_target(session, knowledge_base_id)
+        selected_set = _validate_selected_indices(selected_indices, len(draft.entries))
+
+        # Canonicalize declared + implicit group spellings across the FULL draft
+        # BEFORE applying selected_indices so preview and subset commits agree.
+        declared_groups: dict[str, PackGroupDraft] = {
+            _group_name_key(g.name): g for g in draft.groups
+        }
+        canonical_groups: dict[str, tuple[str, str | None]] = {
+            key: (group.name, group.focus) for key, group in declared_groups.items()
+        }
+        for full_entry in draft.entries:
+            raw_full_group = full_entry.group.strip() if isinstance(full_entry.group, str) else ""
+            if raw_full_group:
+                full_key = _group_name_key(raw_full_group)
+                canonical_groups.setdefault(full_key, (raw_full_group, None))
+        bridge_ready = bool(bridge and bridge.url)
+        bridge_rev_token = _bridge_revision(bridge, bridge_rev)
+
+        existing_fingerprints: set[str] = set()
+        for row_adapter, row_fp, row_config_json in session.execute(select(
+            FeedSubscription.adapter,
+            FeedSubscription.config_fingerprint,
+            FeedSubscription.config_json,
+        )):
+            existing_fingerprints.add(row_fp)
+            if row_adapter == "europe_pmc":
+                with suppress(ValueError, TypeError):
+                    stored = json.loads(row_config_json)
+                    if isinstance(stored, dict) and stored.get("scope") == "peer_reviewed":
+                        normalized = ADAPTERS["europe_pmc"].normalize(stored)
+                        existing_fingerprints.add(_fingerprint("europe_pmc", normalized))
+
+        valid_policies = set(get_args(FeedReaderPolicy))
+        batch_winner_index: dict[str, int] = {}
+        planned: list[_PlannedImportItem] = []
+        referenced_groups: dict[str, tuple[str, str | None]] = {}
+        warnings: list[str] = []
+        saw_needs_bridge = False
+        saw_web_watch = False
+
+        for entry in draft.entries:
+            if selected_set is not None and entry.index not in selected_set:
+                continue
+
+            raw_group = entry.group.strip() if isinstance(entry.group, str) else ""
+            gkey = _group_name_key(raw_group) if raw_group else None
+            if gkey is not None and gkey not in referenced_groups:
+                referenced_groups[gkey] = canonical_groups[gkey]
+            group_name, group_focus = (
+                referenced_groups[gkey] if gkey is not None else (None, None)
             )
+
+            refresh_minutes = (
+                DEFAULT_PACK_REFRESH_MINUTES
+                if entry.refresh_interval_minutes is None
+                else entry.refresh_interval_minutes
+            )
+            reader_policy: FeedReaderPolicy = (
+                entry.reader_policy if entry.reader_policy in valid_policies else "manual"
+            )
+            base_title = (entry.title or "").strip()[:MAX_TITLE]
+            if entry.parse_error:
+                planned.append(_PlannedImportItem(out=FeedImportItemOut(
+                    index=entry.index, adapter=entry.adapter, title=base_title,
+                    group=group_name, category=entry.category, domain=entry.domain,
+                    catalog_id=entry.catalog_id, reader_policy=reader_policy,
+                    refresh_interval_minutes=(
+                        refresh_minutes if type(refresh_minutes) is int and refresh_minutes >= 0
+                        else DEFAULT_PACK_REFRESH_MINUTES
+                    ),
+                    enabled=entry.enabled if type(entry.enabled) is bool else True,
+                    config={}, status="invalid", reason=entry.parse_error,
+                )))
+                continue
+
+            is_rsshub = entry.adapter == "rsshub"
+            if is_rsshub and not bridge_ready:
+                saw_needs_bridge = True
+                display_cfg = {}
+                with suppress(ValueError, TypeError):
+                    display_cfg = project_portable_config("rsshub", entry.config)
+                planned.append(_PlannedImportItem(
+                    out=FeedImportItemOut(
+                        index=entry.index, adapter=entry.adapter,
+                        title=base_title or _fallback_import_title("rsshub", display_cfg),
+                        group=group_name, category=entry.category, domain=entry.domain,
+                        catalog_id=None, reader_policy=reader_policy,
+                        refresh_interval_minutes=refresh_minutes, enabled=entry.enabled,
+                        config=display_cfg, status="invalid", needs_bridge=True,
+                        reason="Configure your RSSHub bridge in Settings → Feeds first.",
+                    ),
+                    is_rsshub=True,
+                ))
+                continue
+
             try:
-                config, fingerprint = _config(request)
-            except ValueError as exc:
-                errors.append(f"Entry {index}. {exc}")
+                canonical, fp = _config_for_adapter(entry.adapter, entry.config, bridge)
+            except (ValueError, TypeError) as exc:
+                planned.append(_PlannedImportItem(out=FeedImportItemOut(
+                    index=entry.index, adapter=entry.adapter, title=base_title,
+                    group=group_name, reader_policy=reader_policy,
+                    refresh_interval_minutes=refresh_minutes, enabled=entry.enabled,
+                    config={}, status="invalid",
+                    reason=str(exc) or "Invalid adapter configuration.",
+                )))
                 continue
-            if fingerprint in pending:
-                existing += 1
-                continue
-            raw_group = outline.get("group_name")
-            group_name = raw_group.strip()[:80] if isinstance(raw_group, str) else ""
-            pending[fingerprint] = (
-                _new_subscription(request, config, fingerprint, urlsplit(config["url"]).hostname),
-                group_name or None,
+
+            if entry.adapter == "web_watch":
+                saw_web_watch = True
+
+            catalog_id: str | None = None
+            domain: str | None = entry.domain
+            notice: str | None = None
+            if entry.catalog_id is not None:
+                if _matches_catalog_preset(entry.catalog_id, entry.adapter, canonical):
+                    catalog_id = entry.catalog_id
+                    preset = catalog_by_id(entry.catalog_id)
+                    domain = preset.domain if preset else entry.domain
+                else:
+                    catalog_id = None
+                    notice = "Imported as a custom source (preset no longer matches)."
+
+            title = base_title or _fallback_import_title(entry.adapter, canonical)
+            display_config = {k: v for k, v in canonical.items() if k != "bridgeOrigin"}
+            candidates = _candidate_fingerprints(entry.adapter, canonical, fp)
+            duplicate_of_index: int | None = None
+            if candidates & existing_fingerprints:
+                status: Literal["add", "existing"] = "existing"
+                reason: str | None = "Already subscribed"
+            elif matched_fp := next((c for c in candidates if c in batch_winner_index), None):
+                status = "existing"
+                reason = "Duplicate entry in this file"
+                duplicate_of_index = batch_winner_index[matched_fp]
+            else:
+                status = "add"
+                reason = None
+                for c in candidates:
+                    batch_winner_index[c] = entry.index
+
+            planned.append(_PlannedImportItem(
+                out=FeedImportItemOut(
+                    index=entry.index, adapter=entry.adapter, title=title,
+                    group=group_name, category=entry.category, domain=domain,
+                    catalog_id=catalog_id, reader_policy=reader_policy,
+                    refresh_interval_minutes=refresh_minutes, enabled=entry.enabled,
+                    config=display_config, status=status, reason=reason, notice=notice,
+                    duplicate_of_index=duplicate_of_index,
+                ),
+                fingerprint=fp,
+                canonical_config=canonical,
+                group_key=gkey,
+                group_name=group_name,
+                group_focus=group_focus,
+                is_rsshub=is_rsshub,
+            ))
+
+        ordered_group_keys = [
+            _group_name_key(g.name) for g in draft.groups
+            if _group_name_key(g.name) in referenced_groups
+        ]
+        for gkey in referenced_groups:
+            if gkey not in ordered_group_keys:
+                ordered_group_keys.append(gkey)
+
+        local_groups: dict[str, FeedGroup] = {}
+        if ordered_group_keys:
+            for row in session.scalars(select(FeedGroup).where(
+                FeedGroup.name_key.in_(ordered_group_keys),
+            )):
+                local_groups[row.name_key] = row
+
+        groups_out: list[FeedImportGroupOut] = []
+        for gkey in ordered_group_keys:
+            name, focus = referenced_groups[gkey]
+            local = local_groups.get(gkey)
+            existing_focus = (local.focus or "").strip() if local is not None else ""
+            groups_out.append(FeedImportGroupOut(
+                name=name, focus=focus,
+                status="existing" if local is not None else "new",
+                existing_has_focus=bool(existing_focus),
+                existing_focus=local.focus if existing_focus else None,
+            ))
+
+        if saw_needs_bridge:
+            warnings.append(
+                "RSSHub entries require a locally configured RSSHub bridge in Settings → Feeds."
             )
-        with self._write() as session:
-            _validate_target(session, payload.knowledge_base_id)
-            known = session.scalars(select(FeedSubscription.config_fingerprint).where(
-                FeedSubscription.config_fingerprint.in_(list(pending))
-            )).all()
-            for key in known:
-                del pending[key]
+        search = self.http.search
+        if saw_web_watch and not bool(search is not None and getattr(search, "available", False)):
+            warnings.append(
+                "Web Search Watch entries can be imported, but need Tavily Web Search to poll."
+            )
+
+        return _ImportPlan(
+            format=draft.format,
+            groups=groups_out,
+            planned=planned,
+            warnings=warnings,
+            rsshub_configured=bridge_ready,
+            bridge_revision=bridge_rev_token,
+        )
+
+    @staticmethod
+    def _commit_planned_import(
+        session: Session, plan: _ImportPlan, *, knowledge_base_id: str | None = None,
+    ) -> tuple[int, int, int, int]:
+        to_add = [p for p in plan.planned if p.out.status == "add"]
+        groups_created = 0
+        if to_add:
+            needed_keys = list(dict.fromkeys(p.group_key for p in to_add if p.group_key))
             groups_by_key: dict[str, FeedGroup] = {}
-            needed_keys = {
-                _group_name_key(group_name)
-                for _sub, group_name in pending.values() if group_name
-            }
+            next_pos = 0
             if needed_keys:
                 for group in session.scalars(select(FeedGroup).where(
-                    FeedGroup.name_key.in_(list(needed_keys)),
+                    FeedGroup.name_key.in_(needed_keys),
                 )):
                     groups_by_key[group.name_key] = group
                 max_pos = session.scalar(select(func.max(FeedGroup.position)))
                 next_pos = 0 if max_pos is None else max_pos + 1
-                new_subs = []
-                for sub, group_name in pending.values():
-                    if group_name:
-                        gkey = _group_name_key(group_name)
-                        group = groups_by_key.get(gkey)
-                        if group is None:
-                            group = FeedGroup(
-                                id=_id("fgrp"), name=group_name, name_key=gkey, position=next_pos,
-                            )
-                            next_pos += 1
-                            session.add(group)
-                            groups_by_key[gkey] = group
-                        sub.group_id = group.id
-                    new_subs.append(sub)
-                session.flush()
-                session.add_all(new_subs)
-            else:
-                session.add_all(sub for sub, _group_name in pending.values())
+
+            new_subs: list[FeedSubscription] = []
+            for item in to_add:
+                group_id: str | None = None
+                if item.group_key and item.group_name:
+                    group = groups_by_key.get(item.group_key)
+                    if group is None:
+                        # Do not bind knowledge_base_id onto newly created groups;
+                        # apply target libraries strictly to imported subscriptions.
+                        group = FeedGroup(
+                            id=_id("fgrp"),
+                            name=item.group_name,
+                            name_key=item.group_key,
+                            position=next_pos,
+                            focus=item.group_focus,
+                        )
+                        next_pos += 1
+                        session.add(group)
+                        groups_by_key[item.group_key] = group
+                        groups_created += 1
+                    elif not (group.focus or "").strip() and item.group_focus:
+                        # Fill blank local focus once; never overwrite an existing focus note.
+                        group.focus = item.group_focus
+                    group_id = group.id
+
+                sub_input = FeedSubscriptionInput(
+                    adapter=item.out.adapter,  # type: ignore[arg-type]
+                    title=item.out.title,
+                    catalog_id=item.out.catalog_id,
+                    domain=item.out.domain,  # type: ignore[arg-type]
+                    group_id=group_id,
+                    reader_policy=item.out.reader_policy,
+                    category=item.out.category,  # type: ignore[arg-type]
+                    knowledge_base_id=knowledge_base_id,
+                    refresh_interval_minutes=item.out.refresh_interval_minutes,
+                    config=item.canonical_config or {},
+                )
+                row = _new_subscription(
+                    sub_input, item.canonical_config, item.fingerprint,
+                    item.out.title, item.out.category,
+                )
+                row.enabled = item.out.enabled
+                new_subs.append(row)
+                item.out.status = "added"
+            session.flush()
+            session.add_all(new_subs)
+
+        added = sum(1 for p in plan.planned if p.out.status == "added")
+        existing = sum(1 for p in plan.planned if p.out.status == "existing")
+        skipped = sum(1 for p in plan.planned if p.out.status == "invalid")
+        return added, existing, skipped, groups_created
+
+    def preview_import(self, payload: FeedImportPreviewInput) -> FeedImportPreviewOut:
+        draft = decode_import_content(payload.content)
+        bridge, bridge_rev = self._snapshot_bridge()
+        with self.sessions() as session:
+            plan = self._plan_import_draft(
+                session, draft,
+                bridge=bridge, bridge_rev=bridge_rev,
+                knowledge_base_id=payload.knowledge_base_id,
+            )
+        items = [p.out for p in plan.planned]
+        return FeedImportPreviewOut(
+            format=plan.format,
+            groups=plan.groups,
+            items=items,
+            add_count=sum(1 for item in items if item.status == "add"),
+            existing_count=sum(1 for item in items if item.status == "existing"),
+            invalid_count=sum(1 for item in items if item.status == "invalid"),
+            rsshub_configured=plan.rsshub_configured,
+            bridge_revision=plan.bridge_revision,
+            warnings=plan.warnings,
+        )
+
+    def import_pack(self, payload: FeedImportCommitInput) -> FeedImportCommitOut:
+        draft = decode_import_content(payload.content)
+        _validate_selected_indices(payload.selected_indices, len(draft.entries))
+        # Consistent lock order: DB write lock (_write) FIRST, then bridge_lock()
+        # held through session.commit() so bridge changes cannot race publication.
+        with self._write() as session, feed_adapters.bridge_lock():
+            bridge, bridge_rev = self._snapshot_bridge()
+            current_rev = _bridge_revision(bridge, bridge_rev)
+            if (
+                payload.bridge_revision is not None
+                and _has_selected_valid_rsshub(draft, payload.selected_indices)
+                and payload.bridge_revision != current_rev
+            ):
+                raise FeedConflict(
+                    "Your RSSHub bridge changed after preview. Preview the import again."
+                )
+            plan = self._plan_import_draft(
+                session, draft,
+                selected_indices=payload.selected_indices,
+                bridge=bridge,
+                bridge_rev=bridge_rev,
+                knowledge_base_id=payload.knowledge_base_id,
+            )
+            added, existing, skipped, groups_created = self._commit_planned_import(
+                session, plan, knowledge_base_id=payload.knowledge_base_id,
+            )
+            session.commit()
+        return FeedImportCommitOut(
+            format=plan.format,
+            added=added,
+            existing=existing,
+            skipped=skipped,
+            groups_created=groups_created,
+            items=[p.out for p in plan.planned],
+            warnings=plan.warnings,
+        )
+
+    def import_opml(self, payload: FeedOpmlImportInput) -> FeedOpmlImportOut:
+        # Import the list locally through the unified decoder/planner.
+        draft = decode_import_content(
+            payload.xml,
+            force_format="opml",
+            default_refresh_minutes=payload.refresh_interval_minutes,
+        )
+        with self._write() as session:
+            plan = self._plan_import_draft(
+                session, draft, selected_indices=None, bridge=None,
+                knowledge_base_id=payload.knowledge_base_id,
+            )
+            added, existing, skipped, _groups_created = self._commit_planned_import(
+                session, plan, knowledge_base_id=payload.knowledge_base_id,
+            )
+        errors = [
+            f"Entry {p.out.index + 1}. {p.out.reason}"
+            for p in plan.planned
+            if p.out.status == "invalid"
+        ]
         return FeedOpmlImportOut(
-            added=len(pending), existing=existing + len(known), skipped=len(errors), errors=errors,
+            added=added, existing=existing, skipped=skipped, errors=errors,
         )

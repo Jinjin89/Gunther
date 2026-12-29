@@ -234,6 +234,8 @@ describe("editing library notes", () => {
     renderPage();
     await screen.findByRole("heading", { name: item.title, level: 1 });
     expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+    // Flush passive effects so the window keydown shortcut is attached after DOM commit.
+    await act(async () => {});
     fireEvent.keyDown(window, { key: "e" });
     expect(screen.queryByLabelText("Note title")).toBeNull();
   });
@@ -245,6 +247,8 @@ describe("editing library notes", () => {
     expect(edit.title).toMatch(/E.*E/);
     expect(screen.getAllByRole("heading", { name: captured.title })).toHaveLength(1);
     expect(screen.queryByRole("checkbox")).toBeNull();
+    // Flush passive effects so the window keydown shortcut is attached after DOM commit.
+    await act(async () => {});
     fireEvent.keyDown(window, { key: "e" });
     const title = screen.getByLabelText("Note title");
     const text = screen.getByLabelText("Note text");
@@ -404,6 +408,7 @@ describe("editing library notes", () => {
     const onEditStateChange = vi.fn();
     const { props } = renderPage({ onTrashed: vi.fn(), onEditStateChange });
     await screen.findByRole("button", { name: "Edit" });
+    await act(async () => {});
     fireEvent.keyDown(window, { key: "e", ctrlKey: true, metaKey: true });
     const text = screen.getByLabelText("Note text");
     fireEvent.change(text, { target: { value: "Work in progress." } });
@@ -764,6 +769,8 @@ describe("note pages", () => {
     api.notes.mockResolvedValue([note({ status: "filed", knowledgeBaseId: "biology" })]);
     renderPage({ item: { type: "note", id: "note_1" } });
     expect(await screen.findByText(/Edit the filed note in its library/)).toBeVisible();
+    // Flush passive effects so the window keydown shortcut is attached after DOM commit.
+    await act(async () => {});
     fireEvent.keyDown(window, { key: "e" });
     expect(screen.queryByLabelText("Note title")).toBeNull();
   });
@@ -793,6 +800,8 @@ describe("note pages", () => {
     await screen.findByRole("heading", { name: "This week" });
     // E works once the note can be edited, which is when its Read / Write switch shows.
     await screen.findByRole("button", { name: /Write/ });
+    // Flush passive effects so the window keydown shortcut is attached after DOM commit.
+    await act(async () => {});
     fireEvent.keyDown(window, { key: "e" });
     expect(await screen.findByRole("textbox", { name: "Note title" })).toHaveValue("Reading plan");
     await user.click(screen.getByRole("button", { name: /Read/ }));

@@ -527,21 +527,20 @@ def test_create_session_message_accepts_feed_context():
     assert msg.feed_context == '{"title":"x"}'
 
 
-def test_group_refresh_and_opml_folder_import(client, monkeypatch):
+def test_group_refresh_and_opml_folder_import(client):
     # OPML folder import creates groups only for accepted new streams and never moves existing ones.
     transport(client).responses[FEED] = response(rss(article("existing", url=PAPER)))
     existing = subscribe(client, request(FEED))
     assert existing["groupId"] is None
 
-    monkeypatch.setattr(
-        "gunther.feeds.parse_opml",
-        lambda _xml: [
-            {"title": "Existing Feed", "url": FEED, "group_name": "Should Not Move"},
-            {"title": "New Feed", "url": FEED_B, "group_name": "Imported Folder"},
-        ],
+    xml = (
+        '<opml version="2.0"><body>'
+        f'<outline text="Should Not Move"><outline text="Existing Feed" xmlUrl="{FEED}"/></outline>'
+        f'<outline text="Imported Folder"><outline text="New Feed" xmlUrl="{FEED_B}"/></outline>'
+        "</body></opml>"
     )
     imported = client.post(
-        f"{ROOT}/opml/import", json={"xml": "<opml/>"},
+        f"{ROOT}/opml/import", json={"xml": xml},
     ).raise_for_status().json()
     assert imported["added"] == 1 and imported["existing"] == 1
 

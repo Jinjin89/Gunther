@@ -18,12 +18,11 @@ from gunther.feed_adapters import (
     BridgeHttp,
     FeedBridgeConfig,
     FeedHttp,
-    export_opml,
     infer_category,
     is_google_news_wrapper_url,
-    parse_opml,
     reader_capability_for,
 )
+from gunther.feed_pack import export_opml, parse_opml
 from gunther.service_settings import ServiceSettingsError, ServiceSettingsStore
 from gunther.web_capture import PinnedHttpFetcher, PublicWebUrlPolicy, WebFetchResponse
 

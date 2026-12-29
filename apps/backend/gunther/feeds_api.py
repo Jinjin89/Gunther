@@ -6,6 +6,7 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
 
 from gunther import feed_adapters
 from gunther.api_common import _service
@@ -15,8 +16,8 @@ from gunther.feed_adapters import (
     FeedHttp,
     FeedRateLimitError,
     _json,
-    export_opml,
 )
+from gunther.feed_pack import PackFormatError, PackTooLargeError
 from gunther.feeds import FeedConflict, FeedService
 from gunther.llm import AnalysisNeedsModel, ModelError
 from gunther.schemas import (
@@ -36,6 +37,10 @@ from gunther.schemas import (
     FeedGroupTriageInput,
     FeedGroupTriageOut,
     FeedGroupUpdateInput,
+    FeedImportCommitInput,
+    FeedImportCommitOut,
+    FeedImportPreviewInput,
+    FeedImportPreviewOut,
     FeedItemImportInput,
     FeedItemImportOut,
     FeedItemsAskInput,
@@ -109,12 +114,12 @@ def _feeds(request: Request) -> Iterator[FeedService]:
         raise HTTPException(409, str(exc)) from exc
     except ModelError as exc:
         raise HTTPException(502, str(exc)) from exc
-    except WebCaptureTooLargeError as exc:
+    except (PackTooLargeError, WebCaptureTooLargeError) as exc:
         raise HTTPException(413, str(exc)) from exc
     except FeedRateLimitError as exc:
         delay = str(max(1, int(exc.retry_after_seconds)))
         raise HTTPException(429, str(exc), headers={"Retry-After": delay}) from exc
-    except (ValueError, WebCaptureValidationError) as exc:
+    except (PackFormatError, ValueError, WebCaptureValidationError) as exc:
         raise HTTPException(422, str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
@@ -485,11 +490,60 @@ def ask(payload: FeedItemsAskInput, feeds: Desktop) -> FeedItemsAskOut:
     return feeds.prepare_ask(payload)
 
 
+def _export_headers(omitted_count: int, redacted_count: int) -> dict[str, str]:
+    return {
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "X-Gunther-Export-Omitted": str(omitted_count),
+        "X-Gunther-Export-Redacted": str(redacted_count),
+    }
+
+
+def _strict_group_id(request: Request) -> str | None:
+    if set(request.query_params.keys()) - {"groupId"}:
+        raise HTTPException(422, "Only the groupId query parameter is supported.")
+    values = request.query_params.getlist("groupId")
+    if not values:
+        return None
+    if len(values) > 1:
+        raise HTTPException(422, "Provide at most one groupId query parameter.")
+    group_id = values[0].strip()
+    if not group_id or len(group_id) > 40:
+        raise HTTPException(422, "Provide a valid groupId.")
+    return group_id
+
+
+@router.get("/pack/export")
+def export_pack(request: Request, feeds: Desktop) -> JSONResponse:
+    group_id = _strict_group_id(request)
+    result = feeds.export_pack_result(group_id)
+    return JSONResponse(
+        result.payload,
+        headers=_export_headers(result.omitted_count, result.redacted_count),
+    )
+
+
+@router.post("/import/preview")
+def preview_import(payload: FeedImportPreviewInput, feeds: Desktop) -> FeedImportPreviewOut:
+    return feeds.preview_import(payload)
+
+
+@router.post("/import")
+def commit_import(payload: FeedImportCommitInput, feeds: Desktop) -> FeedImportCommitOut:
+    return feeds.import_pack(payload)
+
+
 @router.post("/opml/import")
 def import_subscriptions(payload: FeedOpmlImportInput, feeds: Desktop) -> FeedOpmlImportOut:
     return feeds.import_opml(payload)
 
 
 @router.get("/opml/export")
-def export_subscriptions(feeds: Desktop) -> Response:
-    return Response(export_opml(feeds.list_subscriptions()), media_type="application/xml")
+def export_subscriptions(request: Request, feeds: Desktop) -> Response:
+    group_id = _strict_group_id(request)
+    result = feeds.export_opml_result(group_id)
+    return Response(
+        result.xml,
+        media_type="application/xml",
+        headers=_export_headers(result.omitted_count, result.redacted_count),
+    )

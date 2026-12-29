@@ -1,5 +1,5 @@
-import type { FeedGroupOut, FeedSubscriptionOut } from "@gunther/contracts";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import type { FeedGroupOut, FeedImportPreviewOut, FeedSubscriptionOut } from "@gunther/contracts";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiRequestError } from "../../api";
@@ -16,7 +16,8 @@ const apiMock = vi.hoisted(() => ({
   preview: vi.fn(),
   subscribe: vi.fn(),
   updateSubscription: vi.fn(),
-  importOpml: vi.fn(),
+  previewPackImport: vi.fn(),
+  importPack: vi.fn(),
   draftSetupPlan: vi.fn(),
 }));
 
@@ -214,8 +215,8 @@ function makeProps(overrides: Partial<ConfigureSourcesViewProps> = {}): Configur
     }),
     onUpdateGroup: vi.fn().mockResolvedValue(GROUPS[0]),
     onDeleteGroup: vi.fn().mockResolvedValue(true),
-    onOpmlImported: vi.fn(),
-    onExportOpml: vi.fn().mockResolvedValue(undefined),
+    onSourcesImported: vi.fn(),
+    onExportFeeds: vi.fn().mockResolvedValue(undefined),
     onNotify: vi.fn(),
     onOpenSearchSettings: vi.fn(),
     onOpenFeedsSettings: vi.fn(),
@@ -859,5 +860,244 @@ describe("ConfigureSourcesView", () => {
     expect(await screen.findByText(/Set up an Analysis model in Settings → Models/i)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Settings → Models" }));
     expect(openSettings).toHaveBeenCalledWith("models");
+  });
+
+  const makePreview = (overrides: Partial<FeedImportPreviewOut> = {}): FeedImportPreviewOut => ({
+    format: "gunther.feeds.pack",
+    groups: [
+      { name: "量化", focus: "Factor research", status: "new", existingHasFocus: false, existingFocus: null },
+    ],
+    items: [
+      {
+        index: 0,
+        adapter: "arxiv",
+        title: "Quant arXiv",
+        group: "量化",
+        category: "papers",
+        domain: "finance_macro",
+        catalogId: null,
+        readerPolicy: "manual",
+        refreshIntervalMinutes: 1440,
+        enabled: true,
+        config: { categories: ["q-fin"] },
+        status: "add",
+        reason: null,
+        notice: null,
+        needsBridge: false,
+      },
+      {
+        index: 1,
+        adapter: "rss_atom",
+        title: "Existing Feed",
+        group: "量化",
+        category: "articles",
+        domain: null,
+        catalogId: null,
+        readerPolicy: "manual",
+        refreshIntervalMinutes: 240,
+        enabled: true,
+        config: { url: "https://example.com/feed.xml" },
+        status: "existing",
+        reason: null,
+        notice: null,
+        needsBridge: false,
+      },
+    ],
+    addCount: 1,
+    existingCount: 1,
+    invalidCount: 0,
+    rsshubConfigured: false,
+    bridgeRevision: "rev-1",
+    warnings: [],
+    ...overrides,
+  });
+
+  const makeFile = (content: string | Uint8Array, name: string, type: string) => {
+    const file = new File([content as BlobPart], name, { type });
+    if (typeof file.text !== "function") {
+      Object.defineProperty(file, "text", {
+        value: async () => (typeof content === "string" ? content : new TextDecoder().decode(content)),
+      });
+    }
+    return file;
+  };
+
+  it("previews and commits a pack import via the unified Import button without auto-refreshing", async () => {
+    const user = userEvent.setup();
+    const preview = makePreview();
+    apiMock.previewPackImport.mockResolvedValue(preview);
+    apiMock.importPack.mockResolvedValue({
+      format: "gunther.feeds.pack",
+      added: 1,
+      existing: 1,
+      skipped: 0,
+      groupsCreated: 1,
+      items: preview.items,
+      warnings: [],
+    });
+    const onSourcesImported = vi.fn();
+    const onRefreshStream = vi.fn();
+    const onRefreshGroup = vi.fn();
+    const onNotify = vi.fn();
+
+    render(<ConfigureSourcesView {...makeProps({ onSourcesImported, onRefreshStream, onRefreshGroup, onNotify })} />);
+    const input = screen.getByLabelText("Feeds pack or OPML file") as HTMLInputElement;
+    const file = makeFile('{"format":"gunther.feeds.pack","schemaVersion":1}', "quant.gunther-feeds.json", "application/json");
+    await user.upload(input, file);
+
+    await waitFor(() => expect(apiMock.previewPackImport).toHaveBeenCalledWith("ws_1", {
+      content: '{"format":"gunther.feeds.pack","schemaVersion":1}',
+    }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Import 1 source" }));
+
+    await waitFor(() => expect(apiMock.importPack).toHaveBeenCalledWith("ws_1", {
+      content: '{"format":"gunther.feeds.pack","schemaVersion":1}',
+      selectedIndices: [0],
+      bridgeRevision: "rev-1",
+    }));
+    expect(onSourcesImported).toHaveBeenCalledOnce();
+    expect(onRefreshStream).not.toHaveBeenCalled();
+    expect(onRefreshGroup).not.toHaveBeenCalled();
+    expect(onNotify).toHaveBeenCalledWith("Imported 1 source · 1 already subscribed.");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("shows an error banner without opening the modal on oversize files or preview errors", async () => {
+    const user = userEvent.setup();
+    apiMock.previewPackImport.mockRejectedValue(new Error("Unsupported pack version."));
+    const onNotify = vi.fn();
+
+    render(<ConfigureSourcesView {...makeProps({ onNotify })} />);
+    const input = screen.getByLabelText("Feeds pack or OPML file") as HTMLInputElement;
+    const badFile = makeFile("{bad", "broken.json", "application/json");
+    await user.upload(input, badFile);
+    expect(await screen.findByText("Unsupported pack version.")).toBeVisible();
+    expect(onNotify).toHaveBeenCalledWith("Unsupported pack version.");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    const huge = makeFile(new Uint8Array(2 * 1024 * 1024 + 1), "huge.json", "application/json");
+    await user.upload(input, huge);
+    expect(await screen.findByText(/2 MiB or less/)).toBeVisible();
+    expect(apiMock.previewPackImport).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers pack and OPML exports from the top Export menu and one-click per-group export using unfiltered counts", async () => {
+    const user = userEvent.setup();
+    const onExportFeeds = vi.fn().mockResolvedValue(undefined);
+    const quantGroup: FeedGroupOut = {
+      ...GROUPS[0]!,
+      id: "grp_quant",
+      name: "量化",
+    };
+    const streams = makeStreams();
+    const quantStreams: FeedSubscriptionOut[] = [
+      { ...streams[0]!, id: "q1", groupId: "grp_quant", groupName: "量化", title: "Macro Watch", adapter: "rss_atom", category: "articles" },
+      { ...streams[1]!, id: "q2", groupId: "grp_quant", groupName: "量化", title: "Paper Watch", category: "papers", adapter: "arxiv" },
+    ];
+    render(<ConfigureSourcesView {...makeProps({ groups: [quantGroup], streams: quantStreams, onExportFeeds })} />);
+
+    await user.click(screen.getByRole("button", { name: "Export feeds" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Export Gunther Pack (.json)" }));
+    expect(onExportFeeds).toHaveBeenLastCalledWith({ format: "pack" });
+
+    await user.click(screen.getByRole("button", { name: "Export feeds" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Export OPML (.opml)" }));
+    expect(onExportFeeds).toHaveBeenLastCalledWith({ format: "opml" });
+
+    // Even when a search filter hides one source in 量化, Export tooltip & action cover all 2 sources.
+    await user.type(screen.getByLabelText("Filter sources"), "Macro");
+    const groupExport = screen.getByRole("button", { name: "Export group 量化" });
+    expect(groupExport).toBeEnabled();
+    expect(groupExport).toHaveAttribute("title", "Export all 2 sources in 量化");
+    await user.click(groupExport);
+    expect(onExportFeeds).toHaveBeenLastCalledWith({ format: "pack", groupId: "grp_quant", groupName: "量化" });
+  });
+
+  it("cancels an in-flight preview and resets modal state when workspaceId changes", async () => {
+    const user = userEvent.setup();
+    let resolvePreview!: (value: FeedImportPreviewOut) => void;
+    apiMock.previewPackImport.mockReturnValue(new Promise((resolve) => { resolvePreview = resolve; }));
+    const props = makeProps();
+    const { rerender } = render(<ConfigureSourcesView {...props} />);
+
+    const input = screen.getByLabelText("Feeds pack or OPML file") as HTMLInputElement;
+    await user.upload(input, makeFile('{"format":"gunther.feeds.pack"}', "pack.json", "application/json"));
+    await waitFor(() => expect(apiMock.previewPackImport).toHaveBeenCalledOnce());
+
+    rerender(<ConfigureSourcesView {...props} workspaceId="ws_2" />);
+    await act(async () => { resolvePreview(makePreview()); });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("disables Export OPML when no rss_atom streams exist", async () => {
+    const user = userEvent.setup();
+    const onlyArxiv: FeedSubscriptionOut = {
+      ...makeStreams()[0]!,
+      id: "only_arxiv",
+      adapter: "arxiv",
+      category: "papers",
+    };
+    render(<ConfigureSourcesView {...makeProps({ streams: [onlyArxiv] })} />);
+    await user.click(screen.getByRole("button", { name: "Export feeds" }));
+    expect(await screen.findByRole("menuitem", { name: "Export Gunther Pack (.json)" })).toBeEnabled();
+    expect(screen.getByRole("menuitem", { name: "Export OPML (.opml)" })).toBeDisabled();
+    await user.keyboard("{Escape}");
+  });
+
+  it("refreshes preview with cached content on 409 conflict and restores focus to Import on close", async () => {
+    const user = userEvent.setup();
+    const initial = makePreview({ bridgeRevision: "rev-1" });
+    const refreshed = makePreview({ bridgeRevision: "rev-2" });
+    apiMock.previewPackImport
+      .mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce(refreshed);
+    apiMock.importPack.mockRejectedValueOnce(new ApiRequestError("RSSHub bridge changed. Refresh preview.", 409));
+
+    const content = '{"format":"gunther.feeds.pack","schemaVersion":1}';
+    render(<ConfigureSourcesView {...makeProps()} />);
+    const input = screen.getByLabelText("Feeds pack or OPML file") as HTMLInputElement;
+    await user.upload(input, makeFile(content, "pack.json", "application/json"));
+
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Import 1 source" }));
+    expect(await within(dialog).findByText(/RSSHub bridge changed/i)).toBeVisible();
+
+    await user.click(within(dialog).getByRole("button", { name: "Refresh preview" }));
+    await waitFor(() => expect(apiMock.previewPackImport).toHaveBeenCalledTimes(2));
+    expect(apiMock.previewPackImport).toHaveBeenLastCalledWith("ws_1", { content });
+
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Import" })).toHaveFocus());
+  });
+
+  it("cancels cleanly when closing the modal while Refresh preview is in flight", async () => {
+    const user = userEvent.setup();
+    let resolveRefresh!: (value: FeedImportPreviewOut) => void;
+    apiMock.previewPackImport
+      .mockResolvedValueOnce(makePreview({ bridgeRevision: "rev-1" }))
+      .mockReturnValueOnce(new Promise((resolve) => { resolveRefresh = resolve; }));
+    apiMock.importPack.mockRejectedValueOnce(new ApiRequestError("RSSHub bridge changed. Refresh preview.", 409));
+
+    render(<ConfigureSourcesView {...makeProps()} />);
+    const input = screen.getByLabelText("Feeds pack or OPML file") as HTMLInputElement;
+    await user.upload(input, makeFile('{"format":"gunther.feeds.pack"}', "pack.json", "application/json"));
+
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Import 1 source" }));
+    expect(await within(dialog).findByText(/RSSHub bridge changed/i)).toBeVisible();
+
+    await user.click(within(dialog).getByRole("button", { name: "Refresh preview" }));
+    await waitFor(() => expect(apiMock.previewPackImport).toHaveBeenCalledTimes(2));
+
+    // Close modal while refresh is still pending.
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Import" })).toBeEnabled();
+
+    // Late resolution must NOT reopen the cancelled modal.
+    await act(async () => { resolveRefresh(makePreview({ bridgeRevision: "rev-2" })); });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Import" })).toBeEnabled();
   });
 });

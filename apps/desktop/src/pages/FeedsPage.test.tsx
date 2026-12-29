@@ -19,7 +19,7 @@ import { feedsApi, refreshDueFeeds } from "../feedsApi";
 import { persistentStorage } from "../persistentStorage";
 import { saveBlob } from "../saveBlob";
 import { makeBase } from "../test/fixtures";
-import { FeedsPage } from "./FeedsPage";
+import { FeedsPage, resolveOpmlFilename } from "./FeedsPage";
 import { HomePage } from "./HomePage";
 
 const homeApi = vi.hoisted(() => ({
@@ -31,7 +31,10 @@ const homeApi = vi.hoisted(() => ({
   sendMessageStream: vi.fn(),
 }));
 vi.mock("../activity/useActivity", () => ({ useActivity: () => ({ items: [] }) }));
-vi.mock("../saveBlob", () => ({ saveBlob: vi.fn(async () => true) }));
+vi.mock("../saveBlob", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../saveBlob")>(),
+  saveBlob: vi.fn(async () => true),
+}));
 vi.mock("../externalLinks", async (importOriginal) => ({
   ...await importOriginal<typeof import("../externalLinks")>(),
   openExternalUrl: vi.fn(async () => true),
@@ -356,7 +359,12 @@ beforeEach(() => {
   });
   vi.spyOn(feedsApi, "updateSubscription").mockResolvedValue({ ...stream, category: "articles" });
   vi.spyOn(feedsApi, "deleteSubscription").mockResolvedValue(undefined);
-  vi.spyOn(feedsApi, "exportOpml").mockResolvedValue("<opml />");
+  vi.spyOn(feedsApi, "exportOpml").mockResolvedValue({ content: "<opml />", omittedCount: 0, redactedCount: 0 });
+  vi.spyOn(feedsApi, "exportPack").mockResolvedValue({
+    content: '{"format":"gunther.feeds.pack","schemaVersion":1,"groups":[],"subscriptions":[{"adapter":"rss_atom"}]}',
+    omittedCount: 0,
+    redactedCount: 0,
+  });
   vi.spyOn(feedsApi, "refresh").mockResolvedValue({
     refreshed: 1,
     added: 0,
@@ -888,7 +896,7 @@ describe("Feeds v4 Desk", () => {
 
   it("drops late Ask and OPML responses after unmounting or switching workspace", async () => {
     let finishAsk!: (value: typeof handoff) => void;
-    let finishOpml!: (value: string) => void;
+    let finishOpml!: (value: { content: string; omittedCount: number; redactedCount: number }) => void;
     api.prepareAsk.mockReturnValue(new Promise((resolve) => { finishAsk = resolve; }));
     api.exportOpml.mockReturnValue(new Promise((resolve) => { finishOpml = resolve; }));
     const { user, onAskFromFeeds, unmount } = setup();
@@ -903,10 +911,82 @@ describe("Feeds v4 Desk", () => {
     await ready();
     await secondMount.user.click(button("Configure sources"));
     const view = within(await screen.findByRole("region", { name: "Configure Sources" }));
-    await secondMount.user.click(view.getByRole("button", { name: "Export OPML" }));
+    await secondMount.user.click(view.getByRole("button", { name: "Export feeds" }));
+    await secondMount.user.click(await screen.findByRole("menuitem", { name: "Export OPML (.opml)" }));
     secondMount.unmount();
-    await act(async () => { finishOpml("<opml />"); });
+    await act(async () => { finishOpml({ content: "<opml />", omittedCount: 0, redactedCount: 0 }); });
     expect(saveBlob).not.toHaveBeenCalled();
+  });
+
+  it("suppresses stale export rejection toasts and workspace conflicts after unmount", async () => {
+    let rejectExport!: (reason: unknown) => void;
+    api.exportPack.mockReturnValue(new Promise((_resolve, reject) => { rejectExport = reject; }));
+    const { user, onNotify, onWorkspaceConflict, unmount } = setup();
+    await ready();
+    await user.click(button("Configure sources"));
+    const view = within(await screen.findByRole("region", { name: "Configure Sources" }));
+    await user.click(view.getByRole("button", { name: "Export feeds" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Export Gunther Pack (.json)" }));
+    unmount();
+    onNotify.mockClear();
+    onWorkspaceConflict.mockClear();
+    await act(async () => { rejectExport(new ApiRequestError("Workspace changed", 409)); });
+    expect(onNotify).not.toHaveBeenCalled();
+    expect(onWorkspaceConflict).not.toHaveBeenCalled();
+  });
+
+  it("falls back to generic filename when a single-group name is redacted and warns when all sources are omitted", async () => {
+    const secretGroup: FeedGroupOut = {
+      id: "grp_secret",
+      name: "SecretBridgeKey",
+      position: 0,
+      knowledgeBaseId: null,
+      libraryTitle: null,
+      focus: null,
+      subscriptionCount: 1,
+      unreadCount: 0,
+      errorCount: 0,
+      createdAt: "2026-12-29T00:00:00Z",
+    };
+    api.listGroups.mockResolvedValue([secretGroup]);
+    api.listSubscriptions.mockResolvedValue([{ ...stream, groupId: "grp_secret", groupName: "SecretBridgeKey" }]);
+    api.exportPack.mockResolvedValueOnce({
+      content: '{"format":"gunther.feeds.pack","schemaVersion":1,"groups":[],"subscriptions":[{"adapter":"rss_atom"}]}',
+      omittedCount: 1,
+      redactedCount: 1,
+    });
+    vi.mocked(saveBlob).mockClear();
+    const { user, onNotify } = setup();
+    await ready();
+    await user.click(button("Configure sources"));
+    const view = within(await screen.findByRole("region", { name: "Configure Sources" }));
+    await user.click(view.getByRole("button", { name: "Export group SecretBridgeKey" }));
+    await waitFor(() => expect(saveBlob).toHaveBeenCalledWith(
+      expect.any(Blob),
+      "gunther-feeds.gunther-feeds.json",
+      expect.objectContaining({ shouldCommit: expect.any(Function) }),
+    ));
+    expect(onNotify).toHaveBeenLastCalledWith("Feeds pack exported (1 source omitted for privacy, 1 field redacted).");
+    expect(onNotify.mock.calls.at(-1)?.[0]).not.toContain("SecretBridgeKey");
+
+    // When 0 subscriptions remain after privacy filtering, warn without saving an empty file.
+    vi.mocked(saveBlob).mockClear();
+    api.exportPack.mockResolvedValueOnce({
+      content: '{"format":"gunther.feeds.pack","schemaVersion":1,"groups":[],"subscriptions":[]}',
+      omittedCount: 1,
+      redactedCount: 0,
+    });
+    await user.click(view.getByRole("button", { name: "Export group SecretBridgeKey" }));
+    await waitFor(() => expect(onNotify).toHaveBeenLastCalledWith("No exportable sources remained after privacy filtering."));
+    expect(saveBlob).not.toHaveBeenCalled();
+  });
+
+  it("derives single-group OPML filename from the exported folder attribute rather than raw UI groupName", () => {
+    const xml = '<opml version="2.0"><body><outline text="SafeFolder" title="SafeFolder"><outline type="rss" xmlUrl="https://example.com/feed.xml" /></outline></body></opml>';
+    expect(resolveOpmlFilename(xml, { groupId: "grp_1", redactedCount: 0 })).toBe("SafeFolder.opml");
+    expect(resolveOpmlFilename(xml, { groupId: "grp_1", redactedCount: 1 })).toBe("gunther-feeds.opml");
+    expect(resolveOpmlFilename(xml, { redactedCount: 0 })).toBe("gunther-feeds.opml");
+    expect(resolveOpmlFilename('<opml version="2.0"><body><outline type="rss" xmlUrl="https://example.com/feed.xml" /></body></opml>', { groupId: "grp_1", redactedCount: 0 })).toBe("gunther-feeds.opml");
   });
 
   it("restores focus to the opener button when closing Configure Sources", async () => {
@@ -1182,15 +1262,23 @@ describe("Feeds v4 Desk", () => {
     expect(within(screen.getByRole("article")).getByText(/<img src/)).toBeVisible();
   });
 
-  it("exports OPML and unsubscribes via Configure Sources view", async () => {
+  it("exports pack/OPML and unsubscribes via Configure Sources view", async () => {
     const { user } = setup();
     await ready();
     await user.click(button("Configure sources"));
     const view = within(await screen.findByRole("region", { name: "Configure Sources" }));
-    await user.click(view.getByRole("button", { name: "Export OPML" }));
+    await user.click(view.getByRole("button", { name: "Export feeds" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Export OPML (.opml)" }));
     expect(saveBlob).toHaveBeenCalledWith(
       expect.any(Blob),
-      expect.stringMatching(/\.opml$/),
+      "gunther-feeds.opml",
+      expect.objectContaining({ shouldCommit: expect.any(Function) }),
+    );
+    await user.click(view.getByRole("button", { name: "Export feeds" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Export Gunther Pack (.json)" }));
+    expect(saveBlob).toHaveBeenCalledWith(
+      expect.any(Blob),
+      "gunther-feeds.gunther-feeds.json",
       expect.objectContaining({ shouldCommit: expect.any(Function) }),
     );
     await user.click(view.getByRole("button", { name: "Unsubscribe from Field notes" }));

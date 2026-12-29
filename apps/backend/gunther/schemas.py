@@ -2796,7 +2796,7 @@ class FeedItemsAskOut(ApiModel):
 class FeedOpmlImportInput(ApiModel):
     xml: str
     knowledge_base_id: str | None = Field(default=None, max_length=160)
-    refresh_interval_minutes: int = Field(default=0, ge=0)
+    refresh_interval_minutes: StrictInt = Field(default=0, ge=0, le=(1 << 53) - 1)
 
 
 class FeedOpmlImportOut(ApiModel):
@@ -2804,6 +2804,70 @@ class FeedOpmlImportOut(ApiModel):
     existing: int
     skipped: int
     errors: list[str]
+
+
+FeedImportFormat = Literal["gunther.feeds.pack", "opml"]
+
+
+class FeedImportPreviewInput(ApiModel):
+    content: str
+    knowledge_base_id: str | None = Field(default=None, max_length=160)
+
+
+class FeedImportCommitInput(ApiModel):
+    content: str
+    selected_indices: list[StrictInt] | None = Field(default=None, max_length=200)
+    knowledge_base_id: str | None = Field(default=None, max_length=160)
+    bridge_revision: str | None = Field(default=None, max_length=128)
+
+
+class FeedImportGroupOut(ApiModel):
+    name: str
+    focus: str | None = None
+    status: Literal["new", "existing"]
+    existing_has_focus: bool = False
+    existing_focus: str | None = None
+
+
+class FeedImportItemOut(ApiModel):
+    index: int
+    adapter: str
+    title: str
+    group: str | None = None
+    category: str | None = None
+    domain: str | None = None
+    catalog_id: str | None = None
+    reader_policy: FeedReaderPolicy = "manual"
+    refresh_interval_minutes: int = 240
+    enabled: bool = True
+    config: dict[str, Any] = Field(default_factory=dict)
+    status: Literal["add", "added", "existing", "invalid"]
+    reason: str | None = None
+    notice: str | None = None
+    needs_bridge: bool = False
+    duplicate_of_index: int | None = None
+
+
+class FeedImportPreviewOut(ApiModel):
+    format: FeedImportFormat
+    groups: list[FeedImportGroupOut] = Field(default_factory=list)
+    items: list[FeedImportItemOut] = Field(default_factory=list)
+    add_count: int = 0
+    existing_count: int = 0
+    invalid_count: int = 0
+    rsshub_configured: bool = False
+    bridge_revision: str | None = None
+    warnings: list[str] = Field(default_factory=list)
+
+
+class FeedImportCommitOut(ApiModel):
+    format: FeedImportFormat
+    added: int = 0
+    existing: int = 0
+    skipped: int = 0
+    groups_created: int = 0
+    items: list[FeedImportItemOut] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
 class FeedBridgeSettingsOut(ApiModel):

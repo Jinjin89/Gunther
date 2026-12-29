@@ -31,6 +31,11 @@ _ARTIFACT = "/api/knowledge-bases/{knowledge_base_id}/artifacts/{artifact_id}"
 _ARTIFACT_CONVERSATION = (
     "/api/knowledge-bases/{knowledge_base_id}/artifact-conversations/{conversation_id}"
 )
+_OPML_IMPORT_SAMPLE = (
+    '<opml version="2.0"><body>'
+    '<outline text="Sample" type="rss" xmlUrl="https://example.org/feed.xml"/>'
+    "</body></opml>"
+)
 
 
 @dataclass(frozen=True)
@@ -130,6 +135,11 @@ OWNER_ONLY_ROUTES = {
     ("GET", "/api/feeds/groups"): OwnerRoute(),
     ("GET", "/api/feeds/bridge"): OwnerRoute(),
     ("GET", "/api/feeds/opml/export"): OwnerRoute(),
+    ("GET", "/api/feeds/pack/export"): OwnerRoute(200),
+    ("POST", "/api/feeds/import/preview"): OwnerRoute(200, body={"content": _OPML_IMPORT_SAMPLE}),
+    ("POST", "/api/feeds/import"): (
+        OwnerRoute(200, body={"content": _OPML_IMPORT_SAMPLE, "selectedIndices": [0]})
+    ),
     ("PUT", "/api/feeds/preferences"): OwnerRoute(body={}),
     ("PUT", "/api/feeds/bridge"): OwnerRoute(body={}),
     ("POST", "/api/feeds/groups"): OwnerRoute(body={"name": "Research"}),

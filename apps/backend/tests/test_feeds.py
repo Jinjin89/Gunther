@@ -18,7 +18,8 @@ from test_search_meaning import SIDECAR, library, make_client
 from test_web_capture import PUBLIC_IP, FakeResolver, html_response
 
 from gunther import feed_adapters, feeds, home_service
-from gunther.feed_adapters import ACCEPT, FeedHttp, parse_opml
+from gunther.feed_adapters import ACCEPT, FeedHttp
+from gunther.feed_pack import parse_opml
 from gunther.feeds import FeedService
 from gunther.models import (
     Asset,

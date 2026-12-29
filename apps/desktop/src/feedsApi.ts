@@ -1,8 +1,9 @@
 import type {
   FeedArticleTranslationInput, FeedBridgeSettingsInput, FeedBridgeSettingsOut, FeedBridgeTestOut,
-  FeedCardTranslationBatchInput, FeedCardTranslationBatchOut, FeedCatalogOut, FeedCategory, FeedDomain,
+  FeedCardTranslationBatchInput, FeedCardTranslationBatchOut, FeedCatalogOut, FeedCategory, FeedDomain, FeedExportOut,
   FeedGroupBriefInput, FeedGroupBriefOut, FeedGroupCreateInput, FeedGroupOut, FeedGroupTriageInput,
   FeedGroupTriageOut, FeedGroupUpdateInput,
+  FeedImportCommitInput, FeedImportCommitOut, FeedImportPreviewInput, FeedImportPreviewOut,
   FeedItemImportInput, FeedItemImportOut, FeedItemsAskInput, FeedItemsAskOut, FeedItemsPageOut,
   FeedItemStateInput, FeedOpmlImportInput, FeedOpmlImportOut, FeedPreviewInput, FeedPreviewOut,
   FeedLanguage, FeedPreferencesInput, FeedPreferencesOut, FeedReaderInput, FeedReaderOut, FeedRefreshOut,
@@ -53,6 +54,22 @@ async function responseFor(workspaceId: string, path: string, method = "GET", bo
 async function json<T>(workspaceId: string, path: string, method = "GET", body?: unknown): Promise<T> {
   const response = await responseFor(workspaceId, path, method, body);
   return response.json() as Promise<T>;
+}
+
+function readHeaderCount(response: Response, name: string): number {
+  const raw = response.headers?.get(name);
+  if (!raw) return 0;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+async function readExport(response: Response): Promise<FeedExportOut> {
+  const content = await response.text();
+  return {
+    content,
+    omittedCount: readHeaderCount(response, "X-Gunther-Export-Omitted"),
+    redactedCount: readHeaderCount(response, "X-Gunther-Export-Redacted"),
+  };
 }
 
 function segment(id: string) {
@@ -200,8 +217,17 @@ export const feedsApi = {
     json<FeedItemsAskOut>(workspaceId, "/feeds/items/ask", "POST", input),
   importOpml: (workspaceId: string, input: FeedOpmlImportInput) =>
     json<FeedOpmlImportOut>(workspaceId, "/feeds/opml/import", "POST", input),
-  async exportOpml(workspaceId: string): Promise<string> {
-    return (await responseFor(workspaceId, "/feeds/opml/export")).text();
+  previewPackImport: (workspaceId: string, input: FeedImportPreviewInput) =>
+    json<FeedImportPreviewOut>(workspaceId, "/feeds/import/preview", "POST", input),
+  importPack: (workspaceId: string, input: FeedImportCommitInput) =>
+    json<FeedImportCommitOut>(workspaceId, "/feeds/import", "POST", input),
+  async exportPack(workspaceId: string, groupId?: string): Promise<FeedExportOut> {
+    const suffix = groupId ? `?groupId=${encodeURIComponent(groupId)}` : "";
+    return readExport(await responseFor(workspaceId, `/feeds/pack/export${suffix}`));
+  },
+  async exportOpml(workspaceId: string, groupId?: string): Promise<FeedExportOut> {
+    const suffix = groupId ? `?groupId=${encodeURIComponent(groupId)}` : "";
+    return readExport(await responseFor(workspaceId, `/feeds/opml/export${suffix}`));
   },
 };
 

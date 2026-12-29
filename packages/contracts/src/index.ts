@@ -2736,6 +2736,75 @@ export interface FeedOpmlImportOut {
   errors: string[];
 }
 
+export type FeedImportFormat = "gunther.feeds.pack" | "opml";
+
+export interface FeedImportGroupOut {
+  name: string;
+  focus: string | null;
+  status: "new" | "existing";
+  existingHasFocus: boolean;
+  existingFocus: string | null;
+}
+
+export interface FeedImportItemOut {
+  index: number;
+  adapter: string;
+  title: string;
+  group: string | null;
+  category: string | null;
+  domain: string | null;
+  catalogId: string | null;
+  readerPolicy: FeedReaderPolicy;
+  refreshIntervalMinutes: number;
+  enabled: boolean;
+  config: Record<string, unknown>;
+  status: "add" | "added" | "existing" | "invalid";
+  reason: string | null;
+  notice: string | null;
+  needsBridge: boolean;
+  duplicateOfIndex?: number | null;
+}
+
+export interface FeedExportOut {
+  content: string;
+  omittedCount: number;
+  redactedCount: number;
+}
+
+export interface FeedImportPreviewInput {
+  content: string;
+  knowledgeBaseId?: string | null;
+}
+
+export interface FeedImportPreviewOut {
+  format: FeedImportFormat;
+  groups: FeedImportGroupOut[];
+  items: FeedImportItemOut[];
+  addCount: number;
+  existingCount: number;
+  invalidCount: number;
+  rsshubConfigured: boolean;
+  bridgeRevision: string | null;
+  warnings: string[];
+}
+
+export interface FeedImportCommitInput {
+  content: string;
+  selectedIndices?: number[] | null;
+  knowledgeBaseId?: string | null;
+  bridgeRevision?: string | null;
+}
+
+export interface FeedImportCommitOut {
+  format: FeedImportFormat;
+  added: number;
+  existing: number;
+  skipped: number;
+  groupsCreated: number;
+  items: FeedImportItemOut[];
+  warnings: string[];
+}
+
 export interface FeedBridgeSettingsOut {
   url: string;
   hasAccessKey: boolean;

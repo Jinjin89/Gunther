@@ -111,8 +111,6 @@ MAX_MEMBERS = 50_000
 # Expanded namespace names can occupy far more space than the wire document.
 MAX_NAMESPACE_BYTES = 2048
 MAX_XML_NAME_BYTES = 256 * 1024
-MAX_OPML_SUBSCRIPTIONS = 200
-MAX_OPML_DEPTH = 8
 MAX_RELATED_LINKS = 4
 MAX_TRENDING_WIKIMEDIA = 25
 # One poll per host at a time, at the most restrictive preset's 3-second cadence.
@@ -3481,6 +3479,13 @@ def _pubmed_article(record):
     )
 
 
+def effective_ncbi_api_key(http: FeedHttp | None = None) -> str:
+    """Return the active NCBI API key from ``http`` or the ``NCBI_API_KEY`` environment var."""
+
+    raw = http.ncbi_api_key if http and http.ncbi_api_key else os.environ.get("NCBI_API_KEY", "")
+    return raw.strip()
+
+
 class _Pubmed:
     def normalize(self, config):
         limit = config.get("max_results", config.get("maxResults", 30))
@@ -3491,7 +3496,7 @@ class _Pubmed:
     def fetch(self, config, http, *, discover=False):
         def request(endpoint, mode, **params):
             args = {"db": "pubmed", "retmode": mode, **params}
-            key = http.ncbi_api_key or os.getenv("NCBI_API_KEY")
+            key = effective_ncbi_api_key(http)
             if key:
                 args["api_key"] = key
             url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/" + endpoint + ".fcgi?"
@@ -4512,81 +4517,3 @@ ADAPTERS: Mapping[str, FeedAdapter] = {
     "europe_pmc": _EuropePmc(), "openalex": _OpenAlex(), "sec_edgar": _SecEdgar(),
     "google_news": _GoogleNewsAdapter(), "trending": _TrendingAdapter(),
 }
-
-
-def parse_opml(xml: str) -> list[dict[str, str]]:
-    data = xml.encode()
-    if len(data) > 2 * 1024 * 1024:
-        raise ValueError("OPML files must be at most 2 MiB.")
-    root = _xml(data)
-    if root.tag != "opml" or (body := root.find("body")) is None:
-        raise ValueError("Expected an OPML document with a body.")
-    subscriptions: list[dict[str, str]] = []
-
-    def walk(parent: ET.Element, group_name: str | None, depth: int) -> None:
-        if depth > MAX_OPML_DEPTH:
-            raise ValueError(f"OPML folders must be nested at most {MAX_OPML_DEPTH} levels deep.")
-        for node in parent:
-            if node.tag != "outline":
-                continue
-            label = _squash(node.get("title") or node.get("text"), 160)
-            xml_url = node.get("xmlUrl")
-            if xml_url is None and len(node):
-                next_group = label[:80].strip() if label else group_name
-                walk(node, next_group or None, depth + 1)
-                continue
-            if xml_url is None:
-                continue
-            if len(subscriptions) >= MAX_OPML_SUBSCRIPTIONS:
-                raise ValueError(
-                    f"Import at most {MAX_OPML_SUBSCRIPTIONS} subscriptions at a time."
-                )
-            entry: dict[str, str] = {"title": label, "url": xml_url}
-            if group_name:
-                entry["group_name"] = group_name
-            subscriptions.append(entry)
-
-    walk(body, None, 0)
-    return subscriptions
-
-
-def export_opml(subscriptions: Iterable, groups: Iterable | None = None) -> str:
-    """Export portable feed endpoints only. Search queries can contain private text."""
-    root = ET.Element("opml", version="2.0")
-    ET.SubElement(ET.SubElement(root, "head"), "title").text = "Gunther feeds"
-    body = ET.SubElement(root, "body")
-    group_names: dict[str, str] = {}
-    grouped: dict[str, list] = {}
-    if groups is not None:
-        for group in groups:
-            gid = getattr(group, "id", None)
-            gname = getattr(group, "name", None)
-            if isinstance(gid, str) and isinstance(gname, str) and gname.strip():
-                group_names[gid] = gname.strip()
-                grouped.setdefault(gname.strip(), [])
-    ungrouped = []
-    for sub in subscriptions:
-        if sub.adapter != "rss_atom":
-            continue
-        raw_name = getattr(sub, "group_name", None)
-        if not raw_name:
-            raw_name = group_names.get(getattr(sub, "group_id", None) or "")
-        name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
-        if name:
-            grouped.setdefault(name, []).append(sub)
-        else:
-            ungrouped.append(sub)
-    for name, members in grouped.items():
-        if not members:
-            continue
-        folder = ET.SubElement(body, "outline", text=name, title=name)
-        for sub in members:
-            ET.SubElement(
-                folder, "outline",
-                text=sub.title, title=sub.title, type="rss", xmlUrl=sub.config["url"],
-            )
-    for sub in ungrouped:
-        ET.SubElement(
-            body, "outline", text=sub.title, title=sub.title, type="rss", xmlUrl=sub.config["url"],
-        )
-    return ET.tostring(root, encoding="unicode", xml_declaration=True)

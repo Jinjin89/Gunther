@@ -9,7 +9,7 @@ import type {
   FeedGroupCreateInput,
   FeedGroupOut,
   FeedGroupUpdateInput,
-  FeedOpmlImportOut,
+  FeedImportPreviewOut,
   FeedPreviewAdapterKind,
   FeedPreviewEntryOut,
   FeedPreviewOut,
@@ -26,9 +26,11 @@ import {
   ArrowLeft,
   ArrowUp,
   Check,
+  ChevronDown,
   Download,
   FileUp,
   Globe,
+  LoaderCircle,
   Pause,
   Pencil,
   Play,
@@ -44,9 +46,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiRequestError, knowledgeApi } from "../../api";
 import type { KnowledgeBase } from "../../atlas";
 import { feedsApi, isFeedWorkspaceConflict } from "../../feedsApi";
+import { PopMenu } from "../../contents/SectionMenu";
 import { LibraryPicker } from "../../items/LibraryPicker";
 import { useEscape } from "../../shortcuts/shortcuts";
 import { openSettings } from "../SettingsLayout";
+import { FeedPackImportModal } from "./FeedPackImportModal";
 import {
   CategorySelect,
   FEED_CATEGORIES,
@@ -57,6 +61,7 @@ import {
   StreamConfigFields,
 } from "./StreamConfigFields";
 import {
+  cadenceShort,
   describeAdapterConfig,
   describeSubscription,
   isFeedAdapter,
@@ -87,8 +92,8 @@ export interface ConfigureSourcesViewProps {
   onCreateGroup: (input: FeedGroupCreateInput) => Promise<FeedGroupOut | null>;
   onUpdateGroup: (id: string, input: FeedGroupUpdateInput) => Promise<FeedGroupOut | null>;
   onDeleteGroup: (id: string) => Promise<boolean>;
-  onOpmlImported: (result: FeedOpmlImportOut) => void;
-  onExportOpml: () => Promise<void>;
+  onSourcesImported: () => void;
+  onExportFeeds: (opts?: { format?: "pack" | "opml"; groupId?: string; groupName?: string }) => Promise<void>;
   onNotify: (message: string) => void;
   onOpenSearchSettings?: () => void;
   onOpenFeedsSettings?: () => void;
@@ -166,13 +171,6 @@ const WATCH_SCOPES: WatchScope[] = [
 
 const clock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
 const publication = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeZone: "UTC" });
-
-function cadenceShort(minutes: number): string {
-  if (minutes <= 0) return "Manual";
-  if (minutes < 60) return `${minutes}m`;
-  if (minutes < 1440) return `${Math.round(minutes / 60)}h`;
-  return "Daily";
-}
 
 function stableJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
@@ -553,8 +551,8 @@ export function ConfigureSourcesView({
   onCreateGroup,
   onUpdateGroup,
   onDeleteGroup,
-  onOpmlImported,
-  onExportOpml,
+  onSourcesImported,
+  onExportFeeds,
   onNotify,
   onOpenSearchSettings,
   onOpenFeedsSettings,
@@ -570,8 +568,23 @@ export function ConfigureSourcesView({
   const [renameDraft, setRenameDraft] = useState("");
   const [focusDraft, setFocusDraft] = useState("");
   const [confirmDeleteGroupId, setConfirmDeleteGroupId] = useState<string | null>(null);
-  const [importingOpml, setImportingOpml] = useState(false);
-  const [exportingOpml, setExportingOpml] = useState(false);
+  const [previewingPack, setPreviewingPack] = useState(false);
+  const [importingPack, setImportingPack] = useState(false);
+  const [packError, setPackError] = useState<string | null>(null);
+  const [packModal, setPackModal] = useState<{
+    sessionKey: number;
+    filename: string;
+    content: string;
+    preview: FeedImportPreviewOut;
+  } | null>(null);
+  const [exportingFeeds, setExportingFeeds] = useState(false);
+  const packRequestSeq = useRef(0);
+  const packSessionSeq = useRef(0);
+  const exportSeq = useRef(0);
+  const importButtonRef = useRef<HTMLButtonElement>(null);
+  const packErrorBannerRef = useRef<HTMLDivElement>(null);
+  const hadPackModalRef = useRef(false);
+  const skipRestoreImportFocus = useRef(false);
 
   // AI Source Setup Assistant state
   const [setupGoal, setSetupGoal] = useState("");
@@ -595,17 +608,51 @@ export function ConfigureSourcesView({
     return () => {
       mountedRef.current = false;
       planRequestSeq.current++;
+      packRequestSeq.current++;
+      exportSeq.current++;
     };
   }, []);
 
   useEffect(() => {
     planRequestSeq.current++;
+    packRequestSeq.current++;
+    exportSeq.current++;
+    if (hadPackModalRef.current) skipRestoreImportFocus.current = true;
     setSetupPlan(null);
     setSetupDrafting(false);
     setSetupApplying(false);
     setSetupNeedsModel(false);
     setSetupError(null);
+    setPackModal(null);
+    setPreviewingPack(false);
+    setImportingPack(false);
+    setPackError(null);
+    setExportingFeeds(false);
   }, [workspaceId]);
+
+  useEffect(() => {
+    if (packModal) {
+      hadPackModalRef.current = true;
+      skipRestoreImportFocus.current = false;
+      return;
+    }
+    if (!hadPackModalRef.current) return;
+    hadPackModalRef.current = false;
+    if (skipRestoreImportFocus.current) {
+      skipRestoreImportFocus.current = false;
+      return;
+    }
+    const raf = window.requestAnimationFrame(() => {
+      importButtonRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [packModal]);
+
+  useEffect(() => {
+    if (packError && !packModal) {
+      packErrorBannerRef.current?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [packError, packModal]);
 
   // Add tab state
   const [targetGroupId, setTargetGroupId] = useState(initialGroupId ?? "");
@@ -760,8 +807,16 @@ export function ConfigureSourcesView({
     return { map, ungrouped };
   }, [filteredStreams, groupNameById]);
 
+  const totalCountByGroupId = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const stream of streams) {
+      if (stream.groupId) counts.set(stream.groupId, (counts.get(stream.groupId) ?? 0) + 1);
+    }
+    return counts;
+  }, [streams]);
+
   const filtersActive = Boolean(search.trim()) || sourceFilter !== "all";
-  const allBusy = busy || groupBusy || importingOpml || exportingOpml || setupApplying;
+  const allBusy = busy || groupBusy || previewingPack || importingPack || exportingFeeds || setupApplying;
 
   const followedIds = useMemo(() => {
     const ids = new Set(followedCatalogIds);
@@ -818,23 +873,108 @@ export function ConfigureSourcesView({
     }
   }
 
-  async function handleOpmlFile(file: File) {
-    if (importingOpml) return;
-    setImportingOpml(true);
+  async function handlePackFile(file: File) {
+    if (previewingPack || importingPack) return;
+    setPackError(null);
+    if (file.size > 2 * 1024 * 1024) {
+      const message = "Choose a feeds pack or OPML file of 2 MiB or less.";
+      setPackError(message);
+      onNotify(message);
+      return;
+    }
+    const seq = ++packRequestSeq.current;
+    const targetWorkspace = workspaceId;
+    setPreviewingPack(true);
     try {
-      if (file.size > 2 * 1024 * 1024) {
-        onNotify("Choose an OPML file of 2 MiB or less.");
+      const content = await file.text();
+      if (!mountedRef.current || seq !== packRequestSeq.current || workspaceRef.current !== targetWorkspace) return;
+      const preview = await feedsApi.previewPackImport(targetWorkspace, { content });
+      if (!mountedRef.current || seq !== packRequestSeq.current || workspaceRef.current !== targetWorkspace) return;
+      setPackModal({ sessionKey: ++packSessionSeq.current, filename: file.name, content, preview });
+    } catch (reason) {
+      if (!mountedRef.current || seq !== packRequestSeq.current || workspaceRef.current !== targetWorkspace) return;
+      if (isFeedWorkspaceConflict(reason)) {
+        onWorkspaceConflict();
         return;
       }
-      const xml = await file.text();
-      const result = await feedsApi.importOpml(workspaceId, { xml, knowledgeBaseId: null, refreshIntervalMinutes: 0 });
-      onOpmlImported(result);
-      onNotify(`OPML · ${result.added} added · ${result.existing} existing · ${result.skipped} skipped${result.errors[0] ? `. ${result.errors[0]}` : ""}`);
-    } catch (reason) {
-      if (isFeedWorkspaceConflict(reason)) return onWorkspaceConflict();
-      onNotify(reason instanceof Error ? reason.message : "Could not import OPML.");
+      const message = reason instanceof Error ? reason.message : "Could not read feeds file.";
+      setPackError(message);
+      onNotify(message);
     } finally {
-      setImportingOpml(false);
+      if (mountedRef.current && seq === packRequestSeq.current) setPreviewingPack(false);
+    }
+  }
+
+  async function handleRefreshPackPreview() {
+    if (!packModal || previewingPack || importingPack) return;
+    const current = packModal;
+    const seq = ++packRequestSeq.current;
+    const targetWorkspace = workspaceId;
+    setPreviewingPack(true);
+    setPackError(null);
+    try {
+      const preview = await feedsApi.previewPackImport(targetWorkspace, { content: current.content });
+      if (!mountedRef.current || seq !== packRequestSeq.current || workspaceRef.current !== targetWorkspace) return;
+      setPackModal({ sessionKey: current.sessionKey, filename: current.filename, content: current.content, preview });
+    } catch (reason) {
+      if (!mountedRef.current || seq !== packRequestSeq.current || workspaceRef.current !== targetWorkspace) return;
+      if (isFeedWorkspaceConflict(reason)) {
+        skipRestoreImportFocus.current = true;
+        setPackModal(null);
+        onWorkspaceConflict();
+        return;
+      }
+      const message = reason instanceof Error ? reason.message : "Could not refresh import preview.";
+      setPackError(message);
+      onNotify(message);
+    } finally {
+      if (mountedRef.current && seq === packRequestSeq.current) setPreviewingPack(false);
+    }
+  }
+
+  function handleClosePackModal(opts?: { skipFocusRestore?: boolean }) {
+    if (importingPack) return;
+    packRequestSeq.current++;
+    setPreviewingPack(false);
+    if (opts?.skipFocusRestore) skipRestoreImportFocus.current = true;
+    setPackModal(null);
+    setPackError(null);
+  }
+
+  async function handleConfirmPackImport(selectedIndices: number[]) {
+    if (!packModal || importingPack || previewingPack) return;
+    const current = packModal;
+    const seq = ++packRequestSeq.current;
+    const targetWorkspace = workspaceId;
+    setImportingPack(true);
+    setPackError(null);
+    try {
+      const result = await feedsApi.importPack(targetWorkspace, {
+        content: current.content,
+        selectedIndices,
+        bridgeRevision: current.preview.bridgeRevision,
+      });
+      if (!mountedRef.current || seq !== packRequestSeq.current || workspaceRef.current !== targetWorkspace) return;
+      setPackModal(null);
+      setTab("manage");
+      setSourceFilter("all");
+      setSearch("");
+      onSourcesImported();
+      const parts = [`Imported ${result.added} ${result.added === 1 ? "source" : "sources"}`];
+      if (result.skipped > 0) parts.push(`${result.skipped} skipped`);
+      if (result.existing > 0) parts.push(`${result.existing} already subscribed`);
+      onNotify(`${parts.join(" · ")}.`);
+    } catch (reason) {
+      if (!mountedRef.current || seq !== packRequestSeq.current || workspaceRef.current !== targetWorkspace) return;
+      if (isFeedWorkspaceConflict(reason)) {
+        skipRestoreImportFocus.current = true;
+        setPackModal(null);
+        onWorkspaceConflict();
+        return;
+      }
+      setPackError(reason instanceof Error ? reason.message : "Could not import sources.");
+    } finally {
+      if (mountedRef.current && seq === packRequestSeq.current) setImportingPack(false);
     }
   }
 
@@ -1001,13 +1141,17 @@ export function ConfigureSourcesView({
     }
   }
 
-  async function handleExportOpml() {
-    if (exportingOpml) return;
-    setExportingOpml(true);
+  async function handleExport(opts?: { format?: "pack" | "opml"; groupId?: string; groupName?: string }) {
+    if (exportingFeeds) return;
+    const seq = ++exportSeq.current;
+    const targetWorkspace = workspaceId;
+    setExportingFeeds(true);
     try {
-      await onExportOpml();
+      await onExportFeeds(opts);
     } finally {
-      setExportingOpml(false);
+      if (mountedRef.current && seq === exportSeq.current && workspaceRef.current === targetWorkspace) {
+        setExportingFeeds(false);
+      }
     }
   }
 
@@ -1404,21 +1548,52 @@ export function ConfigureSourcesView({
         <input
           ref={fileInputRef}
           type="file"
-          accept=".opml,.xml"
+          accept=".json,.opml,.xml,application/json,text/xml,application/xml"
           hidden
-          aria-label="OPML file"
+          aria-label="Feeds pack or OPML file"
           onChange={(event) => {
             const file = event.target.files?.[0];
             event.target.value = "";
-            if (file) void handleOpmlFile(file);
+            if (file) void handlePackFile(file);
           }}
         />
-        <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" disabled={allBusy} onClick={() => fileInputRef.current?.click()}>
-          <FileUp size={13} aria-hidden="true" />{importingOpml ? "Importing…" : "Import OPML"}
+        <button
+          ref={importButtonRef}
+          type="button"
+          className="gx-btn gx-btn-quiet gx-btn-sm"
+          title="Import a Gunther Feeds Pack (.json) or OPML (.opml, .xml)"
+          disabled={allBusy}
+          onClick={() => fileInputRef.current?.click()}
+        >
+          {previewingPack ? <LoaderCircle size={13} className="spin" aria-hidden="true" /> : <FileUp size={13} aria-hidden="true" />}
+          <span>{previewingPack ? "Reading…" : "Import"}</span>
         </button>
-        <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" disabled={allBusy} onClick={() => void handleExportOpml()}>
-          <Download size={13} aria-hidden="true" />Export OPML
-        </button>
+        <PopMenu
+          label="Export feeds"
+          triggerLabel="Export feeds"
+          triggerClass="gx-btn gx-btn-ghost gx-btn-sm"
+          trigger={
+            <>
+              <Download size={13} aria-hidden="true" />
+              <span>Export</span>
+              <ChevronDown size={12} aria-hidden="true" />
+            </>
+          }
+          items={[
+            {
+              label: "Export Gunther Pack (.json)",
+              icon: Download,
+              disabled: streams.length === 0 || allBusy,
+              onSelect: () => void handleExport({ format: "pack" }),
+            },
+            {
+              label: "Export OPML (.opml)",
+              icon: Download,
+              disabled: !streams.some((stream) => stream.adapter === "rss_atom") || allBusy,
+              onSelect: () => void handleExport({ format: "opml" }),
+            },
+          ]}
+        />
         {onOpenFeedsSettings && (
           <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" onClick={onOpenFeedsSettings}>
             <Settings2 size={13} aria-hidden="true" />RSSHub settings
@@ -1429,6 +1604,20 @@ export function ConfigureSourcesView({
 
     <div className="cs-scroll">
       <div className="cs-container">
+        {packError && !packModal && (
+          <div ref={packErrorBannerRef} className="cs-error-banner" role="alert">
+            <AlertTriangle size={14} aria-hidden="true" />
+            <span>{packError}</span>
+            <button
+              type="button"
+              className="gx-icon-button"
+              aria-label="Dismiss import error"
+              onClick={() => setPackError(null)}
+            >
+              <X size={13} aria-hidden="true" />
+            </button>
+          </div>
+        )}
         {tab === "manage" ? (
           <>
             <div className="cs-toolbar">
@@ -1491,6 +1680,7 @@ export function ConfigureSourcesView({
 
             {sortedGroups.map((group, index) => {
               const members = streamsByGroup.map.get(group.id) ?? [];
+              const totalGroupCount = totalCountByGroupId.get(group.id) ?? 0;
               if (filtersActive && members.length === 0) return null;
               const isRenaming = renamingGroupId === group.id;
               const isConfirmingDelete = confirmDeleteGroupId === group.id;
@@ -1622,6 +1812,18 @@ export function ConfigureSourcesView({
                       onClick={() => onRefreshGroup(group.id)}
                     >
                       <RefreshCw size={13} aria-hidden="true" />Refresh group
+                    </button>
+                    <button
+                      type="button"
+                      className="gx-btn gx-btn-ghost gx-btn-sm"
+                      aria-label={`Export group ${group.name}`}
+                      title={totalGroupCount === 0
+                        ? "Add a source to export this group"
+                        : `Export all ${totalGroupCount} ${totalGroupCount === 1 ? "source" : "sources"} in ${group.name}`}
+                      disabled={allBusy || totalGroupCount === 0}
+                      onClick={() => void handleExport({ format: "pack", groupId: group.id, groupName: group.name })}
+                    >
+                      <Download size={13} aria-hidden="true" />Export
                     </button>
                     <button
                       type="button"
@@ -2263,5 +2465,26 @@ export function ConfigureSourcesView({
         )}
       </div>
     </div>
+    {packModal && (
+      <FeedPackImportModal
+        filename={packModal.filename}
+        preview={packModal.preview}
+        sessionKey={packModal.sessionKey}
+        importing={importingPack}
+        refreshingPreview={previewingPack}
+        error={packError}
+        onConfirm={(selectedIndices) => void handleConfirmPackImport(selectedIndices)}
+        onClose={() => handleClosePackModal()}
+        {...(packError || previewingPack ? { onRefreshPreview: () => void handleRefreshPackPreview() } : {})}
+        {...(onOpenFeedsSettings
+          ? {
+              onOpenFeedsSettings: () => {
+                handleClosePackModal({ skipFocusRestore: true });
+                onOpenFeedsSettings();
+              },
+            }
+          : {})}
+      />
+    )}
   </section>;
 }

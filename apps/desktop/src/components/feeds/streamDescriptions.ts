@@ -156,6 +156,15 @@ export function describeAdapterConfig(adapter: string, config: Record<string, un
   }
 }
 
+export function cadenceShort(minutes: number): string {
+  if (minutes <= 0) return "Manual";
+  if (minutes % 1440 === 0) {
+    return minutes === 1440 ? "Daily" : `Every ${minutes / 1440}d`;
+  }
+  if (minutes % 60 === 0) return `${minutes / 60}h`;
+  return `${minutes}m`;
+}
+
 export function describeSubscription(stream: Pick<FeedSubscriptionOut, "adapter" | "config">): SourceDescription {
   return describeAdapterConfig(stream.adapter, stream.config ?? {});
 }

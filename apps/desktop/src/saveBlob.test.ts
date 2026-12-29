@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { saveBlob } from "./saveBlob";
+import { buildDownloadFilename, saveBlob } from "./saveBlob";
 
 const dialogMock = vi.hoisted(() => ({
   save: vi.fn<(opts?: { defaultPath?: string }) => Promise<string | null>>(),
@@ -168,5 +168,62 @@ describe("saveBlob", () => {
     expect(dialogMock.save).toHaveBeenCalledTimes(1);
     expect(fsMock.writeFile).not.toHaveBeenCalled();
     expect(dialogMock.message).not.toHaveBeenCalled();
+  });
+
+  it("bounds CJK filenames to <= 200 UTF-8 bytes while preserving extension and strips illegal chars", async () => {
+    tauriWindow.__TAURI_INTERNALS__ = {};
+    dialogMock.save.mockResolvedValue(null);
+
+    const longCjk = `${"量化".repeat(50)}.gunther-feeds.json`;
+    await saveBlob(new Blob(["{}"]), longCjk);
+    const chosen = dialogMock.save.mock.calls[0]![0]!.defaultPath!;
+    expect(chosen.endsWith(".gunther-feeds.json")).toBe(true);
+    expect(new TextEncoder().encode(chosen).length).toBeLessThanOrEqual(200);
+
+    dialogMock.save.mockClear();
+    await saveBlob(new Blob(["x"]), "AI:Chips?*.md");
+    expect(dialogMock.save).toHaveBeenCalledWith({ defaultPath: "AI-Chips-.md" });
+  });
+
+  it("guards reserved dotted stems like CON.1 and blank dotted names like ' . .json'", async () => {
+    tauriWindow.__TAURI_INTERNALS__ = {};
+    dialogMock.save.mockResolvedValue(null);
+
+    await saveBlob(new Blob(["x"]), "CON.1");
+    expect(dialogMock.save).toHaveBeenCalledWith({ defaultPath: "download.1" });
+
+    dialogMock.save.mockClear();
+    await saveBlob(new Blob(["x"]), " . .json");
+    expect(dialogMock.save).toHaveBeenCalledWith({ defaultPath: "download.json" });
+  });
+
+  it("respects shouldCommit: () => false in web/browser downloads too", async () => {
+    const createObjectURL = vi.fn(() => "blob:http://localhost/should-not-create");
+    URL.createObjectURL = createObjectURL;
+    await expect(saveBlob(new Blob(["data"]), "file.txt", { shouldCommit: () => false })).resolves.toBe(false);
+    expect(createObjectURL).not.toHaveBeenCalled();
+  });
+});
+
+describe("buildDownloadFilename", () => {
+  it("preserves CJK names, replaces slashes and illegal chars, and guards reserved names", () => {
+    expect(buildDownloadFilename("量化", ".gunther-feeds.json")).toBe("量化.gunther-feeds.json");
+    expect(buildDownloadFilename("量化/宏观", ".gunther-feeds.json")).toBe("量化-宏观.gunther-feeds.json");
+    expect(buildDownloadFilename("AI: Chips? <macro>", ".gunther-feeds.json")).toBe("AI- Chips- -macro.gunther-feeds.json");
+    expect(buildDownloadFilename("CON", ".gunther-feeds.json")).toBe("gunther-feeds.gunther-feeds.json");
+    expect(buildDownloadFilename("CON.1", ".gunther-feeds.json")).toBe("gunther-feeds.gunther-feeds.json");
+    expect(buildDownloadFilename("NUL.quant", ".gunther-feeds.json")).toBe("gunther-feeds.gunther-feeds.json");
+    expect(buildDownloadFilename("nul", ".opml")).toBe("gunther-feeds.opml");
+    expect(buildDownloadFilename("???", ".gunther-feeds.json")).toBe("gunther-feeds.gunther-feeds.json");
+    expect(buildDownloadFilename("a\u202eb\u0000c", ".gunther-feeds.json")).toBe("abc.gunther-feeds.json");
+  });
+
+  it("caps long CJK stems to <= 48 Unicode code points", () => {
+    const stem = "量化".repeat(40); // 80 chars, 240 UTF-8 bytes
+    const filename = buildDownloadFilename(stem, ".gunther-feeds.json");
+    expect(filename.endsWith(".gunther-feeds.json")).toBe(true);
+    const resultStem = filename.slice(0, -".gunther-feeds.json".length);
+    expect([...resultStem].length).toBe(48);
+    expect(new TextEncoder().encode(filename).length).toBeLessThanOrEqual(255);
   });
 });

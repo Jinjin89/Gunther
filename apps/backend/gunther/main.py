@@ -468,6 +468,7 @@ def create_app(
             allow_credentials=True,
             allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
             allow_headers=["*"],
+            expose_headers=["X-Gunther-Export-Omitted", "X-Gunther-Export-Redacted"],
         )
 
         @application.middleware("http")

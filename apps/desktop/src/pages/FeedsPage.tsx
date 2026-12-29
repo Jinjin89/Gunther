@@ -65,6 +65,7 @@ import {
 } from "react";
 import type { KnowledgeBase } from "../atlas";
 import { ConfigureSourcesView } from "../components/feeds/ConfigureSourcesView";
+import { cadenceShort } from "../components/feeds/streamDescriptions";
 import {
   depthLabel,
   FeedArticle,
@@ -89,7 +90,7 @@ import { announceFeeds, feedsApi, isFeedWorkspaceConflict } from "../feedsApi";
 import type { ItemRef } from "../items/itemRef";
 import { LibraryPicker } from "../items/LibraryPicker";
 import { persistentStorage } from "../persistentStorage";
-import { saveBlob } from "../saveBlob";
+import { buildDownloadFilename, saveBlob } from "../saveBlob";
 import { SHORTCUTS, useEscape, useShortcut, withShortcut, type ShortcutId } from "../shortcuts/shortcuts";
 import "./feeds.css";
 
@@ -165,13 +166,6 @@ function dateGroup(item: FeedItemOut, now: Date) {
   if (date >= start) return label("Yesterday");
   const monday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - ((now.getDay() + 6) % 7));
   return label(date >= monday ? "This week" : "Earlier");
-}
-
-function cadenceShort(minutes: number) {
-  if (minutes <= 0) return "Manual";
-  if (minutes < 60) return `${minutes}m`;
-  if (minutes < 1440) return `${Math.round(minutes / 60)}h`;
-  return "Daily";
 }
 
 function heartbeatText(streams: FeedSubscriptionOut[], now: Date, offline: boolean) {
@@ -726,6 +720,28 @@ function errorMessage(reason: unknown) {
   return reason instanceof Error ? reason.message : "Could not complete the request. Please try again.";
 }
 
+/** Derive a single-group OPML filename strictly from the sanitized exported folder attribute. */
+export function resolveOpmlFilename(
+  content: string,
+  options: { groupId?: string | undefined; redactedCount: number },
+): string {
+  if (!options.groupId || options.redactedCount !== 0 || typeof DOMParser === "undefined") {
+    return "gunther-feeds.opml";
+  }
+  try {
+    const doc = new DOMParser().parseFromString(content, "application/xml");
+    if (doc.querySelector("parsererror")) return "gunther-feeds.opml";
+    const folders = Array.from(doc.querySelectorAll("body > outline")).filter(
+      (node) => !node.hasAttribute("xmlUrl"),
+    );
+    if (folders.length !== 1) return "gunther-feeds.opml";
+    const label = (folders[0]!.getAttribute("title") || folders[0]!.getAttribute("text") || "").trim();
+    return label ? buildDownloadFilename(label, ".opml") : "gunther-feeds.opml";
+  } catch {
+    return "gunther-feeds.opml";
+  }
+}
+
 export function FeedsPage(props: FeedsPageProps) {
   const [stale, setStale] = useState<string | null>(null);
   if (stale === props.workspaceId) {
@@ -1018,6 +1034,8 @@ function FeedDesk({
   const bgRefreshRev = useRef(0);
   const visitRef = useRef(0);
   const mountedRef = useRef(true);
+  const workspaceRef = useRef(workspaceId);
+  workspaceRef.current = workspaceId;
   const lastSourcesTriggerSelector = useRef<string | null>(null);
   const restoreSourcesFocus = useRef(false);
 
@@ -1536,12 +1554,13 @@ function FeedDesk({
       await task();
       return true;
     } catch (reason) {
+      if (!mountedRef.current) return false;
       if (isFeedWorkspaceConflict(reason)) onWorkspaceConflict();
       else onNotify(errorMessage(reason));
       return false;
     } finally {
       writing.current = false;
-      setPending("");
+      if (mountedRef.current) setPending("");
     }
   };
 
@@ -2299,19 +2318,80 @@ function FeedDesk({
     });
   };
 
-  const handleExportOpml = async () => {
+  const handleExportFeeds = async (opts?: { format?: "pack" | "opml"; groupId?: string; groupName?: string }) => {
     await run("export", async () => {
       const token = visitRef.current;
       const reqWorkspace = workspaceId;
-      const xml = await feedsApi.exportOpml(reqWorkspace);
-      if (!mountedRef.current || visitRef.current !== token || reqWorkspace !== workspaceId) return;
-      const saved = await saveBlob(
-        new Blob([xml], { type: "application/xml" }),
-        "Gunther feeds.opml",
-        { shouldCommit: () => mountedRef.current && visitRef.current === token },
-      );
-      if (!mountedRef.current || visitRef.current !== token) return;
-      if (saved) onNotify("OPML exported.");
+      const format = opts?.format ?? "pack";
+      const shouldCommit = () =>
+        mountedRef.current && visitRef.current === token && workspaceRef.current === reqWorkspace;
+      const privacySuffix = (omittedCount: number, redactedCount: number) => {
+        const notes: string[] = [];
+        if (omittedCount > 0) notes.push(`${omittedCount} ${omittedCount === 1 ? "source" : "sources"} omitted for privacy`);
+        if (redactedCount > 0) notes.push(`${redactedCount} ${redactedCount === 1 ? "field" : "fields"} redacted`);
+        return notes.length ? ` (${notes.join(", ")})` : "";
+      };
+      try {
+        if (format === "opml") {
+          const { content, omittedCount, redactedCount } = await feedsApi.exportOpml(reqWorkspace, opts?.groupId);
+          if (!shouldCommit()) return;
+          if (omittedCount > 0 && !/\bxmlUrl\s*=/i.test(content)) {
+            onNotify("No exportable sources remained after privacy filtering.");
+            return;
+          }
+          const filename = resolveOpmlFilename(content, { groupId: opts?.groupId, redactedCount });
+          const saved = await saveBlob(
+            new Blob([content], { type: "application/xml" }),
+            filename,
+            { shouldCommit },
+          );
+          if (!shouldCommit()) return;
+          if (saved) onNotify(`OPML exported${privacySuffix(omittedCount, redactedCount)}.`);
+          return;
+        }
+        const { content, omittedCount, redactedCount } = await feedsApi.exportPack(reqWorkspace, opts?.groupId);
+        if (!shouldCommit()) return;
+        // Derive single-group filename & toast strictly from the sanitized exported pack so
+        // a redacted secret group name can never leak into the suggested filename or notice.
+        let exportedGroupName: string | null = null;
+        let subscriptionCount: number | null = null;
+        try {
+          const parsed = JSON.parse(content) as { groups?: unknown; subscriptions?: unknown };
+          const groups = Array.isArray(parsed.groups) ? parsed.groups : [];
+          if (opts?.groupId && groups.length === 1 && groups[0] && typeof groups[0] === "object") {
+            const name = (groups[0] as { name?: unknown }).name;
+            if (typeof name === "string" && name.trim()) exportedGroupName = name.trim();
+          }
+          if (Array.isArray(parsed.subscriptions)) subscriptionCount = parsed.subscriptions.length;
+        } catch {
+          exportedGroupName = null;
+          subscriptionCount = null;
+        }
+        if (omittedCount > 0 && subscriptionCount === 0) {
+          onNotify("No exportable sources remained after privacy filtering.");
+          return;
+        }
+        const filename = exportedGroupName
+          ? buildDownloadFilename(exportedGroupName, ".gunther-feeds.json")
+          : "gunther-feeds.gunther-feeds.json";
+        const saved = await saveBlob(
+          new Blob([content], { type: "application/json;charset=utf-8" }),
+          filename,
+          { shouldCommit },
+        );
+        if (!shouldCommit()) return;
+        if (saved) {
+          const suffix = privacySuffix(omittedCount, redactedCount);
+          onNotify(
+            exportedGroupName
+              ? `Exported “${exportedGroupName}”${suffix}.`
+              : `Feeds pack exported${suffix}.`,
+          );
+        }
+      } catch (reason) {
+        if (!shouldCommit()) return;
+        throw reason;
+      }
     });
   };
 
@@ -2541,10 +2621,10 @@ function FeedDesk({
         onCreateGroup={handleCreateGroup}
         onUpdateGroup={handleUpdateGroup}
         onDeleteGroup={handleDeleteGroup}
-        onOpmlImported={() => {
+        onSourcesImported={() => {
           reloadAfterWrite();
         }}
-        onExportOpml={handleExportOpml}
+        onExportFeeds={handleExportFeeds}
         onNotify={onNotify}
         {...(onOpenSearchSettings && { onOpenSearchSettings })}
         {...(onOpenFeedsSettings && { onOpenFeedsSettings })}
