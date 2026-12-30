@@ -2,7 +2,6 @@ use crate::spec::{RunOutcome, RunSpec};
 use std::{
     env, fs,
     io::{self, Write},
-    net::{TcpListener, TcpStream},
     path::Path,
 };
 
@@ -77,6 +76,88 @@ fn probe_write(dir: &Path, name: &'static str, writable: bool) -> Result<(), Pro
         .map_err(probe_error(name))
 }
 
+#[cfg(windows)]
+mod winsock {
+    use super::ProbeFailure;
+    use windows_sys::Win32::Networking::WinSock::{
+        bind, closesocket, connect, socket, WSACleanup, WSAGetLastError, WSAStartup, AF_INET,
+        INADDR_LOOPBACK, INVALID_SOCKET, IPPROTO_TCP, SOCKADDR, SOCKADDR_IN, SOCKET, SOCKET_ERROR,
+        SOCK_STREAM, WSADATA, WSAEACCES,
+    };
+
+    struct Session;
+    impl Drop for Session {
+        fn drop(&mut self) {
+            unsafe { WSACleanup() };
+        }
+    }
+
+    pub(super) fn probe_offline() -> Result<(), ProbeFailure> {
+        // std::net asserts that startup succeeds, but LPAC can deny it before any socket opens.
+        let mut data = WSADATA::default();
+        let rc = unsafe { WSAStartup(0x0202, &mut data) };
+        if rc != 0 {
+            return Err(ProbeFailure::Error("wsa_startup", rc));
+        }
+        let _session = Session;
+        probe("offline_bind", 0, bind)?;
+        probe("offline_connect", 9, connect)
+    }
+
+    fn probe(
+        name: &'static str,
+        port: u16,
+        operation: unsafe extern "system" fn(SOCKET, *const SOCKADDR, i32) -> i32,
+    ) -> Result<(), ProbeFailure> {
+        let mut addr = SOCKADDR_IN {
+            sin_family: AF_INET,
+            sin_port: port.to_be(),
+            ..Default::default()
+        };
+        addr.sin_addr.S_un.S_addr = INADDR_LOOPBACK.to_be();
+        let error = unsafe {
+            let sock = socket(i32::from(AF_INET), SOCK_STREAM, IPPROTO_TCP);
+            if sock == INVALID_SOCKET {
+                Some(WSAGetLastError())
+            } else {
+                let rc = operation(
+                    sock,
+                    std::ptr::from_ref(&addr).cast(),
+                    size_of_val(&addr) as i32,
+                );
+                // Capture the operation's error before closesocket can replace it.
+                let error = (rc == SOCKET_ERROR).then(|| WSAGetLastError());
+                closesocket(sock);
+                error
+            }
+        };
+        require_denial(name, error)
+    }
+
+    fn require_denial(name: &'static str, error: Option<i32>) -> Result<(), ProbeFailure> {
+        match error {
+            Some(WSAEACCES) => Ok(()),
+            Some(errno) => Err(ProbeFailure::Error(name, errno)),
+            None => Err(ProbeFailure::Breach(name)),
+        }
+    }
+
+    #[test]
+    fn only_access_denied_confirms_offline_isolation() {
+        use windows_sys::Win32::Networking::WinSock::WSAECONNREFUSED;
+
+        assert!(require_denial("offline_bind", Some(WSAEACCES)).is_ok());
+        assert!(matches!(
+            require_denial("offline_bind", None),
+            Err(ProbeFailure::Breach("offline_bind"))
+        ));
+        assert!(matches!(
+            require_denial("offline_connect", Some(WSAECONNREFUSED)),
+            Err(ProbeFailure::Error("offline_connect", WSAECONNREFUSED))
+        ));
+    }
+}
+
 // This entry point runs inside the same policy as the target, without interpreting user code.
 pub fn check(args: &[String]) -> Option<bool> {
     if args.first().map(String::as_str) != Some(CANARY) {
@@ -103,8 +184,14 @@ fn checks(args: &[String]) -> Result<(), ProbeFailure> {
         }
     }
     if args[4] == "offline" {
-        denied("offline_bind", TcpListener::bind(("127.0.0.1", 0)))?;
-        denied("offline_connect", TcpStream::connect(("127.0.0.1", 9)))?;
+        #[cfg(unix)]
+        {
+            use std::net::{TcpListener, TcpStream};
+            denied("offline_bind", TcpListener::bind(("127.0.0.1", 0)))?;
+            denied("offline_connect", TcpStream::connect(("127.0.0.1", 9)))?;
+        }
+        #[cfg(windows)]
+        winsock::probe_offline()?;
     }
     let home = env::var_os("HOME").ok_or(ProbeFailure::Error("home_env", 0))?;
     if fs::canonicalize(home).map_err(probe_error("home_env"))?
@@ -163,6 +250,20 @@ pub fn verify(out: &mut RunOutcome) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn winsock_startup_error_reaches_the_supervisor() {
+        let mut out = RunOutcome {
+            exit_code: 1,
+            stderr: format!("{}\n", ProbeFailure::Error("wsa_startup", 10107)),
+            ..Default::default()
+        };
+        verify(&mut out);
+        assert!(!out.canary_ok);
+        assert_eq!(out.error.as_deref(), Some("containment_unavailable"));
+        assert_eq!(out.failure_stage.as_deref(), Some("canary:wsa_startup"));
+        assert_eq!(out.failure_errno, Some(10107));
+    }
 
     #[test]
     fn forbidden_success_and_probe_io_error_are_distinct() {

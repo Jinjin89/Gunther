@@ -17,17 +17,21 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Security::{
-        Authorization::*, FreeSid, GetLengthSid, GetTokenInformation, Isolation::*, TokenUser,
-        DACL_SECURITY_INFORMATION, PSID, SECURITY_CAPABILITIES, SECURITY_MAX_SID_SIZE,
-        SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_QUERY, TOKEN_USER,
+        Authorization::*, DeriveCapabilitySidsFromName, FreeSid, GetLengthSid, GetTokenInformation,
+        Isolation::*, TokenUser, DACL_SECURITY_INFORMATION, PSID, SECURITY_CAPABILITIES,
+        SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_QUERY,
+        TOKEN_USER,
     },
     Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_GENERIC_EXECUTE,
         FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
     },
     System::{
-        JobObjects::*, LibraryLoader::*, SystemServices::JOB_OBJECT_MSG_JOB_MEMORY_LIMIT,
-        Threading::*, WindowsProgramming::PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT,
+        JobObjects::*,
+        LibraryLoader::*,
+        SystemServices::{JOB_OBJECT_MSG_JOB_MEMORY_LIMIT, SE_GROUP_ENABLED},
+        Threading::*,
+        WindowsProgramming::PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT,
     },
 };
 
@@ -148,6 +152,57 @@ fn image_digest(mut image: &File) -> io::Result<String> {
     }
 }
 
+// DeriveCapabilitySidsFromName allocates each SID and the containing array separately.
+#[derive(Default)]
+struct SidArray {
+    ptr: *mut PSID,
+    count: u32,
+}
+
+impl SidArray {
+    fn registry_read() -> io::Result<Self> {
+        // Let Winsock read its registry configuration under LPAC. Discard the group SIDs.
+        let mut groups = Self::default();
+        let mut capabilities = Self::default();
+        unsafe {
+            check(DeriveCapabilitySidsFromName(
+                wide("registryRead").as_ptr(),
+                &mut groups.ptr,
+                &mut groups.count,
+                &mut capabilities.ptr,
+                &mut capabilities.count,
+            ))?;
+        }
+        let sids = capabilities.as_slice();
+        if sids.is_empty() || sids.contains(&null_mut()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing registryRead capability SID",
+            ));
+        }
+        Ok(capabilities)
+    }
+
+    fn as_slice(&self) -> &[PSID] {
+        if self.ptr.is_null() {
+            return &[];
+        }
+        // The API supplies count entries owned by this array until drop.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.count as usize) }
+    }
+}
+
+impl Drop for SidArray {
+    fn drop(&mut self) {
+        unsafe {
+            for &sid in self.as_slice() {
+                LocalFree(sid);
+            }
+            LocalFree(self.ptr.cast());
+        }
+    }
+}
+
 struct Profile {
     name: Vec<u16>,
     sid: PSID,
@@ -157,7 +212,7 @@ struct Profile {
     verified_image: Option<File>,
 }
 impl Profile {
-    fn new(spec: &RunSpec, exe: &Path) -> io::Result<Self> {
+    fn new(spec: &RunSpec, exe: &Path, caps: &[SID_AND_ATTRIBUTES]) -> io::Result<Self> {
         let supervisor = env::current_exe()?.canonicalize()?;
         if spec
             .runtime_dirs
@@ -190,8 +245,8 @@ impl Profile {
                 name.as_ptr(),
                 name.as_ptr(),
                 name.as_ptr(),
-                null(),
-                0,
+                caps.as_ptr(),
+                caps.len() as u32,
                 &mut sid,
             )
         };
@@ -455,8 +510,18 @@ pub fn spawn(
     stdout: PipeWriter,
     stderr: PipeWriter,
 ) -> Result<Process, Failure> {
-    let profile = Profile::new(spec, exe).map_err(at("prepare"))?;
-    launch(spec, exe, args, stdout, stderr, profile)
+    // Both the profile and the launch attributes borrow these SIDs until launch returns.
+    let sids = SidArray::registry_read().map_err(at("prepare:DeriveCapabilitySidsFromName"))?;
+    let mut caps: Vec<_> = sids
+        .as_slice()
+        .iter()
+        .map(|&sid| SID_AND_ATTRIBUTES {
+            Sid: sid,
+            Attributes: SE_GROUP_ENABLED as u32,
+        })
+        .collect();
+    let profile = Profile::new(spec, exe, &caps).map_err(at("prepare"))?;
+    launch(spec, exe, args, stdout, stderr, profile, &mut caps)
 }
 
 fn launch(
@@ -466,11 +531,14 @@ fn launch(
     stdout: PipeWriter,
     stderr: PipeWriter,
     profile: Profile,
+    capabilities: &mut [SID_AND_ATTRIBUTES],
 ) -> Result<Process, Failure> {
     let exe = profile.canary.as_deref().unwrap_or(exe);
     let caps = SECURITY_CAPABILITIES {
         AppContainerSid: profile.sid,
-        ..Default::default()
+        Capabilities: capabilities.as_mut_ptr(),
+        CapabilityCount: capabilities.len() as u32,
+        Reserved: 0,
     };
     let stdin = File::open("NUL").map_err(at("spawn"))?;
     let handles = [
@@ -530,8 +598,8 @@ fn launch(
         let mut buffer = vec![0usize; bytes.div_ceil(size_of::<usize>())];
         let list = buffer.as_mut_ptr().cast();
         check(InitializeProcThreadAttributeList(list, 3, 0, &mut bytes)).map_err(at("spawn"))?;
-        let attrs = Attributes(list);
         let opt_out = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
+        let attrs = Attributes(list);
         attrs
             .set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &caps)
             .map_err(at("spawn"))?;
@@ -576,6 +644,7 @@ fn launch(
             &mut info,
         ))
         .map_err(at("spawn:CreateProcessW"))?;
+        drop(attrs);
         let process = OwnedHandle::from_raw_handle(info.hProcess);
         let thread = OwnedHandle::from_raw_handle(info.hThread);
         if AssignProcessToJobObject(raw, info.hProcess) == 0
