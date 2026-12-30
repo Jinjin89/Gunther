@@ -9,8 +9,16 @@ interface ApprovalCardProps {
   approval: SavedApproval;
   busy?: boolean;
   onApprove: (approval: ToolApprovalOut, approvedQueries?: string[]) => void;
+  onApproveAndAuto?: ((approval: ToolApprovalOut, approvedQueries?: string[]) => void) | undefined;
   onReject: (approval: ToolApprovalOut) => void;
   onUndoBatch?: (batchId: string) => void;
+}
+
+function canSwitchToAuto(approval: ToolApprovalOut): boolean {
+  return approval.kind === "web_search"
+    || approval.kind === "web_url"
+    || approval.kind === "packages_lookup"
+    || (approval.kind === "mcp_call" && approval.payload.write !== true);
 }
 
 const actions: Record<ToolApprovalOut["kind"], [string, string]> = {
@@ -37,7 +45,7 @@ const singleLine = (value: string) => value.replace(/[\r\n\v\f\u001c-\u001e\u008
 
 const queryIdentity = (value: string) => value.trim().replace(/\s+/g, " ").toLowerCase().toUpperCase();
 
-function SearchReview({ approval, busy, onApprove, onReject }: ApprovalCardProps) {
+function SearchReview({ approval, busy, onApprove, onApproveAndAuto, onReject }: ApprovalCardProps) {
   const { payload } = approval;
   const [queries, setQueries] = useState(() => {
     const proposed = Array.isArray(payload.queries) ? payload.queries : [];
@@ -110,6 +118,12 @@ function SearchReview({ approval, busy, onApprove, onReject }: ApprovalCardProps
     </div>
     <div className="gx-tool-row">
       <button type="submit" className="gx-btn gx-btn-primary" disabled={busy || Boolean(problem)}>{approve}</button>
+      {onApproveAndAuto && (
+        <button type="button" className="gx-btn gx-btn-quiet" disabled={busy || Boolean(problem)}
+          onClick={() => { if (!busy && !problem) onApproveAndAuto(approval, selected); }}>
+          Search &amp; switch to Auto
+        </button>
+      )}
       <button type="button" className="gx-btn gx-btn-ghost" disabled={busy} onClick={() => onReject(approval)}>{reject}</button>
     </div>
   </form>;
@@ -232,7 +246,7 @@ function Review({ approval: { kind, payload } }: { approval: ToolApprovalOut }) 
 const resolved = { approved: "Approved", consumed: "Completed", rejected: "Rejected", expired: "Expired" };
 
 export function ApprovalCard(props: ApprovalCardProps) {
-  const { approval, busy, onApprove, onReject, onUndoBatch } = props;
+  const { approval, busy, onApprove, onApproveAndAuto, onReject, onUndoBatch } = props;
   const heading = useId();
   const { kind, title, summary, status, batchId } = approval;
   if (approval.undone || approval.payload.undone === true) {
@@ -255,11 +269,17 @@ export function ApprovalCard(props: ApprovalCardProps) {
   return <section className="gx-tool-card gx-tool-approval" role="region" aria-labelledby={heading}
     aria-busy={busy} onClick={(event) => event.stopPropagation()}>
     <h3 id={heading}>{title}</h3>
-    {summary && summary !== title && <p>{summary}</p>}
+    {kind !== "web_search" && summary && summary !== title && <p>{summary}</p>}
     {kind === "web_search" ? <SearchReview key={approval.id + ":" + approval.payloadDigest} {...props} /> : <>
       <Review approval={approval} />
       <div className="gx-tool-row">
         <button type="button" className="gx-btn gx-btn-primary" disabled={busy} onClick={() => onApprove(approval)}>{approve}</button>
+        {onApproveAndAuto && canSwitchToAuto(approval) && (
+          <button type="button" className="gx-btn gx-btn-quiet" disabled={busy}
+            onClick={() => onApproveAndAuto(approval)}>
+            Approve &amp; switch to Auto
+          </button>
+        )}
         <button type="button" className="gx-btn gx-btn-ghost" disabled={busy} onClick={() => onReject(approval)}>{reject}</button>
       </div>
     </>}

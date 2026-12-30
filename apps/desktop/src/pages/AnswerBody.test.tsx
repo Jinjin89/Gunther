@@ -5,7 +5,7 @@ import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { CitationDetails } from "../components/evidence/CitationButton";
 import { MarkdownView } from "../components/markdown/MarkdownView";
-import { AgentSteps, AnswerBody, AnswerGaps, AnswerHistory, citationNumbers, LiveAnswer } from "./AnswerBody";
+import { AgentSteps, AnswerBody, AnswerGaps, AnswerHistory, citationNumbers, LiveAnswer, noSourcesNeeded } from "./AnswerBody";
 import { applyAnswerEvent } from "./liveAnswer";
 
 describe("AnswerBody", () => {
@@ -452,5 +452,47 @@ describe("AgentSteps", () => {
   it("shows nothing when the agent searched nothing", () => {
     const { container } = render(<AgentSteps steps={[]} />);
     expect(container).toBeEmptyDOMElement();
+  });
+
+  it("shows search_web queries and web_fetch URLs both while running and when completed", () => {
+    const url = "https://example.org/papers/2026/study-with-a-very-long-path";
+    const { rerender } = render(<AgentSteps steps={[
+      { tool: "search_web", label: "Searching the web", query: "CRISPR base editing\noff-target rates", found: 0, error: null, running: true },
+      { tool: "web_fetch", label: "Fetched web page", query: url, found: 0, error: null, running: true },
+    ]} />);
+    const [runningSearch, runningFetch] = screen.getAllByRole("listitem");
+    expect(within(runningSearch!).getByText("CRISPR base editing")).toBeVisible();
+    expect(within(runningSearch!).getByText("off-target rates")).toBeVisible();
+    expect(within(runningFetch!).getByText(url)).toHaveAttribute("title", url);
+
+    rerender(<AgentSteps steps={[
+      { tool: "search_web", label: "Searched the web", query: "CRISPR base editing\noff-target rates", found: 4, error: null, status: "completed", wallMs: 900 },
+      { tool: "web.fetch", label: "Fetched web page", query: url, found: 1, error: null, status: "completed", wallMs: 400 },
+    ]} />);
+    const [doneSearch, doneFetch] = screen.getAllByRole("listitem");
+    expect(within(doneSearch!).getByText("CRISPR base editing")).toBeVisible();
+    expect(within(doneSearch!).getByText("off-target rates")).toBeVisible();
+    expect(within(doneFetch!).getByText(url)).toHaveAttribute("title", url);
+  });
+
+  it("shows paused steps as waiting without duplicating targets and treats approvalOnly as needing no sources", () => {
+    const url = "https://example.org/pending-page";
+    render(<AgentSteps steps={[
+      { tool: "search_web", label: "Review web searches", query: "dup query one\ndup query two", found: 0, error: null, status: "paused", wallMs: 500 },
+      { tool: "web_fetch", label: "Review web fetch", query: url, found: 0, error: null, status: "paused" },
+    ]} />);
+    const [pausedSearch, pausedFetch] = screen.getAllByRole("listitem");
+    expect(pausedSearch).toHaveClass("is-paused");
+    expect(within(pausedSearch!).getByText("Waiting for approval")).toBeVisible();
+    expect(within(pausedSearch!).queryByText("dup query one")).toBeNull();
+    expect(within(pausedSearch!).queryByText("0.5s")).toBeNull();
+    expect(within(pausedFetch!).getByText("Waiting for approval")).toBeVisible();
+    expect(within(pausedFetch!).queryByText(url)).toBeNull();
+
+    expect(noSourcesNeeded({
+      sourcesConsidered: 1, assertionsConsidered: 0, verifiedAssertions: 0,
+      retrievalMode: "selected", responderMode: "model", approvalOnly: true,
+      steps: [{ tool: "search_web", label: "Review web searches", query: "", found: 0, error: null }],
+    })).toBe(true);
   });
 });

@@ -136,6 +136,8 @@ details[open] > summary .evidence-chevron { transform: rotate(90deg); }
 .evidence-overview .evidence-timeline > li { position: relative; display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; align-items: start; gap: 8px; margin: 0; }
 .evidence-timeline > li:not(:last-child)::before { content: ""; position: absolute; top: 9px; bottom: -15px; left: 8.5px; width: 1px; background: var(--gx-line-2); }
 .evidence-timeline-node { position: relative; display: grid; place-items: center; width: 18px; height: 18px; border: 1px solid var(--gx-line-2); border-radius: 50%; background: var(--gx-canvas); }
+.evidence-timeline-body { display: grid; gap: 3px; min-width: 0; }
+.evidence-timeline-body > .gx-step-targets { padding-inline-start: 0; }
 .evidence-timeline-label { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
 .evidence-timeline-label > small { display: block; font-size: inherit; }
 .evidence-timeline-result { text-align: end; font-variant-numeric: tabular-nums; }

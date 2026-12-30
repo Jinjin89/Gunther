@@ -237,9 +237,12 @@
 .session-workspace .composer > textarea:focus-visible { outline: 0; }
 .composer textarea::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .composer textarea:placeholder-shown { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.composer > .composer-toolbar { padding: 2px 10px 10px 12px; display: flex; align-items: center; justify-content: flex-start; gap: 6px 8px; }
-.composer-toolbar > div { display: flex; align-items: center; gap: 4px; }
-.composer-toolbar > .composer-actions { margin-inline-start: auto; }
+.composer {
+  container: gx-composer / inline-size;
+}
+.composer > .composer-toolbar { padding: 2px 10px 10px 12px; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: 6px; }
+.composer-toolbar > .composer-controls { display: flex; align-items: center; gap: 4px; min-width: 0; flex: 0 0 auto; }
+.composer-toolbar > .composer-actions { display: flex; align-items: center; gap: 4px; margin-inline-start: auto; flex: 0 1 auto; min-width: 0; }
 .composer-toolbar button:focus-visible { position: relative; z-index: 1; }
 .scope-chip-group {
   display: inline-flex;
@@ -248,6 +251,7 @@
   border: 1px solid var(--gx-line);
   border-radius: var(--gx-radius-pill);
   background: var(--gx-surface-2);
+  flex: none;
 }
 .scope-chip {
   min-height: 28px;
@@ -256,7 +260,7 @@
   flex: none;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   border: 0;
   border-radius: var(--gx-radius-pill);
   background: transparent;
@@ -267,30 +271,24 @@
   cursor: pointer;
   transition: background-color var(--gx-dur-fast) var(--gx-ease), color var(--gx-dur-fast) var(--gx-ease);
 }
-.scope-chip:has(+ .scope-clear) { padding-inline-end: 8px; border-radius: var(--gx-radius-pill) 0 0 var(--gx-radius-pill); color: var(--gx-ink); }
+.scope-chip:has(+ .scope-clear) { padding-inline-end: 6px; border-radius: var(--gx-radius-pill) 0 0 var(--gx-radius-pill); color: var(--gx-ink); }
 .scope-chip:hover { background: var(--gx-hover); color: var(--gx-ink); }
 .scope-chip-group:has(.scope-clear) { border-color: transparent; background: var(--gx-active); }
 .scope-clear {
+  width: 24px;
   min-height: 28px;
-  padding: 2px 9px 2px 7px;
+  padding: 0 5px 0 3px;
+  display: grid;
+  place-items: center;
   border: 0;
-  border-inline-start: 1px solid var(--gx-line);
   border-radius: 0 var(--gx-radius-pill) var(--gx-radius-pill) 0;
   background: transparent;
   color: var(--gx-muted);
-  font-size: var(--gx-text-xs);
-  font-weight: 500;
   cursor: pointer;
   transition: background-color var(--gx-dur-fast) var(--gx-ease), color var(--gx-dur-fast) var(--gx-ease);
 }
 .scope-clear:hover { background: var(--gx-hover); color: var(--gx-ink); }
 .composer .gx-model-chip { padding-inline: 9px; }
-.composer .web-toggle {
-  height: 30px;
-  padding: 0 9px 0 8px;
-  border: 1px solid transparent;
-  border-radius: var(--gx-radius-pill);
-}
 .composer .mic-button { width: 30px; height: 30px; border: 0; border-radius: var(--gx-radius-pill); background: transparent; }
 .composer .mic-button:hover:not(:disabled), .composer .mic-button.is-on { background: var(--gx-hover); }
 .composer-note { margin-top: 7px; color: var(--gx-faint); font-size: var(--gx-text-xs); line-height: 1.4; text-align: center; }

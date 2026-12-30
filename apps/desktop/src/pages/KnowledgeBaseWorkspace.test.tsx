@@ -1455,7 +1455,9 @@ it("keeps the empty chat Evidence scope and Web status in sync with the composer
   await user.click(screen.getByRole("checkbox", { name: "Select Field notes" }));
   expect(screen.getByText("2 of 3 selected")).toBeVisible();
   expect(screen.getByText("2 notes")).toBeVisible();
-  const web = screen.getByRole("button", { name: "Web" });
+  await user.click(screen.getByRole("button", { name: /^Capabilities:/ }));
+  const dialog = screen.getByRole("dialog", { name: "Capabilities and permissions" });
+  const web = within(dialog).getByRole("switch", { name: "Web search" });
   await waitFor(() => expect(web).toBeEnabled());
   await user.click(web);
   expect(screen.getByText("Web on")).toBeVisible();

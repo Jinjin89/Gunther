@@ -1,5 +1,5 @@
 import type {
-  AskRetryOptions, ConversationBriefInput, ConversationCitation, KnowledgeSession, SessionMessage, ToolDeliverableOut,
+  AskRetryOptions, ConversationBriefInput, ConversationCitation, KnowledgeSession, SessionMessage, ToolApprovalOut, ToolDeliverableOut,
 } from "@gunther/contracts";
 import { ArrowLeft, Check, ClipboardCheck, Code2, Globe2, Inbox, Plus, RotateCcw, Rss, X } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
@@ -13,7 +13,7 @@ import { EvidencePane, answerCheckClaims, type EvidenceTarget } from "../../page
 import { citationSummary, claimVerdict, runReceiptCitation } from "../../pages/EvidencePrimitives";
 import { InterruptedNote, isInterrupted } from "../../pages/interrupted";
 import { isApproval, type LiveAnswerState } from "../../pages/liveAnswer";
-import type { ApprovalActions } from "../../pages/useAnswerRun";
+import type { ApprovalActions, SavedApproval } from "../../pages/useAnswerRun";
 import { captureExternalFind, externalFindKey, webFindOf, type WebFind } from "../../pages/useImportWebFind";
 import { useEscape } from "../../shortcuts/shortcuts";
 import { SpeakerButton } from "../../speech/SpeakerButton";
@@ -47,6 +47,7 @@ export interface HomeAskProps {
   onFile: (libraryId: string) => void;
   onOpenSource: (item: ItemRef) => void;
   onNotify: (message: string) => void;
+  onApproveAndAuto?: ((approval: ToolApprovalOut, approvedQueries?: string[]) => void) | undefined;
   brief?: {
     updating: boolean;
     save: (input: ConversationBriefInput) => Promise<void>;
@@ -67,13 +68,20 @@ export function hasPendingApproval(messages: SessionMessage[], actions?: Approva
   });
 }
 
+export function isApprovalOnlyMessage(message: SessionMessage, approval?: SavedApproval): boolean {
+  if (message.context.approvalOnly) return true;
+  return Boolean(approval?.status === "pending" && message.content.trim() === approval.title.trim());
+}
+
 /** Home and Library Chat share the same saved cards and live approval preview. */
-export function AnswerTools({ message, live, actions, onInspect, onNotify, disabled }: {
+export function AnswerTools({ message, live, actions, onInspect, onNotify, onApproveAndAuto, suppressApprovalId, disabled }: {
   message?: SessionMessage;
   live?: LiveAnswerState;
   actions?: ApprovalActions | undefined;
   onInspect?: (index: number) => void;
   onNotify: (message: string) => void;
+  onApproveAndAuto?: ((approval: ToolApprovalOut, approvedQueries?: string[]) => void) | undefined;
+  suppressApprovalId?: string | null | undefined;
   disabled?: boolean;
 }) {
   const [receipt, setReceipt] = useState<ToolDeliverableOut | null>(null);
@@ -85,7 +93,8 @@ export function AnswerTools({ message, live, actions, onInspect, onNotify, disab
   useEscape(closeReceipt, Boolean(receipt));
   const files = (message?.context.deliverables ?? []).filter(isDeliverable);
   const card = live?.pendingApproval ?? message?.context.pendingApproval;
-  const approval = isApproval(card) ? actions ? actions.resolve(card) : card : undefined;
+  const resolved = isApproval(card) ? actions ? actions.resolve(card) : card : undefined;
+  const approval = suppressApprovalId && resolved?.id === suppressApprovalId ? undefined : resolved;
   if (!files.length && approval === undefined) return null;
 
   const inspect = (runId: string) => {
@@ -105,6 +114,7 @@ export function AnswerTools({ message, live, actions, onInspect, onNotify, disab
     </div>}
     {approval && <ApprovalCard approval={approval} busy={disabled || !actions || actions.busy}
       onApprove={(card, queries) => actions?.decide(card, "approve", queries)}
+      onApproveAndAuto={onApproveAndAuto}
       onReject={(card) => actions?.decide(card, "reject")}
       onUndoBatch={(batchId) => actions?.undo(approval, batchId)} />}
   </>;
@@ -210,7 +220,7 @@ interface Inspection {
 
 export function HomeAsk({
   session, bases, messages, pending, live, actions, error, active, composer, scopeSummary, webUsedInSession, workspaceId = null,
-  focusMessageId, filing = false, scopeReady = true, onAsk, onBackToSearch, onNew, onFile, onOpenSource, onNotify, brief,
+  focusMessageId, filing = false, scopeReady = true, onAsk, onBackToSearch, onNew, onFile, onOpenSource, onNotify, onApproveAndAuto, brief,
 }: HomeAskProps) {
   const [inspection, setInspection] = useState<Inspection | null>(null);
   const selected = inspection && messages.find((message) => message.role === "assistant" && message.id === inspection.messageId);
@@ -293,14 +303,22 @@ export function HomeAsk({
         }
         const expanded = selected?.id === id;
         const metadata = [context.modelLabel, context.effortLabel, context.skill && usedSkill(context.skill)].filter(Boolean).join(" · ");
+        const rawApproval = context.pendingApproval;
+        const savedApproval = isApproval(rawApproval) ? (actions ? actions.resolve(rawApproval) : rawApproval) : undefined;
+        const approvalOnly = isApprovalOnlyMessage(message, savedApproval);
         return <article key={id} data-message-id={id} ref={matchId === id ? match : undefined} className="gx-home-answer">
           <AnswerHistory context={context} />
-          <CitationDetails.Provider value={citations}>
-            <AnswerBody content={content} numbers={citationNumbers(citations)} onCitation={(index) => inspect(message, index)}
-              supportNotes={context.supportNotes} coverage={context.coverage} />
-          </CitationDetails.Provider>
-          {canFix && <AnswerGaps message={message} onAsk={onAsk} />}
-          <AnswerTools message={message} actions={actions} disabled={filing} onNotify={onNotify} onInspect={(index) => inspect(message, index)} />
+          {!approvalOnly && <>
+            <CitationDetails.Provider value={citations}>
+              <AnswerBody content={content} numbers={citationNumbers(citations)} onCitation={(index) => inspect(message, index)}
+                supportNotes={context.supportNotes} coverage={context.coverage} />
+            </CitationDetails.Provider>
+            {canFix && <AnswerGaps message={message} onAsk={onAsk} />}
+          </>}
+          <AnswerTools message={message} actions={actions} disabled={filing} onNotify={onNotify}
+            onInspect={(index) => inspect(message, index)}
+            onApproveAndAuto={onApproveAndAuto}
+            suppressApprovalId={live?.pendingApproval?.id} />
           {context.modelError && <p className="message-model-error" role="note">{context.modelError}{citations.length > 0 && " The quotes stand in for its answer."}</p>}
           {citations.length > 0 && <ol className="gx-home-sources" aria-label="Sources cited">
             {citations.map((citation, index) => <li key={citation.id}>
@@ -315,7 +333,7 @@ export function HomeAsk({
               {!(expanded && page?.id === citation.id) && captureButton(citation, true)}
             </li>)}
           </ol>}
-          <footer>
+          {!approvalOnly && <footer>
             <SpeakerButton message={message} />
             {metadata && <small>{metadata}</small>}
             <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm gx-home-checks"
@@ -323,13 +341,13 @@ export function HomeAsk({
               onClick={() => expanded ? closeEvidence() : inspect(message)}>
               <ClipboardCheck size={14} />Evidence &amp; checks <small>{checkSummary(message)}</small>
             </button>
-          </footer>
+          </footer>}
         </article>;
       })}
       {pending !== null && <>
         {pending && <article className="gx-home-question"><p>{pending}</p></article>}
         {live && <LiveAnswer state={live} className="gx-home-live" />}
-        {live?.pendingApproval && <AnswerTools live={live} actions={actions} disabled onNotify={onNotify} />}
+        {live?.pendingApproval && <AnswerTools live={live} actions={actions} disabled onNotify={onNotify} onApproveAndAuto={onApproveAndAuto} />}
       </>}
       {error && <p className="gx-inline-alert" role="alert">{error}</p>}
       <div ref={tail} />

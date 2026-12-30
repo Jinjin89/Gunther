@@ -30,6 +30,7 @@
 .gx-model-chip:disabled { cursor: default; }
 .gx-model-chip.is-fixed { color: var(--gx-ghost) !important; opacity: 1; }
 .gx-model-chip.is-empty { border-color: var(--gx-line); background: var(--gx-surface-2); color: var(--gx-ink) !important; }
+.gx-model-chip[data-chip="model"] { min-width: 5.5em; }
 .gx-model-chip[data-chip="effort"] { flex: 0 0 auto; }
 .gx-model-chip-provider { flex: 0 6 auto; max-width: 14ch; color: var(--gx-faint); font-weight: 400; }
 .gx-model-chip-provider::after { content: " ·"; }
@@ -59,6 +60,16 @@
 }
 .gx-model-menu.is-up { bottom: calc(100% + 6px); transform-origin: bottom left; }
 .gx-model-menu.is-down { top: calc(100% + 6px); transform-origin: top left; }
+.gx-composer-actions .gx-model-menu,
+.composer-actions .gx-model-menu { right: 0; left: auto; }
+.gx-composer-actions .gx-model-menu.is-up,
+.composer-actions .gx-model-menu.is-up { transform-origin: bottom right; }
+.gx-composer-actions .gx-model-menu.is-down,
+.composer-actions .gx-model-menu.is-down { transform-origin: top right; }
+@container gx-composer (max-width: 28em) {
+  .gx-model-picker { position: static; }
+  :is(.gx-composer-actions, .composer-actions) .gx-model-menu { inset-inline: 10px; width: auto; min-width: 0; max-width: none; }
+}
 .gx-model-group + .gx-model-group { margin-top: 2px; padding-top: 2px; border-top: 1px solid var(--gx-line); }
 
 .gx-model-option {

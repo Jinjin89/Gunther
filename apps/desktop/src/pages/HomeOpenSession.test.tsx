@@ -70,7 +70,10 @@ describe("Activity opens a Home conversation", () => {
     expect(thread.getByRole("heading", { level: 1, name: "Sampling sites" })).toBeVisible();
     expect(thread.getByText("Two sites were surveyed.")).toBeVisible();
     expect(await thread.findByRole("button", { name: "Remove Field notes" })).toBeVisible();
-    expect(thread.getByRole("button", { name: "Web" })).toHaveAttribute("aria-pressed", "false");
+    await user.click(thread.getByRole("button", { name: /^Capabilities:/ }));
+    const capDialog = screen.getByRole("dialog", { name: "Capabilities and permissions" });
+    expect(within(capDialog).getByRole("switch", { name: "Web search" })).not.toBeChecked();
+    await user.keyboard("{Escape}");
     expect(screen.getAllByRole("textbox")).toEqual([thread.getByRole("textbox", { name: "Ask a follow-up" })]);
     expect(api.session.mock.calls).toEqual([[id, "wsp"], [id, "wsp"]]);
     expect(api.followAnswer).toHaveBeenCalledExactlyOnceWith(id, expect.any(Function), expect.any(AbortSignal), "wsp");

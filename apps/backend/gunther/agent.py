@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -118,6 +118,7 @@ class AgentResult:
     coverage: dict[str, Any] | None = None
     budget_usage: dict[str, Any] | None = None
     rework: bool = False
+    web_searched: bool = False
     searched: list[SearchedHitOut] = field(default_factory=list)
     key_results_used: list[UsedKeyResultOut] = field(default_factory=list)
     tool_runs: list[dict[str, Any]] = field(default_factory=list)
@@ -187,6 +188,8 @@ class ActionCheckpoint(BaseModel):
     held_keys: dict[int, tuple[str, str, str]] = Field(default_factory=dict)
     saved_hits: list[dict[str, Any]] = Field(default_factory=list)
     saved_matches: list[dict[str, Any]] = Field(default_factory=list)
+    approval_mode: Literal["ask", "auto"] = "ask"
+    web_searched: bool = False
 
 
 DEFAULT_STYLE = "balanced"
@@ -982,6 +985,7 @@ class _Turn:
     provider: dict[str, Any]
     paired: bool
     receipts: dict[str, dict[str, Any]]
+    approval_mode: Literal["ask", "auto"] = "ask"
     records: list[StoredTranscriptRecord] = field(default_factory=list)
     hits: list[SearchHit] = field(default_factory=list)
     matches: dict[str, KeyResultMatch] = field(default_factory=dict)
@@ -1038,9 +1042,17 @@ class _Turn:
         if not isinstance(query, str):
             query = ""
         if call.name == "search_web":
-            queries = args.get("queries")
-            if isinstance(queries, list) and all(isinstance(q, str) for q in queries):
-                query = "\n".join(queries)
+            # Exact admitted queries are populated in _web after validation and budget clamping.
+            query = ""
+        elif call.name == "web_fetch":
+            url = args.get("url")
+            if isinstance(url, str):
+                from gunther.web_capture import WebCaptureError, normalize_web_url
+
+                try:
+                    query = normalize_web_url(url).url
+                except (WebCaptureError, ValueError):
+                    query = url
         label = _LABELS.get(call.name, "Using " + call.name.replace("_", " "))
         if isinstance(ref := args.get("ref"), int) and ref in self.ledger.by_ref:
             label += " · " + _excerpt(self.ledger.by_ref[ref].title, 80)
@@ -1224,63 +1236,100 @@ class _Turn:
             return _failure(str(exc))
 
     def _web(
-        self, call: StepCall, queries: Sequence[str], *, approved: bool = False,
-        clean_batch: bool = False,
-    ) -> _Observation | None:
+        self, call: StepCall, queries: Sequence[str], *, step: Step,
+        approved: bool = False, clean_batch: bool = False,
+        batch_fn: Callable[[Sequence[str]], list[tuple[str, list[Evidence], str | None]]]
+        | None = None,
+    ) -> tuple[Step, _Observation | None]:
+        from gunther.tools.registry import MAX_WEB_QUERY_CHARS, decide_approval
+
+        def fail(message: str, code: str) -> tuple[Step, _Observation]:
+            failed = replace(step, query="")
+            self.progress(failed, "running")
+            return failed, _failure(message, code)
+
         cp = self.checkpoint
-        if not self.batch or (self.context and not self.context.use_web):
-            return _failure("Web search is off for this turn.", "disabled")
+        runner = batch_fn or self.batch
+        if not runner or (self.context and not self.context.use_web):
+            return fail("Web search is off for this turn.", "disabled")
         batch: list[str] = []
-        seen = self.meter.seen
-        for query in queries:
+        seen = set(self.meter.seen)
+        for raw in queries:
+            if not isinstance(raw, str):
+                return fail("Each search needs one nonempty line.", "invalid_call")
+            if "\n" in raw or "\r" in raw or len(raw.splitlines()) > 1:
+                return fail("Each search needs one nonempty line.", "invalid_call")
+            query = raw if approved else raw.strip()
+            if len(query) > MAX_WEB_QUERY_CHARS:
+                return fail(
+                    f"Each search must be at most {MAX_WEB_QUERY_CHARS} characters.",
+                    "invalid_call",
+                )
             normalized = " ".join(query.casefold().split())
             if normalized and ("search_web", normalized) not in seen:
-                batch.append(query if approved else query.strip())
+                batch.append(query)
                 seen.add(("search_web", normalized))
         if approved and len(batch) != len(queries):
-            return _failure("The reviewed batch contains a duplicate or empty query.", "denied")
+            return fail("The reviewed batch contains a duplicate or empty query.", "denied")
         if approved and (not batch or len(batch) > len(cp.operation_ids)):
-            return _failure("The approved batch no longer matches this turn.", "approval_mismatch")
-        remaining = self.budget.searches - self.meter.searches
+            return fail("The approved batch no longer matches this turn.", "approval_mismatch")
+        remaining = max(0, self.budget.searches - self.meter.searches)
         if not approved:
             batch = batch[:remaining]
         if not batch or len(batch) > remaining:
-            return _failure("No new queries fit the search budget.", "budget")
-        if not approved and not clean_batch and (cp.private_seen or cp.external_seen):
-            if self.paired:
-                return _failure("Web search approval is only available on the desktop.", "denied")
-            if self.halt():
-                return _failure("Research stopped before the request was sent.", "stopped")
-            cp.operation_ids = [uuid.uuid4().hex for _ in batch]
-            payload = {
-                "queries": batch, "provider": self.provider.get("provider"),
-                "options": self.provider.get("options") or {}, "operation_ids": cp.operation_ids,
-            }
-            self.pending_web = {
-                "call_id": call.call_id, **payload, "payload": payload,
-                "title": "Allow these web searches?", "summary": "\n".join(batch),
-            }
-            cp.pending_call_args = {"queries": batch}
-            return None
+            return fail("No new queries fit the search budget.", "budget")
+        if not approved:
+            decision = decide_approval(
+                "web_search",
+                mode=self.approval_mode,
+                clean=clean_batch or not (cp.private_seen or cp.external_seen),
+                paired=self.paired,
+            )
+            if decision == "deny":
+                return fail("Web search approval is only available on the desktop.", "denied")
+            if decision == "review":
+                if self.halt():
+                    return fail("Research stopped before the request was sent.", "stopped")
+                cp.operation_ids = [uuid.uuid4().hex for _ in batch]
+                payload = {
+                    "queries": batch,
+                    "provider": self.provider.get("provider"),
+                    "options": self.provider.get("options") or {},
+                    "operation_ids": cp.operation_ids,
+                }
+                self.pending_web = {
+                    "call_id": call.call_id, **payload, "payload": payload,
+                    "title": "Allow these web searches?", "summary": "",
+                }
+                cp.pending_call_args = {"queries": batch}
+                paused = replace(step, query="")
+                self.progress(paused, "running")
+                return paused, None
 
         if not approved:
             cp.operation_ids = [uuid.uuid4().hex for _ in batch]
         launch: list[tuple[str, str]] = []
         rows: list[dict[str, Any]] = []
+        admitted_queries: list[str] = []
         for op_id, query in zip(cp.operation_ids, batch, strict=False):
             if op_id in cp.completed_operations:
                 rows.append(cp.completed_operations[op_id])
+                admitted_queries.append(query)
             elif self.meter.admit_search("search_web", query):
                 launch.append((op_id, query))
+                admitted_queries.append(query)
         if not rows and not launch:
-            return _failure("Those queries have already run.", "no_progress")
+            return fail("Those queries have already run.", "no_progress")
+        step = replace(step, query="\n".join(admitted_queries))
+        self.progress(step, "running")
         if launch:
             check_stop()
             # Flag the exposure even on a timeout. A failed response can still
             # have delivered the approved request to the external provider.
             cp.external_seen = True
+            cp.web_searched = True
             try:
-                responses = self.batch([q for _, q in launch])
+                responses = runner([q for _, q in launch])
             except (OSError, ValueError, RuntimeError) as exc:
                 responses = [(q, [], str(exc)) for _, q in launch]
             by_query = {q: (found, error) for q, found, error in responses}
@@ -1304,7 +1353,7 @@ class _Turn:
         )
         if self.context:
             self.context.tainted_by_external = True
-        return _Observation(
+        return step, _Observation(
             {"queries": rows}, [self.ledger.require(ref) for ref in refs],
         )
 
@@ -1359,7 +1408,7 @@ class _Turn:
         if card:
             cp.card = card
             cp.args = args
-            self.progress(replace(step, run_id=run_id, status="paused"), "done")
+            self.progress(replace(step, query="", run_id=run_id, status="paused"), "done")
             return None
         pins = result.receipt.get("input_deps")
         resolved = _input_dependencies(pins) if pins else None
@@ -1442,8 +1491,6 @@ class _Turn:
     def _serial(
         self, call: StepCall, args: dict[str, Any], step: Step,
     ) -> _Observation | None:
-        if call.name == "search_web":
-            return self._web(call, args["queries"])
         if call.name in ("plan", "ask_user"):
             return self._control(call.name, args)
         return self._registry(call, args, step)
@@ -1488,7 +1535,8 @@ class _Turn:
         clean_batch = not (cp.private_seen or cp.external_seen or batch_external_local)
         for call in calls:
             step = self._step_event(call, _display_note(call.arguments.get("note")))
-            self.progress(step, "running")
+            if call.name != "search_web":
+                self.progress(step, "running")
             try:
                 if closing or self.halt():
                     raise ToolFailure("Gathering ended. Answer from the current evidence.")
@@ -1534,23 +1582,30 @@ class _Turn:
                             observation = future.result()
                         elif call.name in _LOCAL:
                             observation = self._safe_local(call.name, args)
-                        elif call.name == "search_web" and clean_batch:
-                            # The arguments came from the clean pre-batch context.
-                            observation = self._web(call, args["queries"], clean_batch=True)
+                        elif call.name == "search_web":
+                            step, observation = self._web(
+                                call, args["queries"], step=step, clean_batch=clean_batch,
+                            )
                         else:
                             observation = self._serial(call, args, step)
+                    elif call.name == "search_web":
+                        self.progress(step, "running")
                 except (OSError, ValueError, LookupError, RuntimeError) as exc:
                     observation = _failure(str(exc))
                 if observation is None:
                     self._save_pending(call)
                     if self.pending_web:
-                        self.progress(replace(step, status="paused"), "done")
+                        self.progress(replace(step, query="", status="paused"), "done")
                     return False
                 self.observe(call, step, observation)
         return True
 
     def resolve(
         self, approved_queries: Sequence[str] | None, denied: bool,
+        *,
+        approved_web_search_batch: Callable[
+            [Sequence[str]], list[tuple[str, list[Evidence], str | None]]
+        ] | None = None,
     ) -> bool:
         cp = self.checkpoint
         if not self.request.items:
@@ -1566,10 +1621,13 @@ class _Turn:
         step = self._step_event(call, _display_note(call.arguments.get("note")))
         if cp.steps and cp.steps[-1].call_id == call.call_id:
             cp.steps.pop()
-        self.progress(step, "running")
         if denied or cp.decision in ("rejected", "denied"):
+            if call.name == "search_web":
+                step = replace(step, query="")
+            self.progress(step, "running")
             answer = _failure("The requested action was declined.", "denied")
         elif self.paired:
+            self.progress(step, "running")
             answer = _failure("Approval is only available on the desktop.", "denied")
         elif call.name == "search_web":
             if approved_queries is None:
@@ -1578,9 +1636,12 @@ class _Turn:
             # arguments from the model in place of the reviewed and possibly edited list.
             if cp.card.get("id") and list(approved_queries) != cp.card["payload"]["queries"]:
                 raise ToolFailure("The reviewed queries differ from the approval checkpoint.")
-            step = replace(step, query="\n".join(approved_queries))
-            answer = self._web(call, approved_queries, approved=True)
+            step, answer = self._web(
+                call, approved_queries, step=step, approved=True,
+                batch_fn=approved_web_search_batch,
+            )
         elif cp.decision in ("approved", "consumed"):
+            self.progress(step, "running")
             answer = self._registry(call, dict(cp.pending_call_args), step, approved=True)
         else:
             raise ToolFailure("An unresolved decision cannot resume the turn.")
@@ -1784,6 +1845,9 @@ class AskAgent(ClaimChecks):
         web_search_batch: Callable[
             [Sequence[str]], list[tuple[str, list[Evidence], str | None]]
         ] | None = None,
+        approved_web_search_batch: Callable[
+            [Sequence[str]], list[tuple[str, list[Evidence], str | None]]
+        ] | None = None,
         web_search_provider: dict[str, Any] | None = None,
         approved_web_queries: Sequence[str] | None = None,
         web_approval_denied: bool = False,
@@ -1791,6 +1855,7 @@ class AskAgent(ClaimChecks):
         fix_target: dict[str, Any] | None = None,
         prior_provenance: tuple[bool, bool] = (False, False),
         is_paired_device: bool = False,
+        approval_mode: Literal["ask", "auto"] = "ask",
         now: datetime | None = None,
     ) -> AgentResult:
         """Run the same epoch through search, actions, answering and the private audit."""
@@ -1829,6 +1894,16 @@ class AskAgent(ClaimChecks):
             epoch = uuid.uuid4().hex
             rebuilt_notice = rebuilt_notice or "Context rebuilt for the active model and tools."
         cp = resume.model_copy(deep=True) if resume else ActionCheckpoint()
+        if is_paired_device:
+            effective_mode: Literal["ask", "auto"] = "ask"
+        elif resume:
+            # Never escalate a paused approval checkpoint from caller state.
+            effective_mode = cp.approval_mode
+        else:
+            effective_mode = approval_mode
+        cp.approval_mode = effective_mode
+        if tool_context is not None:
+            tool_context.approval_mode = effective_mode
         if skill and skill.frame and not cp.work.core_question:
             cp.work.core_question = question
             cp.work.done_when = "\n".join(skill.checklist)
@@ -1882,7 +1957,7 @@ class AskAgent(ClaimChecks):
             model, request, sender, chosen, toolbox, aliases, ledger, self.limits.evidence,
             cp, events or (lambda _: None), stopping, tool_context,
             figure_reader or toolbox.figure_reader, web_search_batch, web_search_provider or {},
-            is_paired_device, dict(run_receipts or {}),
+            is_paired_device, dict(run_receipts or {}), effective_mode,
         )
         state.closed_history = history
         state.closed_brief = brief
@@ -1942,7 +2017,10 @@ class AskAgent(ClaimChecks):
                 )
                 state.append(WireItem("user", question))
                 state.append(WireItem("assistant", calls=(legacy,)))
-            if not state.resolve(approved_web_queries, web_approval_denied):
+            if not state.resolve(
+                approved_web_queries, web_approval_denied,
+                approved_web_search_batch=approved_web_search_batch,
+            ):
                 return self._result(state, skill, budget_name, rebuilt_notice)
         else:
             if records and records[-1].item.calls:
@@ -2180,4 +2258,5 @@ class AskAgent(ClaimChecks):
             new_transcript_records=records, rebuilt_notice=notice,
             verification_status=verification,
             checklist_failures=audit.checklist_failures if audit else [],
+            web_searched=bool(cp.web_searched or cp.completed_operations),
         )

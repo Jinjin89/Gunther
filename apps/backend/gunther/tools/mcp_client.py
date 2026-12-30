@@ -500,8 +500,20 @@ def _propose(ctx, server, spec, write, args):
         "write": write,
         "schema_digest": server.pinned_schema_digest,
     }
+    from gunther.tools.registry import decide_approval
+
     run_id = ctx.begin_run(f"{server.name}.{spec['name']}"[:160], "mcp", args=payload)
-    if write or ctx.tainted_by_external:
+    decision = decide_approval(
+        "mcp_call",
+        mode=ctx.approval_mode,
+        clean=not ctx.tainted_by_external,
+        is_write=write,
+        paired=ctx.is_paired_device,
+    )
+    if decision == "deny":
+        ctx.update_run(run_id, status="stopped")
+        return ToolResult(error="MCP approvals require the desktop.")
+    if decision == "review":
         ctx.update_run(run_id, status="paused")
         return ctx.approval(
             "mcp_call", f"Send this request to {server.name}?", payload, run_id=run_id

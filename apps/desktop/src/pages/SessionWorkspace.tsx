@@ -1,10 +1,12 @@
 import { persistentStorage } from "../persistentStorage";
 import type {
+  ApprovalMode,
   AskRetryOptions,
   ConversationCitation,
   ConversationContext,
   KnowledgeSession,
   SessionMessage,
+  ToolApprovalOut,
 } from "@gunther/contracts";
 import {
   Archive,
@@ -17,9 +19,9 @@ import {
   Download,
   FolderOpen,
   GitBranch,
-  Globe2,
   MoreHorizontal,
   Plus,
+  Rss,
   ShieldCheck,
   Square,
   SquarePen,
@@ -27,9 +29,11 @@ import {
   X,
 } from "lucide-react";
 import { useAutosize } from "../services/useAutosize";
-import { FeedsToggle, useAskFeeds, type FeedsProps } from "../components/search/FeedsToggle";
-import { AnswerTools, hasPendingApproval } from "../components/search/HomeAsk";
-import { ToolsToggle, selectSkillTools, useAskTools } from "../components/search/SearchComposer";
+import { CapabilitiesControl } from "../components/search/CapabilitiesPopover";
+import { useAskFeeds, type FeedsProps } from "../components/search/FeedsToggle";
+import { AnswerTools, hasPendingApproval, isApprovalOnlyMessage } from "../components/search/HomeAsk";
+import { selectSkillTools, useAskTools } from "../components/search/SearchComposer";
+import { isApproval } from "./liveAnswer";
 import { SkillChip, useAskSkills, useSkillMenu, type SkillBudget } from "../components/search/skills";
 import { withoutTrigger } from "../components/search/TriggerMenu";
 import { InterruptedNote, isInterrupted } from "./interrupted";
@@ -39,7 +43,7 @@ import { useEscape, withShortcut } from "../shortcuts/shortcuts";
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type Ref } from "react";
 import type { KnowledgeBase } from "../atlas";
 import { ServiceUnavailableError, knowledgeApi } from "../api";
-import { lastAnswerChoice, MODELS_CHANGED_EVENT, readAnswerStyle, usableChoice, useDeviceChoice, useModelMenu, useWebSearch, WEB_SEARCH_HINT, type AskChoice } from "../models/askModel";
+import { lastAnswerChoice, MODELS_CHANGED_EVENT, readAnswerStyle, usableChoice, useApprovalMode, useDeviceChoice, useModelMenu, useWebSearch, type AskChoice } from "../models/askModel";
 import { SpeakerButton } from "../speech/SpeakerButton";
 import { readAloud } from "../speech/readAloud";
 import { saveBlob } from "../saveBlob";
@@ -110,11 +114,13 @@ function AnswerModel({ context }: { context: ConversationContext }) {
   </span>;
 }
 
-export function ConversationMessage({ message, libraryId, visible, actions, onNotify, retryDisabled, onRetry, onEdit, onCite, onFix,
+export function ConversationMessage({ message, libraryId, visible, actions, onNotify, onApproveAndAuto, suppressApprovalId, retryDisabled, onRetry, onEdit, onCite, onFix,
   selected, latest = false, branching, onSelect, onSources, onCopy, onBranch, onTrace }: {
   message: SessionMessage;
   actions?: ApprovalActions;
   onNotify?: (message: string) => void;
+  onApproveAndAuto?: ((approval: ToolApprovalOut, approvedQueries?: string[]) => void) | undefined;
+  suppressApprovalId?: string | null | undefined;
   libraryId?: string;
   visible?: boolean;
   retryDisabled: boolean;
@@ -135,6 +141,9 @@ export function ConversationMessage({ message, libraryId, visible, actions, onNo
   // Small talk and follow-ups on the conversation itself need no sources.
   const conversational = noSourcesNeeded(message.context);
   const evidence = citationSummary(message.citations, true);
+  const pendingCard = isAssistant && isApproval(message.context.pendingApproval) ? message.context.pendingApproval : undefined;
+  const savedApproval = pendingCard ? actions ? actions.resolve(pendingCard) : pendingCard : undefined;
+  const approvalOnly = isAssistant && isApprovalOnlyMessage(message, savedApproval);
   return (
     <article className={`conversation-message role-${message.role} ${selected ? "is-selected" : ""} ${latest ? "is-latest" : ""} ${isInterrupted(message) ? "is-interrupted" : ""}`} onClick={isAssistant ? onSelect : undefined}>
       <div className="message-author">
@@ -143,16 +152,17 @@ export function ConversationMessage({ message, libraryId, visible, actions, onNo
         <time dateTime={message.createdAt}>{new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(new Date(message.createdAt))}</time>
       </div>
       {isAssistant && <AnswerHistory context={message.context} />}
-      <div className="message-body">{isAssistant ? <CitationDetails.Provider value={message.citations}>
+      {!approvalOnly && <div className="message-body">{isAssistant ? <CitationDetails.Provider value={message.citations}>
         <AnswerBody content={message.content} numbers={citationNumbers(message.citations)} onCitation={(index) => { onSelect(); const citation = message.citations[index]; if (citation) onCite(citation, index); }} supportNotes={message.context.supportNotes} coverage={message.context.coverage} />
-      </CitationDetails.Provider> : <MessageContent content={message.content} />}</div>
-      {isAssistant && onFix && <AnswerGaps message={message} onAsk={onFix} />}
+      </CitationDetails.Provider> : <MessageContent content={message.content} />}</div>}
+      {isAssistant && !approvalOnly && onFix && <AnswerGaps message={message} onAsk={onFix} />}
       {isAssistant && onNotify && <AnswerTools message={message} actions={actions} onNotify={onNotify}
+        onApproveAndAuto={onApproveAndAuto} suppressApprovalId={suppressApprovalId}
         onInspect={(index) => { onSelect(); onCite(message.citations[index]!, index); }} />}
       {message.context.interrupted && <InterruptedNote message={message} disabled={retryDisabled} onRetry={onRetry} onEdit={onEdit} />}
       {isAssistant && message.context.modelError && <p className="message-model-error" role="note"><CircleAlert size={13} /><span>{message.context.modelError}{message.citations.length > 0 && " The quotes stand in for its answer."}</span></p>}
       {isAssistant && message.context.reasoning && <details className="message-thinking" onClick={(event) => event.stopPropagation()}><summary><ChevronRight size={12} />Thinking</summary><pre>{message.context.reasoning}</pre></details>}
-      {isAssistant && <footer className="message-footer">
+      {isAssistant && !approvalOnly && <footer className="message-footer">
         <div className="message-actions">{evidence ? <button type="button" className="message-sources-button" data-opens-evidence onClick={(event) => {
           event.stopPropagation(); onSelect(); onSources?.();
         }}>{evidence}</button>
@@ -175,6 +185,9 @@ export function Composer({
   feedsProps,
   web,
   access,
+  approvalMode = "ask",
+  onApprovalModeChange,
+  draftChips,
   deciding = false,
   value,
   sending,
@@ -208,6 +221,9 @@ export function Composer({
   picker?: ReactNode;
   access?: ReturnType<typeof useAskTools>;
   feedsProps?: FeedsProps;
+  approvalMode?: ApprovalMode;
+  onApprovalModeChange?: (mode: ApprovalMode) => void;
+  draftChips?: ReactNode;
   deciding?: boolean;
   /** The Web switch: whether web search is set up, and whether it is on for questions. */
   web?: { available: boolean; enabled: boolean; onChange: (next: boolean) => void };
@@ -272,22 +288,46 @@ export function Composer({
   return (
     <div className="composer-wrap">
       <div className={`composer ${dictation.dictating ? "is-dictating" : ""}`}>
-        {skill && <div className="composer-skill"><SkillChip command={skill} {...(budget ? { budget } : {})} {...(onBudgetChange ? { onBudgetChange } : {})} onRemove={() => { onSkillChange?.(null); field.current?.focus(); }} /></div>}
+        {(skill || draftChips) && (
+          <div className="composer-skill">
+            {skill && <SkillChip command={skill} {...(budget ? { budget } : {})} {...(onBudgetChange ? { onBudgetChange } : {})} onRemove={() => { onSkillChange?.(null); field.current?.focus(); }} />}
+            {draftChips}
+          </div>
+        )}
         <textarea ref={field} value={value} rows={1} disabled={composerDisabled} onChange={(event) => { onChange(event.target.value); setCaret(event.target.selectionStart ?? event.target.value.length); }} onSelect={(event) => setCaret(event.currentTarget.selectionStart ?? 0)} onKeyDown={onKeyDown} onBlur={slash.dismiss} aria-autocomplete="list" aria-controls={slash.open ? slash.listId : undefined} aria-activedescendant={slash.activeId} placeholder={readOnly ? "Restore this session to continue the conversation." : (offline || (allowDraft && !ready)) ? "Draft a question…" : !ready ? "Opening a durable session…" : "Ask, compare, challenge, or trace a claim…"} aria-label="Message Gunther" onFocus={() => { dictation.claim(); slash.reset(); }} />
         <div className="composer-toolbar">
-          <div className="composer-options">{onSources && <div className="scope-chip-group"><button type="button" className="scope-chip" onClick={onSources} aria-describedby={sourceScopeEmpty ? "empty-source-scope" : undefined}>
-            <FolderOpen size={13} /><span>{sourceScopeSelected ? `${sourceCount} selected` : "All sources"}</span>
-          </button>{sourceScopeSelected && onClearSources && <button type="button" className="scope-clear" aria-label="Clear source selection" onClick={onClearSources}>Clear</button>}</div>}
-            {picker}
-            {feedsProps && <FeedsToggle {...feedsProps} disabled={readOnly} />}
-            {web && <button type="button" className={`web-toggle ${web.enabled ? "is-on" : ""}`} disabled={!web.available}
-              aria-pressed={web.enabled} onClick={() => web.onChange(!web.enabled)}
-              title={web.available ? (web.enabled ? "Ask may search the web. Click to turn off." : "Web search is off. Click to turn on.") : WEB_SEARCH_HINT}>
-              <Globe2 size={13} /><span>Web</span>
-            </button>}
-            {access && <ToolsToggle {...access} />}
+          <div className="composer-controls">
+            {onSources && (
+              <div className="scope-chip-group">
+                <button type="button" className="scope-chip" onClick={onSources} aria-describedby={sourceScopeEmpty ? "empty-source-scope" : undefined}>
+                  <FolderOpen size={14} /><span>{sourceScopeSelected ? `${sourceCount} selected` : "All sources"}</span>
+                </button>
+                {sourceScopeSelected && onClearSources && (
+                  <button type="button" className="scope-clear" aria-label="Clear source selection" title="Clear source selection" onClick={onClearSources}>
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+            )}
+            {(access || feedsProps || web) && (
+              <CapabilitiesControl
+                {...(access ?? {})}
+                feedsProps={feedsProps}
+                web={Boolean(web?.enabled)}
+                webAvailable={Boolean(web?.available)}
+                onWebChange={(next) => web?.onChange(next)}
+                approvalMode={approvalMode}
+                onApprovalModeChange={onApprovalModeChange ?? (() => undefined)}
+                disabled={readOnly}
+                placement="up"
+              />
+            )}
           </div>
-          <div className="composer-actions"><button type="button" className={`mic-button ${dictation.dictating ? "is-on" : ""} is-${dictation.state}`} disabled={!canSend || sending} onClick={dictation.toggle} aria-pressed={dictation.listening} aria-label={dictation.state === "finishing" ? "Finishing voice input" : dictation.listening ? "Stop voice input" : "Voice input"} title={dictation.error ?? withShortcut(dictation.state === "finishing" ? "Finishing voice input" : dictation.listening ? "Stop voice input" : "Speak instead of typing", "dictate")}><MicGlyph state={dictation.state} /></button><button type="button" className={`gx-send send-button ${sending ? "is-stop" : ""} ${sending && stopLabel !== "Stop" ? "has-label" : ""}`} disabled={!sending && (!canSend || !value.trim() || dictation.dictating)} onClick={sending ? onStop : submit} aria-label={sending ? (stopLabel === "Stop" ? "Stop waiting for response" : stopLabel) : "Send message"}>{sending ? <><Square size={12} fill="currentColor" />{stopLabel !== "Stop" && <span>{stopLabel}</span>}</> : <ArrowUp size={16} />}</button></div>
+          <div className="composer-actions">
+            {picker}
+            <button type="button" className={`mic-button ${dictation.dictating ? "is-on" : ""} is-${dictation.state}`} disabled={!canSend || sending} onClick={dictation.toggle} aria-pressed={dictation.listening} aria-label={dictation.state === "finishing" ? "Finishing voice input" : dictation.listening ? "Stop voice input" : "Voice input"} title={dictation.error ?? withShortcut(dictation.state === "finishing" ? "Finishing voice input" : dictation.listening ? "Stop voice input" : "Speak instead of typing", "dictate")}><MicGlyph state={dictation.state} /></button>
+            <button type="button" className={`gx-send send-button ${sending ? "is-stop" : ""} ${sending && stopLabel !== "Stop" ? "has-label" : ""}`} disabled={!sending && (!canSend || !value.trim() || dictation.dictating)} onClick={sending ? onStop : submit} aria-label={sending ? (stopLabel === "Stop" ? "Stop waiting for response" : stopLabel) : "Send message"}>{sending ? <><Square size={12} fill="currentColor" />{stopLabel !== "Stop" && <span>{stopLabel}</span>}</> : <ArrowUp size={16} />}</button>
+          </div>
         </div>
         {slash.menu}
       </div>
@@ -385,6 +425,7 @@ export function SessionWorkspace({ base, workspaceId, chats, sourceIds = [], sou
   // else the model of its last answer, else this device's last choice, else the Ask default.
   const { menu: modelMenu, reload: reloadModelMenu } = useModelMenu({ autoLoad: false });
   const { reload: reloadWebSearch, ...webSearch } = useWebSearch({ autoLoad: false });
+  const [approvalMode, setApprovalMode] = useApprovalMode();
   useEffect(() => { onWebStatus?.({ available: webSearch.available, enabled: webSearch.enabled }); },
     [onWebStatus, webSearch.available, webSearch.enabled]);
   const [deviceChoice, setDeviceChoice] = useDeviceChoice();
@@ -561,21 +602,23 @@ export function SessionWorkspace({ base, workspaceId, chats, sourceIds = [], sou
     const chosen = askChoice.model && modelMenu?.models.length ? { model: askChoice.model, effort: askChoice.effort } : {};
     const options: AskRetryOptions = retry && !retry.fixMessageId ? { ...retry } : {
       style: readAnswerStyle(),
-      ...(webSearch.enabled ? { web: true } : {}),
       ...(skillUsed ? { skill: skillUsed } : {}),
       ...(budgeted ? { budget } : {}),
       ...(retry?.fixMessageId ? { fixMessageId: retry.fixMessageId } : {}),
     };
     // Retries inherit this chat's current grants, including any revocations since the interruption.
     delete options.feedGroupIds;
+    delete options.approvalMode;
+    options.web = webSearch.enabled;
     await sendAnswer(
       session.id,
       {
         content: question, ...chosen, ...options, ...feedsProps.requestScope, selectedSourceIds: sourceIds, focusChapterId: null,
         ...(matchingContext ? { feedContext: matchingContext.feedContext } : {}),
+        approvalMode,
         useTools: access.tools, attachedFolderIds: access.attachedFolderIds, enabledMcpServerIds: access.enabledMcpIds,
       },
-      matchingContext?.workspaceId ?? (feedsProps.feeds ? resolvedWorkspaceId ?? undefined : undefined),
+      matchingContext?.workspaceId ?? ((feedsProps.feeds || approvalMode === "auto") ? resolvedWorkspaceId ?? undefined : undefined),
     );
   };
 
@@ -729,6 +772,10 @@ export function SessionWorkspace({ base, workspaceId, chats, sourceIds = [], sou
             : <h1 className="gx-sr-only">Ask {base.title}</h1>}
           {activeSession?.messages.map((message) => <ConversationMessage key={message.id}
             message={message} libraryId={base.id} visible={visible} actions={actions} onNotify={onNotify}
+            onApproveAndAuto={(card, queries) => {
+              actions.decide(card, "approve", queries, true);
+            }}
+            suppressApprovalId={live?.pendingApproval?.id}
             retryDisabled={!ready || sending || deciding || sourceScopeEmpty || Boolean(activeSession?.archived)}
             onRetry={() => void send(message.content, message.context.askFailure?.options)}
             onFix={canFix ? send : undefined}
@@ -739,17 +786,18 @@ export function SessionWorkspace({ base, workspaceId, chats, sourceIds = [], sou
             onTrace={traceEnabled && onOpenTrace ? () => onOpenTrace(message) : undefined} />)}
           {sending && asking && <article className="conversation-message role-user"><div className="message-author"><span className="user-mark"><UserRound size={13} /></span><span>You</span></div><div className="message-body"><MessageContent content={asking} /></div></article>}
           {sending && (live ? <LiveAnswer state={live} /> : <div className="thinking-row"><span className="assistant-mark"><BrandMark size={14} busy /></span><span><i /><i /><i /></span><small>Working out what to look up…</small></div>)}
-          {live?.pendingApproval && <AnswerTools live={live} actions={actions} disabled onNotify={onNotify} />}
+          {live?.pendingApproval && <AnswerTools live={live} actions={actions} disabled onNotify={onNotify} onApproveAndAuto={(card, queries) => {
+            actions.decide(card, "approve", queries, true);
+          }} />}
         </div>
-        {pendingFeedContext && pendingFeedContext.sessionId === activeId && (
-          <div className="feed-ask-scope" style={{ paddingInline: "var(--gx-space-4, 16px)", marginBottom: 6 }}>
-            <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" onClick={() => setPendingFeedContext(null)}
-              title="Remove attached feed excerpts" aria-label="Remove attached feed excerpts">
-              Feed excerpts attached<X size={12} />
-            </button>
-          </div>
-        )}
         <Composer access={access} feedsProps={feedsProps} deciding={deciding}
+          approvalMode={approvalMode} onApprovalModeChange={setApprovalMode}
+          draftChips={pendingFeedContext && pendingFeedContext.sessionId === activeId ? (
+            <button type="button" className="gx-mention gx-draft-chip" onClick={() => setPendingFeedContext(null)}
+              title="Remove attached feed excerpts" aria-label="Remove attached feed excerpts">
+              <Rss size={12} /><span>Feed excerpts attached</span><X size={11} />
+            </button>
+          ) : undefined}
           picker={<ModelPicker menu={modelMenu} choice={askChoice} onChange={chooseModel} disabled={sending || Boolean(activeSession?.archived)} />} web={{ available: webSearch.available, enabled: webSearch.enabled, onChange: webSearch.setEnabled }} value={draft} sending={sending} sourceCount={sourceIds.length} sourceScopeEmpty={sourceScopeEmpty} sourceScopeSelected={sourceScopeSelected} readOnly={Boolean(activeSession?.archived)} ready={ready} allowDraft={activeSession !== null} offline={!online} skill={skill} onSkillChange={setSkill} budget={budget} onBudgetChange={setBudget} stopLabel={stopLabel} onChange={(value) => { setDraft(value); if (!value.trim()) setPendingFeedContext(null); }} onSend={() => void send()} onStop={stopResponse} onSources={onFocusSources} onClearSources={onClearSources} />
       </section>
     </div>

@@ -753,6 +753,7 @@ class ConversationContextOut(ApiModel):
     tool_runs: list[dict[str, object]] = Field(default_factory=list)
     deliverables: list[dict[str, object]] = Field(default_factory=list)
     pending_approval: dict[str, object] | None = None
+    approval_only: bool = False
     knowledge_base_ids: list[str] | None = None
     sources_considered: int = 0
     assertions_considered: int = 0
@@ -798,6 +799,7 @@ class ConversationContextOut(ApiModel):
     ask_failure: dict[str, object] | None = None
 
 
+ApprovalMode = Literal["ask", "auto"]
 KeyResultOriginKind = Literal["answer", "output", "saved_answer"]
 
 
@@ -899,6 +901,8 @@ class CreateSessionMessageInput(ApiModel):
     focus_chapter_id: str | None = Field(default=None, max_length=160)
     # Let the agent search the web for this question (needs a Tavily key).
     web: bool = False
+    # Permission mode for gated actions; auto is desktop-only and never enables capabilities.
+    approval_mode: ApprovalMode = "ask"
     feeds: StrictBool = False
     feed_group_ids: list[str] | None = Field(default=None, max_length=20)
     # How the answer is worded: a preset name; the default when left out or unknown.
@@ -3067,6 +3071,7 @@ class ToolApprovalDecisionInput(ApiModel):
     decision: Literal["approve", "reject"]
     approved_queries: list[str] | None = None
     expected_digest: str = Field(min_length=64, max_length=64)
+    switch_to_auto: bool = False
 
 
 class ReproduceResultOut(ApiModel):

@@ -728,8 +728,19 @@ def run_python_step(
         run = _load_run(ctx, run_id)
         plan = _approved_plan(ctx, requested)
         if requested and plan is None:
-            lookup = ctx.tainted_by_external or bool(manifest or producer)
-            return _package_card(ctx, run, lookup=lookup)
+            from gunther.tools.registry import decide_approval
+
+            clean_lookup = not (ctx.tainted_by_external or bool(manifest or producer))
+            decision = decide_approval(
+                "packages_lookup",
+                mode=ctx.approval_mode,
+                clean=clean_lookup,
+                paired=ctx.is_paired_device,
+            )
+            if decision == "deny":
+                ctx.update_run(run_id, status="stopped")
+                return ToolResult(error="Package lookups require the desktop.")
+            return _package_card(ctx, run, lookup=decision == "review")
         return _execute(ctx, run, plan)
     except Exception as exc:
         return fail_run(ctx, run_id, exc)

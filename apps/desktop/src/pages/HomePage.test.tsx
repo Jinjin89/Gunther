@@ -121,6 +121,11 @@ const askBox = () => screen.getByRole("textbox", { name: "Ask Gunther" });
 const followUpBox = () => screen.getByRole("textbox", { name: "Ask a follow-up" });
 const mode = (name: "Search" | "Ask") => within(screen.getByRole("group", { name: "Home mode" })).getByRole("button", { name });
 const button = (name: string | RegExp) => screen.getByRole("button", { name });
+const capTrigger = () => screen.getByRole("button", { name: /^Capabilities:/ });
+const openCap = async (user: ReturnType<typeof userEvent.setup>) => {
+  await user.click(capTrigger());
+  return screen.getByRole("dialog", { name: "Capabilities and permissions" });
+};
 
 async function openThread(messages: SessionMessage[], bases = [base]) {
   api.homeSummary.mockResolvedValue(summary({ chats: [chat] }));
@@ -257,7 +262,7 @@ describe("Home Research Desk", () => {
     expect(props.onCreateBase).toHaveBeenCalledOnce();
     await user.click(button(/^Ask with Web/));
     expect(askBox()).toHaveFocus();
-    expect(button("Web")).toHaveAttribute("aria-pressed", "true");
+    expect(capTrigger()).toHaveAttribute("aria-label", expect.stringContaining("Web search"));
     expect(api.createSession).not.toHaveBeenCalled();
   });
 
@@ -268,8 +273,9 @@ describe("Home Research Desk", () => {
     expect(starter).toBeDisabled();
     expect(starter).toHaveTextContent("Settings");
     await user.click(mode("Ask"));
-    expect(button("Web")).toBeDisabled();
-    expect(button("Web")).toHaveAttribute("title", expect.stringContaining("Settings"));
+    const dialog = await openCap(user);
+    expect(within(dialog).getByRole("switch", { name: "Web search" })).toBeDisabled();
+    expect(within(dialog).getByRole("button", { name: "Settings → Search" })).toBeVisible();
   });
 
   it("keeps Search and Ask usable through a summary failure and retries inline", async () => {
@@ -608,29 +614,32 @@ describe("Home Search and Ask modes", () => {
     await user.type(searchBox(), "@field{Enter}sampling");
     await user.click(mode("Ask"));
     expect(button("Choose a library")).toHaveAttribute("title", "Search sources in (@)");
-    expect(button("Web")).toHaveAttribute("aria-pressed", "false");
+    expect(capTrigger()).toHaveAttribute("aria-label", expect.not.stringContaining("Web search"));
     await user.click(button("Model: Summary"));
     await user.click(screen.getByRole("menuitemradio", { name: "Analysis" }));
     await user.click(button("Thinking effort: High"));
     await user.click(screen.getByRole("menuitemradio", { name: "Low" }));
-    await user.click(button("Web"));
-    expect(button("Web")).toHaveAttribute("aria-pressed", "true");
+    const dialog = await openCap(user);
+    await user.click(within(dialog).getByRole("switch", { name: "Web search" }));
+    expect(within(dialog).getByRole("switch", { name: "Web search" })).toBeChecked();
     expect(askBox()).not.toHaveAccessibleDescription(/Queries and claims may leave your workspace\./);
-    expect(button("Web")).toHaveAttribute("title", expect.stringContaining("Search queries and claims may leave your workspace."));
+    expect(within(dialog).getByText(/queries leave workspace/i)).toBeVisible();
+    await user.keyboard("{Escape}");
+    expect(capTrigger()).toHaveAttribute("aria-label", expect.stringContaining("Web search"));
     await user.type(askBox(), "{Enter}");
     expect(await screen.findByText(answer.content)).toBeVisible();
     expect(api.createSession).toHaveBeenCalledExactlyOnceWith("@home", { selectedSourceIds: [] }, workspaceId);
     expect(api.sendMessageStream.mock.calls[0]![1]).toMatchObject({
-      content: "sampling", knowledgeBaseIds: [base.id], model: "Analysis", effort: "low", web: true, expectedKnowledgeBaseId: "@home",
+      content: "sampling", knowledgeBaseIds: [base.id], model: "Analysis", effort: "low", web: true, approvalMode: "ask", expectedKnowledgeBaseId: "@home",
     });
     const followUp = screen.getByRole("textbox", { name: "Ask a follow-up" });
     expect(screen.getAllByRole("textbox")).toEqual([followUp]);
-    expect(button("Web")).toHaveAttribute("aria-pressed", "false");
+    expect(capTrigger()).toHaveAttribute("aria-label", expect.not.stringContaining("Web search"));
     expect(button("Model: Analysis")).toBeVisible();
     expect(button("Thinking effort: Low")).toBeVisible();
     await user.type(followUp, "When?{Enter}");
     expect(api.sendMessageStream).toHaveBeenCalledTimes(2);
-    expect(api.sendMessageStream.mock.calls[1]![1]).toMatchObject({ content: "When?", knowledgeBaseIds: [base.id], expectedKnowledgeBaseId: "@home" });
+    expect(api.sendMessageStream.mock.calls[1]![1]).toMatchObject({ content: "When?", knowledgeBaseIds: [base.id], approvalMode: "ask", expectedKnowledgeBaseId: "@home" });
     expect(api.sendMessageStream.mock.calls[1]![1]).not.toHaveProperty("web");
     expect(api.webSearch).not.toHaveBeenCalled();
     expect(reads).not.toHaveBeenCalledWith(WEB_PREFERENCE_KEY);
@@ -638,20 +647,20 @@ describe("Home Search and Ask modes", () => {
     expect(persistentStorage.getItem(WEB_PREFERENCE_KEY)).toBe("on");
   });
 
-  it("keeps the failed turn's scope but requires Web consent again on Retry", async () => {
+  it("keeps the failed turn's scope but requires Web consent again and uses current approval mode on Retry", async () => {
     const failed: SessionMessage = { ...question, context: {
       ...question.context, interrupted: "failed",
-      askFailure: { hasTrace: false, needsModel: false, options: { knowledgeBaseIds: [base.id], web: true } },
+      askFailure: { hasTrace: false, needsModel: false, options: { knowledgeBaseIds: [base.id], web: true, approvalMode: "auto" } },
     } };
     api.homeSummary.mockResolvedValue(summary({ chats: [chat] }));
     api.session.mockResolvedValue({ ...session, messages: [failed], messageCount: 1 });
     const { user } = await renderHome();
     await user.click(button(/Sampling sites/));
     expect(await screen.findByRole("button", { name: "Remove Field notes" })).toBeVisible();
-    expect(button("Web")).toHaveAttribute("aria-pressed", "false");
+    expect(capTrigger()).toHaveAttribute("aria-label", expect.not.stringContaining("Web search"));
     await user.click(button("Retry"));
     expect(await screen.findByText(answer.content)).toBeVisible();
-    expect(api.sendMessageStream.mock.calls[0]![1]).toMatchObject({ content: question.content, knowledgeBaseIds: [base.id] });
+    expect(api.sendMessageStream.mock.calls[0]![1]).toMatchObject({ content: question.content, knowledgeBaseIds: [base.id], approvalMode: "ask" });
     expect(api.sendMessageStream.mock.calls[0]![1]).not.toHaveProperty("web");
   });
 
@@ -662,17 +671,19 @@ describe("Home Search and Ask modes", () => {
     await user.keyboard("{Enter}");
     await screen.findByText(answer.content);
     await user.type(screen.getByRole("textbox", { name: "Ask a follow-up" }), "Private follow-up");
-    await user.click(button("Web"));
+    const dialog = await openCap(user);
+    await user.click(within(dialog).getByRole("switch", { name: "Web search" }));
+    await user.keyboard("{Escape}");
     if (method === "Back to Home") await user.click(button("Back to Home"));
     else rerender(<HomePage {...props} focusRequest={1} />);
     expect(searchBox()).toHaveFocus();
     expect(searchBox()).toHaveValue("sampling");
     expect(button("Remove Field notes")).toBeVisible();
     expect(screen.getByRole("region", { name: "Search results" })).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Web" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Capabilities:/ })).not.toBeInTheDocument();
     await user.click(mode("Ask"));
     expect(askBox()).toHaveValue("sampling");
-    expect(button("Web")).toHaveAttribute("aria-pressed", "false");
+    expect(capTrigger()).toHaveAttribute("aria-label", expect.not.stringContaining("Web search"));
   });
 });
 
@@ -740,7 +751,7 @@ describe("Home conversation scope", () => {
       userMessage: question, assistantMessage: { ...answer, content: "Comparison complete." },
     });
     const { user } = await openThread([question, paused]);
-    expect(button("Tools")).toHaveAttribute("aria-pressed", "false");
+    expect(capTrigger()).toHaveAttribute("aria-label", expect.not.stringContaining("Tools"));
     expect(screen.queryByRole("button", { name: "Fix them" })).toBeNull();
     await user.click(screen.getByRole("checkbox", { name: "Include query 1" }));
     const query = screen.getByRole("textbox", { name: "Query 2" });
@@ -752,6 +763,37 @@ describe("Home conversation scope", () => {
     expect(resume).toHaveBeenCalledExactlyOnceWith(session.id, search.id, expect.any(Function), expect.any(AbortSignal), workspaceId);
     expect(screen.getAllByText(question.content)).toHaveLength(1);
     expect(api.sendMessageStream).not.toHaveBeenCalled();
+  });
+
+  it("switches to Auto mode from the Home approval card and sends approvalMode auto", async () => {
+    const search: ToolApprovalOut = {
+      id: "search-auto", sessionId: session.id, knowledgeBaseId: session.knowledgeBaseId, runId: null,
+      kind: "web_search", status: "pending", title: "Review searches", summary: "",
+      payload: { provider: "Public search", options: { depth: "basic" }, queries: ["site counts"] },
+      payloadDigest: "auto-search",
+      batchId: null, createdAt: at, resolvedAt: null,
+    };
+    const paused = { ...answer, content: "Waiting for review.", context: { ...answer.context, pendingApproval: { ...search } } };
+    vi.spyOn(toolsApi, "listApprovals").mockResolvedValue([search]);
+    const decide = vi.spyOn(toolsApi, "decideApproval").mockResolvedValue({ ...search, status: "approved" });
+    const resume = vi.spyOn(toolsApi, "resumeApprovalStream").mockResolvedValue({
+      session: {
+        ...session, summary: "", focusChapterId: null, selectedSourceIds: [], pinned: false,
+        parentSessionId: null, branchedFromMessageId: null, createdAt: at, updatedAt: at, messageCount: 2,
+      },
+      userMessage: question, assistantMessage: { ...answer, content: "Comparison complete." },
+    });
+    const { user } = await openThread([question, paused]);
+    await user.click(button("Search & switch to Auto"));
+    expect(await screen.findByText("Comparison complete.")).toBeVisible();
+    expect(decide).toHaveBeenCalledExactlyOnceWith(search.id, "approve", search.payloadDigest, ["site counts"], true);
+    expect(resume).toHaveBeenCalledExactlyOnceWith(session.id, search.id, expect.any(Function), expect.any(AbortSignal), workspaceId);
+    const autoPill = button("Auto-approve on; click to switch to Ask first");
+    expect(autoPill).toBeVisible();
+    await user.type(followUpBox(), "Follow up{Enter}");
+    expect(api.sendMessageStream.mock.calls[0]![1]).toMatchObject({ approvalMode: "auto" });
+    await user.click(autoPill);
+    expect(screen.queryByRole("button", { name: "Auto-approve on; click to switch to Ask first" })).not.toBeInTheDocument();
   });
 
   it("closes Evidence on Escape from a follow-up and keeps the draft and its library scope", async () => {

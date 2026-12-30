@@ -30,6 +30,7 @@ export function citationNumbers(citations: unknown[]): number[] {
 
 /** A conversational reply with no searches or citations did not need sources. */
 export function noSourcesNeeded(context: ConversationContext): boolean {
+  if (context.approvalOnly) return true;
   if (context.research?.state === "asking") return true;
   if (context.intent) return context.intent === "chat" || context.intent === "followup" || context.intent === "clarify";
   return !(context.steps?.length);
@@ -230,6 +231,42 @@ function StepDraft({ text }: { text: string }) {
   </details>;
 }
 
+export function webStepTargets(step: Pick<AnswerStep, "tool" | "query">): { kind: "queries" | "url"; values: string[] } | null {
+  const raw = step.query?.trim();
+  if (!raw) return null;
+  if (step.tool === "search_web") {
+    const values = raw.split(/\r?\n+/).map((line) => line.trim()).filter(Boolean);
+    return values.length ? { kind: "queries", values } : null;
+  }
+  if (step.tool.replaceAll("_", ".") === "web.fetch") {
+    return { kind: "url", values: [raw] };
+  }
+  return null;
+}
+
+export function StepTargets({ step }: { step: Pick<AnswerStep, "tool" | "query"> }) {
+  const targets = webStepTargets(step);
+  if (!targets) return null;
+  if (targets.kind === "url") {
+    const url = targets.values[0]!;
+    return <span className="gx-step-target" title={url} dir="ltr">{url}</span>;
+  }
+  return <span className="gx-step-targets" aria-label="Search queries">
+    {targets.values.map((query, index) => (
+      <span key={`${index}:${query}`} className="gx-step-target" dir="auto" title={query}>{query}</span>
+    ))}
+  </span>;
+}
+
+export function stepIcon(tool: string): LucideIcon {
+  const normalized = tool.replaceAll("_", ".");
+  return actionIcons.get(tool)
+    ?? actionIcons.get(normalized)
+    ?? actionIcons.get(normalized.split(".", 1)[0] ?? "")
+    ?? STEP_ICONS.get(tool)
+    ?? Library;
+}
+
 /** What the agent did to answer, including the time spent on each action. */
 export function AgentSteps({ steps }: { steps: AnswerStep[] }) {
   if (!steps.length) return null;
@@ -237,20 +274,23 @@ export function AgentSteps({ steps }: { steps: AnswerStep[] }) {
     {steps.map((step, index) => {
       const normalizedTool = step.tool.replaceAll("_", ".");
       const action = actionIcons.get(step.tool) ?? actionIcons.get(normalizedTool) ?? actionIcons.get(normalizedTool.split(".", 1)[0] ?? "");
-      const Icon = action ?? STEP_ICONS.get(step.tool) ?? Library;
+      const Icon = stepIcon(step.tool);
       const running = step.running ?? step.status === "running";
-      const error = running ? null : step.error || (step.status === "failed" ? "Failed" : null);
+      const paused = !running && step.status === "paused";
+      const error = running || paused ? null : step.error || (step.status === "failed" ? "Failed" : null);
       const elapsed = step.wallMs ?? step.wall_ms;
-      const result = running || error || action ? null : stepResult(step);
+      const result = running || paused || error || action ? null : stepResult(step);
       const detail = result === 0 ? "nothing found" : typeof result === "number"
         ? `${result} ${result === 1 ? "result" : "results"}` : result;
-      return <li key={step.stepId ?? step.callId ?? index} className={error ? "is-error" : ""}>
+      return <li key={step.stepId ?? step.callId ?? index} className={error ? "is-error" : paused ? "is-paused" : ""}>
         {running ? <LoaderCircle size={12} className="spin" /> : error ? <CircleAlert size={12} /> : <Icon size={12} />}
         <span>{running ? runningLabel(step) : step.label}</span>
         {detail !== null && <small>{detail}</small>}
-        {!running && typeof elapsed === "number" && Number.isFinite(elapsed) && elapsed >= 0 &&
+        {!running && !paused && typeof elapsed === "number" && Number.isFinite(elapsed) && elapsed >= 0 &&
           <small className="gx-step-duration">{(elapsed / 1000).toFixed(1)}s</small>}
+        {paused && <small>Waiting for approval</small>}
         {error && <StepError error={error} />}
+        {!paused && <StepTargets step={step} />}
         {step.note && <div className="gx-step-note" dir="auto">{step.note}</div>}
         {step.draftText?.trim() && <StepDraft text={step.draftText} />}
       </li>;

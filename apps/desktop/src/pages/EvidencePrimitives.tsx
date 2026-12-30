@@ -1,12 +1,12 @@
 import type { AgentStep, ContentsSource, ConversationCitation, ConversationContext, SessionMessage, SourceKind } from "@gunther/contracts";
-import { Check, ChevronRight, FileOutput, FileText, Globe2, Library, Rss, Terminal } from "lucide-react";
+import { Check, ChevronRight, FileOutput, FileText, Globe2, Rss, Terminal } from "lucide-react";
 import type { ReactNode } from "react";
 import { citationSourceKey, isDerivedSource, isFeedCitation, isRunCitation, isWebCitation } from "../components/evidence/citationKind";
 import { withoutMarks } from "../components/evidence/citationMarks";
 import { kindIcon } from "../contents/ContentsRow";
 import { SOURCE_KIND_LABEL } from "../items/itemRef";
 import { hostOf } from "../items/sourceContent";
-import { AgentSteps, STEP_ICONS } from "./AnswerBody";
+import { AgentSteps, STEP_ICONS, stepIcon, StepTargets, webStepTargets } from "./AnswerBody";
 import { stepResult } from "./stepResult";
 import "./evidencePrimitives.css";
 
@@ -140,12 +140,16 @@ export function StepTimeline({ steps }: { steps: readonly AgentStep[] }) {
   }
   return <ol className="evidence-timeline" aria-label="How this was answered">
     {steps.map((step, index) => {
-      const Icon = STEP_ICONS.get(step.tool) ?? Library;
+      const Icon = stepIcon(step.tool);
       const result = stepResult(step);
+      const hasWebTarget = webStepTargets(step) !== null;
       return <li key={index}>
         <span className="evidence-timeline-node"><Icon size={11} aria-hidden="true" /></span>
-        <span className="evidence-timeline-label">{step.label}
-          {step.query && !step.label.includes(step.query) && <small>{step.query}</small>}
+        <span className="evidence-timeline-body">
+          <span className="evidence-timeline-label">{step.label}
+            {!hasWebTarget && step.query && !step.label.includes(step.query) && <small>{step.query}</small>}
+          </span>
+          {hasWebTarget && <StepTargets step={step} />}
         </span>
         {result !== null && <span className={`evidence-timeline-result${step.error ? " is-error" : ""}`}>{result}</span>}
       </li>;

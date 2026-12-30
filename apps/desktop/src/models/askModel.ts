@@ -1,5 +1,5 @@
 import { persistentStorage } from "../persistentStorage";
-import type { Effort, EffortLevel, ModelMenu, SessionMessage } from "@gunther/contracts";
+import type { ApprovalMode, Effort, EffortLevel, ModelMenu, SessionMessage } from "@gunther/contracts";
 import { EFFORTS } from "@gunther/contracts";
 import { useCallback, useEffect, useState } from "react";
 import { knowledgeApi } from "../api";
@@ -199,4 +199,52 @@ export function useAnswerStyle(): [string, (style: string) => void] {
     window.dispatchEvent(new CustomEvent(ANSWER_STYLE_EVENT));
   }, []);
   return [style, choose];
+}
+
+/** Whether Ask pauses for review or auto-runs read/search/Python capabilities on desktop. */
+export const APPROVAL_MODE_KEY = "gunther:ask-approval-mode";
+const APPROVAL_MODE_EVENT = "gunther:ask-approval-mode-changed";
+// Holds the latest user choice when storage writes fail so the Auto brake still wins across composers/remounts.
+let unsavedApprovalMode: ApprovalMode | null = null;
+
+export function readApprovalMode(): ApprovalMode {
+  if (unsavedApprovalMode !== null) return unsavedApprovalMode;
+  try {
+    return persistentStorage.getItem(APPROVAL_MODE_KEY) === "auto" ? "auto" : "ask";
+  } catch {
+    return "ask";
+  }
+}
+
+export function writeApprovalMode(next: ApprovalMode): void {
+  try {
+    persistentStorage.setItem(APPROVAL_MODE_KEY, next);
+    unsavedApprovalMode = null;
+  } catch {
+    unsavedApprovalMode = next;
+  }
+  window.dispatchEvent(new CustomEvent(APPROVAL_MODE_EVENT));
+}
+
+export function useApprovalMode(): [ApprovalMode, (mode: ApprovalMode) => void] {
+  const [mode, setMode] = useState<ApprovalMode>(readApprovalMode);
+  useEffect(() => {
+    const sync = () => setMode(readApprovalMode());
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== APPROVAL_MODE_KEY) return;
+      unsavedApprovalMode = null;
+      sync();
+    };
+    window.addEventListener(APPROVAL_MODE_EVENT, sync);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(APPROVAL_MODE_EVENT, sync);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
+  const choose = useCallback((next: ApprovalMode) => {
+    writeApprovalMode(next);
+    setMode(next);
+  }, []);
+  return [mode, choose];
 }

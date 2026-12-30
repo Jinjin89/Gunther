@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import cache, lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from sqlalchemy import update
@@ -19,6 +19,33 @@ from sqlalchemy.orm import Session
 from gunther.database import session_scope
 from gunther.evidence import Evidence, Tool
 from gunther.models import ToolApproval
+
+ApprovalMode = Literal["ask", "auto"]
+ApprovalDecision = Literal["allow", "review", "deny"]
+MAX_WEB_QUERY_CHARS = 400
+
+_AUTO_ALLOW_KINDS = frozenset({"web_search", "web_url", "packages_lookup"})
+_CLEAN_READ_KINDS = frozenset({"web_search", "web_url", "packages_lookup", "mcp_call"})
+
+
+def decide_approval(
+    kind: str,
+    *,
+    mode: ApprovalMode,
+    clean: bool,
+    is_write: bool = False,
+    paired: bool = False,
+) -> ApprovalDecision:
+    """Return allow, review, or deny for one gated tool action."""
+    can_read_clean = clean and kind in _CLEAN_READ_KINDS and not (kind == "mcp_call" and is_write)
+    if paired:
+        # Paired devices never receive auto elevation and fail closed on review.
+        return "allow" if can_read_clean else "deny"
+    if mode == "auto":
+        if kind in _AUTO_ALLOW_KINDS or (kind == "mcp_call" and not is_write):
+            return "allow"
+        return "review"
+    return "allow" if can_read_clean else "review"
 
 
 class Reach(StrEnum):
@@ -68,6 +95,7 @@ class ToolContext:
     given_urls: set[str] = field(default_factory=set)
     tainted_by_external: bool = False
     is_paired_device: bool = False
+    approval_mode: ApprovalMode = "ask"
     attached_folder_ids: Sequence[str] = ()
     enabled_mcp_server_ids: Sequence[str] = ()
     use_web: bool = False
@@ -321,10 +349,18 @@ class ToolRegistry:
                 if spec.given_urls_only:
                     from gunther.web_capture import normalize_web_url
 
+                    if not ctx.use_web:
+                        return ToolResult(error="Web access is off for this turn.")
                     url = normalize_web_url(call.args["url"]).url
-                    if ctx.is_paired_device:
+                    decision = decide_approval(
+                        "web_url",
+                        mode=ctx.approval_mode,
+                        clean=ctx.may_fetch_directly(url),
+                        paired=ctx.is_paired_device,
+                    )
+                    if decision == "deny":
                         return ToolResult(error="Reviewed web fetches require the desktop.")
-                    if not ctx.may_fetch_directly(url):
+                    if decision == "review":
                         run_id = ctx.begin_run(spec.name, "web", args={"url": url})
                         ctx.update_run(run_id, status="paused")
                         return ctx.approval(

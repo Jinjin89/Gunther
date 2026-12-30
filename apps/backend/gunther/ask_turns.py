@@ -130,6 +130,7 @@ class _Answer:
     skill: AskSkill | None = None
     research: dict | None = None
     rework: bool = False
+    web_searched: bool = False
     searched: list[SearchedHitOut] = field(default_factory=list)
     key_results_used: list[UsedKeyResultOut] = field(default_factory=list)
     tool_runs: list[dict] = field(default_factory=list)
@@ -1475,11 +1476,15 @@ class AskTurns:
         web_search_provider: dict | None = None,
         search_batch: Callable[[Sequence[str]], list[tuple[str, list[Evidence], str | None]]]
         | None = None,
+        approved_web_search_batch: Callable[
+            [Sequence[str]], list[tuple[str, list[Evidence], str | None]]
+        ] | None = None,
         approved_web_queries: Sequence[str] | None = None,
         web_approval_denied: bool = False,
         run_receipts: dict[str, dict] | None = None,
         fix_target: dict | None = None,
         is_paired_device: bool = False,
+        approval_mode: Literal["ask", "auto"] = "ask",
         feed_external: bool = False,
         now: datetime | None = None,
     ) -> _Answer:
@@ -1501,11 +1506,16 @@ class AskTurns:
                 scope_summary=scope_summary, scope_deps=scope_deps,
                 figure_reader=toolbox.figure_reader,
                 web_search_batch=search_batch if web_search_provider else None,
+                approved_web_search_batch=(
+                    approved_web_search_batch if web_search_provider else None
+                ),
                 web_search_provider=web_search_provider, approved_web_queries=approved_web_queries,
                 web_approval_denied=web_approval_denied, run_receipts=run_receipts or {},
                 fix_target=fix_target,
                 prior_provenance=(prior_private, prior_external or feed_external),
-                is_paired_device=is_paired_device, now=now,
+                is_paired_device=is_paired_device,
+                approval_mode="ask" if is_paired_device else approval_mode,
+                now=now,
             )
         except (ModelError, ToolFailure) as error:
             raise AskFailure(str(error)) from error
@@ -1526,6 +1536,7 @@ class AskTurns:
             support_notes=result.support_notes,
             coverage=result.coverage,
             rework=result.rework,
+            web_searched=result.web_searched,
             budget_usage=result.budget_usage,
             work=result.work,
             effort_label=completion.effort_label if completion else None,
@@ -1787,6 +1798,8 @@ class AskTurns:
     ) -> ConversationTurnOut:
         if is_paired_device and payload.feed_group_ids is not None:
             raise PermissionError(FEED_GROUPS_DESKTOP_ONLY)
+        if is_paired_device and payload.approval_mode == "auto":
+            raise PermissionError("Auto-approve mode is only available on the desktop.")
         group_ids = None if payload.feed_group_ids is None else tuple(payload.feed_group_ids)
         turn_now = datetime.now().astimezone()
         if payload.use_tools and (tool_context is None or is_paired_device):
@@ -1810,6 +1823,7 @@ class AskTurns:
         resume = None
         staging_notes = []
         approved_queries = None
+        approved_search_batch = None
         search_batch = self.web_search_batch
         denied = False
         provider = None
@@ -2092,7 +2106,7 @@ class AskTurns:
                     raise SessionConflict("The reviewed web search changed.")
                 if not denied:
                     approved_queries = list(reviewed["queries"])
-                    search_batch = self._reviewed_search(
+                    approved_search_batch = self._reviewed_search(
                         session_id, messages[-1].id, approval_id, resume.card,
                     )
         if payload.use_tools and tool_context is not None and (
@@ -2165,7 +2179,12 @@ class AskTurns:
                 web_search_provider=provider, approved_web_queries=approved_queries,
                 web_approval_denied=denied, run_receipts=receipts, fix_target=fix,
                 search_batch=search_batch,
+                approved_web_search_batch=approved_search_batch,
                 is_paired_device=is_paired_device,
+                approval_mode=(
+                    "ask" if is_paired_device
+                    else (resume.approval_mode if resume else payload.approval_mode)
+                ),
                 feed_external=bool(payload.feed_context), now=turn_now,
             )
         citations = [_citation(item) for item in response.evidence]
@@ -2188,7 +2207,7 @@ class AskTurns:
             reasoning=None if clipped else response.reasoning,
             style=payload.style if payload.style in STYLES else DEFAULT_STYLE,
             steps=[step.out() for step in response.steps],
-            web_searched=any(step.tool == "search_web" for step in response.steps),
+            web_searched=response.web_searched,
             searched=response.searched,
             key_results_used=response.key_results_used,
             checked=response.checked,
@@ -2212,6 +2231,7 @@ class AskTurns:
             tool_runs=response.tool_runs,
             deliverables=response.deliverables,
             pending_approval=response.pending_approval,
+            approval_only=bool(response.checkpoint),
             plan_items=response.plan_items,
             checklist_failures=response.checklist_failures,
             rebuilt_notice=response.rebuilt_notice,
@@ -2441,7 +2461,10 @@ class AskTurns:
                     "hasTrace": failure.kept_trace is not None,
                     "options": payload.model_dump(
                         mode="json", by_alias=True, exclude_unset=True,
-                        exclude={"content", "model", "effort", "expected_knowledge_base_id"},
+                        exclude={
+                            "content", "model", "effort", "expected_knowledge_base_id",
+                            "approval_mode",
+                        },
                     ),
                 }
             user_context_data = context.model_dump(mode="json")

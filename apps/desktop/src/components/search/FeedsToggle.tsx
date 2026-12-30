@@ -1,8 +1,6 @@
 import type { FeedGroupOut } from "@gunther/contracts";
-import { Check, ChevronDown, Rss } from "lucide-react";
 import { useCallback, useSyncExternalStore } from "react";
 import { ApiRequestError } from "../../api";
-import { PopMenu } from "../../contents/SectionMenu";
 import { feedsApi } from "../../feedsApi";
 import { MODELS_CHANGED_EVENT } from "../../models/askModel";
 
@@ -113,31 +111,4 @@ export function useAskFeeds(scopeKey: string, workspaceId: string | null): Feeds
     onChange: (next) => { if (workspaceId) setChoice(workspaceId, scopeKey, next); },
     requestScope: feeds ? { feeds: true, ...(groupId && { feedGroupIds: [groupId] }) } : { feeds: false },
   };
-}
-
-export function FeedsToggle({ available, feeds, groupId, groups, onChange, disabled = false }: FeedsProps & { disabled?: boolean }) {
-  if (!available) return null;
-  if (!groups.length) return <button type="button" className={`gx-tool ${feeds ? "is-on" : ""}`} aria-pressed={feeds}
-    aria-label="Feeds" disabled={disabled} onClick={() => onChange({ feeds: !feeds, groupId: null })}
-    title={feeds ? "Ask may search your local Feeds. Click to turn off." : "Feeds are off for this chat. Click to turn on."}>
-    <Rss size={14} /><span>Feeds</span>
-  </button>;
-
-  const activeGroup = feeds ? groups.find((group) => group.id === groupId) : null;
-  const item = (id: string, label: string, next: FeedChoice) => {
-    const checked = feeds === next.feeds && (activeGroup?.id ?? null) === next.groupId;
-    return { id, label, checked, ...(checked && { icon: Check }), onSelect: () => onChange(next) };
-  };
-  return <PopMenu label="Feeds" disabled={disabled}
-    triggerLabel={!feeds ? "Feeds · Off" : activeGroup ? `Feeds · ${activeGroup.name}` : "Feeds"}
-    triggerClass={`gx-tool gx-choice-trigger ${feeds ? "is-on" : ""}`}
-    trigger={<>
-      <Rss size={14} /><span>Feeds{activeGroup && <> · <bdi className="gx-feed-scope-label">{activeGroup.name}</bdi></>}</span>
-      <ChevronDown size={12} className="gx-choice-chevron" aria-hidden="true" />
-    </>}
-    items={[
-      item("__all__", "All feeds", { feeds: true, groupId: null }),
-      ...groups.map((group) => item(`group:${group.id}`, group.name, { feeds: true, groupId: group.id })),
-      { ...item("__off__", "Off", { feeds: false, groupId: null }), divider: true },
-    ]} />;
 }

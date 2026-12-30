@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AnswerStoppedError, ServiceUnavailableError, knowledgeApi, type AnswerEvent } from "../api";
 import { forgetAskSkills } from "../components/search/skills";
-import { WEB_PREFERENCE_KEY, WEB_SEARCH_HINT } from "../models/askModel";
+import { readApprovalMode, WEB_PREFERENCE_KEY } from "../models/askModel";
 import { persistentStorage } from "../persistentStorage";
 import { makeBase, makeSource } from "../test/fixtures";
 import { toolsApi } from "../toolsApi";
@@ -35,6 +35,12 @@ const renderComposer = (ready: boolean) => {
   return { onChange, onSend };
 };
 
+const capTrigger = () => screen.getByRole("button", { name: /^Capabilities:/ });
+const openCap = async (user: ReturnType<typeof userEvent.setup>) => {
+  await user.click(capTrigger());
+  return screen.getByRole("dialog", { name: "Capabilities and permissions" });
+};
+
 describe("Session composer durability boundary", () => {
   it("does not accept a question until its durable session is ready", async () => {
     const user = userEvent.setup();
@@ -62,12 +68,14 @@ describe("Session composer durability boundary", () => {
     const { rerender } = render(
       <Composer value="" sending={false} sourceCount={0} onChange={vi.fn()} onSend={vi.fn()} onStop={vi.fn()} onSources={vi.fn()} readOnly={false} ready web={{ available: false, enabled: false, onChange }} />,
     );
-    expect(screen.getByRole("button", { name: "Web" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Web" })).toHaveAttribute("title", WEB_SEARCH_HINT);
+    const dialog = await openCap(user);
+    const webSwitch = within(dialog).getByRole("switch", { name: "Web search" });
+    expect(webSwitch).toBeDisabled();
+    expect(within(dialog).getByText(/Settings → Search/)).toBeVisible();
     rerender(
       <Composer value="" sending={false} sourceCount={0} onChange={vi.fn()} onSend={vi.fn()} onStop={vi.fn()} onSources={vi.fn()} readOnly={false} ready web={{ available: true, enabled: false, onChange }} />,
     );
-    await user.click(screen.getByRole("button", { name: "Web" }));
+    await user.click(within(dialog).getByRole("switch", { name: "Web search" }));
     expect(onChange).toHaveBeenCalledWith(true);
   });
 });
@@ -183,19 +191,21 @@ describe("Library Chat actions", () => {
   });
 
   it("keeps Tools off if the containment check failed and points to settings", async () => {
+    const user = userEvent.setup();
     vi.mocked(toolsApi.getRuntime).mockResolvedValue({ ...runtime, containmentOk: false });
     renderWorkspace(base);
-    const tools = screen.getByRole("button", { name: "Tools" });
-    await waitFor(() => expect(tools.title).toContain("containment"));
-    expect(tools.title).toContain("Settings → Tools");
+    const dialog = await openCap(user);
+    const tools = within(dialog).getByRole("switch", { name: "Tools & Python" });
+    await waitFor(() => expect(within(dialog).getByText(/containment/i)).toBeVisible());
+    expect(within(dialog).getByRole("button", { name: "Settings → Tools" })).toBeVisible();
     expect(tools).toBeDisabled();
-    expect(tools).toHaveAttribute("aria-pressed", "false");
+    expect(tools).not.toBeChecked();
     vi.mocked(toolsApi.getRuntime).mockResolvedValue(runtime);
     act(() => { window.dispatchEvent(new CustomEvent("gunther:tools-runtime-updated")); });
     await waitFor(() => expect(tools).toBeEnabled());
     vi.mocked(toolsApi.getRuntime).mockResolvedValue({ ...runtime, starterReady: false });
     act(() => { window.dispatchEvent(new CustomEvent("gunther:tools-runtime-updated")); });
-    await waitFor(() => expect(tools.title).toContain("starter pack"));
+    await waitFor(() => expect(within(dialog).getByText(/starter pack/i)).toBeVisible());
     expect(tools).toBeDisabled();
   });
 
@@ -218,24 +228,23 @@ describe("Library Chat actions", () => {
     });
     vi.spyOn(knowledgeApi, "refreshBrief").mockResolvedValue(first.brief!);
     renderWorkspace(base);
-    const tools = screen.getByRole("button", { name: "Tools" });
+    const dialog = await openCap(user);
+    const tools = within(dialog).getByRole("switch", { name: "Tools & Python" });
     await waitFor(() => expect(tools).toBeEnabled());
-    expect(tools).toHaveAttribute("aria-pressed", "false");
-    await user.click(screen.getByRole("button", { name: "Web" }));
+    expect(tools).not.toBeChecked();
+    await user.click(within(dialog).getByRole("switch", { name: "Web search" }));
     await user.click(tools);
-    const menu = await screen.findByRole("button", { name: "Folders and MCP servers" });
-    expect(tools).toHaveAttribute("aria-pressed", "true");
+    expect(tools).toBeChecked();
     expect(document.querySelector(".composer-note")).toBeNull();
-    await user.click(menu);
-    expect(screen.queryByRole("menuitem", { name: /Other/ })).toBeNull();
-    await user.click(screen.getByRole("menuitem", { name: /Attach folder · Samples/ }));
-    await user.click(menu);
-    await user.click(screen.getByRole("menuitem", { name: /Enable MCP · Data/ }));
+    expect(within(dialog).queryByText("Other")).toBeNull();
+    await user.click(await within(dialog).findByRole("checkbox", { name: /Samples/ }));
+    await user.click(within(dialog).getByRole("checkbox", { name: /Data/ }));
+    await user.keyboard("{Escape}");
     await user.type(screen.getByRole("textbox", { name: "Message Gunther" }), "Analyze{Enter}");
     await waitFor(() => expect(send).toHaveBeenCalledWith(first.id, expect.objectContaining({
-      useTools: true, web: true, attachedFolderIds: ["folder"], enabledMcpServerIds: ["server"],
+      useTools: true, web: true, attachedFolderIds: ["folder"], enabledMcpServerIds: ["server"], approvalMode: "ask",
     }), expect.any(Function), expect.any(AbortSignal), "local"));
-    expect(tools).toHaveAttribute("aria-pressed", "true");
+    expect(capTrigger()).toHaveAttribute("aria-label", expect.stringContaining("Tools (2 grants)"));
     const open = async (session: KnowledgeSession) => {
       act(() => { window.dispatchEvent(new CustomEvent("gunther:open-session", {
         detail: { libraryId: base.id, sessionId: session.id },
@@ -243,9 +252,9 @@ describe("Library Chat actions", () => {
       await screen.findByText(session.title);
     };
     await open(second);
-    expect(tools).toHaveAttribute("aria-pressed", "false");
+    expect(capTrigger()).toHaveAttribute("aria-label", expect.not.stringContaining("Tools"));
     await open(first);
-    expect(tools).toHaveAttribute("aria-pressed", "true");
+    expect(capTrigger()).toHaveAttribute("aria-label", expect.stringContaining("Tools (2 grants)"));
   });
 
   it("shows both grants for an explicit Home skill, resets after send and separates run matches from verified sources", async () => {
@@ -281,16 +290,18 @@ describe("Library Chat actions", () => {
       render(<HomePage bases={[base]} inboxCount={0} resolveWorkspaceId={async () => "local"} onCapture={vi.fn()}
         onOpenBase={vi.fn()} onOpenNote={vi.fn()} onCreateBase={vi.fn()} onOpenInbox={vi.fn()} onNotify={vi.fn()} />);
       await waitFor(() => expect(toolsApi.getRuntime).toHaveBeenCalled());
-      expect(screen.queryByRole("button", { name: "Tools" })).toBeNull();
+      expect(screen.queryByRole("button", { name: /^Capabilities:/ })).toBeNull();
       await user.type(screen.getByRole("textbox", { name: "Search your workspace" }), "/ingest");
       await user.click(await screen.findByRole("option", { name: "Ingest, /ingest" }));
-      const toggle = (name: string) => screen.getByRole("button", { name });
-      await waitFor(() => expect(toggle("Tools")).toHaveAttribute("aria-pressed", "true"));
-      expect(toggle("Web")).toHaveAttribute("aria-pressed", "true");
+      await waitFor(() => expect(capTrigger()).toHaveAttribute("aria-label", expect.stringContaining("Web search, Tools")));
       expect(screen.getByRole("textbox", { name: "Ask Gunther" }))
         .not.toHaveAccessibleDescription(/file names and tool output|offline sandbox|may send a search query/);
-      expect(toggle("Tools")).toHaveAttribute("title", expect.stringContaining("Python runs offline in an isolated workspace."));
-      expect(toggle("Web")).toHaveAttribute("title", expect.stringContaining("Search queries and claims may leave your workspace."));
+      const dialog = await openCap(user);
+      expect(within(dialog).getByRole("switch", { name: "Tools & Python" })).toBeChecked();
+      expect(within(dialog).getByRole("switch", { name: "Web search" })).toBeChecked();
+      expect(within(dialog).getByText(/Offline Python sandbox, files & library actions/)).toBeVisible();
+      expect(within(dialog).getByText(/queries leave workspace/)).toBeVisible();
+      await user.keyboard("{Escape}");
       await user.type(screen.getByRole("textbox", { name: "Ask Gunther" }), "Analyze this data{Enter}");
       const checks = await screen.findByRole("button", { name: /Evidence & checks/ });
       expect(checks).not.toHaveTextContent("verified");
@@ -299,8 +310,8 @@ describe("Library Chat actions", () => {
       expect(send).toHaveBeenCalledExactlyOnceWith(session.id, expect.objectContaining({
         skill: "ingest", web: true, useTools: true, expectedKnowledgeBaseId: "@home",
       }), expect.any(Function), expect.any(AbortSignal), "local");
-      expect(toggle("Tools")).toHaveAttribute("aria-pressed", "false");
-      expect(toggle("Web")).toHaveAttribute("aria-pressed", "false");
+      expect(capTrigger()).toHaveAttribute("aria-label", expect.not.stringContaining("Web search"));
+      expect(capTrigger()).toHaveAttribute("aria-label", expect.not.stringContaining("Tools"));
     } finally {
       forgetAskSkills();
     }
@@ -353,6 +364,10 @@ describe("Library Chat actions", () => {
     vi.mocked(knowledgeApi.session).mockResolvedValue(paused);
     vi.mocked(toolsApi.listApprovals).mockResolvedValue([search]);
     vi.spyOn(knowledgeApi, "refreshBrief").mockResolvedValue(first.brief!);
+    vi.spyOn(knowledgeApi, "workspaceBootstrap").mockResolvedValue({
+      workspaceId: "local", workspaceName: "Local", authKind: "sidecar", capabilities: [], deviceId: null,
+      protocolVersion: 1, minimumProtocolVersion: 1, scopes: [],
+    });
     const decide = vi.spyOn(toolsApi, "decideApproval").mockResolvedValue({
       ...search, status: "approved", payloadDigest: "edited-digest",
       payload: { ...search.payload, queries: ["public data"] },
@@ -363,7 +378,7 @@ describe("Library Chat actions", () => {
     renderWorkspace(base);
     const user = userEvent.setup();
     const query = await screen.findByRole("textbox", { name: "Query 1" });
-    expect(screen.getByRole("button", { name: "Tools" })).toHaveAttribute("aria-pressed", "false");
+    expect(capTrigger()).toHaveAttribute("aria-label", expect.not.stringContaining("Tools"));
     await user.clear(query);
     await user.type(query, "  public data  ");
     await user.click(screen.getByRole("checkbox", { name: "Include query 2" }));
@@ -372,6 +387,137 @@ describe("Library Chat actions", () => {
     expect(decide).toHaveBeenCalledExactlyOnceWith(search.id, "approve", search.payloadDigest, ["public data"]);
     expect(resume).toHaveBeenCalledExactlyOnceWith(first.id, search.id, expect.any(Function), expect.any(AbortSignal));
     expect(screen.queryByText("Awaiting approval")).toBeNull();
+  });
+
+  it("switches to Auto from the approval card and sends approvalMode auto while hiding approval-only body duplicates", async () => {
+    const search: ToolApprovalOut = {
+      ...approval, kind: "web_search", title: "Review searches",
+      payload: { provider: "Search", options: { depth: "basic" }, queries: ["site counts"] },
+    };
+    const paused: KnowledgeSession = {
+      ...first,
+      messages: [
+        original,
+        {
+          ...answer,
+          content: "Allow these web searches?",
+          context: { ...answer.context, pendingApproval: { ...search }, approvalOnly: true },
+        },
+      ],
+      messageCount: 2,
+    };
+    vi.mocked(knowledgeApi.session).mockResolvedValue(paused);
+    vi.mocked(toolsApi.listApprovals).mockResolvedValue([search]);
+    vi.spyOn(knowledgeApi, "refreshBrief").mockResolvedValue(first.brief!);
+    vi.spyOn(knowledgeApi, "workspaceBootstrap").mockResolvedValue({
+      workspaceId: "local", workspaceName: "Local", authKind: "sidecar", capabilities: [], deviceId: null,
+      protocolVersion: 1, minimumProtocolVersion: 1, scopes: [],
+    });
+    const decide = vi.spyOn(toolsApi, "decideApproval").mockResolvedValue({
+      ...search, status: "approved", payloadDigest: search.payloadDigest,
+    });
+    const resume = vi.spyOn(toolsApi, "resumeApprovalStream").mockResolvedValue({
+      session: paused, userMessage: original, assistantMessage: { ...answer, content: "Search finished." },
+    });
+    const send = vi.spyOn(knowledgeApi, "sendMessageStream").mockResolvedValue({
+      session: paused, userMessage: original, assistantMessage: { ...answer, id: "auto-turn" },
+    });
+    renderWorkspace(base);
+    const user = userEvent.setup();
+    expect(await screen.findByRole("button", { name: "Search & switch to Auto" })).toBeVisible();
+    expect(screen.queryByText("Allow these web searches?")).not.toBeInTheDocument();
+    expect(screen.queryByText("Not from your sources")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Copy" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Search & switch to Auto" }));
+    expect(await screen.findByText("Search finished.")).toBeVisible();
+    expect(decide).toHaveBeenCalledExactlyOnceWith(search.id, "approve", search.payloadDigest, ["site counts"], true);
+    expect(resume).toHaveBeenCalledExactlyOnceWith(first.id, search.id, expect.any(Function), expect.any(AbortSignal));
+    const autoPill = screen.getByRole("button", { name: "Auto-approve on; click to switch to Ask first" });
+    expect(autoPill).toBeVisible();
+    await user.type(screen.getByRole("textbox", { name: "Message Gunther" }), "Next question{Enter}");
+    await waitFor(() => expect(send).toHaveBeenCalledWith(first.id, expect.objectContaining({
+      approvalMode: "auto",
+    }), expect.any(Function), expect.any(AbortSignal), "local"));
+    await user.click(autoPill);
+    expect(screen.queryByRole("button", { name: "Auto-approve on; click to switch to Ask first" })).not.toBeInTheDocument();
+  });
+
+  it("does not persist Auto when Search & switch to Auto fails", async () => {
+    const search: ToolApprovalOut = {
+      ...approval, kind: "web_search", title: "Review searches",
+      payload: { provider: "Search", options: { depth: "basic" }, queries: ["site counts"] },
+    };
+    const paused: KnowledgeSession = {
+      ...first,
+      messages: [
+        original,
+        {
+          ...answer,
+          content: "Allow these web searches?",
+          context: { ...answer.context, pendingApproval: { ...search }, approvalOnly: true },
+        },
+      ],
+      messageCount: 2,
+    };
+    vi.mocked(knowledgeApi.session).mockResolvedValue(paused);
+    vi.mocked(toolsApi.listApprovals).mockResolvedValue([search]);
+    vi.spyOn(knowledgeApi, "refreshBrief").mockResolvedValue(first.brief!);
+    const decide = vi.spyOn(toolsApi, "decideApproval").mockRejectedValue(new Error("The approval changed. Reopen this chat to review it."));
+    const resume = vi.spyOn(toolsApi, "resumeApprovalStream");
+    const send = vi.spyOn(knowledgeApi, "sendMessageStream").mockResolvedValue({
+      session: paused, userMessage: original, assistantMessage: { ...answer, id: "ask-turn" },
+    });
+    renderWorkspace(base);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Search & switch to Auto" }));
+    await waitFor(() => expect(decide).toHaveBeenCalledExactlyOnceWith(search.id, "approve", search.payloadDigest, ["site counts"], true));
+    expect(resume).not.toHaveBeenCalled();
+    expect(readApprovalMode()).toBe("ask");
+    expect(screen.queryByRole("button", { name: "Auto-approve on; click to switch to Ask first" })).not.toBeInTheDocument();
+    await user.type(screen.getByRole("textbox", { name: "Message Gunther" }), "Next question{Enter}");
+    await waitFor(() => expect(send).toHaveBeenCalledWith(first.id, expect.objectContaining({
+      approvalMode: "ask",
+    }), expect.any(Function), expect.any(AbortSignal)));
+  });
+
+  it("overrides stale Web retry options with the current Web switch state and sends workspaceId in Auto mode", async () => {
+    const failed: SessionMessage = {
+      ...answer,
+      content: "Interrupted.",
+      context: {
+        ...answer.context,
+        interrupted: "failed",
+        askFailure: { hasTrace: false, needsModel: false, options: { web: true, approvalMode: "ask" } },
+      },
+    };
+    const saved = { ...first, messages: [original, failed], messageCount: 2 };
+    vi.mocked(knowledgeApi.session).mockResolvedValue(saved);
+    vi.spyOn(knowledgeApi, "refreshBrief").mockResolvedValue(first.brief!);
+    vi.spyOn(knowledgeApi, "health").mockResolvedValue({
+      status: "ok", extractionMode: "local", webSearchMode: "tavily", transcriptionMode: "not_configured",
+      transcriptionProvider: "none", transcriptionModel: "", summaryMode: "off",
+    });
+    vi.spyOn(knowledgeApi, "workspaceBootstrap").mockResolvedValue({
+      workspaceId: "local", workspaceName: "Local", authKind: "sidecar", capabilities: [], deviceId: null,
+      protocolVersion: 1, minimumProtocolVersion: 1, scopes: [],
+    });
+    const send = vi.spyOn(knowledgeApi, "sendMessageStream").mockResolvedValue({
+      session: saved, userMessage: original, assistantMessage: { ...answer, id: "retried", content: "Retried cleanly." },
+    });
+    const user = userEvent.setup();
+    persistentStorage.setItem(WEB_PREFERENCE_KEY, "on");
+    renderWorkspace(base);
+    const dialog = await openCap(user);
+    const webSwitch = within(dialog).getByRole("switch", { name: "Web search" });
+    await waitFor(() => expect(webSwitch).toBeChecked());
+    await user.click(webSwitch);
+    expect(webSwitch).not.toBeChecked();
+    await user.click(within(dialog).getByRole("radio", { name: "Auto" }));
+    await user.keyboard("{Escape}");
+    await user.click(await screen.findByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(send).toHaveBeenCalledWith(first.id, expect.objectContaining({
+      web: false, approvalMode: "auto",
+    }), expect.any(Function), expect.any(AbortSignal), "local"));
   });
 
   it.each(["approved", "rejected"] as const)("continues an already %s turn after reopening", async (status) => {
@@ -870,7 +1016,7 @@ it("restores Web and model settings after reconnect while history loads independ
     status: "ok", extractionMode: "local", webSearchMode: "tavily", transcriptionMode: "not_configured",
     transcriptionProvider: "none", transcriptionModel: "", summaryMode: "off",
   }));
-  expect(screen.getByRole("button", { name: "Web" })).toHaveAttribute("aria-pressed", "true");
+  expect(capTrigger()).toHaveAttribute("aria-label", expect.stringContaining("Web search"));
   expect(sendButton).toBeEnabled();
   expect(screen.queryByRole("button", { name: "Save as knowledge" })).not.toBeInTheDocument();
 

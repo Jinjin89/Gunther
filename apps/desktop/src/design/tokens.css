@@ -163,7 +163,7 @@
     }
     /* Keep small labels legible even over black in light mode and white in dark mode. */
     :where(.gx-choice-menu, .gx-model-menu, .gx-activity-panel, .atlas-toast, .gx-citation-preview,
-           .contents-menu-list, .outputs-theme-picker, .outputs-ask-selection) {
+           .contents-menu-list, .outputs-theme-picker, .outputs-ask-selection, .gx-cap-popover) {
       --gx-muted: var(--gx-glass-secondary);
       --gx-faint: var(--gx-glass-secondary);
       --gx-ghost: var(--gx-glass-secondary);
@@ -288,7 +288,8 @@ body { background: var(--gx-canvas); color: var(--gx-ink); font-family: var(--gx
 }
 /* One stroke weight for every Lucide glyph: lighter, calmer, consistent. */
 .atlas-app-shell svg.lucide,
-.capture-window-surface svg.lucide { stroke-width: 1.75; }
+.capture-window-surface svg.lucide,
+.gx-cap-popover svg.lucide { stroke-width: 1.75; }
 *::-webkit-scrollbar-thumb { background: var(--gx-line-3); background-clip: padding-box; }
 *::-webkit-scrollbar-thumb:hover { background: var(--gx-control-border); background-clip: padding-box; }
 

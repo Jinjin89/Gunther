@@ -1079,6 +1079,8 @@ export interface ChecklistFailureOut {
 }
 
 export interface ConversationContext {
+  /** True on mid-turn paused approval placeholder messages. */
+  approvalOnly?: boolean;
   /** The saved answer is visible in history but excluded from the active source scope. */
   excludedFromContext?: boolean;
   checklistFailures?: ChecklistFailureOut[] | null;
@@ -1315,9 +1317,11 @@ export type UpdateKnowledgeSessionInput = z.infer<typeof updateKnowledgeSessionS
 
 /** One thinking-effort scale for every model; each model maps it to its own setting. */
 export const EFFORTS = ["off", "low", "medium", "high", "max"] as const;
+export type ApprovalMode = "ask" | "auto";
 export type Effort = (typeof EFFORTS)[number];
 
 export const createSessionMessageSchema = z.object({
+  approvalMode: z.enum(["ask", "auto"]).optional(),
   fixMessageId: z.string().nullable().optional(),
   useTools: z.boolean().optional(),
   attachedFolderIds: z.array(z.string()).optional(),
@@ -3143,6 +3147,7 @@ export interface ToolApprovalDecisionInput {
   approvedQueries?: string[] | null;
   decision: "approve" | "reject";
   expectedDigest: string;
+  switchToAuto?: boolean;
 }
 
 export interface ReproduceResultOut {

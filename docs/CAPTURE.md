@@ -20,6 +20,10 @@ Capture checks transfer framing and rejects partial PDF responses. If the linked
 
 Saving either recorded URL in the same library reuses the existing source. An exact retry with the same request ID returns the source and any fallback notice, even after restart. Changing the request while reusing that ID returns a conflict. Moving the source to Trash lets you capture it again with a fresh request.
 
+### Dual-stack FakeIP TUN and SOCKS5 proxies
+
+When resolving public domain names (never IP literals) behind a dual-stack FakeIP TUN proxy, if `getaddrinfo` returns one or more `198.18.0.0/15` IPv4 FakeIP addresses and every other returned address is either `198.18.0.0/15` or an IPv6 ULA (`fc00::/7`) — with zero loopback, RFC 1918, link-local, or CGNAT (`100.64.0.0/10`) addresses — Gunther filters out `fc00::/7` and dials only the `198.18.0.0/15` IPv4 FakeIP(s). Gunther never dials `fc00::/7` and never allowlists `100.64.0.0/10`. System SOCKS5 proxies are supported directly via the bundled `socksio` dependency.
+
 ## Recordings
 
 - Desktop keeps unacknowledged audio in a durable spool and sends numbered, hashed chunks to a recording session. The server ledger records the accepted prefix. An import stages its audio and verifies the manifest before retrying an outstanding suffix. Transcript edits, moments and the chosen destination are stored in a revisioned checkpoint. The desktop draft reader also restores saved text when older transcript state is incomplete. [Draft storage](../apps/desktop/src/services/recordingDrafts.ts) · [Audio spool](../apps/desktop/src/services/recordingSpool.ts)

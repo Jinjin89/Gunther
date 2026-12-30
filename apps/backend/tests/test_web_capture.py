@@ -1221,7 +1221,7 @@ def test_fake_ip_dns_answer_is_allowed_for_public_domains(monkeypatch: pytest.Mo
     "169.254.169.254",
     "::1",
     "fe80::1",
-    "fc00::1",
+    "100.64.0.1",
 ])
 def test_fake_ip_does_not_allow_private_or_metadata_dns_answers(
     private_ip: str, monkeypatch: pytest.MonkeyPatch,
@@ -1230,6 +1230,53 @@ def test_fake_ip_does_not_allow_private_or_metadata_dns_answers(
     resolver = FakeResolver({"example.com": ["198.18.0.42", private_ip]})
     with pytest.raises(web_capture.WebCaptureValidationError):
         PublicWebUrlPolicy(resolver).resolve("https://example.com/rss")
+
+
+@pytest.mark.parametrize("answers", [
+    ["198.18.0.42", "fc00::1"],
+    ["fdfe:dcba:9876::42", "198.18.0.42"],
+    ["198.18.0.42", "fd00::1"],
+])
+def test_dual_stack_fake_ip_tun_filters_ipv6_ula_and_dials_ipv4_only(
+    answers: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(web_capture.urllib.request, "getproxies", lambda: {})
+    resolver = FakeResolver({"example.com": answers})
+    target = PublicWebUrlPolicy(resolver).resolve("https://example.com/rss")
+    assert target.address == "198.18.0.42"
+    assert target.addresses == ("198.18.0.42",)
+    assert target.via_proxy is False
+
+
+@pytest.mark.parametrize("answers", [
+    ["fc00::1"],
+    ["93.184.216.34", "fc00::1"],
+    ["198.18.0.42", "fc00::1", "127.0.0.1"],
+    ["198.18.0.42", "100.64.0.1"],
+])
+def test_dual_stack_fake_ip_tun_rejects_non_tun_or_mixed_unsafe_answers(
+    answers: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(web_capture.urllib.request, "getproxies", lambda: {})
+    resolver = FakeResolver({"example.com": answers})
+    with pytest.raises(web_capture.WebCaptureValidationError):
+        PublicWebUrlPolicy(resolver).resolve("https://example.com/rss")
+
+
+@pytest.mark.parametrize("literal_url", [
+    "https://198.18.0.42/",
+    "https://[fc00::1]/",
+])
+def test_fake_ip_and_ula_literals_remain_rejected(
+    literal_url: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(web_capture.urllib.request, "getproxies", lambda: {})
+    with pytest.raises(web_capture.WebCaptureValidationError):
+        PublicWebUrlPolicy(FakeResolver({})).resolve(literal_url)
+
+
+def test_socksio_is_installed_for_system_socks_proxies() -> None:
+    assert web_capture._socks_proxy_supported() is True
 
 
 def test_system_proxy_lookup_and_bypass(monkeypatch: pytest.MonkeyPatch) -> None:

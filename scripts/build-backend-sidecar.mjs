@@ -179,6 +179,7 @@ runBuildStep("uv", [
   "--workpath", join(pyinstallerRoot, "build"),
   "--specpath", pyinstallerRoot,
   "--collect-submodules", "uvicorn",
+  "--collect-submodules", "socksio",
   // The studio is imported inside functions (service.py); name it so it is never skipped.
   "--collect-submodules", "gunther.studio",
   "--collect-all", "cryptography",

@@ -1,17 +1,17 @@
-import type { AuthorizedFolderOut, McpServerOut, ToolRuntimeStatusOut } from "@gunther/contracts";
-import { ArrowUp, AtSign, Check, ChevronDown, FolderOpen, Globe2, Plug, Square, Wrench, X } from "lucide-react";
+import type { ApprovalMode, ToolRuntimeStatusOut } from "@gunther/contracts";
+import { ArrowUp, AtSign, ChevronDown, Square, X } from "lucide-react";
 import {
   createContext, forwardRef, useCallback, useContext, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
   type FormEvent, type KeyboardEvent, type ReactNode, type RefObject,
 } from "react";
 import type { KnowledgeBase } from "../../atlas";
-import { PopMenu } from "../../contents/SectionMenu";
 import { toolsApi } from "../../toolsApi";
 import { LibraryGlyph } from "../../design/LibraryGlyph";
 import { DictationStatus, MicGlyph } from "../Dictation";
 import { useDictatedField } from "../../services/useDictatedField";
 import { formatCombo, useEscape, withShortcut } from "../../shortcuts/shortcuts";
-import { FeedsToggle, type FeedsProps } from "./FeedsToggle";
+import { CapabilitiesControl, type ToolsControlProps } from "./CapabilitiesPopover";
+import { type FeedsProps } from "./FeedsToggle";
 import { SkillChip, useAskSkills, useSkillMenu, type SkillBudget } from "./skills";
 import { MatchedTitle, TriggerMenu, useTriggerMenu, withoutTrigger } from "./TriggerMenu";
 import { isImeEvent } from "../../shortcuts/ime";
@@ -26,18 +26,7 @@ export interface SearchComposerHandle {
   focus: () => void;
 }
 
-interface ToolsProps {
-  tools?: boolean;
-  toolsAvailable?: boolean;
-  toolsUnavailableReason?: string | null;
-  onToolsChange?: (tools: boolean) => void;
-  attachedFolderIds?: string[];
-  onAttachedFoldersChange?: (ids: string[]) => void;
-  enabledMcpIds?: string[];
-  onEnabledMcpChange?: (ids: string[]) => void;
-}
-
-export interface SearchComposerProps extends ToolsProps {
+export interface SearchComposerProps extends ToolsControlProps {
   mode: HomeComposerMode;
   onModeChange?: (mode: HomeComposerMode) => void;
   inThread?: boolean;
@@ -47,6 +36,9 @@ export interface SearchComposerProps extends ToolsProps {
   feedsProps?: FeedsProps;
   web: boolean;
   webAvailable?: boolean;
+  approvalMode?: ApprovalMode;
+  onApprovalModeChange?: (mode: ApprovalMode) => void;
+  draftChips?: ReactNode;
   busy: boolean;
   disabled?: boolean;
   stopLabel?: string | null;
@@ -161,75 +153,9 @@ export function useAskTools(scope: string, active: boolean) {
 
 // These explicit slash commands use the workbench. Only ingest also needs the web.
 const workbenchSkills = new Set(["analyze", "extract", "ingest", "organize"]);
-export function selectSkillTools(command: string, { onToolsChange }: ToolsProps, webAvailable: boolean, onWebChange: (web: boolean) => void) {
+export function selectSkillTools(command: string, { onToolsChange }: ToolsControlProps, webAvailable: boolean, onWebChange: (web: boolean) => void) {
   if (workbenchSkills.has(command)) onToolsChange?.(true);
   if (command === "ingest" && webAvailable) onWebChange(true);
-}
-
-function toggleId(ids: string[], id: string) {
-  return ids.includes(id) ? ids.filter((current) => current !== id) : [...ids, id];
-}
-
-export function ToolsToggle({
-  tools = false, toolsAvailable, toolsUnavailableReason, onToolsChange,
-  attachedFolderIds = [], onAttachedFoldersChange, enabledMcpIds = [], onEnabledMcpChange,
-}: ToolsProps) {
-  const [folders, setFolders] = useState<AuthorizedFolderOut[]>([]);
-  const [servers, setServers] = useState<McpServerOut[]>([]);
-  useEffect(() => {
-    if (!tools) return;
-    let current = true;
-    void toolsApi.listFolders().then((items) => { if (current) setFolders(items); }).catch(() => {
-      if (current) setFolders([]);
-    });
-    void toolsApi.listMcpServers().then((items) => { if (current) setServers(items.filter((item) => item.enabled)); }).catch(() => {
-      if (current) setServers([]);
-    });
-    return () => { current = false; };
-  }, [tools]);
-  const title = toolsAvailable
-    ? "Let the active model use tools. Python runs offline in an isolated workspace."
-    : `${toolsUnavailableReason || "Tools are unavailable."} See Settings → Tools.`;
-  const items = [
-    ...folders.map(({ id, alias }) => ({
-      label: `${attachedFolderIds.includes(id) ? "Detach" : "Attach"} folder · ${alias}`,
-      icon: attachedFolderIds.includes(id) ? Check : FolderOpen,
-      onSelect: () => onAttachedFoldersChange?.(toggleId(attachedFolderIds, id)),
-    })),
-    ...servers.map(({ id, name }) => ({
-      label: `${enabledMcpIds.includes(id) ? "Disable" : "Enable"} MCP · ${name}`,
-      icon: enabledMcpIds.includes(id) ? Check : Plug,
-      onSelect: () => onEnabledMcpChange?.(toggleId(enabledMcpIds, id)),
-    })),
-  ];
-  const count = attachedFolderIds.length + enabledMcpIds.length;
-  // Allow grants to be removed even if a settings read failed or a resource was revoked.
-  if (count && (attachedFolderIds.some((id) => !folders.some((item) => item.id === id))
-    || enabledMcpIds.some((id) => !servers.some((item) => item.id === id)))) {
-    items.push({ label: "Clear tool access", icon: X, onSelect: () => {
-      onAttachedFoldersChange?.([]);
-      onEnabledMcpChange?.([]);
-    } });
-  }
-  return <>
-    <button type="button" className={`gx-tool ${tools ? "is-on" : ""}`} onClick={() => onToolsChange?.(!tools)}
-      aria-label="Tools" aria-pressed={tools} disabled={!toolsAvailable} title={title}>
-      <Wrench size={15} /><span>Tools</span>
-    </button>
-    {tools && items.length > 0 && <PopMenu label="Tool access" triggerLabel="Folders and MCP servers"
-      triggerClass="gx-tool gx-tool-icon" trigger={<>{count || null}<ChevronDown size={13} /></>} items={items} />}
-  </>;
-}
-
-function SearchWebToggle({ web, webAvailable, onWebChange }: Pick<SearchComposerProps, "web" | "webAvailable" | "onWebChange">) {
-  const title = !webAvailable ? "Set up web search in Settings → Search."
-    : web ? "Web is on for this question. Search queries and claims may leave your workspace."
-      : "Allow web search for this question. Search queries and claims may leave your workspace.";
-  return <button type="button" className={`gx-tool ${web ? "is-on" : ""}`} onClick={() => onWebChange(!web)}
-    aria-label="Web" aria-pressed={web} disabled={!webAvailable} title={title}>
-    <Globe2 size={15} />
-    <span>Web</span>
-  </button>;
 }
 
 export const SearchComposer = forwardRef<SearchComposerHandle, SearchComposerProps>(function SearchComposer({
@@ -242,6 +168,9 @@ export const SearchComposer = forwardRef<SearchComposerHandle, SearchComposerPro
   feedsProps,
   web,
   webAvailable = true,
+  approvalMode = "ask",
+  onApprovalModeChange,
+  draftChips,
   busy,
   disabled = false,
   stopLabel,
@@ -451,6 +380,7 @@ export const SearchComposer = forwardRef<SearchComposerHandle, SearchComposerPro
           </span>
         ))}
         {skill && <SkillChip command={skill} {...(budget ? { budget } : {})} {...(onBudgetChange ? { onBudgetChange } : {})} onRemove={() => { onSkillChange?.(null); textarea.current?.focus(); }} />}
+        {draftChips}
         <textarea
           ref={textarea}
           rows={1}
@@ -477,18 +407,28 @@ export const SearchComposer = forwardRef<SearchComposerHandle, SearchComposerPro
           <button type="button" className="gx-tool gx-choice-trigger" onClick={insertMention} title={asking ? "Search sources in (@)" : "Choose a library (@)"} aria-label="Choose a library"
             onMouseDown={(event) => event.preventDefault()}
             aria-haspopup="listbox" aria-expanded={librariesOpen} aria-controls={librariesOpen ? libraries.listId : undefined}>
-            <AtSign size={15} />
-            <span>Library <ChevronDown size={12} className="gx-choice-chevron" aria-hidden="true" /></span>
+            <AtSign size={14} />
+            <span>Library <ChevronDown size={11} className="gx-choice-chevron" aria-hidden="true" /></span>
           </button>
-          {asking && feedsProps && <FeedsToggle {...feedsProps} disabled={disabled || filing} />}
-          {asking && <SearchWebToggle web={web} webAvailable={webAvailable} onWebChange={onWebChange} />}
-          {asking && <ToolsToggle {...toolsProps} />}
-          {asking && picker}
+          {asking && (
+            <CapabilitiesControl
+              {...toolsProps}
+              feedsProps={feedsProps}
+              web={web}
+              webAvailable={webAvailable}
+              onWebChange={onWebChange}
+              approvalMode={approvalMode}
+              onApprovalModeChange={onApprovalModeChange ?? (() => undefined)}
+              disabled={disabled || filing}
+              placement={inThread ? "up" : "down"}
+            />
+          )}
         </div>
         <span className="gx-composer-hint" id={hintId} role={invalid || (!dictating && dictation.error) ? "alert" : undefined}>
           {invalid ?? (dictating ? <DictationStatus state={dictation.state} subscribeLevel={dictation.subscribeLevel} warning={dictation.error} onFinishNow={dictation.finishNow} /> : dictation.error ?? hint)}
         </span>
         <div className="gx-composer-actions">
+          {asking && picker}
           <button type="button" className={`gx-tool gx-tool-icon gx-mic ${dictating ? "is-on" : ""} is-${dictation.state}`} onClick={dictation.toggle} aria-pressed={listening} aria-label={dictation.state === "finishing" ? "Finishing voice input" : listening ? "Stop voice input" : "Voice input"} title={withShortcut(dictation.state === "finishing" ? "Finishing voice input" : listening ? "Stop voice input" : "Speak instead of typing", "dictate")}>
             <MicGlyph state={dictation.state} />
           </button>

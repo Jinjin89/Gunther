@@ -803,8 +803,6 @@
 }
 .feed-batch strong { padding: 0 9px 0 5px; font-size: var(--gx-text-xs); font-weight: 550; }
 .feed-batch .gx-picker { width: min(210px, 70cqi); }
-.feed-ask-scope { display: flex; margin-top: 5px; }
-.feed-ask-scope .gx-btn { color: var(--gx-muted); font-variant-numeric: tabular-nums; }
 
 /* Responsive adjustments */
 @container feed-reader (max-width: 680px) {

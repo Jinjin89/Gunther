@@ -122,6 +122,8 @@ _BLOCKED_IPV6_TRANSITION_NETWORKS = tuple(
 )
 # RFC 2544 benchmarking range used by local TUN Fake-IP resolvers (e.g. Clash/Surge/Mihomo).
 _FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+# IPv6 ULA companion prefix paired with IPv4 Fake-IP by dual-stack TUN resolvers.
+_ULA_IPV6_NETWORK = ipaddress.ip_network("fc00::/7")
 _PROXY_SCHEMES = frozenset({"http", "https"})
 _SOCKS_PROXY_SCHEMES = frozenset({"socks", "socks4", "socks4a", "socks5", "socks5h"})
 _UNSUPPORTED_SOCKS_MESSAGE = (
@@ -468,6 +470,29 @@ def _capture_intent(payload: WebCaptureInput) -> _WebCaptureIntent:
     )
 
 
+def _resolve_domain_addresses(raw_addresses: Sequence[str]) -> list[str]:
+    """Validate domain DNS answers, dropping IPv6 ULA companions in dual-stack Fake-IP TUN mode."""
+    parsed: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for raw in raw_addresses:
+        try:
+            parsed.append(ipaddress.ip_address(raw))
+        except ValueError as error:
+            raise WebCaptureValidationError("The URL resolved to an invalid address") from error
+    fake_v4 = [
+        str(addr)
+        for addr in parsed
+        if isinstance(addr, ipaddress.IPv4Address) and addr in _FAKE_IP_NETWORK
+    ]
+    ula_v6_count = sum(
+        1
+        for addr in parsed
+        if isinstance(addr, ipaddress.IPv6Address) and addr in _ULA_IPV6_NETWORK
+    )
+    if fake_v4 and len(fake_v4) + ula_v6_count == len(parsed):
+        return fake_v4
+    return [_public_address(raw, allow_fake_ip=True) for raw in raw_addresses]
+
+
 class PublicWebUrlPolicy:
     """Validate the URL and every resolved address before a network connection."""
 
@@ -507,7 +532,7 @@ class PublicWebUrlPolicy:
                 raise WebCaptureFetchError("The web host could not be resolved") from error
             if not addresses:
                 raise WebCaptureFetchError("The web host did not resolve to an address")
-            addresses = [_public_address(address, allow_fake_ip=True) for address in addresses]
+            addresses = _resolve_domain_addresses(addresses)
         return ResolvedWebTarget(
             url=normalized.url,
             scheme=normalized.scheme,

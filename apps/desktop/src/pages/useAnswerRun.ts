@@ -3,6 +3,7 @@ import type {
 } from "@gunther/contracts";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AnswerStoppedError, knowledgeApi, type AnswerEvent } from "../api";
+import { writeApprovalMode } from "../models/askModel";
 import { toolsApi } from "../toolsApi";
 import { readAloud } from "../speech/readAloud";
 import { hasSavedQuestion } from "./interrupted";
@@ -47,7 +48,7 @@ export type SavedApproval = ToolApprovalOut & { undone?: boolean; continueTurn?:
 export interface ApprovalActions {
   busy: boolean;
   resolve: (card: ToolApprovalOut) => SavedApproval | undefined;
-  decide: (card: ToolApprovalOut, decision: Decision, approvedQueries?: string[]) => void;
+  decide: (card: ToolApprovalOut, decision: Decision, approvedQueries?: string[], switchToAuto?: boolean) => void;
   undo: (card: ToolApprovalOut, batchId: string) => void;
 }
 
@@ -211,11 +212,11 @@ export function useAnswerRun(options: AnswerRunOptions) {
       const id = typeof target === "string" ? target : await target(signal);
       if (current.current !== listener) return null;
       listener.sessionId = id;
-      if ((payload.useTools || payload.feedContext) && !listener.workspace.length) {
-        // Library Chat normally has no workspace header. Tools and feedContext require one.
+      if ((payload.useTools || payload.feedContext || payload.approvalMode === "auto") && !listener.workspace.length) {
+        // Library Chat normally has no workspace header. Tools, feedContext, and Auto mode require one.
         const { workspaceId } = await knowledgeApi.workspaceBootstrap();
         if (current.current !== listener) return null;
-        if (!workspaceId) throw new Error("Connect to a workspace before using tools or feed excerpts.");
+        if (!workspaceId) throw new Error("Connect to a workspace before using tools, feed excerpts, or Auto mode.");
         listener.workspace = [workspaceId];
       }
       return knowledgeApi.sendMessageStream(id, payload, (event) => hear(listener, event), signal, ...listener.workspace);
@@ -235,7 +236,7 @@ export function useAnswerRun(options: AnswerRunOptions) {
     ));
   }, [detach, hear, listen, show]);
 
-  const applyDecision = async (card: ToolApprovalOut, action: Decision | "undo", approvedQueries?: string[]) => {
+  const applyDecision = async (card: ToolApprovalOut, action: Decision | "undo", approvedQueries?: string[], switchToAuto?: boolean) => {
     const session = latest.current.session;
     if (!session || session.archived || current.current?.pending || operation.current || !ownsApproval(session, card)) return;
     const request = new AbortController();
@@ -252,15 +253,20 @@ export function useAnswerRun(options: AnswerRunOptions) {
         const search = card.kind === "web_search" && action === "approve";
         const queries = search ? approvedQueries?.map((query) => query.trim()) : undefined;
         if (search && !queries?.length) throw new Error("Review and select at least one search query.");
-        resolved = queries
-          ? await toolsApi.decideApproval(card.id, action, card.payloadDigest, queries)
-          : await toolsApi.decideApproval(card.id, action, card.payloadDigest);
+        resolved = switchToAuto
+          ? await toolsApi.decideApproval(card.id, action, card.payloadDigest, queries, true)
+          : queries
+            ? await toolsApi.decideApproval(card.id, action, card.payloadDigest, queries)
+            : await toolsApi.decideApproval(card.id, action, card.payloadDigest);
         if (!matchesDecision(session, card, resolved, queries)) {
           throw new Error("The approval changed. Reopen this chat to review it.");
         }
         if (action === "approve" && approvalFlow[card.kind] === "batch") refreshSources();
       }
       if (request.signal.aborted) return;
+      if (switchToAuto && action === "approve" && (resolved.status === "approved" || resolved.status === "consumed")) {
+        writeApprovalMode("auto");
+      }
       setDecisions((previous) => new Map(previous).set(card.id, resolved));
       // A declined action also resumes, so the writer can finish with the evidence it has.
       if (approvalFlow[card.kind] === "resume"
@@ -300,7 +306,7 @@ export function useAnswerRun(options: AnswerRunOptions) {
       if (!isApproval(paused) || paused.id !== receipt.id || paused.kind !== receipt.kind) return receipt;
       return { ...receipt, continueTurn: () => void resumeApproval(session.id, receipt.id) };
     },
-    decide: (card, decision, approvedQueries) => void applyDecision(card, decision, approvedQueries),
+    decide: (card, decision, approvedQueries, switchToAuto) => void applyDecision(card, decision, approvedQueries, switchToAuto),
     undo: (card, batchId) => { if (card.batchId === batchId) void applyDecision(card, "undo"); },
   };
 

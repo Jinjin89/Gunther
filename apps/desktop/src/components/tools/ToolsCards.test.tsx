@@ -427,4 +427,62 @@ describe("Inline approvals", () => {
     await userEvent.click(screen.getByRole("button", { name: "Undo" }));
     expect(actions.onUndoBatch).toHaveBeenCalledExactlyOnceWith("organize-batch");
   });
+
+  it("suppresses duplicate summary paragraph on web_search approvals even when summary contains queries", () => {
+    const approval = {
+      ...decision("web_search", { queries: ["alpha query", "beta query"] }, "Allow these web searches?"),
+      summary: "alpha query\nbeta query",
+    };
+    const { container } = render(<ApprovalCard approval={approval} {...handlers()} />);
+    expect(screen.getByRole("heading", { name: "Allow these web searches?" })).toBeVisible();
+    // Only SearchReview's hint paragraph should render — never the duplicated query summary paragraph.
+    const paragraphs = [...container.querySelectorAll("p")].map((node) => node.textContent ?? "");
+    expect(paragraphs.some((text) => text.includes("alpha query"))).toBe(false);
+    expect(screen.getByRole("textbox", { name: "Query 1" })).toHaveValue("alpha query");
+    expect(screen.getByRole("textbox", { name: "Query 2" })).toHaveValue("beta query");
+  });
+
+  it("shows switch-to-Auto only for auto-eligible approval kinds when handler is provided", async () => {
+    const user = userEvent.setup();
+    const onApproveAndAuto = vi.fn();
+
+    // web_search: shows "Search & switch to Auto" and passes edited queries.
+    const search = decision("web_search", { queries: ["initial query"] }, "Allow these web searches?");
+    const { unmount } = render(<ApprovalCard approval={search} {...handlers()} onApproveAndAuto={onApproveAndAuto} />);
+    const queryInput = screen.getByRole("textbox", { name: "Query 1" });
+    await user.clear(queryInput);
+    await user.type(queryInput, "edited query");
+    await user.click(screen.getByRole("button", { name: "Search & switch to Auto" }));
+    expect(onApproveAndAuto).toHaveBeenCalledExactlyOnceWith(search, ["edited query"]);
+    unmount();
+
+    // Other auto-eligible kinds: show "Approve & switch to Auto".
+    for (const [kind, payload] of [
+      ["web_url", { url: "https://example.org/paper" }],
+      ["packages_lookup", { packages: ["numpy"] }],
+      ["mcp_call", { server: "Notes", name: "list", arguments: {}, write: false }],
+    ] as const) {
+      onApproveAndAuto.mockClear();
+      const approval = decision(kind, payload);
+      const view = render(<ApprovalCard approval={approval} {...handlers()} onApproveAndAuto={onApproveAndAuto} />);
+      await user.click(screen.getByRole("button", { name: "Approve & switch to Auto" }));
+      expect(onApproveAndAuto).toHaveBeenCalledExactlyOnceWith(approval);
+      view.unmount();
+    }
+
+    // Non-auto-eligible kinds: never show switch-to-Auto.
+    for (const [kind, payload] of [
+      ["command", { executable: "/bin/ls", argv: [] }],
+      ["packages", { packages: ["numpy"] }],
+      ["export_folder", { root: "/tmp", files: [] }],
+      ["save_library", { files: [] }],
+      ["organize", { plan: {} }],
+      ["mcp_call", { server: "Notes", name: "delete", arguments: {}, write: true }],
+    ] as const) {
+      const approval = decision(kind, payload);
+      const view = render(<ApprovalCard approval={approval} {...handlers()} onApproveAndAuto={onApproveAndAuto} />);
+      expect(screen.queryByRole("button", { name: /switch to Auto/i }), `${kind}`).toBeNull();
+      view.unmount();
+    }
+  });
 });

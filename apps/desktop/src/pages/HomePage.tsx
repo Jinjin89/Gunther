@@ -24,7 +24,7 @@ import { kindIcon } from "../contents/ContentsRow";
 import { LibraryGlyph } from "../design/LibraryGlyph";
 import type { ItemRef } from "../items/itemRef";
 import { keyResultCitation } from "../keyResults/KeyResultsGroup";
-import { readAnswerStyle, usableChoice, useDeviceChoice, useModelMenu, WEB_SEARCH_HINT } from "../models/askModel";
+import { readAnswerStyle, usableChoice, useApprovalMode, useDeviceChoice, useModelMenu, WEB_SEARCH_HINT } from "../models/askModel";
 import { ModelPicker } from "../models/ModelPicker";
 import { persistentStorage } from "../persistentStorage";
 import { useHomeAsk } from "./useHomeAsk";
@@ -335,6 +335,7 @@ export function HomePage({
   const [match, setMatch] = useState<{ sessionId: string; messageId: string } | null>(null);
   const [web, setWeb] = useState(false);
   const [webAvailable, setWebAvailable] = useState(false);
+  const [approvalMode, setApprovalMode] = useApprovalMode();
   const askSkills = useAskSkills();
   const home = useRef<HTMLDivElement>(null);
   const composer = useRef<SearchComposerHandle>(null);
@@ -581,6 +582,7 @@ export function HomePage({
     };
     // Off and All feeds both omit the group filter, even on a previously scoped retry.
     delete options.feedGroupIds;
+    delete options.approvalMode;
     if (web && webAvailable) options.web = true;
     else delete options.web;
     // A fast reply can be saved before React paints the pending state.
@@ -596,6 +598,7 @@ export function HomePage({
       ...options,
       ...feedsProps.requestScope,
       ...(feedContextToSend ? { feedContext: feedContextToSend } : {}),
+      approvalMode,
       useTools: access.tools,
       attachedFolderIds: access.attachedFolderIds,
       enabledMcpServerIds: access.enabledMcpIds,
@@ -607,7 +610,7 @@ export function HomePage({
   // Binding the draft to its first workspace replaces the draft object. Compare
   // its fields so an edit while waiting for feed metadata still cancels Enter.
   const submissionInputs = [
-    mode, searchDraft, searchIds, draftState.text, draftState.mentionIds, skill, budget, web,
+    mode, searchDraft, searchIds, draftState.text, draftState.mentionIds, skill, budget, web, approvalMode,
     access.tools, access.attachedFolderIds, access.enabledMcpIds, deviceChoice, feedSelection, pendingFeedContext,
   ];
   const submit = (question = homeAsk.draft, retry?: AskRetryOptions) => {
@@ -765,6 +768,18 @@ export function HomePage({
       web={web}
       webAvailable={webAvailable}
       onWebChange={setWeb}
+      approvalMode={approvalMode}
+      onApprovalModeChange={setApprovalMode}
+      draftChips={asking && (feedSources.length > 0 || Boolean(pendingFeedContext)) ? <>
+        {feedSources.length > 0 && <button type="button" className="gx-mention gx-draft-chip" onClick={() => { setFeedSelection([]); setPendingFeedContext(null); }}
+          title="Clear source selection" aria-label={`Clear selection of ${plural(feedSources.length, "source")} from Feeds`}>
+          <Rss size={12} /><span>{plural(feedSources.length, "source")} from Feeds</span><X size={11} />
+        </button>}
+        {pendingFeedContext && <button type="button" className="gx-mention gx-draft-chip" onClick={() => setPendingFeedContext(null)}
+          title="Remove attached feed excerpts" aria-label="Remove attached feed excerpts">
+          <Rss size={12} /><span>Feed excerpts attached</span><X size={11} />
+        </button>}
+      </> : undefined}
       busy={asking ? pending !== null : search.searching}
       disabled={filing || deciding || !scopeReady}
       stopLabel={live?.research && !live.text ? "Stop and write" : "Stop"}
@@ -779,16 +794,6 @@ export function HomePage({
       onArrowDown={hasResults ? focusFirstResult : undefined}
       picker={<ModelPicker menu={menu} choice={choice} onChange={setDeviceChoice} placement={shown ? "up" : "down"} />}
     />
-    {asking && (feedSources.length > 0 || Boolean(pendingFeedContext)) && <div className="feed-ask-scope">
-      {feedSources.length > 0 && <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" onClick={() => { setFeedSelection([]); setPendingFeedContext(null); }}
-        title="Clear source selection" aria-label={`Clear selection of ${plural(feedSources.length, "source")} from Feeds`}>
-        <Rss size={13} />{plural(feedSources.length, "source")} from Feeds<X size={12} />
-      </button>}
-      {pendingFeedContext && <button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" onClick={() => setPendingFeedContext(null)}
-        title="Remove attached feed excerpts" aria-label="Remove attached feed excerpts">
-        <Rss size={13} />Feed excerpts attached<X size={12} />
-      </button>}
-    </div>}
     {unavailable && <div className="gx-inline-alert" role="alert">
       <CircleAlert size={14} />Unavailable library — remove or choose another
     </div>}
@@ -827,6 +832,9 @@ export function HomePage({
       onFile={(id) => void fileConversation(id)}
       onOpenSource={openItem}
       onNotify={onNotify}
+      onApproveAndAuto={(card, queries) => {
+        homeAsk.actions.decide(card, "approve", queries, true);
+      }}
       brief={{
         updating: homeAsk.briefUpdating,
         save: homeAsk.saveBrief,

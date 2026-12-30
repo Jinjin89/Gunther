@@ -58,10 +58,19 @@ export const toolsApi = {
     `/tools/approvals${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ""}`,
   ),
   async decideApproval(
-    approvalId: string, decision: ToolApprovalDecisionInput["decision"], expectedDigest: string, approvedQueries?: string[],
+    approvalId: string,
+    decision: ToolApprovalDecisionInput["decision"],
+    expectedDigest: string,
+    approvedQueries?: string[],
+    switchToAuto?: boolean,
   ): Promise<ToolApprovalOut> {
-    const card = await json<ToolApprovalOut>(`/tools/approvals/${segment(approvalId)}/decision`, "POST",
-      { decision, expectedDigest, ...(approvedQueries && { approvedQueries }) } satisfies ToolApprovalDecisionInput);
+    const body: ToolApprovalDecisionInput = {
+      decision,
+      expectedDigest,
+      ...(approvedQueries && { approvedQueries }),
+      ...(switchToAuto && { switchToAuto: true }),
+    };
+    const card = await json<ToolApprovalOut>(`/tools/approvals/${segment(approvalId)}/decision`, "POST", body);
     return { ...card, resolvedAt: card.resolvedAt ?? null };
   },
   undoBatch: (batchId: string) => json<{ undoneSources: number; undonePlacements: number }>(

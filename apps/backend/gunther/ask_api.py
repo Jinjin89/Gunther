@@ -253,7 +253,7 @@ async def stream_session_message(
 
     if _principal(request).kind == "device" and payload.feed_group_ids is not None:
         raise HTTPException(403, FEED_GROUPS_DESKTOP_ONLY)
-    if payload.use_tools or payload.feed_context:
+    if payload.use_tools or payload.feed_context or payload.approval_mode == "auto":
         require_sidecar_principal(request)
     return _stream_turn(session_id, payload, request)
 

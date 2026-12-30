@@ -57,7 +57,7 @@ from gunther.source_api import _assets, _with_origins
 from gunther.system_api import _principal, require_sidecar_principal
 from gunther.tools import commands_tool, folders_tool, mcp_client, organize_tool, python_tool
 from gunther.tools.deliverables import output_card, read_output
-from gunther.tools.registry import RESUME_KINDS, ToolContext, approval_card
+from gunther.tools.registry import MAX_WEB_QUERY_CHARS, RESUME_KINDS, ToolContext, approval_card
 from gunther.tools.staging import safe_name
 from gunther.web_capture import PublicWebUrlPolicy
 
@@ -253,7 +253,7 @@ def _owner_message(session, approval):
     )
 
 
-def _save_card(message, card, *, terminal=False):
+def _save_card(message, card, *, terminal=False, switch_to_auto=False):
     if message is None:
         return
     context = json.loads(message.context_json)
@@ -264,11 +264,16 @@ def _save_card(message, card, *, terminal=False):
             context["terminal_decision"] = True
             message.citations_json = "[]"
         context.pop("search_operations", None)
-    elif card["kind"] == "web_search":
-        checkpoint = context["action_resume"]["checkpoint"]
-        checkpoint["card"] = card
-        checkpoint["operation_ids"] = card["payload"]["operation_ids"]
-        checkpoint["pending_call_args"]["queries"] = card["payload"]["queries"]
+    else:
+        if card["kind"] == "web_search":
+            checkpoint = context["action_resume"]["checkpoint"]
+            checkpoint["card"] = card
+            checkpoint["operation_ids"] = card["payload"]["operation_ids"]
+            checkpoint["pending_call_args"]["queries"] = card["payload"]["queries"]
+        if switch_to_auto and "action_resume" in context:
+            context["action_resume"]["checkpoint"]["approval_mode"] = "auto"
+            context["action_resume"]["request"]["approval_mode"] = "auto"
+            context["action_resume"]["request"].pop("approvalMode", None)
     message.context_json = json.dumps(context, ensure_ascii=False)
 
 
@@ -416,6 +421,10 @@ def _review_queries(
         key = " ".join(query.casefold().split())
         if not key or "\n" in raw or "\r" in raw or len(raw.splitlines()) != 1:
             raise ValueError("Each search needs one nonempty line.")
+        if len(query) > MAX_WEB_QUERY_CHARS:
+            raise ValueError(
+                f"Each search must be at most {MAX_WEB_QUERY_CHARS} characters."
+            )
         if key in seen:
             raise ValueError("Each search must be distinct and new to this turn.")
         seen.add(key)
@@ -469,7 +478,7 @@ def decide(ctx, approval_id, body):
             if reviewed is not None:
                 approval.payload_json = json.dumps(reviewed, ensure_ascii=False)
                 approval.payload_digest = canonical_digest(reviewed)
-                approval.summary = "\n".join(reviewed["queries"])
+                approval.summary = ""
             if approval.kind != "web_search" and resume and (
                 not run or run.status != "paused" or run.session_id != ctx.session_id
                 or run.knowledge_base_id != ctx.knowledge_base_id
@@ -478,8 +487,14 @@ def decide(ctx, approval_id, body):
             if resume or not approving:
                 if run and not approving:
                     ctx.store.update_run(session, run.id, status="stopped")
+                payload_data = json.loads(approval.payload_json)
+                auto_eligible = (
+                    approval.kind in {"web_search", "web_url", "packages_lookup"}
+                    or (approval.kind == "mcp_call" and not payload_data.get("write"))
+                )
+                escalate = bool(approving and resume and body.switch_to_auto and auto_eligible)
                 result = approval_card(approval)
-                _save_card(message, result, terminal=not resume)
+                _save_card(message, result, terminal=not resume, switch_to_auto=escalate)
             else:
                 result = _apply_batch(ctx, session, approval, message)
     if not stale and result is None:

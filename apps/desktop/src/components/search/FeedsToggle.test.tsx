@@ -11,8 +11,9 @@ import { useLibraryChats } from "../../pages/useLibraryChats";
 import { readAloud } from "../../speech/readAloud";
 import { makeBase } from "../../test/fixtures";
 import { toolsApi } from "../../toolsApi";
+import { CapabilitiesControl } from "./CapabilitiesPopover";
 import {
-  __resetAskFeedsCacheForTest, FeedsToggle, resetAskFeedsScope, transferAskFeedsScope, useAskFeeds,
+  __resetAskFeedsCacheForTest, resetAskFeedsScope, transferAskFeedsScope, useAskFeeds,
 } from "./FeedsToggle";
 import { FollowUpState, SearchComposer } from "./SearchComposer";
 
@@ -35,16 +36,29 @@ function deferred<T>() {
 function Control({ scope = "home", workspace = workspaceId, disabled = false } = {}) {
   const props = useAskFeeds(scope, workspace);
   return <>
-    <FeedsToggle {...props} disabled={disabled} />
+    {props.available && <CapabilitiesControl feedsProps={props} web={false} onWebChange={vi.fn()} approvalMode="ask" onApprovalModeChange={vi.fn()} disabled={disabled} />}
     <output>{props.ready && JSON.stringify(props.requestScope)}</output>
   </>;
 }
 
 const request = () => JSON.parse(screen.getByRole("status").textContent!);
-const button = () => screen.getByRole("button");
-const select = (name: string) => {
+const button = () => screen.getByRole("button", { name: /^Capabilities:/ });
+const openCap = () => {
   fireEvent.click(button());
-  fireEvent.click(screen.getByRole("menuitemradio", { name }));
+  return screen.getByRole("dialog", { name: "Capabilities and permissions" });
+};
+const select = (name: string) => {
+  const dialog = screen.queryByRole("dialog", { name: "Capabilities and permissions" }) ?? openCap();
+  if (name === "Off") {
+    const sw = within(dialog).getByRole("switch", { name: "Feeds" });
+    if ((sw as HTMLInputElement).checked) fireEvent.click(sw);
+    return;
+  }
+  const sw = within(dialog).getByRole("switch", { name: "Feeds" });
+  if (!(sw as HTMLInputElement).checked) fireEvent.click(sw);
+  const sel = within(dialog).getByRole("combobox", { name: "Feed group" });
+  const opt = within(sel).getAllByRole("option").find((o) => o.textContent === name)!;
+  fireEvent.change(sel, { target: { value: (opt as HTMLOptionElement).value } });
 };
 const refresh = (id?: string) => act(() => {
   window.dispatchEvent(new CustomEvent("gunther:feeds-updated", { detail: { workspaceId: id } }));
@@ -112,12 +126,12 @@ describe("feed source updates", () => {
     vi.spyOn(api, "requestResponse").mockResolvedValueOnce(Response.json(science))
       .mockResolvedValueOnce(new Response(null, { status: 204 }));
     const view = render(<Control />);
-    await screen.findByRole("button", { pressed: true });
+    await screen.findByRole("button", { name: /^Capabilities:/ });
     view.unmount();
     vi.mocked(feedsApi.listGroups).mockResolvedValueOnce([science]);
     expect(await feedsApi.createGroup(workspaceId, { name: science.name })).toEqual(science);
     render(<Control />);
-    await screen.findByRole("button");
+    await screen.findByRole("button", { name: /^Capabilities:/ });
     select(science.name);
     const groups = deferred<FeedGroupOut[]>();
     vi.mocked(feedsApi.listGroups).mockReturnValueOnce(groups.promise);
@@ -141,7 +155,7 @@ describe("Ask feed scope", () => {
       view.unmount();
       render(<Control />);
     } else act(() => { window.dispatchEvent(new Event(trigger)); });
-    await screen.findByRole("button", { pressed: true });
+    await screen.findByRole("button", { name: /^Capabilities:/ });
     expect(feedsApi.listSubscriptions).toHaveBeenCalledTimes(2);
     expect(feedsApi.listGroups).toHaveBeenCalledTimes(2);
   });
@@ -149,7 +163,9 @@ describe("Ask feed scope", () => {
   it("resets an unsent Home choice on close", async () => {
     const home = renderHook(() => useHomeAsk(workspaceId));
     render(<Control />);
-    fireEvent.click(await screen.findByRole("button"));
+    await screen.findByRole("button", { name: /^Capabilities:/ });
+    const dialog = openCap();
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Feeds" }));
     expect(request()).toEqual({ feeds: false });
     act(() => home.result.current.close());
     expect(request()).toEqual({ feeds: true });
@@ -162,24 +178,27 @@ describe("Ask feed scope", () => {
     await screen.findByText(JSON.stringify({ feeds: false }));
     expect(screen.queryByRole("button")).toBeNull();
     refresh();
-    await screen.findByRole("button");
+    await screen.findByRole("button", { name: /^Capabilities:/ });
     vi.mocked(feedsApi.listSubscriptions).mockRejectedValueOnce(new Error("Forbidden"));
     refresh();
     await waitFor(() => expect(screen.queryByRole("button")).toBeNull());
     expect(request()).toEqual({ feeds: false });
   });
 
-  it.each(["empty", "forbidden"])("shows one direct toggle when the groups list is %s", async (state) => {
+  it.each(["empty", "forbidden"])("shows a direct Feeds switch inside Capabilities when the groups list is %s", async (state) => {
     if (state === "forbidden") vi.mocked(feedsApi.listGroups).mockRejectedValueOnce(new ApiRequestError("Forbidden", 403));
     const view = render(<Control />);
-    const toggle = await screen.findByRole("button", { name: "Feeds", pressed: true });
-    expect(toggle).not.toHaveAttribute("aria-haspopup");
+    const toggle = await screen.findByRole("button", { name: /^Capabilities:/ });
     expect(request()).toEqual({ feeds: true });
-    fireEvent.click(button());
-    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    const dialog = openCap();
+    const sw = within(dialog).getByRole("switch", { name: "Feeds" });
+    expect(within(dialog).queryByRole("combobox", { name: "Feed group" })).toBeNull();
+    expect(sw).toBeChecked();
+    fireEvent.click(sw);
+    expect(sw).not.toBeChecked();
     expect(request()).toEqual({ feeds: false });
-    fireEvent.click(button());
-    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(sw);
+    expect(sw).toBeChecked();
     expect(request()).toEqual({ feeds: true });
     view.rerender(<Control disabled />);
     expect(toggle).toBeDisabled();
@@ -187,32 +206,24 @@ describe("Ask feed scope", () => {
     expect(feedsApi.listGroups).toHaveBeenCalledOnce();
   });
 
-  it("uses one menu with the current selection and sends only the selected ID", async () => {
+  it("uses an inline Feed group select with the current selection and sends only the selected ID", async () => {
     vi.mocked(feedsApi.listGroups).mockResolvedValue([science, reports]);
     render(<Control />);
-    const toggle = await screen.findByRole("button", { name: "Feeds" });
-    expect(toggle).toHaveClass("is-on");
-    expect(toggle).toHaveAttribute("aria-haspopup", "menu");
-    expect(request()).toEqual({ feeds: true });
-    fireEvent.click(button());
-    const items = screen.getAllByRole("menuitemradio");
-    expect(items.map((item) => item.textContent)).toEqual(["All feeds", science.name, reports.name, "Off"]);
-    expect(items.filter((item) => item.querySelector("svg"))).toEqual([items[0]]);
-    expect(items.map((item) => item.getAttribute("aria-checked"))).toEqual(["true", "false", "false", "false"]);
-    fireEvent.click(items[1]!);
-    expect(toggle).toHaveTextContent(`Feeds · ${science.name}`);
-    expect(request()).toEqual({ feeds: true, feedGroupIds: [science.id] });
-    fireEvent.click(toggle);
-    expect(screen.getByRole("menuitemradio", { checked: true })).toHaveTextContent(science.name);
-    fireEvent.click(screen.getByRole("menuitemradio", { name: "Off" }));
+    const toggle = await screen.findByRole("button", { name: /^Capabilities:/ });
     expect(toggle).not.toHaveClass("is-on");
-    expect(toggle).toHaveAccessibleName("Feeds · Off");
-    expect(toggle).toHaveAttribute("title", "Feeds · Off");
-    expect(toggle).toHaveTextContent(/^Feeds$/);
+    expect(request()).toEqual({ feeds: true });
+    const dialog = openCap();
+    const sel = within(dialog).getByRole("combobox", { name: "Feed group" });
+    expect(within(sel).getAllByRole("option").map((o) => o.textContent)).toEqual(["All feeds", science.name, reports.name]);
+    fireEvent.change(sel, { target: { value: science.id } });
+    expect(toggle).toHaveClass("is-on");
+    expect(toggle).toHaveTextContent(science.name);
+    expect(request()).toEqual({ feeds: true, feedGroupIds: [science.id] });
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Feeds" }));
+    expect(toggle).not.toHaveClass("is-on");
     expect(request()).toEqual({ feeds: false });
-    fireEvent.click(toggle);
-    expect(screen.getByRole("menuitemradio", { checked: true })).toHaveTextContent("Off");
-    fireEvent.click(screen.getByRole("menuitemradio", { name: "All feeds" }));
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Feeds" }));
+    fireEvent.change(within(dialog).getByRole("combobox", { name: "Feed group" }), { target: { value: "" } });
     expect(request()).toEqual({ feeds: true });
   });
 
@@ -220,11 +231,12 @@ describe("Ask feed scope", () => {
     const errors = vi.spyOn(console, "error");
     vi.mocked(feedsApi.listGroups).mockResolvedValue([group("a", "All feeds"), group("b", "Off")]);
     render(<Control />);
-    fireEvent.click(await screen.findByRole("button"));
-    fireEvent.click(screen.getAllByRole("menuitemradio", { name: "All feeds" })[1]!);
+    await screen.findByRole("button", { name: /^Capabilities:/ });
+    const dialog = openCap();
+    const sel = within(dialog).getByRole("combobox", { name: "Feed group" });
+    fireEvent.change(sel, { target: { value: "a" } });
     expect(request()).toEqual({ feeds: true, feedGroupIds: ["a"] });
-    fireEvent.click(button());
-    fireEvent.click(screen.getAllByRole("menuitemradio", { name: "Off" })[0]!);
+    fireEvent.change(sel, { target: { value: "b" } });
     expect(request()).toEqual({ feeds: true, feedGroupIds: ["b"] });
     expect(errors).not.toHaveBeenCalled();
   });
@@ -232,7 +244,7 @@ describe("Ask feed scope", () => {
   it("resolves deleted groups to All feeds and ignores stale refreshes", async () => {
     vi.mocked(feedsApi.listGroups).mockResolvedValue([science, reports]);
     render(<Control />);
-    await screen.findByRole("button");
+    await screen.findByRole("button", { name: /^Capabilities:/ });
     select(science.name);
     const older = deferred<FeedGroupOut[]>();
     vi.mocked(feedsApi.listGroups).mockReturnValueOnce(older.promise)
@@ -241,10 +253,9 @@ describe("Ask feed scope", () => {
     expect(feedsApi.listGroups).toHaveBeenCalledOnce();
     refresh(workspaceId);
     refresh();
-    await screen.findByRole("button", { name: "Feeds" });
+    await waitFor(() => expect(request()).toEqual({ feeds: true }));
     await act(async () => older.resolve([science]));
-    expect(button()).toHaveClass("is-on");
-    expect(button()).toHaveTextContent(/^Feeds$/);
+    expect(button()).not.toHaveClass("is-on");
     expect(request()).toEqual({ feeds: true });
   });
 
@@ -341,7 +352,7 @@ describe("Ask composer sends", () => {
     });
     render(<HomePage bases={[]} inboxCount={0} onCapture={vi.fn()} onOpenBase={vi.fn()} onOpenNote={vi.fn()}
       onCreateBase={vi.fn()} onOpenInbox={vi.fn()} onNotify={vi.fn()} resolveWorkspaceId={() => workspace} />);
-    expect(screen.queryByRole("button", { name: "Feeds" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Capabilities:/ })).toBeNull();
     fireEvent.click(within(screen.getByRole("group", { name: "Home mode" })).getByRole("button", { name: "Ask" }));
   }
 
@@ -350,7 +361,7 @@ describe("Ask composer sends", () => {
     return <SessionWorkspace {...props} base={base} chats={chats} onNotify={vi.fn()} onInspectSources={vi.fn()} onInspectCitation={vi.fn()} />;
   }
 
-  it("closes an open menu while filing and prevents interaction when disabled", async () => {
+  it("disables Capabilities trigger while filing and prevents interaction when disabled", async () => {
     function Composer({ filing = false, disabled = false }) {
       const feedsProps = useAskFeeds("home", workspaceId);
       return <FollowUpState.Provider value={{ filing, evidenceOpen: false }}>
@@ -359,43 +370,48 @@ describe("Ask composer sends", () => {
       </FollowUpState.Provider>;
     }
     const view = render(<Composer />);
-    const trigger = await screen.findByRole("button", { name: "Feeds" });
+    const trigger = await screen.findByRole("button", { name: /^Capabilities:/ });
     fireEvent.click(trigger);
-    expect(screen.getByRole("menu")).toBeVisible();
+    expect(screen.getByRole("dialog", { name: "Capabilities and permissions" })).toBeVisible();
     view.rerender(<Composer filing />);
     expect(trigger).toBeDisabled();
-    expect(screen.queryByRole("menu")).toBeNull();
-    view.rerender(<Composer disabled />);
-    expect(trigger).toBeDisabled();
+    expect(screen.queryByRole("dialog", { name: "Capabilities and permissions" })).toBeNull();
     view.rerender(<Composer />);
     expect(trigger).toBeEnabled();
-    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(trigger);
+    expect(screen.getByRole("dialog", { name: "Capabilities and permissions" })).toBeVisible();
+    view.rerender(<Composer disabled />);
+    expect(trigger).toBeDisabled();
+    expect(screen.queryByRole("dialog", { name: "Capabilities and permissions" })).toBeNull();
+    view.rerender(<Composer />);
+    expect(trigger).toBeEnabled();
   });
 
   it.each(["Clear draft", "Search"])("resets unsent Home choices on %s", async (action) => {
     openHome();
-    fireEvent.click(await screen.findByRole("button", { name: "Feeds" }));
-    fireEvent.click(screen.getByRole("menuitemradio", { name: "Off" }));
+    await waitFor(() => expect(button()).toHaveAttribute("aria-label", expect.stringContaining("Feeds")));
+    const dialog = openCap();
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Feeds" }));
+    expect(within(dialog).getByRole("switch", { name: "Feeds" })).not.toBeChecked();
     fireEvent.change(screen.getByRole("textbox", { name: "Ask Gunther" }), { target: { value: "Draft" } });
     press(action);
     if (action === "Search") press("Ask");
-    expect(screen.getByRole("button", { name: "Feeds" })).toHaveClass("is-on");
+    expect(button()).toHaveAttribute("aria-label", expect.stringContaining("Feeds"));
   });
 
   it("keeps a Home group for follow-ups and resets on New", async () => {
     openHome();
-    const toggle = await screen.findByRole("button", { name: "Feeds" });
-    fireEvent.click(toggle);
-    fireEvent.click(screen.getByRole("menuitemradio", { name: science.name }));
+    await waitFor(() => expect(button()).toHaveAttribute("aria-label", expect.stringContaining("Feeds")));
+    select(science.name);
     await act(async () => ask("Ask Gunther", question.content));
     await screen.findByText("Answer 1");
-    expect(screen.getByRole("button", { name: `Feeds · ${science.name}` })).toBeVisible();
+    expect(screen.getByRole("button", { name: new RegExp(`^Capabilities:.*${science.name}`) })).toBeVisible();
     await act(async () => ask("Ask a follow-up", "When?"));
     await screen.findByText("Answer 2");
     expect(send()).toHaveLength(2);
     for (const [, payload] of send()) expect(payload).toMatchObject({ feeds: true, feedGroupIds: [science.id] });
     press("New");
-    expect(screen.getByRole("button", { name: "Feeds" })).toHaveClass("is-on");
+    expect(button()).not.toHaveClass("is-on");
   });
 
   it.each([false, true])("waits for a queued question's feed scope and cancels on edits (edited=%s)", async (edit) => {
@@ -418,7 +434,7 @@ describe("Ask composer sends", () => {
 
   it.each(["follow-up", "retry", "leave"])("waits for the reopened Home thread's scope on %s", async (action) => {
     const initial = render(<Control scope={session.id} />);
-    await screen.findByRole("button");
+    await screen.findByRole("button", { name: /^Capabilities:/ });
     select(science.name);
     initial.unmount();
     refresh(workspaceId);
@@ -435,7 +451,7 @@ describe("Ask composer sends", () => {
     await act(async () => groups.resolve([science]));
     if (action === "leave") {
       expect(send()).toHaveLength(0);
-      expect(screen.getByRole("button", { name: "Feeds" })).toHaveClass("is-on");
+      expect(button()).not.toHaveClass("is-on");
     } else {
       expect(send()).toHaveLength(1);
       expect(send()[0]![0]).toBe(session.id);
@@ -485,7 +501,7 @@ describe("Ask composer sends", () => {
     await screen.findByText(question.content);
     expect(feedsApi.listSubscriptions).not.toHaveBeenCalled();
     view.rerender(<Library workspaceId={workspaceId} />);
-    expect(await screen.findByRole("button", { name: "Feeds" })).toBeDisabled();
+    expect(await screen.findByRole("button", { name: /^Capabilities:/ })).toBeDisabled();
   });
 
   it.each(["Off", "All feeds", science.name])("uses %s on Library Chat retries without mutating the failed turn", async (choice) => {
@@ -496,8 +512,8 @@ describe("Ask composer sends", () => {
     vi.mocked(knowledgeApi.sendMessageStream).mockReturnValueOnce(new Promise(() => {}));
     render(<Library />);
     await screen.findByText(question.content);
-    fireEvent.click(await screen.findByRole("button", { name: "Feeds" }));
-    fireEvent.click(screen.getByRole("menuitemradio", { name: choice }));
+    await waitFor(() => expect(button()).toHaveAttribute("aria-label", expect.stringContaining("Feeds")));
+    select(choice);
     press("Retry");
     const [, payload, , , workspace] = send()[0]!;
     expect(payload).toMatchObject({ feeds: choice !== "Off", content: question.content });
