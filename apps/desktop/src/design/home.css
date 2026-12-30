@@ -145,7 +145,7 @@
 .gx-mention button:hover { background: var(--gx-active); color: var(--gx-ink) !important; }
 
 .gx-composer-toolbar { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; }
-.gx-composer-toolbar:has(.gx-composer-hint[role="alert"], .gx-dictation, .gx-composer-controls .gx-tool[data-disclosure].is-on) { flex-wrap: wrap; }
+.gx-composer-toolbar:has(.gx-composer-hint[role="alert"], .gx-dictation) { flex-wrap: wrap; }
 .gx-composer-controls { min-width: 0; flex: 1 1 auto; display: flex; flex-wrap: nowrap; align-items: center; gap: 3px; }
 .gx-composer-actions { min-width: 0; max-width: 100%; flex: 0 0 auto; display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 4px; margin-inline-start: auto; }
 .gx-tool {
@@ -190,8 +190,7 @@
   height: 1px;
   clip-path: inset(50%);
 }
-/* Web and Tools disclosures need a full line even at the narrowest text measure. */
-.gx-composer-controls:has(.gx-tool[data-disclosure].is-on) + .gx-composer-hint,
+/* Alerts and dictation need a full line even at the narrowest text measure. */
 .gx-composer-hint[role="alert"],
 .gx-composer-hint:has(.gx-dictation) {
   flex: 0 0 100%;
@@ -494,7 +493,7 @@ button:is(.gx-desk-row, .gx-result):enabled:active { background: var(--gx-active
   .gx-composer-toolbar .gx-model-chip { padding-inline: 8px; }
   .gx-composer .gx-model-picker { position: static; }
   .gx-composer .gx-model-menu { inset-inline: 12px; width: auto; min-width: 0; max-width: none; }
-  .gx-composer:not(.is-menu-open, :has(.gx-composer-controls .gx-tool[data-disclosure].is-on)) .gx-composer-hint:not([role="alert"], :has(.gx-dictation)) { display: none; }
+  .gx-composer:not(.is-menu-open) .gx-composer-hint:not([role="alert"], :has(.gx-dictation)) { display: none; }
   .gx-composer-controls .gx-tool :is(span, .gx-choice-chevron) { display: none; }
   .gx-composer-controls .gx-tool { width: 30px; padding: 0; justify-content: center; }
   .gx-desk, .gx-results { --row-inset: 6px; }

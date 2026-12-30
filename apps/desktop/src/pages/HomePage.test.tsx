@@ -615,7 +615,8 @@ describe("Home Search and Ask modes", () => {
     await user.click(screen.getByRole("menuitemradio", { name: "Low" }));
     await user.click(button("Web"));
     expect(button("Web")).toHaveAttribute("aria-pressed", "true");
-    expect(askBox()).toHaveAccessibleDescription("Queries and claims may leave your workspace.");
+    expect(askBox()).not.toHaveAccessibleDescription(/Queries and claims may leave your workspace\./);
+    expect(button("Web")).toHaveAttribute("title", expect.stringContaining("Search queries and claims may leave your workspace."));
     await user.type(askBox(), "{Enter}");
     expect(await screen.findByText(answer.content)).toBeVisible();
     expect(api.createSession).toHaveBeenCalledExactlyOnceWith("@home", { selectedSourceIds: [] }, workspaceId);

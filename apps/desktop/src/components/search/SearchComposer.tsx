@@ -1,4 +1,4 @@
-import type { AuthorizedFolderOut, McpServerOut, ModelChoice, ToolRuntimeStatusOut } from "@gunther/contracts";
+import type { AuthorizedFolderOut, McpServerOut, ToolRuntimeStatusOut } from "@gunther/contracts";
 import { ArrowUp, AtSign, Check, ChevronDown, FolderOpen, Globe2, Plug, Square, Wrench, X } from "lucide-react";
 import {
   createContext, forwardRef, useCallback, useContext, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
@@ -62,7 +62,6 @@ export interface SearchComposerProps extends ToolsProps {
   onArrowDown?: (() => boolean) | undefined;
   /** The model and effort chips for questions asked from here. */
   picker?: ReactNode;
-  activeModel?: ModelChoice | undefined;
   /** The command chosen with `/` for the next question. */
   skill?: string | null;
   onSkillChange?: ((command: string | null) => void) | undefined;
@@ -171,11 +170,6 @@ function toggleId(ids: string[], id: string) {
   return ids.includes(id) ? ids.filter((current) => current !== id) : [...ids, id];
 }
 
-export function toolsDisclosure(model: ModelChoice | undefined, web: boolean) {
-  const destination = model ? `${model.label} (${model.provider})` : "The active model";
-  return `${destination} may receive file names and tool output. Python runs in an offline sandbox.${web ? " Web may send a search query." : ""}`;
-}
-
 export function ToolsToggle({
   tools = false, toolsAvailable, toolsUnavailableReason, onToolsChange,
   attachedFolderIds = [], onAttachedFoldersChange, enabledMcpIds = [], onEnabledMcpChange,
@@ -218,7 +212,7 @@ export function ToolsToggle({
     } });
   }
   return <>
-    <button type="button" data-disclosure="" className={`gx-tool ${tools ? "is-on" : ""}`} onClick={() => onToolsChange?.(!tools)}
+    <button type="button" className={`gx-tool ${tools ? "is-on" : ""}`} onClick={() => onToolsChange?.(!tools)}
       aria-label="Tools" aria-pressed={tools} disabled={!toolsAvailable} title={title}>
       <Wrench size={15} /><span>Tools</span>
     </button>
@@ -231,7 +225,7 @@ function SearchWebToggle({ web, webAvailable, onWebChange }: Pick<SearchComposer
   const title = !webAvailable ? "Set up web search in Settings → Search."
     : web ? "Web is on for this question. Search queries and claims may leave your workspace."
       : "Allow web search for this question. Search queries and claims may leave your workspace.";
-  return <button type="button" data-disclosure="" className={`gx-tool ${web ? "is-on" : ""}`} onClick={() => onWebChange(!web)}
+  return <button type="button" className={`gx-tool ${web ? "is-on" : ""}`} onClick={() => onWebChange(!web)}
     aria-label="Web" aria-pressed={web} disabled={!webAvailable} title={title}>
     <Globe2 size={15} />
     <span>Web</span>
@@ -261,7 +255,6 @@ export const SearchComposer = forwardRef<SearchComposerHandle, SearchComposerPro
   onClear,
   onArrowDown,
   picker,
-  activeModel,
   skill = null,
   onSkillChange,
   budget,
@@ -433,9 +426,7 @@ export const SearchComposer = forwardRef<SearchComposerHandle, SearchComposerPro
 
   const fieldLabel = asking ? (inThread ? "Ask a follow-up" : "Ask Gunther") : "Search your workspace";
   const submitLabel = asking ? (inThread ? "Send" : "Ask") : "Run search";
-  const hint = asking && toolsProps.tools ? toolsDisclosure(activeModel, web && webAvailable)
-    : asking && web && webAvailable ? "Queries and claims may leave your workspace."
-    : !value.trim() ? ""
+  const hint = !value.trim() ? ""
     : !asking && onModeChange ? `${formatCombo("mod+enter")} to switch to Ask`
     : `${formatCombo("shift+enter")} for a new line`;
 

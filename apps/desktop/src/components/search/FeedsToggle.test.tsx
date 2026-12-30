@@ -174,7 +174,6 @@ describe("Ask feed scope", () => {
     const view = render(<Control />);
     const toggle = await screen.findByRole("button", { name: "Feeds", pressed: true });
     expect(toggle).not.toHaveAttribute("aria-haspopup");
-    expect(toggle).not.toHaveAttribute("data-disclosure");
     expect(request()).toEqual({ feeds: true });
     fireEvent.click(button());
     expect(toggle).toHaveAttribute("aria-pressed", "false");
@@ -194,7 +193,6 @@ describe("Ask feed scope", () => {
     const toggle = await screen.findByRole("button", { name: "Feeds" });
     expect(toggle).toHaveClass("is-on");
     expect(toggle).toHaveAttribute("aria-haspopup", "menu");
-    expect(toggle).not.toHaveAttribute("data-disclosure");
     expect(request()).toEqual({ feeds: true });
     fireEvent.click(button());
     const items = screen.getAllByRole("menuitemradio");
@@ -384,11 +382,9 @@ describe("Ask composer sends", () => {
     expect(screen.getByRole("button", { name: "Feeds" })).toHaveClass("is-on");
   });
 
-  it("keeps a Home group for follow-ups, resets on New, and reserves disclosures for Web and Tools", async () => {
+  it("keeps a Home group for follow-ups and resets on New", async () => {
     openHome();
     const toggle = await screen.findByRole("button", { name: "Feeds" });
-    expect(toggle).not.toHaveAttribute("data-disclosure");
-    for (const name of ["Web", "Tools"]) expect(screen.getByRole("button", { name })).toHaveAttribute("data-disclosure");
     fireEvent.click(toggle);
     fireEvent.click(screen.getByRole("menuitemradio", { name: science.name }));
     await act(async () => ask("Ask Gunther", question.content));

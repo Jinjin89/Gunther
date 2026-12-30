@@ -762,7 +762,6 @@ export function HomePage({
       }}
       {...access}
       feedsProps={feedsProps}
-      activeModel={menu?.models.find((model) => model.ref === choice.model)}
       web={web}
       webAvailable={webAvailable}
       onWebChange={setWeb}

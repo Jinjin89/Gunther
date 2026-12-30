@@ -51,6 +51,7 @@ describe("Session composer durability boundary", () => {
     const { onSend } = renderComposer(true);
 
     expect(screen.getByRole("textbox", { name: "Message Gunther" })).toBeEnabled();
+    expect(document.querySelector(".composer-note")).toBeNull();
     await user.click(screen.getByRole("button", { name: "Send message" }));
     expect(onSend).toHaveBeenCalledOnce();
   });
@@ -223,6 +224,8 @@ describe("Library Chat actions", () => {
     await user.click(screen.getByRole("button", { name: "Web" }));
     await user.click(tools);
     const menu = await screen.findByRole("button", { name: "Folders and MCP servers" });
+    expect(tools).toHaveAttribute("aria-pressed", "true");
+    expect(document.querySelector(".composer-note")).toBeNull();
     await user.click(menu);
     expect(screen.queryByRole("menuitem", { name: /Other/ })).toBeNull();
     await user.click(screen.getByRole("menuitem", { name: /Attach folder · Samples/ }));
@@ -285,7 +288,9 @@ describe("Library Chat actions", () => {
       await waitFor(() => expect(toggle("Tools")).toHaveAttribute("aria-pressed", "true"));
       expect(toggle("Web")).toHaveAttribute("aria-pressed", "true");
       expect(screen.getByRole("textbox", { name: "Ask Gunther" }))
-        .toHaveAccessibleDescription(/Analysis \(Provider\).*file names and tool output.*offline sandbox/);
+        .not.toHaveAccessibleDescription(/file names and tool output|offline sandbox|may send a search query/);
+      expect(toggle("Tools")).toHaveAttribute("title", expect.stringContaining("Python runs offline in an isolated workspace."));
+      expect(toggle("Web")).toHaveAttribute("title", expect.stringContaining("Search queries and claims may leave your workspace."));
       await user.type(screen.getByRole("textbox", { name: "Ask Gunther" }), "Analyze this data{Enter}");
       const checks = await screen.findByRole("button", { name: /Evidence & checks/ });
       expect(checks).not.toHaveTextContent("verified");

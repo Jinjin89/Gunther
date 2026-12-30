@@ -4,7 +4,6 @@ import type {
   ConversationCitation,
   ConversationContext,
   KnowledgeSession,
-  ModelChoice,
   SessionMessage,
 } from "@gunther/contracts";
 import {
@@ -30,7 +29,7 @@ import {
 import { useAutosize } from "../services/useAutosize";
 import { FeedsToggle, useAskFeeds, type FeedsProps } from "../components/search/FeedsToggle";
 import { AnswerTools, hasPendingApproval } from "../components/search/HomeAsk";
-import { ToolsToggle, selectSkillTools, toolsDisclosure, useAskTools } from "../components/search/SearchComposer";
+import { ToolsToggle, selectSkillTools, useAskTools } from "../components/search/SearchComposer";
 import { SkillChip, useAskSkills, useSkillMenu, type SkillBudget } from "../components/search/skills";
 import { withoutTrigger } from "../components/search/TriggerMenu";
 import { InterruptedNote, isInterrupted } from "./interrupted";
@@ -173,7 +172,6 @@ export function ConversationMessage({ message, libraryId, visible, actions, onNo
 
 export function Composer({
   picker,
-  activeModel,
   feedsProps,
   web,
   access,
@@ -208,7 +206,6 @@ export function Composer({
   stopLabel?: string;
   /** The model and effort chips. */
   picker?: ReactNode;
-  activeModel?: ModelChoice | undefined;
   access?: ReturnType<typeof useAskTools>;
   feedsProps?: FeedsProps;
   deciding?: boolean;
@@ -266,6 +263,12 @@ export function Composer({
       onSkillChange?.(null);
     }
   };
+  const note = dictation.dictating
+    ? <DictationStatus state={dictation.state} subscribeLevel={dictation.subscribeLevel} warning={dictation.error} onFinishNow={dictation.finishNow} />
+    : dictation.error || (offline ? "Reconnect to send your draft."
+    : !ready ? (allowDraft ? "Load the Ask settings to send your draft." : "Preparing a durable conversation before accepting questions…")
+    : readOnly ? "Archived sessions are read-only. Restore this session from its options to continue."
+    : null);
   return (
     <div className="composer-wrap">
       <div className={`composer ${dictation.dictating ? "is-dictating" : ""}`}>
@@ -288,14 +291,7 @@ export function Composer({
         </div>
         {slash.menu}
       </div>
-      <p className="composer-note" role={!dictation.dictating && dictation.error ? "alert" : undefined}>
-        {dictation.dictating ? <DictationStatus state={dictation.state} subscribeLevel={dictation.subscribeLevel} warning={dictation.error} onFinishNow={dictation.finishNow} />
-          : dictation.error || (offline ? "Reconnect to send your draft."
-          : !ready ? (allowDraft ? "Load the Ask settings to send your draft." : "Preparing a durable conversation before accepting questions…")
-          : readOnly ? "Archived sessions are read-only. Restore this session from its options to continue."
-          : access?.tools ? toolsDisclosure(activeModel, !!web?.enabled)
-          : "Gunther can be wrong. Verify important conclusions in the cited source.")}
-      </p>
+      {note && <p className="composer-note" role={!dictation.dictating && dictation.error ? "alert" : undefined}>{note}</p>}
     </div>
   );
 }
@@ -754,7 +750,6 @@ export function SessionWorkspace({ base, workspaceId, chats, sourceIds = [], sou
           </div>
         )}
         <Composer access={access} feedsProps={feedsProps} deciding={deciding}
-          activeModel={modelMenu?.models.find((model) => model.ref === askChoice.model)}
           picker={<ModelPicker menu={modelMenu} choice={askChoice} onChange={chooseModel} disabled={sending || Boolean(activeSession?.archived)} />} web={{ available: webSearch.available, enabled: webSearch.enabled, onChange: webSearch.setEnabled }} value={draft} sending={sending} sourceCount={sourceIds.length} sourceScopeEmpty={sourceScopeEmpty} sourceScopeSelected={sourceScopeSelected} readOnly={Boolean(activeSession?.archived)} ready={ready} allowDraft={activeSession !== null} offline={!online} skill={skill} onSkillChange={setSkill} budget={budget} onBudgetChange={setBudget} stopLabel={stopLabel} onChange={(value) => { setDraft(value); if (!value.trim()) setPendingFeedContext(null); }} onSend={() => void send()} onStop={stopResponse} onSources={onFocusSources} onClearSources={onClearSources} />
       </section>
     </div>
