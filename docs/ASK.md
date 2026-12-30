@@ -77,7 +77,7 @@ In Evidence, expand **Key results used** to see the checked sentences and open t
 
 On a web card or in its passage view, **+ Add to library** captures the page or its PDF through the library's web capture flow. Use **Add all cited** to import missing cited web sources in order. A blocked page shows the server error with **Retry** and a link to open the page in your browser. When the page is saved in place of a linked PDF, the app shows the capture notice. [Capture guide](CAPTURE.md)
 
-**In library · Open** opens a matching source's summary. The service matches live sources by URL, DOI or arXiv ID. Trash clears the match and Restore brings it back. A Home chat can use the library actions after it is filed.
+Choose **In library · Open** to view the matching source in the reader. The service matches live sources by URL, DOI or arXiv ID. Trash clears the match and Restore brings it back. A Home chat can use the library actions after it is filed.
 
 ## Streaming and trace
 

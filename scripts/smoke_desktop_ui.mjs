@@ -828,31 +828,19 @@ async function run() {
     }
     if (!await cdp.evaluate(sourceActions)) throw new SmokeFailure("The source actions menu could not be closed");
     if (!await cdp.evaluate(clickExpression(`${sourceRow} button.contents-source`, noteTitle))) {
-      throw new SmokeFailure("The filed source summary could not be opened");
+      throw new SmokeFailure("The filed source could not be opened");
     }
     await waitForEvaluation(
       cdp,
-      `document.querySelector('article[aria-label="Source summary"] h1')?.textContent.trim() === ${JSON.stringify(noteTitle)}
+      `document.querySelector('article[aria-label="Source reader"] h1')?.textContent.trim() === ${JSON.stringify(noteTitle)}
+        && document.querySelector('article[aria-label="Source reader"] section[aria-labelledby]')?.innerText.includes(${JSON.stringify(`Preserved by ${marker}`)})
         && document.querySelector(${JSON.stringify(`${sourceRow} input.contents-check`)})?.checked === true`,
-      "source summary opens with its scope tick intact",
+      "source reader with the filed note text and its scope tick intact",
     );
-    if (!await cdp.evaluate(clickExpression('article[aria-label="Source summary"] button', "Open full page"))) {
-      throw new SmokeFailure("Open full page was not clickable");
+    if (!await cdp.evaluate(clickExpression(".library-middle-bar button", "Back to chat"))) {
+      throw new SmokeFailure("The source reader could not go back to Chat");
     }
-    // Sources open into their own page with the title, preserved text, and Back.
-    await waitForEvaluation(
-      cdp,
-      `document.querySelector('.gx-item-title')?.textContent.trim() === ${JSON.stringify(noteTitle)} && document.body.innerText.includes('BRCA1 regulates DNA repair.')`,
-      "source page with preserved readable content",
-    );
-    const wentBack = await cdp.evaluate(`(() => {
-      const back = document.querySelector('.gx-item-back');
-      if (!back) return false;
-      back.click();
-      return true;
-    })()`);
-    if (!wentBack) throw new SmokeFailure("The source page could not go back to its library");
-    await waitForEvaluation(cdp, libraryChatOpen, "library Chat after the source page");
+    await waitForEvaluation(cdp, libraryChatOpen, "library Chat after the source reader");
 
     const askReadyStartedAt = Date.now();
     try {

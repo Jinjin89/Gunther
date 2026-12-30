@@ -2,9 +2,10 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ContentsSource, KnowledgeTopic, LibraryContents as Contents } from "@gunther/contracts";
-import { useState } from "react";
+import { useState, type ComponentProps } from "react";
 import { knowledgeApi } from "../api";
-import { makeTrashItem } from "../test/fixtures";
+import { makeSource, makeTrashItem } from "../test/fixtures";
+import * as trashActions from "../trash/trash";
 import { SourceTree } from "./SourceTree";
 import { selectedSources, useSourceSelection } from "./sourceScope";
 
@@ -31,17 +32,19 @@ const base: Contents = {
 };
 
 const props = () => ({ baseId: "lib", onTrashed: vi.fn(), onSource: vi.fn() });
-function Tree({ baseId, onSource, onTrashed }: ReturnType<typeof props>) {
+type TreeProps = ReturnType<typeof props> & Pick<ComponentProps<typeof SourceTree>,
+  "workspaceId" | "onBeforeRename" | "onBeforeTrash" | "onPendingTrashChange">;
+function Tree({ baseId, ...actions }: TreeProps) {
   const [contents, setContents] = useState<Contents | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [selection, onScope] = useSourceSelection(baseId);
   const [open, onOpenChange] = useState(true);
   const ids = selectedSources(selection, contents?.sources.map((item) => item.id) ?? []);
-  return <SourceTree baseId={baseId} onSource={onSource} onTrashed={onTrashed} contents={contents} onContents={setContents}
+  return <SourceTree baseId={baseId} {...actions} contents={contents} onContents={setContents}
     loadFailed={loadFailed} onLoadFailedChange={setLoadFailed} selection={selection} selectedIds={ids} onScope={onScope}
     activeSourceId={null} open={open} onOpenChange={onOpenChange} />;
 }
-const show = async (contents: Contents = base, extra: Partial<ReturnType<typeof props>> = {}) => {
+const show = async (contents: Contents = base, extra: Partial<TreeProps> = {}) => {
   vi.spyOn(knowledgeApi, "contents").mockResolvedValue(contents);
   const all = { ...props(), ...extra };
   render(<Tree {...all} />);
@@ -50,6 +53,10 @@ const show = async (contents: Contents = base, extra: Partial<ReturnType<typeof 
 };
 const list = () => within(document.querySelector(".contents-list") as HTMLElement);
 const rowOf = (title: string) => list().getByText(title).closest(".contents-row") as HTMLElement;
+const noteAction = async (user: ReturnType<typeof userEvent.setup>, name: string) => {
+  await user.click(await screen.findByRole("button", { name: "Actions for My notes on week 3" }));
+  await user.click(screen.getByRole("menuitem", { name }));
+};
 
 beforeEach(() => {
   window.localStorage.clear();
@@ -267,6 +274,101 @@ describe("Sources tree", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("checks the note guards before menu or keyboard rename and before reserving a Trash operation", async () => {
+    const user = userEvent.setup();
+    const entry = makeTrashItem({ id: "note", title: "My notes on week 3" });
+    const trash = vi.spyOn(trashActions, "moveToTrash").mockResolvedValue(entry);
+    const onBeforeRename = vi.fn(() => false);
+    const onBeforeTrash = vi.fn(() => false);
+    const onPendingTrashChange = vi.fn();
+    const { onTrashed, onSource } = await show(base, { onBeforeRename, onBeforeTrash, onPendingTrashChange });
+
+    await noteAction(user, "Rename");
+    expect(screen.queryByLabelText("Source name")).toBeNull();
+    list().getByRole("button", { name: /^My notes on week 3/ }).focus();
+    await user.keyboard("{F2}");
+    expect(onBeforeRename.mock.calls).toEqual([[entry.id], [entry.id]]);
+    expect(screen.queryByLabelText("Source name")).toBeNull();
+
+    await noteAction(user, "Move to Trash");
+    expect(onBeforeTrash).toHaveBeenCalledExactlyOnceWith(entry.id);
+    expect(onPendingTrashChange).not.toHaveBeenCalled();
+    expect(trash).not.toHaveBeenCalled();
+    expect(onTrashed).not.toHaveBeenCalled();
+    expect(onSource).not.toHaveBeenCalled();
+    onBeforeTrash.mockReturnValue(true);
+    await noteAction(user, "Move to Trash");
+    expect(trash).toHaveBeenCalledExactlyOnceWith({ kind: "source", id: entry.id });
+    expect(onTrashed).toHaveBeenCalledExactlyOnceWith(entry);
+  });
+
+  it("keeps a pending Trash operation bound to its original workspace until completion", async () => {
+    const user = userEvent.setup();
+    const entry = makeTrashItem({ id: "note", title: "My notes on week 3" });
+    let finish!: (value: typeof entry) => void;
+    const pending = new Promise<typeof entry>((resolve) => { finish = resolve; });
+    const trash = vi.spyOn(trashActions, "moveToTrash").mockReturnValue(pending);
+    vi.spyOn(knowledgeApi, "contents").mockResolvedValue(base);
+    const values = { ...props(), onPendingTrashChange: vi.fn() };
+    const { rerender } = render(<Tree {...values} workspaceId="first" />);
+    await noteAction(user, "Move to Trash");
+    expect(values.onPendingTrashChange).toHaveBeenCalledExactlyOnceWith(entry.id, true);
+    expect(values.onPendingTrashChange).toHaveBeenCalledBefore(trash);
+    expect(trash).toHaveBeenCalledExactlyOnceWith({ kind: "source", id: entry.id, workspaceId: "first" });
+    expect(values.onTrashed).not.toHaveBeenCalled();
+    rerender(<Tree {...values} workspaceId="second" />);
+    await act(async () => { finish(entry); await pending; });
+    expect(values.onTrashed).toHaveBeenCalledExactlyOnceWith(entry, "first");
+    expect(values.onPendingTrashChange.mock.calls).toEqual([[entry.id, true], [entry.id, false]]);
+  });
+
+  it("clears pending Trash on failure and allows another attempt", async () => {
+    const user = userEvent.setup();
+    const entry = makeTrashItem({ id: "note" });
+    vi.spyOn(trashActions, "moveToTrash").mockRejectedValueOnce(new Error("Busy")).mockResolvedValueOnce(entry);
+    const onPendingTrashChange = vi.fn();
+    const { onTrashed } = await show(base, { workspaceId: "workspace", onPendingTrashChange });
+    await noteAction(user, "Move to Trash");
+    expect(screen.getByRole("alert")).toHaveTextContent("Busy");
+    expect(onTrashed).not.toHaveBeenCalled();
+    expect(onPendingTrashChange.mock.calls).toEqual([[entry.id, true], [entry.id, false]]);
+    await noteAction(user, "Move to Trash");
+    expect(onTrashed).toHaveBeenCalledExactlyOnceWith(entry, "workspace");
+    expect(onPendingTrashChange).toHaveBeenLastCalledWith(entry.id, false);
+  });
+
+  it("refuses rename and Trash when the workspace is explicitly unavailable", async () => {
+    const user = userEvent.setup();
+    const rename = vi.spyOn(knowledgeApi, "renameSource").mockResolvedValue(makeSource());
+    const trash = vi.spyOn(trashActions, "moveToTrash").mockResolvedValue(makeTrashItem());
+    const onPendingTrashChange = vi.fn();
+    const { onTrashed } = await show(base, { workspaceId: null, onPendingTrashChange });
+    await noteAction(user, "Rename");
+    await user.type(screen.getByLabelText("Source name"), "Revised{Enter}");
+    expect(screen.getByRole("alert")).toHaveTextContent("Workspace is unavailable.");
+    expect(rename).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Dismiss" }));
+    await noteAction(user, "Move to Trash");
+    expect(screen.getByRole("alert")).toHaveTextContent("Workspace is unavailable.");
+    expect(trash).not.toHaveBeenCalled();
+    expect(onPendingTrashChange).not.toHaveBeenCalled();
+    expect(onTrashed).not.toHaveBeenCalled();
+  });
+
+  it("does not submit an inline rename to a different workspace", async () => {
+    const user = userEvent.setup();
+    const rename = vi.spyOn(knowledgeApi, "renameSource").mockResolvedValue(makeSource());
+    vi.spyOn(knowledgeApi, "contents").mockResolvedValue(base);
+    const values = props();
+    const { rerender } = render(<Tree {...values} workspaceId="first" />);
+    await noteAction(user, "Rename");
+    await user.type(screen.getByLabelText("Source name"), "Revised");
+    rerender(<Tree {...values} workspaceId="second" />);
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("alert")).toHaveTextContent("Workspace is unavailable.");
+    expect(rename).not.toHaveBeenCalled();
+  });
+
   it("takes a single source out of its section and moves it to Trash without changing scope", async () => {
     const user = userEvent.setup();
     const entry = makeTrashItem({ id: "rec2", title: "Lecture 2 recording" });
@@ -330,8 +432,10 @@ describe("Sources tree", () => {
       // Finish that cleanup here so it cannot swallow the next test's first click.
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       try {
-        fireEvent.pointerUp(row, end);
-        act(() => { vi.runOnlyPendingTimers(); });
+        await act(async () => {
+          fireEvent.pointerUp(row, end);
+          vi.runOnlyPendingTimers();
+        });
       } finally {
         vi.useRealTimers();
       }
@@ -435,6 +539,30 @@ describe("Sources tree", () => {
   it("does not suggest with fewer than six papers", async () => {
     await show({ sections: [section("a", "Part A", null, 0)], placements: [], sources: [source("p0", "Paper", "paper")] });
     expect(screen.queryByRole("button", { name: "Suggest sections" })).toBeNull();
+  });
+
+  it("notifies the open reader and reloads Contents once after an allowed source rename", async () => {
+    const user = userEvent.setup();
+    const onBeforeRename = vi.fn(() => true);
+    const rename = vi.spyOn(knowledgeApi, "renameSource").mockResolvedValue(makeSource({
+      id: "note", kind: "note", title: "Revised notes",
+    }));
+    await show(base, { onBeforeRename, workspaceId: "workspace" });
+    const changed = vi.fn();
+    window.addEventListener("gunther:sources-updated", changed);
+    try {
+      list().getByRole("button", { name: /^My notes on week 3/ }).focus();
+      await user.keyboard("{F2}");
+      const input = screen.getByLabelText("Source name");
+      await user.clear(input);
+      await user.type(input, "Revised notes{Enter}");
+      expect(onBeforeRename).toHaveBeenCalledExactlyOnceWith("note");
+      expect(rename).toHaveBeenCalledExactlyOnceWith("note", "Revised notes", { expectedTitle: "My notes on week 3", workspaceId: "workspace" });
+      expect(changed).toHaveBeenCalledOnce();
+      expect(knowledgeApi.contents).toHaveBeenCalledTimes(2);
+    } finally {
+      window.removeEventListener("gunther:sources-updated", changed);
+    }
   });
 
   it("keeps rename and section notes accessible from the rows", async () => {

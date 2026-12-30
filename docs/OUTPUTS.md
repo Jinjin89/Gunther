@@ -76,7 +76,7 @@ A Studio run seals up to 20 uncited web hits and library passages with the versi
 
 Below Cited, open **Research notes** to see the saved Studio memo, gaps and study limitations. **Key results used** links to the output's cited passages. **Also searched** shows uncited hits, their queries and which were **Filtered**, with web results first. On web cards, **+ Add to library** captures the page or PDF, and **Add all cited** imports missing cited web sources in order. A blocked import offers **Retry** on its card. [Library guide](LIBRARY.md#library-chat-and-studio)
 
-The service checks the version's seal before resolving **In library** for its web citations and search hits. It checks the current library by URL, DOI or arXiv ID, so Trash and Restore update the match while the sealed version stays intact. Choose **In library · Open** to see the source summary.
+The service checks the version's seal before resolving **In library** for its web citations and search hits. It checks the current library by URL, DOI or arXiv ID, so Trash and Restore update the match while the sealed version stays intact. Choose **In library · Open** to view the saved page or PDF in the source reader.
 
 [Action gates](../apps/backend/gunther/artifact_actions.py) · [Workspace](../apps/backend/gunther/artifact_workspace.py) · [Version commit](../apps/backend/gunther/artifact_versions.py) · [Verified reads](../apps/backend/gunther/artifact_read.py)
 

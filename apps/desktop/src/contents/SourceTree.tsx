@@ -19,7 +19,7 @@ const plural = (count: number, word: string) => `${count.toLocaleString()} ${wor
 const SUGGEST_FROM = 6;
 const POLL_MS = 2500;
 
-type SourceRename = { id: string; kind: "source"; expectedTitle: string };
+type SourceRename = { id: string; kind: "source"; expectedTitle: string; workspaceId: string | null | undefined };
 type InlineEdit = SourceRename | { id: string; kind: "section"; fresh: boolean };
 type Picker = { mode: "move"; moving: ContentsItemRef[] } | { mode: "add"; section: { id: string; title: string } };
 type SectionNode = Extract<ContentsNode, { type: "section" }>;
@@ -38,8 +38,10 @@ const readCollapsed = (baseId: string): Set<string> => {
   } catch { return new Set(); }
 };
 
-export function SourceTree({ baseId, contents, onContents, loadFailed, onLoadFailedChange, selection, selectedIds, onScope, activeSourceId, onSource, onTrashed, open, onOpenChange }: {
+export function SourceTree({ baseId, workspaceId, contents, onContents, loadFailed, onLoadFailedChange, selection, selectedIds,
+  onScope, activeSourceId, onSource, onBeforeRename, onBeforeTrash, onPendingTrashChange, onTrashed, open, onOpenChange }: {
   baseId: string;
+  workspaceId?: string | null;
   contents: Contents | null;
   onContents: (contents: Contents | null) => void;
   loadFailed: boolean;
@@ -49,7 +51,10 @@ export function SourceTree({ baseId, contents, onContents, loadFailed, onLoadFai
   onScope: (selection: SourceSelection) => void;
   activeSourceId: string | null;
   onSource: (id: string) => void;
-  onTrashed: (entry: TrashItem) => void;
+  onBeforeRename?: (id: string) => boolean;
+  onBeforeTrash?: (id: string) => boolean;
+  onPendingTrashChange?: (id: string, pending: boolean) => void;
+  onTrashed: (entry: TrashItem, boundWorkspaceId?: string) => void;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
@@ -178,14 +183,23 @@ export function SourceTree({ baseId, contents, onContents, loadFailed, onLoadFai
     } catch (reason) { setError(message(reason, "The section could not be saved.")); }
     await load();
   };
-  const renameSource = async ({ id, expectedTitle }: SourceRename, title: string) => {
+  const beginRename = (id: string, expectedTitle: string) => {
+    if (onBeforeRename && !onBeforeRename(id)) return;
+    setEditing({ id, kind: "source", expectedTitle, workspaceId });
+  };
+  const renameSource = async ({ id, expectedTitle, workspaceId: startedIn }: SourceRename, title: string) => {
     setEditing(null);
     if (!title || title === expectedTitle) return;
+    if (workspaceId === null || workspaceId !== startedIn) {
+      setError("Workspace is unavailable.");
+      return;
+    }
     setError("");
     try {
-      await knowledgeApi.renameSource(id, title, { expectedTitle });
+      await knowledgeApi.renameSource(id, title, workspaceId ? { expectedTitle, workspaceId } : { expectedTitle });
       setConflict((pending) => pending?.id === id ? null : pending);
-      await load();
+      // Both the Contents row and an open reader need the committed title.
+      window.dispatchEvent(new CustomEvent("gunther:sources-updated"));
     } catch (reason) {
       if (reason instanceof ApiRequestError && reason.status === 409) {
         setConflict({ id, title });
@@ -208,14 +222,24 @@ export function SourceTree({ baseId, contents, onContents, loadFailed, onLoadFai
   };
   const trashSource = async (id: string) => {
     if (trashing.current.has(id)) return;
+    const boundWorkspaceId = workspaceId;
+    if (boundWorkspaceId === null) {
+      setError("Workspace is unavailable.");
+      return;
+    }
+    if (onBeforeTrash && !onBeforeTrash(id)) return;
     trashing.current.add(id);
     setError("");
     try {
-      onTrashed(await moveToTrash({ kind: "source", id }));
+      onPendingTrashChange?.(id, true);
+      const entry = await moveToTrash(boundWorkspaceId ? { kind: "source", id, workspaceId: boundWorkspaceId } : { kind: "source", id });
+      if (boundWorkspaceId) onTrashed(entry, boundWorkspaceId);
+      else onTrashed(entry);
     } catch (reason) {
       setError(message(reason, "This source could not be moved to Trash."));
     } finally {
       trashing.current.delete(id);
+      onPendingTrashChange?.(id, false);
     }
   };
 
@@ -351,7 +375,7 @@ export function SourceTree({ baseId, contents, onContents, loadFailed, onLoadFai
                 current={activeSourceId === row.id} checked={selected.has(row.id)}
                 editing={Boolean(rename)}
                 onSelect={() => onSource(row.id)} onCheck={(checked) => check([row.id], checked)} onOnly={() => only([row.id])}
-                onRename={() => setEditing({ id: row.id, kind: "source", expectedTitle: source.title })}
+                onRename={() => beginRename(source.id, source.title)}
                 onSave={(title) => { if (rename) void renameSource(rename, title); }}
                 onCancel={() => { setEditing(null); if (pending) setConflict(null); }}
                 onMove={() => setPicker({ mode: "move", moving: [{ kind: "source", id: row.id }] })}

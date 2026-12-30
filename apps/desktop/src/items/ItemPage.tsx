@@ -59,17 +59,6 @@ export function ItemPage(props: ItemPageProps) {
     setEdit((previous) => previous?.dirty === state?.dirty && previous?.saving === state?.saving ? previous : state);
     onEditStateChange?.(state ?? { dirty: false, saving: false });
   }, [onEditStateChange]);
-  const protectDraft = Boolean(edit?.dirty || edit?.saving);
-
-  useEffect(() => {
-    if (!protectDraft) return;
-    const warn = (event: BeforeUnloadEvent) => {
-      event.preventDefault();
-      event.returnValue = true;
-    };
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [protectDraft]);
 
   useEffect(() => {
     let active = true;

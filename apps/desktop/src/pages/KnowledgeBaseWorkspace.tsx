@@ -1,17 +1,19 @@
-import type { Artifact, ConversationCitation, LibraryContents, OutputActivityOpen, OutputScope, SessionMessage, TrashItem } from "@gunther/contracts";
+import type { Artifact, ConversationCitation, LibraryContents, OutputActivityOpen, OutputScope, SessionMessage, SourceDetail, TrashItem } from "@gunther/contracts";
 import { ArrowLeft, Camera, FileText, Link2, Mic2, NotebookText, PanelLeft, Plus } from "lucide-react";
 import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useReducer, useRef, useState, type PointerEvent } from "react";
-import { isTurnResult, type OutputDone } from "../api";
+import { isTurnResult, knowledgeApi, type OutputDone } from "../api";
 import type { KnowledgeBase } from "../atlas";
 import type { Notify } from "../App";
 import { BulkImport } from "../components/BulkImport";
 import { AnswerCitationNavigation } from "../components/evidence/EvidenceDetail";
 import { PopMenu } from "../contents/SectionMenu";
-import { SourceSummary } from "../contents/SourceSummary";
+import { LibrarySourceReader } from "../contents/LibrarySourceReader";
 import { SourceTree } from "../contents/SourceTree";
 import { allSources, outputScope, selectedSources, useSourceSelection } from "../contents/sourceScope";
 import { useTraces } from "../developer/useTraces";
 import { useDragWidth } from "../hooks/useDragWidth";
+import { canLeaveNote, type SourceEditState } from "../items/LibraryNoteEditor";
+import { useSourceDetail } from "../items/useSourceDetail";
 import { KeyResultsGroup } from "../keyResults/KeyResultsGroup";
 import { useModelMenu } from "../models/askModel";
 import { outputActivityTarget, outputTargetKey, planAddress } from "../outputs/artifactConversations";
@@ -32,7 +34,8 @@ import { useLibraryChats } from "./useLibraryChats";
 import "./libraryWorkspace.css";
 
 type FollowedRun = StudioRun & { result: Promise<OutputDone | null> | undefined };
-type Middle = { kind: "chat" } | { kind: "source"; id: string } | { kind: "output"; target: OutputTarget; run?: FollowedRun | undefined };
+type Middle = { kind: "chat" } | { kind: "source"; id: string; initial?: { source: SourceDetail; workspaceId: string } }
+  | { kind: "output"; target: OutputTarget; run?: FollowedRun | undefined };
 const chat: Middle = { kind: "chat" };
 
 function useColumnCollapse(rule: "open" | "narrow" | "reader") {
@@ -184,15 +187,16 @@ function useWorkspaceColumns(wideReader: boolean) {
 }
 
 export function KnowledgeBaseWorkspace({ base, workspaceId, onAdd, onNotify, onOpenSource, onTrashed, outputActivity,
-  onOutputActivity, editDirty, onChatVisible }: {
+  onOutputActivity, editDirty, onChatVisible, onNoteEditStateChange }: {
   base: KnowledgeBase; workspaceId: string | null;
   onAdd: (kind: "file" | "image" | "link" | "recording" | "note") => void;
   onNotify: Notify;
   onOpenSource: (id: string, queue: string[]) => void;
-  onTrashed: (entry: TrashItem, reopen?: OutputActivityOpen) => void;
+  onTrashed: (entry: TrashItem, reopen?: OutputActivityOpen, boundWorkspaceId?: string) => void;
   outputActivity?: OutputActivityOpen | null | undefined;
   onOutputActivity?: ((target: OutputActivityOpen) => void) | undefined;
   editDirty?: { current: boolean };
+  onNoteEditStateChange?: (state: SourceEditState) => void;
   onChatVisible?: (visible: boolean) => void;
 }) {
   const [contents, setContents] = useState<LibraryContents | null>(null);
@@ -206,6 +210,55 @@ export function KnowledgeBaseWorkspace({ base, workspaceId, onAdd, onNotify, onO
     const id = persistentStorage.getItem(`gunther:open-source:${base.id}`);
     return id ? { kind: "source", id } : chat;
   });
+  const activeSourceId = middle.kind === "source" ? middle.id : null;
+  const middlePageRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const page = middlePageRef.current;
+    if (page?.scrollTo) page.scrollTo({ top: 0 });
+    else if (page) page.scrollTop = 0;
+  }, [activeSourceId]);
+  const localNoteEdit = useRef<SourceEditState>({ dirty: false, saving: false });
+  const [noteEditing, setNoteEditing] = useState(false);
+  const handleNoteEditStateChange = useCallback((state: SourceEditState | null) => {
+    // Quick Note compares snapshot identity if another edit arrives during creation.
+    const next = { dirty: Boolean(state?.dirty), saving: Boolean(state?.saving) };
+    localNoteEdit.current = next;
+    onNoteEditStateChange?.(next);
+  }, [onNoteEditStateChange]);
+  const initial = middle.kind === "source" && middle.initial?.workspaceId === workspaceId ? middle.initial.source : null;
+  const openedSource = useSourceDetail({ sourceId: activeSourceId, workspaceId, initial, editing: noteEditing });
+  const [pendingTrashIds, setPendingTrashIds] = useState<ReadonlySet<string>>(() => new Set());
+  const approvedTrash = useRef<{ reader: Middle; edit: SourceEditState } | null>(null);
+  // An intervening switch, even away and back to the same ID, starts a new reader session.
+  useLayoutEffect(() => () => { approvedTrash.current = null; }, [middle, workspaceId]);
+  const onPendingTrashChange = (id: string, pending: boolean) => {
+    setPendingTrashIds((ids) => {
+      const next = new Set(ids);
+      if (pending) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+    if (id !== activeSourceId) return;
+    if (pending) {
+      // The user approved discarding this draft. Freeze it until the move succeeds.
+      approvedTrash.current = { reader: middle, edit: localNoteEdit.current };
+      if (localNoteEdit.current.dirty) handleNoteEditStateChange(null);
+    } else if (approvedTrash.current?.reader === middle) {
+      // Success consumes the approval in onTrashed. A failed move resumes the editor.
+      const { edit } = approvedTrash.current;
+      approvedTrash.current = null;
+      if (edit.dirty && !localNoteEdit.current.dirty && !localNoteEdit.current.saving) handleNoteEditStateChange(edit);
+    }
+  };
+  const onSourceTrashed = (entry: TrashItem, boundWorkspaceId?: string) => {
+    if (entry.kind === "source" && middle.kind === "source" && middle.id === entry.id && approvedTrash.current?.reader === middle) {
+      approvedTrash.current = null;
+      if (!localNoteEdit.current.dirty && !localNoteEdit.current.saving) {
+        setMiddle((current) => current === middle ? chat : current);
+      }
+    }
+    onTrashed(entry, undefined, boundWorkspaceId ?? workspaceId ?? undefined);
+  };
   const [sourcesOpen, setSourcesOpen] = useState(true);
   const [wideReaderKey, setWideReaderKey] = useState<string | null>(null);
   const ownDirty = useRef(false);
@@ -297,20 +350,29 @@ export function KnowledgeBaseWorkspace({ base, workspaceId, onAdd, onNotify, onO
     setSourcesOpen(true);
     window.requestAnimationFrame(() => workspace.current?.querySelector<HTMLInputElement>(".contents-filter input")?.focus());
   };
+  const sourceRequest = useRef(0);
+  useLayoutEffect(() => () => { sourceRequest.current++; },
+    [base.id, workspaceId, middle, inspector.detail, inspector.tab, inspectorLayout.collapsed]);
   const choose = useCallback((next: Middle | (() => Middle)) => {
+    sourceRequest.current++;
     const resolved = typeof next === "function" ? null : next;
+    if (resolved?.kind === "source" && middle.kind === "source" && middle.id === resolved.id) {
+      if (!noteEditing) clearDetail();
+      return true;
+    }
     if (resolved && middle.kind === "output" && resolved.kind === "output" && outputTargetKey(middle.target) === outputTargetKey(resolved.target)
       && (!resolved.target.artifactId || resolved.target.artifactId === displayedVersionId)) {
       if (middle.run !== resolved.run || (!middle.target.typeId && resolved.target.typeId)) setMiddle(resolved);
       return true;
     }
-    if (!discardOutputEdit(dirty)) return false;
+    if (!canLeaveNote(localNoteEdit.current) || !discardOutputEdit(dirty)) return false;
     const chosen = resolved ?? (next as () => Middle)();
+    if (middle.kind === "source") handleNoteEditStateChange(null);
     if (chosen.kind === "output") setReaderRevision((revision) => revision + 1);
     setMiddle(chosen);
     clearDetail();
     return true;
-  }, [clearDetail, dirty, displayedVersionId, middle]);
+  }, [clearDetail, dirty, displayedVersionId, handleNoteEditStateChange, middle, noteEditing]);
   const backToChat = () => {
     const flush = target && editFlush.current;
     if (flush) void flush().then((saved) => { if (saved) choose(chat); });
@@ -378,6 +440,30 @@ export function KnowledgeBaseWorkspace({ base, workspaceId, onAdd, onNotify, onO
     if (choose(chat)) chatActions.current?.ask(question, submit);
   };
   const openFullSource = (id: string) => onOpenSource(id, sources.map((source) => source.id));
+  const openLibrarySource = (id: string, initial?: { source: SourceDetail; workspaceId: string }) => {
+    if (choose({ kind: "source", id, ...(initial && { initial }) }) && activeOverlay === "inspector") close("evidence");
+  };
+  const openWorkspaceSource = async (id: string) => {
+    const request = ++sourceRequest.current;
+    if (id === activeSourceId || liveSourceIds.has(id)) return openLibrarySource(id);
+    if (!contents) {
+      if (!workspaceId) return onNotify("Workspace is unavailable.");
+      try {
+        const source = await knowledgeApi.source(id, workspaceId);
+        if (request !== sourceRequest.current) return;
+        if (source.id !== id) throw new Error("This source could not be opened.");
+        if (source.knowledgeBases?.some((library) => library.id === base.id)) {
+          return openLibrarySource(id, { source, workspaceId });
+        }
+      } catch (error) {
+        if (request === sourceRequest.current) onNotify(error instanceof Error ? error.message : "This source could not be opened.");
+        return;
+      }
+    }
+    if (!canLeaveNote(localNoteEdit.current) || !discardOutputEdit(dirty)) return;
+    clearDetail();
+    openFullSource(id);
+  };
   const closeLibraryOverlay = useCallback(() => {
     if (activeOverlay === "library") close("library");
   }, [activeOverlay, close]);
@@ -519,7 +605,7 @@ export function KnowledgeBaseWorkspace({ base, workspaceId, onAdd, onNotify, onO
     else if (closeAfterLocating) hide("inspector");
   };
 
-  const source = middle.kind === "source" ? sources.find((item) => item.id === middle.id) : undefined;
+  const summary = activeSourceId === null ? undefined : sources.find((item) => item.id === activeSourceId);
   const running = studio.jobs.size > 0 || studio.activities.some((item) => item.state === "running" || item.state === "waiting");
   const libraryToggleLabel = `${library.collapsed ? "Expand" : "Collapse"} Library`;
   const libraryTrigger = <button type="button" className="gx-icon-button" data-panel-focus="library"
@@ -533,10 +619,13 @@ export function KnowledgeBaseWorkspace({ base, workspaceId, onAdd, onNotify, onO
     </div>}
     <LibraryColumn columnRef={libraryColumn} panelId={libraryId} layout={library} trigger={strip ? null : libraryTrigger}>
       <LibraryChatsSection baseId={base.id} chats={chats} onOpen={openChat} onCreate={createChat} />
-      <SourceTree baseId={base.id} contents={contents} onContents={setContents} loadFailed={sourceLoadFailed} onLoadFailedChange={setSourceLoadFailed}
+      <SourceTree baseId={base.id} workspaceId={workspaceId} contents={contents} onContents={setContents} loadFailed={sourceLoadFailed} onLoadFailedChange={setSourceLoadFailed}
         selection={selection} selectedIds={sourceIds}
-        open={sourcesOpen} onOpenChange={setSourcesOpen} onScope={setSelection} activeSourceId={source?.id ?? null}
-        onSource={(id) => { if (choose({ kind: "source", id })) closeLibraryOverlay(); }} onTrashed={onTrashed} />
+        open={sourcesOpen} onOpenChange={setSourcesOpen} onScope={setSelection} activeSourceId={activeSourceId}
+        onSource={(id) => { if (choose({ kind: "source", id })) closeLibraryOverlay(); }}
+        onBeforeTrash={(id) => id !== activeSourceId || canLeaveNote(localNoteEdit.current)}
+        onBeforeRename={(id) => id !== activeSourceId || !noteEditing}
+        onPendingTrashChange={onPendingTrashChange} onTrashed={onSourceTrashed} />
       <KeyResultsGroup baseId={base.id} sourceIds={selection.mode === "selected" ? selection.sourceIds : undefined}
         outputs={studio.artifacts} onNotify={onNotify} onInspect={(passages) => openEvidence(passages, 0, contextKey, true)} />
       <footer className="contents-add">
@@ -558,11 +647,13 @@ export function KnowledgeBaseWorkspace({ base, workspaceId, onAdd, onNotify, onO
           chatActions={chatActions} onNotify={onNotify} onInspectSources={inspectSources} onInspectCitation={inspectCitation}
           onOpenTrace={openTrace} traceEnabled={traces.on} onOnlineStatus={setChatOnline} onWebStatus={setWeb} />
       </div>
-      {!chatVisible && <div className="library-middle-page">
-        <div className="library-middle-bar"><button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" onClick={backToChat}><ArrowLeft size={14} />Back to chat</button></div>
-        {source && <SourceSummary key={source.id} source={source} onOpen={() => openFullSource(source.id)} onCite={openEvidence}
-          onAsk={askFromReader} />}
-        {middle.kind === "source" && !source && <p className="library-reading">{contents ? "Source unavailable." : "Loading source…"}</p>}
+      {!chatVisible && <div className="library-middle-page" ref={middlePageRef}>
+        {middle.kind === "output" && <div className="library-middle-bar"><button type="button" className="gx-btn gx-btn-ghost gx-btn-sm" onClick={backToChat}><ArrowLeft size={14} />Back to chat</button></div>}
+        {middle.kind === "source" && <LibrarySourceReader key={`${workspaceId}:${middle.id}`} sourceId={middle.id} {...(summary && { summary })}
+          detail={openedSource} workspaceId={workspaceId} onBack={backToChat} onCite={openEvidence} onAsk={askFromReader}
+          onNotify={onNotify} onEditStateChange={handleNoteEditStateChange} onEditingChange={setNoteEditing}
+          trashPending={pendingTrashIds.has(middle.id)} overlayOpen={activeOverlay !== null}
+          shortcutsBlocked={activeOverlay !== null || hasEvidenceDetail} />}
         {target && workspaceId && <OpenOutput key={readerKey} baseId={base.id} workspaceId={workspaceId}
           target={target} studio={readerStudio} scope={scope} sourceState={sourceState} modelMenu={modelMenu}
           webAvailable={web.available} dirty={dirty} editFlush={editFlush} onNotify={onNotify}
@@ -577,13 +668,18 @@ export function KnowledgeBaseWorkspace({ base, workspaceId, onAdd, onNotify, onO
     <LibraryInspector columnRef={inspectorColumn} panelId={inspectorId} layout={inspectorLayout}
       rail={strip ? null : inspectorTriggers} onCollapse={strip ? undefined : () => close(inspector.tab)}
       tab={inspector.tab} onTab={selectTab} evidenceCount={middle.kind === "chat" ? selectedMessage?.citations.length ?? 0
-        : middle.kind === "source" ? (source && sourceCount?.id === source.id ? sourceCount.count : 0) : artifact?.citations.length ?? 0}
+        : middle.kind === "source" ? (sourceCount?.id === middle.id ? sourceCount.count : 0) : artifact?.citations.length ?? 0}
       briefUpdating={chatVisible && chats.activeId !== null && chats.briefBusy === chats.activeId}
       running={running}
       evidence={<AnswerCitationNavigation.Provider value={answerCitations ? { detailIndex: detailIndex >= 0 ? detailIndex : undefined, showInAnswer } : null}>
         <EvidencePane session={chats.activeSession} selected={middle.kind === "chat" ? selectedMessage : null} chatVisible={chatVisible}
           sources={sources} selectedSourceIds={sourceIds} allSelected={selection.mode === "all"} webEnabled={web.enabled} onFocusSources={focusSources}
-          output={artifact} partInView={partInView} baseId={base.id} workspaceId={workspaceId} sourceId={source?.id ?? null} onSourceCount={onSourceCount}
+          output={artifact} partInView={partInView} baseId={base.id} workspaceId={workspaceId} sourceId={activeSourceId}
+          sourceDetail={middle.kind === "source" ? openedSource.source : null} onSourceCount={onSourceCount}
+          sourceLoading={middle.kind === "source" && openedSource.loading}
+          sourceError={middle.kind === "source" ? openedSource.error : null}
+          sourceNotFound={middle.kind === "source" && openedSource.notFound}
+          onRetrySource={middle.kind === "source" ? openedSource.retry : undefined}
           brief={chats.activeSession && chats.activeSession.id === chats.activeId ? {
             updating: chats.briefBusy === chats.activeSession.id, readOnly: !chatOnline || chats.activeSession.archived,
             save: (input) => chats.saveBrief(chats.activeSession!.id, input), retry: () => void chats.refreshBrief(chats.activeSession!.id),
@@ -592,8 +688,7 @@ export function KnowledgeBaseWorkspace({ base, workspaceId, onAdd, onNotify, onO
           traceEnabled={traces.on} onOpenTrace={selectedMessage ? () => openTrace(selectedMessage) : undefined} onNotify={onNotify}
           detail={inspector.detail} onOpen={(citations, index, passageSelector) => openEvidence(citations, index, contextKey, passageSelector)}
           onStep={stepEvidence}
-          onBack={backToEvidence} onOpenSource={(id) => { clearDetail(); openFullSource(id); }}
-          onOpenLibrarySource={(id) => { if (choose({ kind: "source", id }) && activeOverlay === "inspector") close("evidence"); }} />
+          onBack={backToEvidence} onOpenSource={openWorkspaceSource} onOpenLibrarySource={openLibrarySource} />
       </AnswerCitationNavigation.Provider>}
       studio={<StudioColumn studio={studio} scope={scope} sourceState={currentSourceState} sourceCount={sourceIds.length} disabled={!workspaceId}
         activeOutput={target && workspaceId ? { ...target, lineageId: activeLineageId } : null}

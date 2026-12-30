@@ -1,4 +1,4 @@
-import type { ContentsSource, ConversationCitation, KeyResult, SourceSummary } from "@gunther/contracts";
+import type { ContentsSource, ConversationCitation, KeyResult, SourceDetail, SourceSummary } from "@gunther/contracts";
 import { ArrowRight, RefreshCw } from "lucide-react";
 import { useEffect, useState } from "react";
 import { knowledgeApi } from "../api";
@@ -14,6 +14,10 @@ const ORIGIN: Record<KeyResult["origin"]["kind"], string> = {
 };
 
 type Provenance = Pick<SourceSummary, "id" | "isDerived" | "upstreamStale" | "origin">;
+function provenanceOf({ id, isDerived, upstreamStale, origin }: SourceDetail): Provenance {
+  return { id, isDerived: isDerived ?? false, upstreamStale: upstreamStale ?? false, origin: origin ?? null };
+}
+
 type Notify = ((message: string) => void) | undefined;
 interface EvidenceLinks {
   onOpenSource: (id: string) => void;
@@ -85,29 +89,53 @@ function DerivedCard({ source, sourceTitle, onNotify, onOpen, onOpenSource }: Ev
   </section>;
 }
 
-export function SourceEvidence({ baseId, source, onOpen, onOpenSource, onCount, onNotify }: EvidenceLinks & {
-  baseId: string; source: ContentsSource & Provenance; onCount: (id: string, count: number) => void;
+export function UnavailableSourceEvidence({ sourceId, onCount, trashed, error, onRetry }: {
+  sourceId: string;
+  onCount: (id: string, count: number) => void;
+  trashed: boolean;
+  error: string | null | undefined;
+  onRetry: (() => void) | undefined;
+}) {
+  useEffect(() => { onCount(sourceId, 0); }, [sourceId, onCount]);
+  return <div className="evidence-overview evidence-bands" aria-label="Evidence overview">
+    {error ? <p role="alert">{error}{onRetry && <> <button type="button" className="gx-link" onClick={onRetry}>Retry</button></>}</p>
+      : <p role="status">{trashed ? "This source is in Trash." : "Source unavailable."}</p>}
+  </div>;
+}
+
+export function SourceEvidence({ baseId, source, sourceDetail, onOpen, onOpenSource, onCount, onNotify }: EvidenceLinks & {
+  baseId: string;
+  source: Pick<ContentsSource, "kind" | "title" | "year" | "pages"> & Provenance;
+  sourceDetail?: SourceDetail | null | undefined;
+  onCount: (id: string, count: number) => void;
   onNotify?: Notify;
 }) {
   const sourceId = source.id;
+  const shared = sourceDetail?.id === sourceId ? sourceDetail : null;
+  const title = shared?.title ?? source.title;
   const [read, setRead] = useState<Provenance>();
   const [readFailed, setReadFailed] = useState(false);
   const [generation, setGeneration] = useState(0);
   const hasOrigin = source.isDerived !== undefined || source.origin !== undefined;
-  // Library contents contain compact rows. The source detail carries live lineage.
+  // The reader refreshes its own detail on source updates. Only compact rows need a separate read.
+  const needsRead = !shared && (!hasOrigin || generation > 0);
   useEffect(() => {
-    if (hasOrigin && generation === 0) return;
+    if (!needsRead) {
+      setRead(undefined);
+      setReadFailed(false);
+      return;
+    }
     let active = true;
-    void knowledgeApi.source(sourceId).then(({ id, isDerived = false, upstreamStale = false, origin = null }) => {
+    void knowledgeApi.source(sourceId).then((detail) => {
       if (!active) return;
-      setReadFailed(id !== sourceId);
-      if (id === sourceId) setRead({ id, isDerived, upstreamStale, origin });
+      setReadFailed(detail.id !== sourceId);
+      if (detail.id === sourceId) setRead(provenanceOf(detail));
     }).catch(() => { if (active) setReadFailed(true); });
     return () => { active = false; };
-  }, [sourceId, hasOrigin, generation]);
-  const provenance = read?.id === sourceId ? read : source;
+  }, [sourceId, needsRead, generation]);
+  const provenance = shared ? provenanceOf(shared) : needsRead && read?.id === sourceId ? read : source;
   const derived = isDerivedSource(provenance);
-  const waiting = !hasOrigin && read?.id !== sourceId && !readFailed;
+  const waiting = needsRead && !hasOrigin && read?.id !== sourceId && !readFailed;
   const [results, setResults] = useState<KeyResult[] | null>(null);
   const [error, setError] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -138,14 +166,14 @@ export function SourceEvidence({ baseId, source, onOpen, onOpenSource, onCount, 
     <section className="evidence-context" aria-label="Source details">
       <header className="evidence-source-heading">
         <SourceKindMark {...(derived ? sourceKindMeta("derived") : meta)} />
-        <div><h3>{source.title}</h3><span className="evidence-meta">{description}</span></div>
+        <div><h3>{title}</h3><span className="evidence-meta">{description}</span></div>
       </header>
-      {readFailed && <p role="status">Could not load source provenance. <button type="button" className="gx-link"
+      {needsRead && readFailed && <p role="status">Could not load source provenance. <button type="button" className="gx-link"
         onClick={() => setGeneration((value) => value + 1)}>Retry</button></p>}
       {!derived && results && <p>{results.length} {results.length === 1 ? "key result" : "key results"} backed by this source</p>}
     </section>
     {waiting ? <p role="status">Loading source details…</p>
-      : derived ? <DerivedCard key={String(provenance.origin?.runId ?? sourceId)} source={provenance} sourceTitle={source.title}
+      : derived ? <DerivedCard key={String(provenance.origin?.runId ?? sourceId)} source={provenance} sourceTitle={title}
         onOpen={onOpen} onOpenSource={onOpenSource} onNotify={onNotify} />
       : <section className="evidence-cited" aria-label="Source key results">
       <h3>Key results{results && <> <span className="evidence-count">({results.length})</span></>}</h3>

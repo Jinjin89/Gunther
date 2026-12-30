@@ -1,7 +1,7 @@
 import type {
   Artifact, ArtifactAudio, ArtifactConversationDetail, ArtifactTurnOut, ArtifactWork, ContentsSource, ConversationCitation, KnowledgeSession,
   KeyResult, KeyResultJob, LibraryContents, LibraryOverview, ModelMenu, OutputScope, OutputType,
-  SearchedHit, SessionMessage, SourceDigest, WebCaptureResult, WorkPlan,
+  SearchedHit, SessionMessage, SourceDetail, SourceDigest, SourceDigestState, TrashItem, WebCaptureResult, WorkPlan,
 } from "@gunther/contracts";
 import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -20,8 +20,12 @@ import { makeBase, makeSource, makeTrashItem } from "../test/fixtures";
 import { KnowledgeBaseWorkspace } from "./KnowledgeBaseWorkspace";
 
 vi.mock("../components/markdown/MarkdownEditor", () => ({
-  MarkdownEditor: ({ value, onChange, ariaLabel }: { value: string; onChange: (value: string) => void; ariaLabel: string }) =>
-    <textarea value={value} aria-label={ariaLabel} onChange={(event) => onChange(event.target.value)} />,
+  preloadMarkdownEditor: vi.fn(),
+  MarkdownEditor: ({ value, onChange, ariaLabel, disabled, onEscape }: import("../components/markdown/MarkdownEditor").MarkdownEditorProps) =>
+    <textarea value={value} aria-label={ariaLabel} disabled={disabled} onChange={(event) => onChange(event.target.value)}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && onEscape) { event.preventDefault(); onEscape(); }
+      }} />,
 }));
 vi.mock("../components/evidence/PdfViewer", () => ({
   default: ({ page }: { page?: number }) => <div data-testid="original-pdf" data-page={page} />,
@@ -60,6 +64,20 @@ const contents: LibraryContents = {
   ],
   placements: [{ sourceId: "s1", sectionId: "methods", position: 0 }, { sourceId: "s2", sectionId: "fieldwork", position: 0 }],
 };
+function sourceDetail(id: string, changes: Partial<SourceDetail> = {}): SourceDetail {
+  const row = contents.sources.find((item) => item.id === id);
+  return {
+    ...makeSource({ id, title: row?.title ?? id, kind: row?.kind ?? "note" }),
+    content: `Full text for ${row?.title ?? id}.`, contentHash: `hash-${id}`, assertions: [], webSnapshot: null, ...changes,
+  };
+}
+
+function pendingRequest<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: Error) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
+}
 const webCitation = (id: string, title: string, matches?: string): ConversationCitation => ({
   id, sourceTitle: title, url: `https://example.org/${id}`, kind: "web", sourceId: "",
   assertionId: null, quote: `A passage from ${title}.`, locator: "example.org", status: "provisional", confidence: 0,
@@ -72,9 +90,6 @@ const webHit = (citation: ConversationCitation): SearchedHit => ({
 });
 
 function mockNoteEvidence() {
-  vi.spyOn(knowledgeApi, "source").mockImplementation(async (id) => ({
-    ...makeSource({ id }), content: "", assertions: [], webSnapshot: null,
-  }));
   vi.spyOn(knowledgeApi, "sourceStructure").mockImplementation(async (sourceId, _offset, revision = "revision-1") => ({
     sourceId, revisionId: revision,
     processing: { state: "ready", jobId: null, revisionId: revision, warning: null },
@@ -295,9 +310,12 @@ function setup({ artifacts = [], conversations = [], wrapper }: {
   const onAdd = vi.fn();
   const onNotify = vi.fn();
   const onTrashed = vi.fn();
-  const view = render(<KnowledgeBaseWorkspace base={base} workspaceId={ws} onOpenSource={vi.fn()} onNotify={onNotify} onAdd={onAdd} onTrashed={onTrashed} />,
+  const onOpenSource = vi.fn();
+  const onNoteEditStateChange = vi.fn();
+  const view = render(<KnowledgeBaseWorkspace base={base} workspaceId={ws} onOpenSource={onOpenSource}
+    onNoteEditStateChange={onNoteEditStateChange} onNotify={onNotify} onAdd={onAdd} onTrashed={onTrashed} />,
     wrapper ? { wrapper } : undefined);
-  return { view, create, patch, workPatch, turn, artifacts, stored, storeWork, streamPlan, onAdd, onNotify, onTrashed };
+  return { view, create, patch, workPatch, turn, artifacts, stored, storeWork, streamPlan, onAdd, onNotify, onTrashed, onOpenSource, onNoteEditStateChange };
 }
 
 let workspaceBoxWidth: number | null;
@@ -348,6 +366,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(async () => Response.json([])));
   vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
   vi.spyOn(knowledgeApi, "contents").mockResolvedValue(contents);
+  vi.spyOn(knowledgeApi, "source").mockImplementation(async (id) => sourceDetail(id));
   vi.spyOn(knowledgeApi, "sessions").mockResolvedValue([originalSession, secondSession]);
   vi.spyOn(knowledgeApi, "session").mockImplementation(async (id) => id === secondSession.id ? secondSession : originalSession);
   vi.spyOn(knowledgeApi, "followAnswer").mockResolvedValue(null);
@@ -1518,7 +1537,7 @@ it.each([1280, 1024])("shows the stepped citation in the selected answer at %d p
   }
 });
 
-it("shares an imported URL across cards, opens its summary, and clears it on Trash", async () => {
+it("shares an imported URL across cards, opens the captured page and clears it on Trash", async () => {
   const user = userEvent.setup();
   const citation = webCitation("trial-page", "Trial web page");
   const hit = { ...webHit(citation), title: "Another result from the page", url: `${citation.url}#details` };
@@ -1548,8 +1567,24 @@ it("shares an imported URL across cards, opens its summary, and clears it on Tra
   expect(screen.getByRole("checkbox", { name: "Select Field notes" })).not.toBeChecked();
   expect(screen.getByRole("checkbox", { name: "Select Lab notes" })).toBeChecked();
 
+  const { snapshot } = capturedWeb(page, citation.url!);
+  vi.mocked(knowledgeApi.source).mockResolvedValueOnce(sourceDetail(page.id, {
+    title: page.title, kind: page.kind, webSnapshot: snapshot,
+    content: `# Web snapshot\n\nOriginal URL: ${snapshot.originalUrl}\nFinal URL: ${snapshot.finalUrl}\nCaptured at: ${at}\nHTTP status: 200\nContent type: text/html\nSnapshot ID: ${snapshot.assetId}\n\n## Captured content\n\nSaved text from the page.`,
+  }));
   await user.click(pane.getAllByRole("button", { name: "In library · Open" })[1]!);
-  expect(within(screen.getByRole("article", { name: "Source summary" })).getByRole("heading", { name: page.title })).toBeVisible();
+  const reader = within(screen.getByRole("article", { name: "Source reader" }));
+  expect(reader.getByRole("heading", { name: page.title })).toBeVisible();
+  expect(reader.getByText("Being read…")).toBeVisible();
+  expect(reader.getByText("Saved text from the page.")).toBeVisible();
+  const toggle = screen.getByRole("button", { name: "Details" });
+  expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await user.click(toggle);
+  expect(toggle).toHaveAttribute("aria-expanded", "true");
+  const details = within(reader.getByRole("region", { name: "Source details" }));
+  expect(details.getByText("example.org")).toBeVisible();
+  expect(details.getByText("HTTP 200 · text/html")).toBeVisible();
+  expect(details.getByRole("link", { name: "Download original" })).toHaveAttribute("download");
   await user.click(screen.getByRole("button", { name: "Back to chat" }));
   await user.click(screen.getByRole("button", { name: "Clear source selection" }));
   expect(screen.getByRole("checkbox", { name: `Select ${page.title}` })).toBeChecked();
@@ -1562,7 +1597,7 @@ it("shares an imported URL across cards, opens its summary, and clears it on Tra
   });
   await user.click(screen.getByRole("button", { name: `Actions for ${page.title}` }));
   await user.click(screen.getByRole("menuitem", { name: "Move to Trash" }));
-  expect(trash).toHaveBeenCalledExactlyOnceWith(page.id);
+  expect(trash).toHaveBeenCalledExactlyOnceWith(page.id, { workspaceId: ws });
   expect(await pane.findByRole("button", { name: "+ Add to library" })).toBeVisible();
   await waitFor(() => expect(knowledgeApi.session).toHaveBeenCalledTimes(detailsRead + 1));
   expect(pane.queryByRole("button", { name: /In library/ })).toBeNull();
@@ -1640,6 +1675,7 @@ it("handles workspace shortcuts and pauses them in the shortcut sheet", async ()
   await user.type(composer, "]");
   expect(composer).toHaveValue("]");
   expect(evidence.getByText("1 / 3")).toBeVisible();
+  await user.tab();
   const editable = document.createElement("div");
   editable.setAttribute("contenteditable", "plaintext-only");
   screen.getByRole("region", { name: "Library workspace" }).append(editable);
@@ -1790,9 +1826,9 @@ it("groups output citations, follows the visible section and steps through the s
 
   const scroller = reader.closest<HTMLElement>(".library-middle-page")!;
   const sections = reader.querySelectorAll<HTMLElement>("[data-section]");
-  vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue({ top: 0 } as DOMRect);
-  vi.spyOn(sections[0]!, "getBoundingClientRect").mockReturnValue({ bottom: -1 } as DOMRect);
-  vi.spyOn(sections[1]!, "getBoundingClientRect").mockReturnValue({ bottom: 100 } as DOMRect);
+  vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 600, 400));
+  vi.spyOn(sections[0]!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, -101, 600, 100));
+  vi.spyOn(sections[1]!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 600, 100));
   fireEvent.scroll(scroller);
   await user.click(pane.getByRole("button", { name: "This section" }));
   expect(pane.queryByRole("button", { name: "Inspect citation 1" })).toBeNull();
@@ -1896,10 +1932,12 @@ it("opens a source independently of scope and keeps the Chat draft and scroll po
   const check = await screen.findByRole("checkbox", { name: "Select Lab notes" });
 
   await user.click(check);
-  expect(screen.queryByRole("article", { name: "Source summary" })).toBeNull();
+  expect(screen.queryByRole("article", { name: "Source reader" })).toBeNull();
   await user.click(screen.getByRole("button", { name: /^Lab notes/ }));
-  expect(await screen.findByRole("article", { name: "Source summary" })).toBeVisible();
-  expect(screen.getByRole("button", { name: "Open full page" })).toBeVisible();
+  const reader = within(await screen.findByRole("article", { name: "Source reader" }));
+  expect(await reader.findByRole("region", { name: "Summary" })).toBeVisible();
+  expect(reader.getByRole("region", { name: "Full content" })).toHaveTextContent("Full text for Lab notes.");
+  expect(screen.queryByRole("button", { name: "Open full page" })).toBeNull();
   expect(check).not.toBeChecked();
   expect(draft).not.toBeVisible();
   chatScroll.scrollTop = 0;
@@ -1907,12 +1945,13 @@ it("opens a source independently of scope and keeps the Chat draft and scroll po
   expect(screen.getByRole("textbox", { name: "Message Gunther" })).toBe(draft);
   expect(draft).toHaveValue("A thought to keep");
   expect(chatScroll.scrollTop).toBe(128);
+  expect(check).not.toBeChecked();
 });
 
 it("shows a digest beside paper metadata, opens its cited revision, and brings its questions to Chat", async () => {
   const user = userEvent.setup();
   const send = mockAnswers();
-  const lab = { ...contents.sources[0]!, mediaType: "application/pdf" };
+  const lab = { ...contents.sources[0]!, kind: "paper" as const, mediaType: "application/pdf" };
   vi.mocked(knowledgeApi.contents).mockResolvedValue({ ...contents, sources: [lab, ...contents.sources.slice(1)] });
   const quote = "The gauge is emptied each morning.";
   const previous = { number: 2, blockId: "block-2", quote: "Rainfall is recorded daily.", locator: "Page 2" };
@@ -1933,9 +1972,11 @@ it("shows a digest beside paper metadata, opens its cited revision, and brings i
     sourceId: lab.id, revisionId: digest.revisionId, title: lab.title, authors: "A. Reader", year: 2024,
     doi: null, arxivId: null, abstract: "A paper about observation.", abstractBlockIds: [], outline: [], summaryMarkdown: "", copies: [],
   });
-  vi.spyOn(knowledgeApi, "source").mockResolvedValue({
-    ...makeSource({ id: lab.id, title: lab.title, kind: lab.kind }), content: quote, assertions: [], webSnapshot: null,
-  });
+  vi.mocked(knowledgeApi.source).mockResolvedValue(sourceDetail(lab.id, {
+    kind: lab.kind, content: "# Original file\n\nFile: report.pdf\n\n## Extracted content\n\nA calibrated instrument was used.",
+    asset: { id: "pdf", originalName: "report.pdf", contentHash: "paper-hash", mediaType: lab.mediaType, sizeBytes: 2048, downloadUrl: "/file", createdAt: at },
+  }));
+  vi.spyOn(knowledgeApi, "sourceDocument").mockRejectedValue(new Error("No canonical reading yet"));
   const structure = vi.spyOn(knowledgeApi, "sourceStructure").mockResolvedValue({
     sourceId: lab.id, revisionId: digest.revisionId, processing: { state: "ready", jobId: null, revisionId: digest.revisionId, warning: null },
     parser: null, nextOffset: null, blocks: [],
@@ -1944,13 +1985,27 @@ it("shows a digest beside paper metadata, opens its cited revision, and brings i
   await user.click(await screen.findByRole("checkbox", { name: "Select Field notes" }));
   const openSummary = () => user.click(screen.getByRole("button", { name: /^Lab notes/ }));
   await openSummary();
-  const summary = within(screen.getByRole("article", { name: "Source summary" }));
+  const summary = within(screen.getByRole("article", { name: "Source reader" }));
   expect(await summary.findByText(digest.overview)).toBeVisible();
+  expect(summary.getByRole("region", { name: "Summary" })).toBeVisible();
   expect(summary.getByText("Daily checks")).toBeVisible();
   expect(await summary.findByText("A paper about observation.")).toBeVisible();
+  expect(summary.getAllByRole("region", { name: "About this paper" })).toHaveLength(1);
+  expect(summary.getByRole("region", { name: "Full content" })).toHaveTextContent("A calibrated instrument was used.");
+  expect(summary.getByRole("link", { name: "Download" })).toHaveAttribute("download", "report.pdf");
+  expect(summary.getByRole("button", { name: "Read again" })).toBeEnabled();
+  await user.click(screen.getByRole("button", { name: "Details" }));
+  const details = within(summary.getByRole("region", { name: "Source details" }));
+  expect(details.getByText("report.pdf")).toBeVisible();
+  expect(details.getByText("Paper")).toBeVisible();
+  expect(details.getByText("paper-hash")).toBeVisible();
+  expect(knowledgeApi.source).toHaveBeenCalledExactlyOnceWith(lab.id, ws);
+  await user.click(summary.getByRole("button", { name: "View original" }));
+  const evidence = within(screen.getByRole("tabpanel", { name: "Evidence" }));
+  expect(await evidence.findByTestId("original-pdf")).toBeVisible();
+  expect(knowledgeApi.source).toHaveBeenCalledTimes(1);
   expect(summary.queryByRole("heading", { name: "To do" })).not.toBeInTheDocument();
   await user.click(summary.getByRole("button", { name: "Inspect citation 4" }));
-  const evidence = within(screen.getByRole("tabpanel", { name: "Evidence" }));
   expect(evidence.getByText(quote)).toBeVisible();
   expect(evidence.getByText("2 / 2")).toBeVisible();
   expect(evidence.getByText("[4]", { selector: ".gx-evidence-number" })).toBeVisible();
@@ -1973,6 +2028,448 @@ it("shows a digest beside paper metadata, opens its cited revision, and brings i
   }), expect.any(Function), expect.any(AbortSignal));
 });
 
+describe("Inline source reader", () => {
+  const reader = () => within(screen.getByRole("article", { name: "Source reader" }));
+  const openNote = async (user: ReturnType<typeof userEvent.setup>) => {
+    await user.click(await screen.findByRole("button", { name: /^Lab notes/ }));
+    await user.click(await screen.findByRole("button", { name: "Edit" }));
+    return reader().getByRole("textbox", { name: "Note text" });
+  };
+  const trashNote = async (user: ReturnType<typeof userEvent.setup>) => {
+    await user.click(screen.getByRole("button", { name: "Actions for Lab notes" }));
+    await user.click(screen.getByRole("menuitem", { name: "Move to Trash" }));
+  };
+
+  const citeFromChat = (sourceId: string) => {
+    vi.mocked(knowledgeApi.session).mockResolvedValue(chatWithEvidence([{
+      id: "citation", sourceId, sourceTitle: "Cited note", assertionId: null, quote: "A cited passage.",
+      locator: "Page 3", status: "verified", confidence: 1,
+    }]));
+  };
+
+  it.each(["s1", "outside"])("routes Open source from Evidence by library membership for %s", async (sourceId) => {
+    const user = userEvent.setup();
+    citeFromChat(sourceId);
+    const { onOpenSource } = setup();
+    await user.click(await screen.findByRole("button", { name: "Inspect citation 1" }));
+    const pane = within(screen.getByRole("tabpanel", { name: "Evidence" }));
+    await user.click(await pane.findByRole("button", { name: "Open source" }));
+    if (sourceId === "s1") {
+      expect(await reader().findByText("Full text for Lab notes.")).toBeVisible();
+      expect(onOpenSource).not.toHaveBeenCalled();
+    } else {
+      expect(onOpenSource).toHaveBeenCalledExactlyOnceWith(sourceId, ["s1", "s2", "s3"]);
+      expect(screen.queryByRole("article", { name: "Source reader" })).toBeNull();
+    }
+  });
+
+  it.each([true, false])("checks membership when Contents is unavailable and reuses a verified detail (member %s)", async (member) => {
+    const user = userEvent.setup();
+    citeFromChat("linked");
+    vi.mocked(knowledgeApi.contents).mockRejectedValue(new Error("Contents unavailable"));
+    const { onOpenSource } = setup();
+    await user.click(await screen.findByRole("button", { name: "Inspect citation 1" }));
+    const lookup = pendingRequest<SourceDetail>();
+    vi.mocked(knowledgeApi.source).mockClear().mockReturnValueOnce(lookup.promise);
+    await user.click(await screen.findByRole("button", { name: "Open source" }));
+    expect(knowledgeApi.source).toHaveBeenCalledExactlyOnceWith("linked", ws);
+    expect(screen.queryByRole("article", { name: "Source reader" })).toBeNull();
+    expect(onOpenSource).not.toHaveBeenCalled();
+    await act(async () => lookup.resolve(sourceDetail("linked", {
+      knowledgeBases: member ? [{ id: base.id, title: base.title }] : [],
+    })));
+    if (member) {
+      expect(reader().getByText("Full text for linked.")).toBeVisible();
+      expect(knowledgeApi.source).toHaveBeenCalledTimes(1);
+      expect(onOpenSource).not.toHaveBeenCalled();
+    } else {
+      expect(onOpenSource).toHaveBeenCalledExactlyOnceWith("linked", []);
+    }
+  });
+
+  it("ignores a delayed membership lookup after leaving the citation", async () => {
+    const user = userEvent.setup();
+    citeFromChat("linked");
+    vi.mocked(knowledgeApi.contents).mockReturnValue(pendingRequest<LibraryContents>().promise);
+    const { onOpenSource } = setup();
+    await user.click(await screen.findByRole("button", { name: "Inspect citation 1" }));
+    const lookup = pendingRequest<SourceDetail>();
+    vi.mocked(knowledgeApi.source).mockReturnValueOnce(lookup.promise);
+    await user.click(await screen.findByRole("button", { name: "Open source" }));
+    expect(knowledgeApi.source).toHaveLastReturnedWith(lookup.promise);
+    await user.keyboard("{Escape}");
+    await act(async () => lookup.resolve(sourceDetail("linked", { knowledgeBases: [] })));
+    expect(onOpenSource).not.toHaveBeenCalled();
+    expect(screen.getByRole("textbox", { name: "Message Gunther" })).toBeVisible();
+  });
+
+  it("shares a single detail with Evidence even before a newly imported row reaches Contents", async () => {
+    const user = userEvent.setup();
+    localStorage.setItem(`gunther:open-source:${base.id}`, "new");
+    vi.mocked(knowledgeApi.source).mockResolvedValue(sourceDetail("new", { title: "New import" }));
+    mockNoteEvidence();
+    vi.spyOn(knowledgeApi, "keyResults").mockResolvedValue([{
+      ...finding, evidence: [{ ...finding.evidence[0]!, sourceId: "new", sourceTitle: "New import" }],
+    }]);
+    const { onOpenSource } = setup();
+    expect(await screen.findByRole("heading", { name: "New import", level: 1 })).toBeVisible();
+    await user.click(screen.getByRole("tab", { name: /^Evidence/ }));
+    const pane = within(screen.getByRole("tabpanel", { name: "Evidence" }));
+    expect(await pane.findByRole("heading", { name: "New import" })).toBeVisible();
+    await user.click(await pane.findByRole("button", { name: /Field conditions changed/ }));
+    await user.click(pane.getByRole("button", { name: "Open source" }));
+    expect(reader().getByRole("heading", { name: "New import" })).toBeVisible();
+    expect(onOpenSource).not.toHaveBeenCalled();
+    expect(knowledgeApi.source).toHaveBeenCalledExactlyOnceWith("new", ws);
+  });
+
+  it("keeps Back focused and a pending digest write mounted across the first detail response", async () => {
+    const user = userEvent.setup();
+    const load = pendingRequest<SourceDetail>();
+    const write = pendingRequest<SourceDigestState>();
+    const ready: SourceDigestState = {
+      sourceId: "s1", state: "ready", stale: false, method: "analysis", error: null, offReason: null,
+      digest: {
+        sourceId: "s1", revisionId: "first", profile: "note", method: "analysis", engine: "Local", model: "Model",
+        suggestedTitle: null, overview: "Early summary", keyPoints: [], terms: [], openQuestions: [], actionItems: [],
+        markdown: "", updatedAt: at,
+      },
+    };
+    vi.mocked(knowledgeApi.source).mockReturnValueOnce(load.promise);
+    vi.mocked(knowledgeApi.sourceDigest).mockResolvedValue(ready);
+    vi.spyOn(knowledgeApi, "writeSourceDigest").mockReturnValue(write.promise);
+    setup();
+    await user.click(await screen.findByRole("button", { name: /^Lab notes/ }));
+    const back = screen.getByRole("button", { name: "Back to chat" });
+    const rewrite = await reader().findByRole("button", { name: "Write the summary again" });
+    await user.click(rewrite);
+    back.focus();
+    await act(async () => load.resolve(sourceDetail("s1")));
+    expect(back).toHaveFocus();
+    expect(reader().getByText("Full text for Lab notes.")).toBeVisible();
+    expect(rewrite).toBeVisible();
+    expect(rewrite).toBeDisabled();
+    expect(knowledgeApi.sourceDigest).toHaveBeenCalledExactlyOnceWith("s1", { workspaceId: ws });
+    await act(async () => write.resolve(ready));
+    expect(rewrite).toBeEnabled();
+    expect(knowledgeApi.sourceDigest).toHaveBeenCalledTimes(2);
+    expect(knowledgeApi.source).toHaveBeenCalledTimes(2);
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    expect(back).toBeVisible();
+    expect(rewrite).not.toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(rewrite).toBeVisible();
+    expect(knowledgeApi.sourceDigest).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps Edit, Preview, Cancel and Save in one bar and locks navigation during save", async () => {
+    const user = userEvent.setup();
+    const pending = pendingRequest<SourceDetail>();
+    const save = vi.spyOn(knowledgeApi, "updateSourceContent").mockReturnValue(pending.promise);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const { onNoteEditStateChange, onNotify } = setup();
+    await user.click(await screen.findByRole("button", { name: /^Lab notes/ }));
+    const filter = screen.getByRole("textbox", { name: "Filter contents" });
+    fireEvent.keyDown(filter, { key: "e", ctrlKey: true });
+    fireEvent.keyDown(filter, { key: "e" });
+    const page = workspaceElement().querySelector<HTMLElement>(".library-middle-page")!;
+    const bar = () => within(page.querySelector<HTMLElement>(".library-middle-bar")!);
+    await user.click(bar().getByRole("button", { name: "Edit" }));
+    expect(page.querySelectorAll(".library-middle-bar")).toHaveLength(1);
+    expect(within(page).queryByRole("toolbar")).toBeNull();
+    await user.click(bar().getByRole("button", { name: "Cancel" }));
+    expect(knowledgeApi.sourceDigest).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(window, { key: "e" });
+    await user.type(reader().getByRole("textbox", { name: "Note title" }), " revised");
+    fireEvent.change(reader().getByRole("textbox", { name: "Note text" }), { target: { value: "Changed content." } });
+    expect(onNoteEditStateChange).toHaveBeenLastCalledWith({ dirty: true, saving: false });
+    await user.click(bar().getByRole("button", { name: "Preview" }));
+    expect(reader().getByText("Changed content.")).toBeVisible();
+    await user.click(bar().getByRole("button", { name: "Write" }));
+    await user.click(bar().getByRole("button", { name: "Save" }));
+    expect(save).toHaveBeenCalledExactlyOnceWith("s1", {
+      title: "Lab notes revised", content: "Changed content.", expectedTitle: "Lab notes", expectedContentHash: "hash-s1",
+    }, { workspaceId: ws });
+    expect(onNoteEditStateChange).toHaveBeenLastCalledWith({ dirty: true, saving: true });
+    await user.click(bar().getByRole("button", { name: "Back to chat" }));
+    await user.click(screen.getByRole("button", { name: /^Field notes/ }));
+    expect(confirm).not.toHaveBeenCalled();
+    expect(reader().getByRole("textbox", { name: "Note text" })).toBeDisabled();
+    await act(async () => pending.resolve(sourceDetail("s1", {
+      title: "Lab notes revised", content: "Changed content.", contentHash: "revised",
+    })));
+    expect(reader().getByRole("heading", { name: "Lab notes revised" })).toBeVisible();
+    expect(reader().getByRole("region", { name: "Full content" })).toHaveTextContent("Changed content.");
+    expect(onNoteEditStateChange).toHaveBeenLastCalledWith({ dirty: false, saving: false });
+    expect(onNotify).toHaveBeenCalledWith("Note updated.");
+    expect(knowledgeApi.sourceDigest).toHaveBeenCalledTimes(2);
+    expect(knowledgeApi.source).toHaveBeenCalledTimes(1);
+  });
+
+  it("forwards a fresh snapshot for each keystroke while a note stays dirty", async () => {
+    const user = userEvent.setup();
+    const { onNoteEditStateChange } = setup();
+    const body = await openNote(user);
+    onNoteEditStateChange.mockClear();
+    await user.type(body, "xyz");
+    const snapshots = onNoteEditStateChange.mock.calls.map(([state]) => state);
+    expect(snapshots).toEqual(Array(3).fill({ dirty: true, saving: false }));
+    expect(new Set(snapshots).size).toBe(3);
+  });
+
+  it("leaves the inline note untouched by Save and Preview shortcuts in Filter contents", async () => {
+    const user = userEvent.setup();
+    const save = vi.spyOn(knowledgeApi, "updateSourceContent");
+    setup();
+    const body = await openNote(user);
+    fireEvent.change(body, { target: { value: "Draft in progress" } });
+    await user.click(screen.getByRole("textbox", { name: "Filter contents" }));
+    await user.keyboard("{Control>}se{/Control}");
+    expect(body).toBeVisible();
+    expect(body).toHaveValue("Draft in progress");
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("keeps the same note open and confirms once per attempt to leave a dirty draft", async () => {
+    const user = userEvent.setup();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const { onNoteEditStateChange } = setup();
+    const body = await openNote(user);
+    fireEvent.change(body, { target: { value: "My draft" } });
+    await user.click(screen.getByRole("button", { name: /^Lab notes/ }));
+    expect(confirm).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Back to chat" }));
+    await user.click(screen.getByRole("button", { name: /^Field notes/ }));
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(confirm).toHaveBeenCalledWith("Discard unsaved edits to this note?");
+    expect(body).toHaveValue("My draft");
+    expect(body).toBeVisible();
+    confirm.mockReturnValue(true);
+    await user.click(screen.getByRole("button", { name: /^Field notes/ }));
+    expect(confirm).toHaveBeenCalledTimes(3);
+    expect(await reader().findByText("Full text for Field notes.")).toBeVisible();
+    expect(onNoteEditStateChange).toHaveBeenLastCalledWith({ dirty: false, saving: false });
+    await user.click(screen.getByRole("button", { name: "Back to chat" }));
+    expect(confirm).toHaveBeenCalledTimes(3);
+  });
+
+  it("closes Evidence detail before Escape reaches the note editor and releases a dirty guard on unmount", async () => {
+    const user = userEvent.setup();
+    mockNoteEvidence();
+    vi.spyOn(knowledgeApi, "keyResults").mockResolvedValue([finding]);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const { view, onNoteEditStateChange } = setup();
+    const body = await openNote(user);
+    fireEvent.change(body, { target: { value: "My draft" } });
+    await user.click(screen.getByRole("tab", { name: /^Evidence/ }));
+    const pane = within(screen.getByRole("tabpanel", { name: "Evidence" }));
+    const result = await pane.findByRole("button", { name: /Field conditions changed/ });
+    expect(knowledgeApi.source).toHaveBeenCalledExactlyOnceWith("s1", ws);
+    await user.click(result);
+    expect(pane.getByText("The air warmed after noon.")).toBeVisible();
+    await user.keyboard("{Control>}e{/Control}");
+    expect(reader().getByText("My draft")).toBeVisible();
+    await user.keyboard("{Control>}e{/Control}");
+    const writing = reader().getByRole("textbox", { name: "Note text" });
+    fireEvent.keyDown(writing, { key: "Escape" });
+    expect(await pane.findByRole("button", { name: /Field conditions changed/ })).toBeVisible();
+    expect(confirm).not.toHaveBeenCalled();
+    expect(writing).toHaveValue("My draft");
+    fireEvent.keyDown(writing, { key: "Escape" });
+    expect(confirm).toHaveBeenCalledTimes(1);
+    view.unmount();
+    expect(onNoteEditStateChange).toHaveBeenLastCalledWith({ dirty: false, saving: false });
+  });
+
+  it("leaves shortcuts and Escape to the open drawer on narrow screens", async () => {
+    const user = userEvent.setup();
+    resizeWindow(778, 568);
+    localStorage.setItem(`gunther:open-source:${base.id}`, "s1");
+    setup();
+    await screen.findByRole("button", { name: "Edit" });
+    await user.click(screen.getByRole("button", { name: "Expand Evidence" }));
+    await user.keyboard("e{Control>}e{/Control}");
+    expect(reader().queryByRole("textbox", { name: "Note text" })).toBeNull();
+    await user.keyboard("{Escape}");
+    await user.keyboard("{Control>}e{/Control}");
+    const body = reader().getByRole("textbox", { name: "Note text" });
+    await user.click(screen.getByRole("button", { name: "Expand Library" }));
+    await user.keyboard("{Control>}e{/Control}");
+    expect(body).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(body).toBeVisible();
+    expect(screen.getByRole("button", { name: "Expand Library" })).toHaveAttribute("aria-expanded", "false");
+    await user.keyboard("{Escape}");
+    expect(screen.getByRole("button", { name: "Edit" })).toBeVisible();
+  });
+
+  it("blocks rename while editing and returns to Chat only after confirmed Trash succeeds", async () => {
+    const user = userEvent.setup();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    const entry = makeTrashItem({ id: "s1", title: "Lab notes", sourceKind: "note" });
+    const trash = vi.spyOn(knowledgeApi, "trashSource").mockResolvedValue(entry);
+    const { onTrashed, onNoteEditStateChange } = setup();
+    const body = await openNote(user);
+    fireEvent.change(body, { target: { value: "My draft" } });
+    fireEvent.keyDown(screen.getByRole("button", { name: /^Lab notes/ }), { key: "F2" });
+    expect(screen.queryByLabelText("Source name")).toBeNull();
+    await trashNote(user);
+    expect(trash).not.toHaveBeenCalled();
+    expect(body).toBeVisible();
+    await trashNote(user);
+    expect(trash).toHaveBeenCalledExactlyOnceWith("s1", { workspaceId: ws });
+    expect(onTrashed).toHaveBeenCalledExactlyOnceWith(entry, undefined, ws);
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("textbox", { name: "Message Gunther" })).toBeVisible();
+    expect(onNoteEditStateChange).toHaveBeenLastCalledWith({ dirty: false, saving: false });
+  });
+
+  it("locks Edit and Restore during Trash and leaves a reopened reader in its new session", async () => {
+    const user = userEvent.setup();
+    const move = pendingRequest<TrashItem>();
+    vi.spyOn(knowledgeApi, "trashSource").mockReturnValue(move.promise);
+    setup();
+    await user.click(await screen.findByRole("button", { name: /^Lab notes/ }));
+    await trashNote(user);
+    expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+    await user.keyboard("e{Control>}e{/Control}");
+    expect(reader().queryByRole("textbox", { name: "Note text" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: /^Field notes/ }));
+    vi.mocked(knowledgeApi.source).mockResolvedValue(sourceDetail("s1", { trashedAt: at }));
+    await user.click(screen.getByRole("button", { name: /^Lab notes/ }));
+    expect(reader().getByRole("button", { name: "Restore" })).toBeDisabled();
+    await act(async () => move.resolve(makeTrashItem({ id: "s1" })));
+    expect(reader().getByRole("button", { name: "Restore" })).toBeEnabled();
+  });
+
+  it("preserves another note's later draft when an earlier Trash request completes", async () => {
+    const user = userEvent.setup();
+    const move = pendingRequest<TrashItem>();
+    vi.spyOn(knowledgeApi, "trashSource").mockReturnValue(move.promise);
+    const { onNoteEditStateChange, onTrashed } = setup();
+    await user.click(await screen.findByRole("button", { name: /^Lab notes/ }));
+    await trashNote(user);
+    await user.click(screen.getByRole("button", { name: /^Field notes/ }));
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const body = reader().getByRole("textbox", { name: "Note text" });
+    fireEvent.change(body, { target: { value: "Later draft" } });
+    const entry = makeTrashItem({ id: "s1" });
+    await act(async () => move.resolve(entry));
+    expect(onTrashed).toHaveBeenCalledExactlyOnceWith(entry, undefined, ws);
+    expect(body).toBeVisible();
+    expect(body).toHaveValue("Later draft");
+    expect(onNoteEditStateChange).toHaveBeenLastCalledWith({ dirty: true, saving: false });
+  });
+
+  it("binds a late Trash result to its original workspace without closing the new reader", async () => {
+    const user = userEvent.setup();
+    const move = pendingRequest<TrashItem>();
+    vi.spyOn(knowledgeApi, "trashSource").mockReturnValue(move.promise);
+    const { view, onAdd, onNotify, onTrashed, onOpenSource } = setup();
+    await user.click(await screen.findByRole("button", { name: /^Lab notes/ }));
+    await trashNote(user);
+    vi.mocked(knowledgeApi.source).mockResolvedValue(sourceDetail("s1", { content: "Different workspace." }));
+    view.rerender(<KnowledgeBaseWorkspace base={base} workspaceId="other" onOpenSource={onOpenSource}
+      onAdd={onAdd} onNotify={onNotify} onTrashed={onTrashed} />);
+    expect(await screen.findByText("Different workspace.")).toBeVisible();
+    const entry = makeTrashItem({ id: "s1" });
+    await act(async () => move.resolve(entry));
+    expect(onTrashed).toHaveBeenCalledExactlyOnceWith(entry, undefined, ws);
+    expect(reader().getByText("Different workspace.")).toBeVisible();
+  });
+
+  it("freezes a confirmed draft during Trash and restores its guard if the move fails", async () => {
+    const user = userEvent.setup();
+    const move = pendingRequest<TrashItem>();
+    vi.spyOn(knowledgeApi, "trashSource").mockReturnValue(move.promise);
+    const save = vi.spyOn(knowledgeApi, "updateSourceContent");
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(true).mockReturnValue(false);
+    const { onNoteEditStateChange } = setup();
+    fireEvent.change(await openNote(user), { target: { value: "Keep on failure" } });
+    await trashNote(user);
+    expect(reader().getByText("Moving to Trash…")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    await user.keyboard("{Control>}se{/Control}");
+    expect(save).not.toHaveBeenCalled();
+    await act(async () => move.reject(new Error("Could not move the note.")));
+    expect(onNoteEditStateChange).toHaveBeenLastCalledWith({ dirty: true, saving: false });
+    await user.click(screen.getByRole("button", { name: "Back to chat" }));
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(reader().getByRole("textbox", { name: "Note text" })).toHaveValue("Keep on failure");
+  });
+
+  it("offers Retry on a failed load and a quiet message for a missing source", async () => {
+    const user = userEvent.setup();
+    vi.mocked(knowledgeApi.source).mockRejectedValueOnce(new Error("Temporarily offline"));
+    setup();
+    await user.click(await screen.findByRole("button", { name: /^Lab notes/ }));
+    expect(reader().getByRole("alert")).toHaveTextContent("Temporarily offline");
+    expect(reader().getByRole("button", { name: "Retry" })).toBeEnabled();
+    await user.click(screen.getByRole("tab", { name: /^Evidence/ }));
+    const pane = within(screen.getByRole("tabpanel", { name: "Evidence" }));
+    expect(pane.getByRole("alert")).toHaveTextContent("Temporarily offline");
+    expect(pane.queryByText("Loading evidence…")).toBeNull();
+    await user.click(pane.getByRole("button", { name: "Retry" }));
+    expect(await reader().findByText("Full text for Lab notes.")).toBeVisible();
+    expect(await pane.findByRole("heading", { name: "Lab notes" })).toBeVisible();
+    expect(knowledgeApi.source).toHaveBeenCalledTimes(2);
+    vi.mocked(knowledgeApi.source).mockRejectedValueOnce(new ApiRequestError("Missing", 404));
+    await user.click(screen.getByRole("button", { name: /^Field notes/ }));
+    expect(reader().getByText("Source unavailable.")).toBeVisible();
+    expect(pane.getByText("Source unavailable.")).toBeVisible();
+    expect(pane.queryByText("Loading evidence…")).toBeNull();
+    expect(reader().queryByRole("alert")).toBeNull();
+    expect(reader().queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  it("restores a trashed source and refreshes the body in place", async () => {
+    const user = userEvent.setup();
+    vi.mocked(knowledgeApi.source).mockResolvedValueOnce(sourceDetail("s1", { trashedAt: at }));
+    const restore = vi.spyOn(knowledgeApi, "restoreFromTrash").mockResolvedValue(makeTrashItem({ id: "s1", sourceKind: "note" }));
+    const { onNotify } = setup();
+    await user.click(await screen.findByRole("button", { name: /^Lab notes/ }));
+    expect(reader().getByRole("status")).toHaveTextContent("This source is in Trash");
+    expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+    await user.click(screen.getByRole("tab", { name: /^Evidence/ }));
+    const pane = within(screen.getByRole("tabpanel", { name: "Evidence" }));
+    expect(pane.getByText("This source is in Trash.")).toBeVisible();
+    expect(pane.queryByText("Loading evidence…")).toBeNull();
+    const events = vi.fn();
+    for (const name of ["gunther:inbox-updated", "gunther:trash-updated", "gunther:sources-updated"]) {
+      window.addEventListener(name, events, { once: true });
+    }
+    await user.click(reader().getByRole("button", { name: "Restore" }));
+    expect(restore).toHaveBeenCalledExactlyOnceWith("source", "s1", { workspaceId: ws });
+    expect(await reader().findByText("Full text for Lab notes.")).toBeVisible();
+    expect(onNotify).toHaveBeenCalledWith("Restored from Trash.");
+    expect(events).toHaveBeenCalledTimes(3);
+    expect(events).toHaveBeenCalledWith(expect.objectContaining({ detail: { refreshedSourceId: "s1" } }));
+    expect(knowledgeApi.source).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows the compact row immediately, ignores a stale response and resets scroll only on source changes", async () => {
+    const user = userEvent.setup();
+    const pending = pendingRequest<SourceDetail>();
+    vi.mocked(knowledgeApi.source).mockReturnValueOnce(pending.promise);
+    setup();
+    await user.click(await screen.findByRole("button", { name: /^Lab notes/ }));
+    expect(reader().getByRole("heading", { name: "Lab notes" })).toBeVisible();
+    expect(reader().getByRole("region", { name: "Summary" })).toBeVisible();
+    expect(reader().getByLabelText("Opening source")).toBeVisible();
+    const page = workspaceElement().querySelector<HTMLElement>(".library-middle-page")!;
+    page.scrollTop = 210;
+    await user.click(screen.getByRole("button", { name: /^Field notes/ }));
+    expect(page.scrollTop).toBe(0);
+    expect(await reader().findByText("Full text for Field notes.")).toBeVisible();
+    page.scrollTop = 145;
+    await act(async () => pending.resolve(sourceDetail("s1")));
+    await user.click(screen.getByRole("button", { name: /^Field notes/ }));
+    expect(reader().queryByText("Full text for Lab notes.")).toBeNull();
+    expect(reader().getByText("Full text for Field notes.")).toBeVisible();
+    expect(page.scrollTop).toBe(145);
+  });
+});
+
 it("keeps an unsaved document edit until leaving is confirmed", async () => {
   const user = userEvent.setup();
   const ask = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
@@ -1987,7 +2484,7 @@ it("keeps an unsaved document edit until leaving is confirmed", async () => {
   expect((editor as HTMLTextAreaElement).value).toContain("A new detail.");
   await user.click(screen.getByRole("button", { name: /^Lab notes/ }));
   expect(ask).toHaveBeenCalledTimes(2);
-  expect(screen.getByRole("article", { name: "Source summary" })).toBeVisible();
+  expect(screen.getByRole("article", { name: "Source reader" })).toBeVisible();
   expect(editor).not.toBeInTheDocument();
 });
 
@@ -3311,7 +3808,7 @@ it.each(["Chat", "Source", "Output"])("places a single workspace panel strip abo
     await user.click(screen.getByRole("button", { name: "Expand Library" }));
     const sources = within(await screen.findByRole("region", { name: "Sources" }));
     await user.click(await sources.findByRole("button", { name: /^Lab notes/ }));
-    expect(await screen.findByRole("article", { name: "Source summary" })).toBeVisible();
+    expect(await screen.findByRole("article", { name: "Source reader" })).toBeVisible();
   } else if (view === "Output") {
     await user.click(screen.getByRole("button", { name: "Expand Studio" }));
     await user.click(await screen.findByRole("button", { name: /Field findings Report Version 1/ }));

@@ -1,6 +1,6 @@
 import type { ConversationCitation, ContentBlock, SourceDetail } from "@gunther/contracts";
 import { ArrowLeft, ArrowUpLeft, ArrowUpRight, ChevronLeft, ChevronRight, Globe2, Rss } from "lucide-react";
-import { createContext, lazy, Suspense, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, lazy, Suspense, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { knowledgeApi, sourceAssetUrl } from "../../api";
 import { hostOf } from "../../items/sourceContent";
 import { evidenceLocator, sourceKindMeta, SourceKindMark } from "../../pages/EvidencePrimitives";
@@ -204,9 +204,11 @@ function PassagePicker({ passages, selectedId, onPassage }: {
 }
 
 /** A citation's shared passage or original viewer, optionally within a source list. */
-export function EvidenceDetail({ citation, index, passages, onPassage, onOpenSource, headerAction, onBack,
+export function EvidenceDetail({ citation, sourceDetail, workspaceId, index, passages, onPassage, onOpenSource, headerAction, onBack,
   position, total, onPrevious, onNext, webImports, onNotify }: {
   citation: ConversationCitation;
+  sourceDetail?: SourceDetail | null | undefined;
+  workspaceId?: string | null | undefined;
   index?: number | undefined;
   passages?: readonly ConversationCitation[] | undefined;
   onPassage?: ((index: number) => void) | undefined;
@@ -223,18 +225,21 @@ export function EvidenceDetail({ citation, index, passages, onPassage, onOpenSou
   const kind = citationKind(citation);
   const run = kind === "run";
   const sourceId = kind === "library" ? citation.sourceId : null;
-  const [read, setRead] = useState<{ id: string; source: SourceDetail | null }>();
+  const shared = sourceId !== null && sourceDetail?.id === sourceId ? sourceDetail : null;
+  const requestedId = shared ? null : sourceId;
+  const request = useMemo(() => ({ id: requestedId, workspaceId: workspaceId ?? undefined }), [requestedId, workspaceId]);
+  const [read, setRead] = useState<{ request: typeof request; source: SourceDetail | null }>();
   useEffect(() => {
-    if (sourceId === null) return;
+    if (request.id === null) return;
     let active = true;
-    void knowledgeApi.source(sourceId).then(
-      (source) => { if (active) setRead({ id: sourceId, source }); },
-      () => { if (active) setRead({ id: sourceId, source: null }); },
-    );
+    const publish = (source: SourceDetail | null) => {
+      if (active) setRead({ request, source: source?.id === request.id ? source : null });
+    };
+    void knowledgeApi.source(request.id, request.workspaceId).then(publish, () => publish(null));
     return () => { active = false; };
-  }, [sourceId]);
-  const loaded = read?.id === sourceId ? read : undefined;
-  const source = loaded?.source ?? null;
+  }, [request]);
+  const loaded = read?.request === request ? read : undefined;
+  const source = shared ?? loaded?.source ?? null;
   const mark = sourceKindMeta(kind !== "library" ? kind : source && isDerivedSource(source) ? "derived" : source?.kind);
   const locator = locatorOf(citation);
   const label = kind === "web" && citation.sourceOrigin === "web_supplement" ? "Web supplement" : mark.kindLabel;

@@ -1,4 +1,4 @@
-import type { Artifact, ContentsSource, ConversationBriefInput, ConversationCitation, KnowledgeSession, SessionMessage } from "@gunther/contracts";
+import type { Artifact, ContentsSource, ConversationBriefInput, ConversationCitation, KnowledgeSession, SessionMessage, SourceDetail } from "@gunther/contracts";
 import { useMemo, useRef, useState } from "react";
 import { EvidenceDetail, ShowInAnswerButton } from "../components/evidence/EvidenceDetail";
 import { citationKind, isExternalCitation, isRunCitation, runCitationLabel } from "../components/evidence/citationKind";
@@ -10,7 +10,7 @@ import { BriefPanel, type BriefCitation } from "./ConversationBrief";
 import { claimVerdict, citationMeta, CoverageMeter, evidenceClaims, EvidenceDisclosure, SourceKindMark, StepTimeline } from "./EvidencePrimitives";
 import { CitedHeader, SearchEvidence } from "./EvidenceSearch";
 import { OutputEvidence } from "./OutputEvidence";
-import { SourceEvidence } from "./SourceEvidence";
+import { SourceEvidence, UnavailableSourceEvidence } from "./SourceEvidence";
 import { useImportWebFind, webFindOf } from "./useImportWebFind";
 import "./evidencePane.css";
 
@@ -78,7 +78,8 @@ function answerCoverage(message: SessionMessage) {
 }
 
 export function EvidencePane({ session, selected, chatVisible, sources, selectedSourceIds, allSelected, webEnabled, onFocusSources, detail,
-  output, partInView, baseId, workspaceId, sourceId, onSourceCount, brief, traceEnabled, onOpenTrace, onNotify,
+  output, partInView, baseId, workspaceId, sourceId, sourceDetail, sourceLoading, sourceError, sourceNotFound, onRetrySource,
+  onSourceCount, brief, traceEnabled, onOpenTrace, onNotify,
   onOpen, onStep, onBack, onOpenSource, onOpenLibrarySource }: {
   session: KnowledgeSession | null;
   selected: SessionMessage | null;
@@ -94,6 +95,11 @@ export function EvidencePane({ session, selected, chatVisible, sources, selected
   baseId?: string;
   workspaceId?: string | null;
   sourceId?: string | null;
+  sourceDetail?: SourceDetail | null;
+  sourceLoading?: boolean;
+  sourceError?: string | null;
+  sourceNotFound?: boolean;
+  onRetrySource?: (() => void) | undefined;
   onSourceCount: (id: string, count: number) => void;
   brief?: {
     updating: boolean;
@@ -172,6 +178,7 @@ export function EvidencePane({ session, selected, chatVisible, sources, selected
   const citation = saved && isExternalCitation(saved)
     ? savedCitations.find((item) => item.id === saved.id && identity(item) === identity(saved)) ?? saved : saved;
   if (detail && citation) return <EvidenceDetail citation={citation} index={sourceId && citation.ref != null ? citation.ref - 1 : detail.index}
+    sourceDetail={sourceDetail?.id === citation.sourceId ? sourceDetail : undefined} workspaceId={workspaceId ?? undefined}
     passages={detail.passageSelector ? detail.citations : undefined} onPassage={detail.passageSelector ? onStep : undefined}
     onBack={onBack} position={detail.index} total={detail.citations.length}
     onPrevious={detail.index > 0 ? () => onStep(detail.index - 1) : undefined}
@@ -179,10 +186,25 @@ export function EvidencePane({ session, selected, chatVisible, sources, selected
     onOpenSource={onOpenSource} webImports={imports} onNotify={onNotify} />;
 
   if (output) return <OutputEvidence key={output.id} artifact={output} sources={sources} partInView={partInView ?? null} imports={imports} onOpen={onOpen} />;
-  const source = sourceId ? sources.find((item) => item.id === sourceId) : undefined;
-  if (source && baseId) return <SourceEvidence key={`${baseId}:${source.id}`} baseId={baseId} source={source}
-    onCount={onSourceCount} onOpen={onOpen} onOpenSource={onOpenSource} onNotify={onNotify} />;
-  if (!chatVisible) return <div className="evidence-overview evidence-bands" aria-label="Evidence overview"><p>Loading evidence…</p></div>;
+  const loadingEvidence = <div className="evidence-overview evidence-bands" aria-label="Evidence overview"><p>Loading evidence…</p></div>;
+  if (sourceId) {
+    const shared = sourceDetail?.id === sourceId ? sourceDetail : undefined;
+    const missing = !shared && sourceNotFound;
+    const error = shared || missing ? null : sourceError;
+    if (!shared && !missing && !error && sourceLoading) return loadingEvidence;
+
+    // A new import can reach the reader before the next Contents response.
+    const source = sources.find((item) => item.id === sourceId) ?? (shared && {
+      id: shared.id, kind: shared.kind, title: shared.title, year: null, pages: null,
+    });
+    if (shared?.trashedAt || missing || error || !source || !baseId) {
+      return <UnavailableSourceEvidence sourceId={sourceId} onCount={onSourceCount} trashed={Boolean(shared?.trashedAt)}
+        error={error} onRetry={onRetrySource} />;
+    }
+    return <SourceEvidence key={`${baseId}:${source.id}`} baseId={baseId}
+      source={source} sourceDetail={shared} onCount={onSourceCount} onOpen={onOpen} onOpenSource={onOpenSource} onNotify={onNotify} />;
+  }
+  if (!chatVisible) return loadingEvidence;
   const pendingBrief = session && pendingBriefs.get(session.id);
   const briefPanel = session && brief && <BriefPanel key={session.id}
     brief={pendingBrief ? { edited: [], error: null, ...session.brief, ...pendingBrief } : session.brief}

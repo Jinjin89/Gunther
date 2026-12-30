@@ -1,12 +1,16 @@
 import type { Assertion, NotebookNote, SourceDetail, SourceStructure } from "@gunther/contracts";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useRef } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiRequestError } from "../api";
 import type { MarkdownEditorProps } from "../components/markdown/MarkdownEditor";
 import { KEY_RESULTS_CHANGED_EVENT } from "../keyResults/events";
 import { makeBase, makeTrashItem } from "../test/fixtures";
 import { ItemPage, type ItemPageProps } from "./ItemPage";
+import { useNoteEditor } from "./LibraryNoteEditor";
+import { AnalysisNotice, SourceContent, useSourceReading } from "./SourceReading";
+import { announceSourceRefreshed, useSourceDetail, type UseSourceDetailOptions } from "./useSourceDetail";
 
 const api = vi.hoisted(() => ({
   workspaceBootstrap: vi.fn(),
@@ -44,9 +48,9 @@ vi.mock("../components/markdown/MarkdownEditor", () => ({
     <textarea aria-label={ariaLabel} value={value} disabled={disabled} maxLength={maxLength}
       onChange={(event) => onChange(event.target.value)}
       onKeyDown={(event) => {
-        if (event.key === "Escape") {
+        if (event.key === "Escape" && onEscape) {
           event.preventDefault();
-          onEscape?.();
+          onEscape();
         }
       }}
     />
@@ -54,6 +58,12 @@ vi.mock("../components/markdown/MarkdownEditor", () => ({
 }));
 
 const bases = [makeBase({ id: "biology", title: "Biology" }), makeBase({ id: "computing", title: "Computing", color: "blue" })];
+
+function pendingSource() {
+  let resolve!: (value: SourceDetail) => void;
+  const promise = new Promise<SourceDetail>((done) => { resolve = done; });
+  return { promise, resolve };
+}
 
 const source = (overrides: Partial<SourceDetail> = {}): SourceDetail => ({
   id: "src_1",
@@ -135,6 +145,167 @@ beforeEach(() => {
   api.updateSourceAssertionStatuses.mockResolvedValue([]);
 });
 
+describe("shared source detail", () => {
+  it("stays idle without a source and syncs matching initial detail without fetching", async () => {
+    const initial = source();
+    const initialProps: UseSourceDetailOptions = { sourceId: null, initial };
+    const { result, rerender } = renderHook(useSourceDetail, { initialProps });
+    expect(result.current).toMatchObject({ source: null, loading: false, error: null, notFound: false });
+    expect(await result.current.refresh()).toBeNull();
+    result.current.retry();
+    window.dispatchEvent(new Event("gunther:sources-updated"));
+    rerender({ sourceId: initial.id, initial });
+    expect(result.current.source).toBe(initial);
+    const changed = source({ title: "New title" });
+    rerender({ sourceId: initial.id, initial: changed });
+    expect(result.current.source).toBe(changed);
+    expect(api.source).not.toHaveBeenCalled();
+  });
+
+  it("hides old content immediately and rejects delayed results across sources, revisits and workspaces", async () => {
+    const first = pendingSource();
+    const second = pendingSource();
+    const revisit = pendingSource();
+    const otherWorkspace = pendingSource();
+    for (const request of [first, second, revisit, otherWorkspace]) api.source.mockReturnValueOnce(request.promise);
+    const initial = source({ id: "a" });
+    const options: UseSourceDetailOptions = { sourceId: "a", workspaceId: "one", initial };
+    const renders: Array<string | null> = [];
+    const { result, rerender } = renderHook((props: UseSourceDetailOptions) => {
+      const detail = useSourceDetail(props);
+      renders.push(detail.source?.title ?? null);
+      return detail;
+    }, { initialProps: options });
+    const old = result.current;
+    act(() => { void old.refresh(); });
+    renders.length = 0;
+    rerender({ ...options, sourceId: "b" });
+    rerender({ sourceId: "a", workspaceId: "one" });
+    expect(renders.every((title) => title === null)).toBe(true);
+    expect(result.current.loading).toBe(true);
+    const reopened = source({ id: "a", title: "Reopened" });
+    await act(async () => { revisit.resolve(reopened); });
+    await act(async () => {
+      second.resolve(source({ id: "b" }));
+      first.resolve(initial);
+      old.setSource(initial);
+    });
+    expect(result.current.source).toBe(reopened);
+    rerender({ sourceId: "a", workspaceId: "two" });
+    expect(result.current.source).toBeNull();
+    expect(api.source).toHaveBeenLastCalledWith("a", "two");
+    const moved = source({ id: "a", title: "Other workspace" });
+    await act(async () => { otherWorkspace.resolve(moved); });
+    expect(result.current.source).toBe(moved);
+  });
+
+  it("distinguishes missing sources, clears errors on retry and recovers", async () => {
+    const recovered = pendingSource();
+    api.source.mockRejectedValueOnce(new ApiRequestError("Gone", 404))
+      .mockRejectedValueOnce("unavailable").mockReturnValueOnce(recovered.promise);
+    const { result } = renderHook(() => useSourceDetail({ sourceId: "src_1", workspaceId: null }));
+    await waitFor(() => expect(result.current.notFound).toBe(true));
+    expect(result.current).toMatchObject({ source: null, loading: false, error: "Gone" });
+    expect(api.source).toHaveBeenCalledWith("src_1", undefined);
+    await act(async () => { result.current.retry(); });
+    expect(result.current).toMatchObject({ error: "This source could not be opened.", notFound: false });
+    act(() => result.current.retry());
+    expect(result.current).toMatchObject({ loading: true, error: null, notFound: false });
+    const next = source();
+    await act(async () => { recovered.resolve(next); });
+    expect(result.current.source).toBe(next);
+  });
+
+  it("revalidates renames outside editing and protects newer commits from refreshes", async () => {
+    const initial = source();
+    const renamed = source({ title: "Renamed" });
+    const delayed = pendingSource();
+    api.source.mockResolvedValueOnce(renamed).mockReturnValueOnce(delayed.promise);
+    const { result, rerender } = renderHook((editing) => useSourceDetail({
+      sourceId: initial.id, workspaceId: "one", initial, editing,
+    }), { initialProps: false });
+    const refresh = result.current.refresh;
+    await act(async () => { window.dispatchEvent(new Event("gunther:sources-updated")); });
+    expect(result.current.source).toBe(renamed);
+    expect(result.current.refresh).toBe(refresh);
+    act(() => { void refresh(); });
+    act(() => result.current.setSource((current) => current && { ...current, title: "Saved" }));
+    await act(async () => { delayed.resolve(renamed); });
+    expect(result.current.source?.title).toBe("Saved");
+    rerender(true);
+    window.dispatchEvent(new Event("gunther:sources-updated"));
+    act(() => result.current.setSource(source({ title: "Committed in the editor" })));
+    rerender(false);
+    expect(api.source).toHaveBeenCalledTimes(2);
+  });
+
+  it("announces a direct refresh without fetching the same source twice", async () => {
+    const initial = source();
+    api.source.mockResolvedValue(source({ title: "Refreshed" }));
+    const { result } = renderHook(() => useSourceDetail({ sourceId: initial.id, initial }));
+    const listener = vi.fn();
+    window.addEventListener("gunther:sources-updated", listener, { once: true });
+    await act(async () => {
+      await result.current.refresh();
+      announceSourceRefreshed(initial.id);
+    });
+    expect(listener).toHaveBeenCalledWith(expect.objectContaining({ detail: { refreshedSourceId: initial.id } }));
+    expect(api.source).toHaveBeenCalledOnce();
+    expect(result.current.source?.title).toBe("Refreshed");
+    await act(async () => { announceSourceRefreshed("another"); });
+    expect(api.source).toHaveBeenCalledTimes(2);
+  });
+
+  it("discards a pending poll on edit and revalidates immediately after Cancel", async () => {
+    vi.useFakeTimers();
+    try {
+      const initial = source({ recordingDurationPending: true });
+      const delayed = pendingSource();
+      const done = source({ recordingDurationPending: false });
+      api.source.mockReturnValueOnce(delayed.promise).mockResolvedValueOnce(done);
+      const { result, rerender } = renderHook((editing) => useSourceDetail({ sourceId: initial.id, initial, editing }), { initialProps: false });
+      await act(async () => { vi.advanceTimersByTime(2_500); });
+      rerender(true);
+      await act(async () => { delayed.resolve(source({ title: "Out of date" })); });
+      expect(result.current.source).toBe(initial);
+      await act(async () => { rerender(false); });
+      expect(result.current.source).toBe(done);
+      expect(api.source).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("polls serially through transient errors and announces an assertion count change once", async () => {
+    vi.useFakeTimers();
+    const inboxChanged = vi.fn();
+    window.addEventListener("gunther:inbox-updated", inboxChanged);
+    try {
+      const initial = source({ analysis: { state: "queued", jobId: "job", error: null } });
+      const delayed = pendingSource();
+      api.source.mockRejectedValueOnce(new Error("Offline")).mockReturnValueOnce(delayed.promise);
+      const { result, rerender } = renderHook((editing) => useSourceDetail({ sourceId: initial.id, initial, editing }), { initialProps: true });
+      await act(async () => { vi.advanceTimersByTime(5_000); });
+      expect(api.source).not.toHaveBeenCalled();
+      rerender(false);
+      await act(async () => { vi.advanceTimersByTime(2_500); });
+      expect(result.current.source).toBe(initial);
+      await act(async () => { vi.advanceTimersByTime(2_500); });
+      await act(async () => { vi.advanceTimersByTime(5_000); });
+      expect(api.source).toHaveBeenCalledTimes(2);
+      const done = source({ assertionCount: 1 });
+      await act(async () => { delayed.resolve(done); });
+      expect(result.current.source).toBe(done);
+      expect(inboxChanged).toHaveBeenCalledOnce();
+      await act(async () => { vi.advanceTimersByTime(5_000); });
+      expect(api.source).toHaveBeenCalledTimes(2);
+    } finally {
+      window.removeEventListener("gunther:inbox-updated", inboxChanged);
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("ItemPage navigation", () => {
   it("goes back with Esc and steps through the queue with J / K", async () => {
     api.source.mockResolvedValue(source());
@@ -160,6 +331,24 @@ describe("ItemPage navigation", () => {
     await user.click(screen.getByRole("button", { name: /Retry/ }));
     expect(await screen.findByRole("heading", { name: "Captured item", level: 1 })).toBeVisible();
   });
+
+  it("removes the initial reading on a 404 refresh and retries a later load failure", async () => {
+    api.source.mockResolvedValueOnce(source()).mockRejectedValueOnce(new ApiRequestError("Gone", 404))
+      .mockRejectedValueOnce(new Error("Connection lost")).mockResolvedValueOnce(source({ title: "Available again" }));
+    renderPage({ onTrashed: vi.fn() });
+    await screen.findByRole("button", { name: "Edit" });
+    await act(async () => { window.dispatchEvent(new Event("gunther:sources-updated")); });
+    expect(screen.getByRole("heading", { name: "Source unavailable" })).toBeVisible();
+    expect(screen.getByText("This source is no longer available.")).toBeVisible();
+    expect(screen.queryByText("Captured item")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+    fireEvent.keyDown(window, { key: "e" });
+    expect(screen.queryByLabelText("Note title")).toBeNull();
+    await act(async () => { window.dispatchEvent(new Event("gunther:sources-updated")); });
+    expect(screen.getByRole("alert")).toHaveTextContent("Connection lost");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("heading", { name: "Available again" })).toBeVisible();
+  });
 });
 
 describe("editing library notes", () => {
@@ -180,6 +369,112 @@ describe("editing library notes", () => {
       save: screen.getByRole("button", { name: "Save" }),
     };
   };
+
+  it("picks up a rename committed during editing once on Cancel and uses it for the next save", async () => {
+    const { title } = await openEditor();
+    const renamed = { ...captured, title: "Renamed elsewhere" };
+    api.source.mockResolvedValueOnce(renamed);
+    window.dispatchEvent(new Event("gunther:sources-updated"));
+    window.dispatchEvent(new Event("gunther:sources-updated"));
+    expect(api.source).toHaveBeenCalledOnce();
+    expect(title).toHaveValue(captured.title);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(await screen.findByRole("heading", { name: renamed.title })).toBeVisible();
+    expect(api.source).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.change(screen.getByLabelText("Note text"), { target: { value: "Revised text" } });
+    api.updateSourceContent.mockResolvedValue({ ...renamed, content: "Revised text" });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Save" })); });
+    expect(api.updateSourceContent).toHaveBeenCalledWith(captured.id, expect.objectContaining({
+      expectedTitle: renamed.title,
+    }), { workspaceId: "wsp_main" });
+    expect(screen.getByText("Revised text")).toBeVisible();
+    expect(api.source).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps Save and Preview out of other fields and lets the host disable editor shortcuts", async () => {
+    function Editor({ enabled }: { enabled: boolean }) {
+      const containerRef = useRef<HTMLElement>(null);
+      const editor = useNoteEditor({
+        source: captured, onEditStateChange: vi.fn(), onClose: vi.fn(), onCommit: vi.fn(), onNotify: vi.fn(),
+        containerRef, shortcutsEnabled: enabled,
+      });
+      return <>
+        <input aria-label="Filter" />
+        <article ref={containerRef}>{editor.titleInput}{editor.editorBody}</article>
+        {editor.actions}
+      </>;
+    }
+    const { rerender } = render(<Editor enabled />);
+    const title = screen.getByLabelText("Note title");
+    const text = screen.getByLabelText("Note text");
+    fireEvent.change(text, { target: { value: "Modified" } });
+    const filter = screen.getByLabelText("Filter");
+    const shortcut = (target: HTMLElement | Window, key: string) => fireEvent.keyDown(target, { key, ctrlKey: true, metaKey: true });
+    filter.focus();
+    shortcut(filter, "e");
+    shortcut(window, "s");
+    expect(text).toBeVisible();
+    expect(api.updateSourceContent).not.toHaveBeenCalled();
+    rerender(<Editor enabled={false} />);
+    title.focus();
+    shortcut(title, "e");
+    shortcut(title, "s");
+    expect(text).toBeVisible();
+    expect(api.updateSourceContent).not.toHaveBeenCalled();
+    rerender(<Editor enabled />);
+    shortcut(title, "e");
+    expect(screen.getByRole("button", { name: "Write" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Write" }));
+    api.updateSourceContent.mockResolvedValue({ ...captured, content: "Modified" });
+    await act(async () => { shortcut(screen.getByLabelText("Note text"), "s"); });
+    expect(api.updateSourceContent).toHaveBeenCalledOnce();
+  });
+
+  it("lets an overlay own both Escape bindings while the shared editor still protects its draft", () => {
+    const onClose = vi.fn();
+    const onEditStateChange = vi.fn();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    function Editor({ blocked }: { blocked: boolean }) {
+      const editor = useNoteEditor({
+        source: captured, onEditStateChange, onClose, onCommit: vi.fn(), onNotify: vi.fn(), escapeEnabled: !blocked,
+      });
+      return <>{editor.titleInput}{editor.editorBody}</>;
+    }
+    const { rerender, unmount } = render(<Editor blocked />);
+    const text = screen.getByLabelText("Note text");
+    fireEvent.change(text, { target: { value: "A draft" } });
+    expect(fireEvent.keyDown(text, { key: "Escape" })).toBe(true);
+    expect(fireEvent.keyDown(window, { key: "Escape" })).toBe(true);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(false);
+    rerender(<Editor blocked={false} />);
+    fireEvent.keyDown(text, { key: "Escape" });
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(onClose).toHaveBeenCalledOnce();
+    unmount();
+    expect(onEditStateChange).toHaveBeenLastCalledWith(null);
+    expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(true);
+  });
+
+  it("preserves a final input change delivered while Save is disabling the editor", async () => {
+    const pending = pendingSource();
+    api.updateSourceContent.mockReturnValueOnce(pending.promise);
+    const { text, save } = await openEditor();
+    fireEvent.change(text, { target: { value: "Submitted draft" } });
+    fireEvent.click(save);
+    fireEvent.change(text, { target: { value: "Submitted draft!" } });
+    await act(async () => { pending.resolve({ ...captured, content: "Submitted draft", contentHash: "saved" }); });
+    expect(text).toHaveValue("Submitted draft!");
+    expect(save).toBeEnabled();
+    api.updateSourceContent.mockResolvedValueOnce({ ...captured, content: "Submitted draft!", contentHash: "final" });
+    await act(async () => { fireEvent.click(save); });
+    expect(api.updateSourceContent).toHaveBeenLastCalledWith(captured.id, expect.objectContaining({
+      content: "Submitted draft!", expectedContentHash: "saved",
+    }), { workspaceId: "wsp_main" });
+    expect(screen.getByText("Submitted draft!")).toBeVisible();
+  });
 
   it("keeps an editable note with a file-like heading in the Markdown reader after Save", async () => {
     const content = "# Original file\n\nThree ordinary words.";
@@ -272,7 +567,7 @@ describe("editing library notes", () => {
     expect(body).toHaveValue("# Original\n\n**Revised**");
     fireEvent.change(body, { target: { value: captured.content } });
     const confirm = vi.spyOn(window, "confirm");
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Cancel" })); });
     expect(confirm).not.toHaveBeenCalled();
     expect(screen.getByRole("heading", { name: captured.title })).toBeVisible();
     expect(api.updateSourceContent).not.toHaveBeenCalled();
@@ -393,7 +688,7 @@ describe("editing library notes", () => {
     expect(api.trashSource).not.toHaveBeenCalled();
     expect(title).toHaveValue("Draft");
     confirm.mockReturnValue(true);
-    fireEvent.keyDown(title, { key: "Escape" });
+    await act(async () => { fireEvent.keyDown(title, { key: "Escape" }); });
     expect(screen.getByRole("button", { name: "Edit" })).toBeVisible();
     expect(props.onBack).not.toHaveBeenCalled();
     fireEvent.keyDown(window, { key: "Escape" });
@@ -431,8 +726,146 @@ describe("editing library notes", () => {
     expect(text).toHaveValue("Work in progress.");
     expect(onEditStateChange).toHaveBeenLastCalledWith({ dirty: true, saving: false });
     expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Cancel" })); });
     expect(onEditStateChange).toHaveBeenLastCalledWith({ dirty: false, saving: false });
+  });
+});
+
+describe("shared reading content", () => {
+  it("hides old pages synchronously on revision change and requests paper details once per known revision", async () => {
+    const item = source({
+      kind: "paper", content: "# Original file", processing: structure([]).processing,
+      asset: { ...olderPhoto().asset!, id: "ast_pdf", mediaType: "application/pdf", originalName: "paper.pdf" },
+    });
+    const page = (revisionId: string): SourceStructure => ({
+      ...structure([{
+        id: "paragraph", parentId: null, kind: "paragraph", content: `Text of ${revisionId}`,
+        locator: "Page 1", headings: [], anchor: { page: 1 },
+      }]),
+      revisionId, processing: { ...structure([]).processing, revisionId },
+    });
+    let resolve!: (value: SourceStructure) => void;
+    api.sourceStructure.mockResolvedValueOnce(page("rev_1"))
+      .mockReturnValueOnce(new Promise<SourceStructure>((done) => { resolve = done; }));
+    const revisions: Array<string | null> = [];
+    function Reader({ value }: { value: SourceDetail }) {
+      const reading = useSourceReading(value, { onRefresh: vi.fn() });
+      revisions.push(reading.structureRevisionId);
+      return <SourceContent source={value} reading={reading} omitDigest />;
+    }
+    const { rerender } = render(<Reader value={item} />);
+    expect(await screen.findByText("Text of rev_1")).toBeVisible();
+    expect(api.sourcePaper).toHaveBeenCalledOnce();
+    revisions.length = 0;
+    rerender(<Reader value={{ ...item, processing: page("rev_2").processing }} />);
+    expect(revisions[0]).toBeNull();
+    expect(screen.queryByText("Text of rev_1")).toBeNull();
+    await waitFor(() => expect(api.sourceStructure).toHaveBeenCalledTimes(2));
+    await act(async () => { resolve(page("rev_2")); });
+    expect(screen.getByText("Text of rev_2")).toBeVisible();
+    expect(api.sourcePaper).toHaveBeenCalledTimes(2);
+    expect(api.sourceDigest).not.toHaveBeenCalled();
+  });
+
+  it("opens the clicked digest passage in numeric order, forwards questions and separates full text", async () => {
+    const item = source({ kind: "paper", title: "Pasted paper" });
+    const second = { number: 2, blockId: "early", quote: "Earlier", locator: "Page 1" };
+    const tenth = { number: 10, blockId: "late", quote: "Later", locator: "Page 5" };
+    api.sourceDigest.mockResolvedValue({
+      state: "ready",
+      digest: {
+        revisionId: "rev_2", profile: "paper", engine: "local", actionItems: [], terms: [], openQuestions: ["Why?"],
+        keyPoints: [
+          { text: "One", citations: [tenth, second] },
+          { text: "Two", citations: [second] },
+        ],
+      },
+    });
+    const onCite = vi.fn();
+    const onAsk = vi.fn();
+    const { result } = renderHook(() => useSourceReading(item, { onRefresh: vi.fn() }));
+    render(<SourceContent source={item} workspaceId="one" reading={result.current} onAsk={onAsk}
+      onCite={onCite} contentHeadingId="full-text" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Inspect citation 10" }));
+    expect(onCite).toHaveBeenCalledWith([
+      expect.objectContaining({ ref: 2, blockId: "early" }),
+      {
+        id: "rev_2:late", sourceId: item.id, sourceTitle: item.title, assertionId: null, quote: "Later",
+        locator: "Page 5", status: "provisional", confidence: 0, sourceRevisionId: "rev_2", blockId: "late", ref: 10,
+      },
+    ], 1);
+    fireEvent.click(screen.getByRole("button", { name: "Why?" }));
+    fireEvent.click(screen.getByRole("button", { name: "Send Why? to Chat" }));
+    expect(onAsk.mock.calls).toEqual([["Why?", false], ["Why?", true]]);
+    expect(api.sourceDigest).toHaveBeenCalledWith(item.id, { workspaceId: "one" });
+    expect(api.sourcePaper).toHaveBeenCalledOnce();
+    const full = screen.getByRole("region", { name: "Full content" });
+    expect(within(full).getByRole("heading")).toHaveAttribute("tabindex", "-1");
+    expect(full).toHaveTextContent("Plain text.");
+  });
+
+  it("uses one paper card and routes the original and page links to the host or standalone panel", async () => {
+    const item = source({
+      kind: "paper", title: "Uploaded paper", content: "# Original file",
+      asset: { ...olderPhoto().asset!, id: "ast_pdf", mediaType: "application/pdf", originalName: "paper.pdf" },
+    });
+    api.sourceDocument.mockResolvedValue({
+      ...structure([]), manifest: { pageCount: 4 }, references: [],
+      elements: [{
+        id: "fig", parentId: null, kind: "figure", content: "Plot", anchor: { page: 3 },
+        locator: "Page 3", headings: [], mentions: [],
+      }],
+    });
+    api.sourcePaper.mockResolvedValue({ revisionId: "rev_1", authors: "Author", abstract: "", outline: [], copies: [] });
+    const inspect = vi.fn();
+    function Reader({ inline }: { inline: boolean }) {
+      const reading = useSourceReading(item, { onRefresh: vi.fn(), ...(inline ? { onInspectCitation: inspect } : {}) });
+      return <SourceContent source={item} reading={reading} fallbackMediaType="application/pdf" />;
+    }
+    const { rerender } = render(<Reader inline />);
+    expect(await screen.findByRole("region", { name: "About this paper" })).toBeVisible();
+    expect(api.sourcePaper).toHaveBeenCalledOnce();
+    expect(screen.getByRole("link", { name: "Download" })).toHaveAttribute("href", "/api/assets/ast_pdf");
+    expect(screen.getByRole("button", { name: "Read again" })).toBeEnabled();
+    const original = screen.getByRole("button", { name: "View original" });
+    const page = screen.getByRole("button", { name: "View on page 3" });
+    fireEvent.click(original);
+    fireEvent.click(page);
+    const common = {
+      kind: "library", sourceId: item.id, sourceTitle: item.title, assertionId: null,
+      quote: "", status: "verified", confidence: 1,
+    };
+    expect(inspect.mock.calls).toEqual([
+      [{ ...common, id: "view-src_1", locator: "Original" }],
+      [{ ...common, id: "page-src_1-3", locator: "Page 3", anchor: { page: 3 } }],
+    ]);
+    expect(screen.queryByRole("complementary", { name: "Evidence" })).toBeNull();
+    api.source.mockReturnValue(pendingSource().promise);
+    rerender(<Reader inline={false} />);
+    for (const button of [original, page]) {
+      fireEvent.click(button);
+      expect(screen.getByRole("complementary", { name: "Evidence" })).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Close evidence" }));
+    }
+    expect(inspect).toHaveBeenCalledTimes(2);
+  });
+
+  it("offers Settings and Retry inline when a model is needed and hides routine progress", async () => {
+    const item = source({ analysis: { jobId: "job", state: "needs_model", error: "Choose a model" } });
+    const queued = { jobId: "job", state: "queued" as const, error: null };
+    api.retrySourceAnalysis.mockResolvedValue(queued);
+    const onUpdate = vi.fn();
+    const settings = vi.fn();
+    window.addEventListener("gunther:open-settings", settings, { once: true });
+    const { rerender } = render(<AnalysisNotice inline source={item} onUpdate={onUpdate} onNotify={vi.fn()} />);
+    expect(screen.getByRole("alert")).toHaveTextContent("Choose a model");
+    fireEvent.click(screen.getByRole("button", { name: "Open Settings" }));
+    expect(settings).toHaveBeenCalledWith(expect.objectContaining({ detail: { pane: "models" } }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Retry" })); });
+    expect(onUpdate).toHaveBeenCalledWith(queued);
+    rerender(<AnalysisNotice inline source={{ ...item, analysis: queued }} onUpdate={onUpdate} onNotify={vi.fn()} />);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
   });
 });
 
@@ -709,6 +1142,33 @@ describe("source pages", () => {
 });
 
 describe("moving to Trash", () => {
+  it("replaces a live reading with Restore after an external Trash and refreshes only once on restore", async () => {
+    api.source.mockResolvedValueOnce(source())
+      .mockResolvedValueOnce(source({ trashedAt: "2026-09-27T10:00:00.000Z", canEditContent: true }))
+      .mockResolvedValue(source({ title: "Restored note" }));
+    api.restoreFromTrash.mockResolvedValue(makeTrashItem({ id: "src_1" }));
+    const { props } = renderPage({ onTrashed: vi.fn() });
+    await screen.findByRole("button", { name: "Edit" });
+    await act(async () => { window.dispatchEvent(new Event("gunther:sources-updated")); });
+    expect(screen.getByText("This source is in Trash")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Move to Trash" })).toBeNull();
+    fireEvent.keyDown(window, { key: "e" });
+    expect(screen.queryByLabelText("Note title")).toBeNull();
+    const dispatch = vi.spyOn(window, "dispatchEvent");
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Restore" })); });
+    expect(api.restoreFromTrash).toHaveBeenCalledWith("source", "src_1", { workspaceId: "wsp_main" });
+    expect(api.source).toHaveBeenCalledTimes(3);
+    expect(screen.getByRole("heading", { name: "Restored note" })).toBeVisible();
+    expect(props.onNotify).toHaveBeenCalledWith("Restored from Trash.");
+    expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({
+      type: "gunther:sources-updated", detail: { refreshedSourceId: "src_1" },
+    }));
+    for (const type of ["gunther:inbox-updated", "gunther:trash-updated"]) {
+      expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ type }));
+    }
+  });
+
   it("moves the open source to Trash from the toolbar, and with ⌘⌫ outside a field", async () => {
     api.source.mockResolvedValue(source());
     api.trashSource.mockResolvedValue(makeTrashItem({ id: "src_1", title: "Captured item" }));

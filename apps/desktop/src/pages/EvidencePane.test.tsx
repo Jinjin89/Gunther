@@ -1,5 +1,5 @@
-import type { ContentsSource, ConversationCitation, KnowledgeSession, SessionMessage, ToolRunOut } from "@gunther/contracts";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import type { ContentsSource, ConversationCitation, KnowledgeSession, SessionMessage, SourceDetail, ToolRunOut } from "@gunther/contracts";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { knowledgeApi } from "../api";
@@ -9,6 +9,10 @@ import * as downloads from "../saveBlob";
 import { makeSource } from "../test/fixtures";
 import { toolsApi } from "../toolsApi";
 import { EvidencePane, type EvidenceTarget } from "./EvidencePane";
+
+vi.mock("../components/evidence/PdfViewer", () => ({
+  default: ({ page }: { page?: number }) => <div data-testid="pdf" data-page={page} />,
+}));
 
 const at = "2026-10-01T00:05:00Z";
 const source: ContentsSource = { ...makeSource({ id: "paper", title: "Paper", kind: "paper" }), durationSeconds: null,
@@ -211,6 +215,177 @@ describe("EvidencePane", () => {
   });
 });
 
+describe("Evidence for an open source", () => {
+  const detail: SourceDetail = {
+    ...makeSource({ id: source.id, title: "Current title", kind: source.kind }),
+    content: "Full text", assertions: [], webSnapshot: null,
+  };
+  const derived: SourceDetail = {
+    ...detail, isDerived: true, upstreamStale: true,
+    origin: { runId: "saved", toolName: "Inventory", inputs: [{ sourceId: "input", title: "Original" }] },
+  };
+  const pdf: SourceDetail = {
+    ...detail, asset: { id: "asset", contentHash: "hash", originalName: "paper.pdf", mediaType: "application/pdf",
+      sizeBytes: 10, downloadUrl: "/api/assets/asset", createdAt: at },
+  };
+  const reading = () => ({ ...props(), baseId: "library", sourceId: source.id, chatVisible: false, selected: null });
+
+  it("opens the reader's original PDF and cited page without another source request", async () => {
+    const user = userEvent.setup();
+    const read = vi.spyOn(knowledgeApi, "source").mockResolvedValue(detail);
+    const values = { ...reading(), sourceDetail: pdf, workspaceId: "workspace" };
+    const citations = [{ ...paper, id: "original", quote: "", locator: "Original" }, { ...paper, anchor: { page: 2 } }];
+    const target = { contextKey: "source", citations, index: 0 };
+    const { rerender } = render(<EvidencePane {...values} detail={target} />);
+    expect(await screen.findByTestId("pdf")).toBeVisible();
+    rerender(<EvidencePane {...values} detail={{ ...target, index: 1 }} />);
+    await user.click(screen.getByRole("button", { name: "Original · p. 2" }));
+    expect(screen.getByTestId("pdf")).toHaveAttribute("data-page", "2");
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("scopes independent citation reads to the workspace and ignores an older response for the same ID", async () => {
+    let finish!: (value: SourceDetail) => void;
+    const previousRead = new Promise<SourceDetail>((resolve) => { finish = resolve; });
+    const read = vi.spyOn(knowledgeApi, "source").mockReturnValueOnce(previousRead).mockResolvedValueOnce(pdf);
+    const values = { ...reading(), sourceDetail: { ...detail, id: "other" },
+      detail: { contextKey: "source", citations: [paper], index: 0 } };
+    const { rerender } = render(<EvidencePane {...values} workspaceId="first" />);
+    rerender(<EvidencePane {...values} workspaceId="second" />);
+    expect(await screen.findByRole("button", { name: "Original" })).toBeVisible();
+    await act(async () => { finish(detail); await previousRead; });
+    expect(screen.getByRole("button", { name: "Original" })).toBeVisible();
+    expect(read.mock.calls).toEqual([[paper.sourceId, "first"], [paper.sourceId, "second"]]);
+  });
+
+  it.each([
+    { state: "missing", sourceDetail: null, sourceNotFound: true, message: "Source unavailable." },
+    { state: "trashed", sourceDetail: { ...detail, trashedAt: at }, sourceNotFound: false, message: "This source is in Trash." },
+  ])("clears the count without reading live evidence for a $state source", ({ sourceDetail, sourceNotFound, message }) => {
+    const read = vi.spyOn(knowledgeApi, "source").mockResolvedValue(detail);
+    const results = vi.spyOn(knowledgeApi, "keyResults").mockResolvedValue([]);
+    const values = reading();
+    render(<EvidencePane {...values} sourceDetail={sourceDetail} sourceNotFound={sourceNotFound}
+      sourceError="Could not open the source." onRetrySource={vi.fn()} />);
+    expect(screen.getByRole("status")).toHaveTextContent(message);
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.queryByText("Loading evidence…")).toBeNull();
+    expect(values.onSourceCount).toHaveBeenCalledExactlyOnceWith(source.id, 0);
+    expect(read).not.toHaveBeenCalled();
+    expect(results).not.toHaveBeenCalled();
+  });
+
+  it("clears the count on reader failure and retries through the reader", async () => {
+    const read = vi.spyOn(knowledgeApi, "source").mockResolvedValue(detail);
+    const results = vi.spyOn(knowledgeApi, "keyResults").mockResolvedValue([]);
+    const values = { ...reading(), onRetrySource: vi.fn() };
+    const { rerender } = render(<EvidencePane {...values} sourceDetail={null} sourceError="Offline" />);
+    expect(screen.getByRole("alert")).toHaveTextContent("Offline");
+    expect(screen.queryByText("Loading evidence…")).toBeNull();
+    expect(values.onSourceCount).toHaveBeenCalledExactlyOnceWith(source.id, 0);
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(values.onRetrySource).toHaveBeenCalledOnce();
+    rerender(<EvidencePane {...values} sourceDetail={null} sourceLoading />);
+    expect(screen.getByText("Loading evidence…")).toBeVisible();
+    expect(read).not.toHaveBeenCalled();
+    expect(results).not.toHaveBeenCalled();
+    rerender(<EvidencePane {...values} sourceDetail={detail} />);
+    expect(await screen.findByText("0 key results backed by this source")).toBeVisible();
+    expect(results).toHaveBeenCalledOnce();
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("reads a compact row when no reader state accompanies a null detail", async () => {
+    const read = vi.spyOn(knowledgeApi, "source").mockResolvedValue(derived);
+    render(<EvidencePane {...reading()} sourceDetail={null} />);
+    expect(await screen.findByRole("region", { name: "Derived source" })).toBeVisible();
+    expect(read).toHaveBeenCalledExactlyOnceWith(source.id);
+  });
+
+  it("shares the reader request from loading through a derived source refresh", async () => {
+    const user = userEvent.setup();
+    const read = vi.spyOn(knowledgeApi, "source").mockResolvedValue(derived);
+    const results = vi.spyOn(knowledgeApi, "keyResults").mockResolvedValue([]);
+    const values = reading();
+    const { rerender } = render(<EvidencePane {...values} sourceDetail={null} sourceLoading />);
+    expect(screen.getByText("Loading evidence…")).toBeVisible();
+    expect(read).not.toHaveBeenCalled();
+    rerender(<EvidencePane {...values} sourceDetail={derived} />);
+    expect(screen.getByRole("heading", { name: detail.title })).toBeVisible();
+    const card = within(screen.getByRole("region", { name: "Derived source" }));
+    expect(card.getByRole("button", { name: "Update derived source" })).toBeVisible();
+    await user.click(card.getByRole("button", { name: "Original" }));
+    expect(values.onOpenSource).toHaveBeenCalledWith("input");
+    await user.click(card.getByRole("button", { name: "Run saved" }));
+    expect(values.onOpen).toHaveBeenCalledWith([expect.objectContaining({ sourceTitle: detail.title })], 0);
+    act(() => { window.dispatchEvent(new CustomEvent("gunther:sources-updated")); });
+    rerender(<EvidencePane {...values} sourceDetail={{ ...derived, title: "Refreshed", upstreamStale: false }} />);
+    expect(screen.getByRole("heading", { name: "Refreshed" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Update derived source" })).toBeNull();
+    expect(values.onSourceCount).toHaveBeenCalledWith(source.id, 0);
+    expect(results).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("shows key results for a fresh import before its row arrives and keeps live provenance", async () => {
+    const read = vi.spyOn(knowledgeApi, "source").mockResolvedValue(detail);
+    const results = vi.spyOn(knowledgeApi, "keyResults").mockResolvedValue([{
+      id: "result", text: "One finding", evidence: [],
+      origin: { id: "chat", kind: "answer", title: "Chat", sessionId: "chat", createdAt: at },
+    }]);
+    const values = reading();
+    const { rerender, unmount } = render(<EvidencePane {...values} sources={[]} sourceDetail={detail} />);
+    expect(screen.getByRole("heading", { name: detail.title })).toBeVisible();
+    expect(await screen.findByText("One finding")).toBeVisible();
+    expect(values.onSourceCount).toHaveBeenLastCalledWith(detail.id, 1);
+    const olderRow = { ...source, isDerived: true, year: 2024, pages: 6 };
+    rerender(<EvidencePane {...values} sources={[olderRow]} sourceDetail={detail} />);
+    expect(screen.getByText(/2024 · 6 pages/)).toBeVisible();
+    expect(screen.getByText("One finding")).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Derived source" })).toBeNull();
+    expect(results).toHaveBeenCalledExactlyOnceWith("library", expect.any(AbortSignal), [source.id]);
+    expect(read).not.toHaveBeenCalled();
+    unmount();
+    expect(results.mock.calls[0]?.[1]?.aborted).toBe(true);
+  });
+
+  it("ignores a different source's detail and clears a failed fallback when the reader catches up", async () => {
+    const user = userEvent.setup();
+    let finishRetry!: (value: SourceDetail) => void;
+    const retry = new Promise<SourceDetail>((resolve) => { finishRetry = resolve; });
+    const read = vi.spyOn(knowledgeApi, "source").mockRejectedValueOnce(new Error("Offline")).mockReturnValueOnce(retry);
+    vi.spyOn(knowledgeApi, "keyResults").mockResolvedValue([]);
+    const values = reading();
+    const { rerender } = render(<EvidencePane {...values} sourceDetail={{ ...derived, id: "other" }} />);
+    await user.click(await screen.findByRole("button", { name: "Retry" }));
+    expect(read.mock.calls).toEqual([[source.id], [source.id]]);
+    rerender(<EvidencePane {...values} sourceDetail={derived} />);
+    expect(screen.queryByText(/Could not load source provenance/)).toBeNull();
+    expect(screen.getByRole("region", { name: "Derived source" })).toBeVisible();
+    await act(async () => { finishRetry(detail); await retry; });
+    expect(screen.getByRole("region", { name: "Derived source" })).toBeVisible();
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps known derived provenance through a failed refresh and retries without shared detail", async () => {
+    const user = userEvent.setup();
+    const read = vi.spyOn(knowledgeApi, "source").mockResolvedValueOnce(derived)
+      .mockRejectedValueOnce(new Error("Offline"))
+      .mockResolvedValueOnce({ ...derived, upstreamStale: false });
+    const results = vi.spyOn(knowledgeApi, "keyResults").mockResolvedValue([]);
+    render(<EvidencePane {...reading()} />);
+    await screen.findByRole("button", { name: "Update derived source" });
+    act(() => { window.dispatchEvent(new CustomEvent("gunther:sources-updated")); });
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    expect(screen.getByRole("region", { name: "Derived source" })).toBeVisible();
+    await user.click(retry);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Update derived source" })).toBeNull());
+    expect(screen.queryByText(/Could not load source provenance/)).toBeNull();
+    expect(read.mock.calls).toEqual([[source.id], [source.id], [source.id]]);
+    expect(results).not.toHaveBeenCalled();
+  });
+});
+
 const runCitation: ConversationCitation = {
   ...web, kind: "run", id: "result", ref: 9, sourceTitle: "Sample total", locator: "Output",
   toolName: "run_python", runId: "run-1", epistemicLabel: "Computed", quote: "Total 42",
@@ -389,7 +564,7 @@ describe("Run evidence", () => {
     const detail = { ...makeSource({ id: item.id, title: item.title, kind: item.kind }),
       content: "Computed", assertions: [], webSnapshot: null, upstreamStale: true,
       origin: { kind: "tool_run", runId: receipt.id, inputs: [{ sourceId: "one", title: "Input table" }, { sourceId: "two" }] } };
-    vi.spyOn(knowledgeApi, "source").mockResolvedValueOnce(detail).mockResolvedValue({
+    const read = vi.spyOn(knowledgeApi, "source").mockResolvedValueOnce(detail).mockResolvedValue({
       ...detail, isDerived: true, upstreamStale: false, origin: { ...detail.origin, runId: "updated", toolName: "run_python" },
     });
     const results = vi.spyOn(knowledgeApi, "keyResults").mockResolvedValue([]);
@@ -403,6 +578,7 @@ describe("Run evidence", () => {
       const values = props();
       render(<EvidencePane {...values} sources={[item]} sourceId={item.id} baseId="library" onNotify={onNotify} />);
       const card = within(await screen.findByRole("region", { name: "Derived source" }));
+      expect(read).toHaveBeenCalledExactlyOnceWith(item.id);
       expect(card.getByText("Derived")).toBeVisible();
       expect(await card.findByText("run_python")).toBeVisible();
       expect(card.getByText("run-1")).toBeVisible();
@@ -426,6 +602,7 @@ describe("Run evidence", () => {
       await waitFor(() => expect(changed).toHaveBeenCalledOnce());
       expect(onNotify).toHaveBeenCalledWith("Derived source updated.");
       expect(await screen.findByText("updated")).toBeVisible();
+      expect(read.mock.calls).toEqual([[item.id], [item.id]]);
       expect(screen.queryByRole("button", { name: "Update derived source" })).toBeNull();
       expect(results).not.toHaveBeenCalled();
     } finally {

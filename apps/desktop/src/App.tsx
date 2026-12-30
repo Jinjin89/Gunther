@@ -323,16 +323,28 @@ export default function App() {
     if (confirmLeaveEditors()) advanceItem();
   }, [advanceItem, confirmLeaveEditors, notify]);
 
+  // A toast can outlive the view that created it. Check the library mounted when Undo finishes.
+  const mountedLibrary = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    mountedLibrary.current = view === "base" ? activeBaseId : null;
+  }, [view, activeBaseId]);
+  const openBase = useCallback((id: string) => {
+    if (mountedLibrary.current === id) return true;
+    if (!confirmLeaveEditors()) return false;
+    chatVisible.current = true;
+    setActiveBaseId(id);
+    setView("base");
+    return true;
+  }, [confirmLeaveEditors]);
+
   const reopenRestoredOutput = useCallback((entry: TrashItem) => {
     if (entry.kind !== "output") return;
     const target = entry.open ?? trashedOutputs.current.get(entry.id);
     trashedOutputs.current.delete(entry.id);
-    if (target && outputTargetKey(target) && confirmLeaveEditors()) {
-      setActiveBaseId(target.libraryId);
-      setView("base");
+    if (target && outputTargetKey(target) && openBase(target.libraryId)) {
       setOutputActivity({ ...target });
     }
-  }, [confirmLeaveEditors]);
+  }, [openBase]);
 
   const undoTrash = useCallback(async (entry: TrashItem, boundWorkspaceId?: string) => {
     try {
@@ -376,15 +388,6 @@ export default function App() {
       notify(reason instanceof Error ? `Note not created: ${reason.message}` : "A new note could not be created.");
     }
   }, [confirmLeaveEditors, notify, showItem, originOf, view]);
-
-  const openBase = useCallback((id: string) => {
-    if (view === "base" && activeBaseId === id) return true;
-    if (!confirmLeaveEditors()) return false;
-    chatVisible.current = true;
-    setActiveBaseId(id);
-    setView("base");
-    return true;
-  }, [activeBaseId, confirmLeaveEditors, view]);
 
   function openLibraryDraft(base: KnowledgeBase | null) {
     if (!workspaceId || workspaceId !== verifiedWorkspaceId.current) {
@@ -474,12 +477,12 @@ export default function App() {
     if (target.view === "item") {
       openItem({ type: "source", id: target.id }, originOf(view));
     } else if (target.view === "library") {
-      if (target.tab === "ask" && view === "base" && activeBaseId === target.libraryId && !confirmLeaveEditors()) return;
       if (!openBase(target.libraryId)) return;
       if (target.tab === "outputs") {
         setOutputActivity(outputTargetKey(target) ? { ...target } : null);
       }
-      if (target.tab === "ask" && target.sessionId) {
+      // A mounted library guards the switch and remembers the session only after accepting it.
+      if (target.tab === "ask" && target.sessionId && (view !== "base" || activeBaseId !== target.libraryId)) {
         persistentStorage.setItem(`gunther:active-session:${target.libraryId}`, target.sessionId);
       }
       if (target.tab === "ask") {
@@ -490,7 +493,7 @@ export default function App() {
       persistentStorage.setItem(OPEN_HOME_SESSION_KEY, target.sessionId);
       window.dispatchEvent(new CustomEvent(OPEN_HOME_SESSION_KEY, { detail: { sessionId: target.sessionId } }));
     }
-  }, [activeBaseId, confirmLeaveEditors, navigate, openBase, openItem, originOf, view]);
+  }, [activeBaseId, navigate, openBase, openItem, originOf, view]);
 
   /** Whether the page on screen already shows what an Activity row would open. */
   const isActivityHere = useCallback((target: ActivityOpen) => {
@@ -750,7 +753,10 @@ export default function App() {
           {view === "home" && <AtlasPage className="gx-page-home"><HomePage bases={bases} onOpenActivity={openActivity} basesReady={basesReady} inboxCount={pendingCount} focusRequest={searchFocusRequest} onCapture={(kind?: HomeCaptureKind) => openCapture(kind ?? null)} onOpenBase={openBase} onOpenNote={(id) => openItem({ type: "note", id }, "home")} onOpenItem={(ref, queue) => openItem(ref, "home", queue)} resumeSearch={homeResume} onCreateBase={() => openLibraryDraft(null)} onOpenInbox={() => navigate("inbox")} onNotify={notify} resolveWorkspaceId={refreshWorkspaceId}
             onOpenFeeds={() => navigate("feeds")} onFeedsUnreadChange={setFeedsUnread} initialFeedAsk={feedAsk} /></AtlasPage>}
           {view === "library" && <AtlasPage><AtlasLibraryPage bases={bases} loading={!basesReady} onOpen={openBase} onAdd={() => openCapture()} onCreateBase={() => openLibraryDraft(null)} /></AtlasPage>}
-          {view === "base" && (activeBase ? <KnowledgeBaseWorkspace key={activeBase.id} base={activeBase} workspaceId={workspaceId} editDirty={editDirty} onChatVisible={onChatVisible} onOpenSource={(id, queue) => openItem({ type: "source", id }, "base", queue.map((sourceId): ItemRef => ({ type: "source", id: sourceId })))} onAdd={(kind) => openCapture(kind, "lecture", activeBase.id)} onNotify={notify} onTrashed={trashed}
+          {view === "base" && (activeBase ? <KnowledgeBaseWorkspace key={activeBase.id} base={activeBase} workspaceId={workspaceId}
+            editDirty={editDirty} onNoteEditStateChange={onNoteEditStateChange} onChatVisible={onChatVisible}
+            onOpenSource={(id, queue) => showItem({ type: "source", id }, "base", queue.map((sourceId): ItemRef => ({ type: "source", id: sourceId })))}
+            onAdd={(kind) => openCapture(kind, "lecture", activeBase.id)} onNotify={notify} onTrashed={trashed}
             outputActivity={outputActivity?.libraryId === activeBase.id ? outputActivity : null} onOutputActivity={clearOutputActivity} /> : <AtlasPage>
             <header className="gx-page-header">
               <h1>{basesReady ? "Library unavailable" : "Opening library…"}</h1>

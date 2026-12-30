@@ -144,13 +144,6 @@
   box-shadow: var(--gx-shadow-md); color: var(--gx-ink); font-size: var(--gx-text-sm); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 
-.contents-facts { margin: 18px 0 0; }
-.contents-facts > div { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 12px; padding: 7px 0; border-top: 1px solid var(--gx-line); font-size: var(--gx-text-sm); line-height: 1.45; }
-.contents-facts > div:last-child { border-bottom: 1px solid var(--gx-line); }
-.contents-facts dt { color: var(--gx-faint); }
-.contents-facts dd { margin: 0; color: var(--gx-ink); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-
-
 /* Section suggestions */
 .contents-suggestions { margin: 8px 0 12px; padding: 12px 8px; border-block: 1px solid var(--gx-line-2); }
 .contents-suggestions > header { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; align-items: baseline; }

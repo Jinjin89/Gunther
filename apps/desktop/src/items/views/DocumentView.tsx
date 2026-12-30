@@ -1,4 +1,4 @@
-import type { ContentBlock, SourceDetail, SourceDocument, SourceStructure } from "@gunther/contracts";
+import type { ContentBlock, ConversationCitation, SourceDetail, SourceDocument, SourceStructure } from "@gunther/contracts";
 import { CircleAlert, Download, Eye, FileText, ImageIcon, LoaderCircle, RotateCcw, Sigma } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { knowledgeApi, sourceAssetUrl } from "../../api";
@@ -14,9 +14,14 @@ const STRUCTURE_PAGE = 500;
 const ORIGINAL_TEXT_LIMIT = 2 * 1024 * 1024;
 const WORKING = ["pending", "queued", "running"];
 
+type ReadingStructure = SourceStructure & { document?: SourceDocument };
+
 /** Structured blocks for a source, polling while the service is still reading it. */
-export function useStructure(sourceId: string, enabled = true) {
-  const [data, setData] = useState<(SourceStructure & { document?: SourceDocument }) | null>(null);
+export function useStructure(sourceId: string, enabled = true, revisionKey?: string | null) {
+  const revision = revisionKey ?? "";
+  const [snapshot, setSnapshot] = useState<{ revision: string; data: ReadingStructure } | null>(null);
+  const data = enabled && snapshot?.revision === revision && snapshot.data.sourceId === sourceId ? snapshot.data : null;
+  const setData = useCallback((next: ReadingStructure) => setSnapshot({ revision, data: next }), [revision]);
   const [error, setError] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [reload, setReload] = useState(0);
@@ -27,13 +32,14 @@ export function useStructure(sourceId: string, enabled = true) {
     if (!enabled) return undefined;
     const run = ++generation.current;
     let timer: number | undefined;
-    setData((previous) => previous?.sourceId === sourceId ? previous : null);
+    setSnapshot((previous) => previous?.data.sourceId === sourceId && previous.revision === revision ? previous : null);
     setError(null);
     setLoadingMore(false);
     loadingPage.current = false;
     const load = async () => {
       try {
         const document = await knowledgeApi.sourceDocument?.(sourceId).catch(() => null);
+        if (generation.current !== run) return;
         const result = document && (document.elements.length || Object.keys(document.manifest).length)
           ? { ...document, blocks: document.elements, document }
           : await knowledgeApi.sourceStructure(sourceId, 0, null, null, STRUCTURE_PAGE);
@@ -51,7 +57,7 @@ export function useStructure(sourceId: string, enabled = true) {
       generation.current += 1;
       window.clearTimeout(timer);
     };
-  }, [enabled, reload, sourceId]);
+  }, [enabled, reload, sourceId, revision, setData]);
   const loadMore = useCallback(async () => {
     if (!data || data.nextOffset === null || loadingPage.current) return;
     const run = generation.current;
@@ -74,7 +80,7 @@ export function useStructure(sourceId: string, enabled = true) {
     } finally {
       if (generation.current === run) { setLoadingMore(false); loadingPage.current = false; }
     }
-  }, [data, sourceId]);
+  }, [data, sourceId, setData]);
   const reprocess = useCallback(async () => {
     try {
       await knowledgeApi.reprocessSource(sourceId);
@@ -84,7 +90,7 @@ export function useStructure(sourceId: string, enabled = true) {
       setError(reason instanceof Error ? reason.message : "The document could not be read again.");
     }
   }, [sourceId]);
-  return { data: enabled && data?.sourceId === sourceId ? data : null, error, loadingMore, loadMore, reprocess };
+  return { data, error, loadingMore, loadMore, reprocess };
 }
 
 export type ReaderBlock =
@@ -261,13 +267,39 @@ const PROCESSING_COPY: Record<string, string> = {
   cancelled: "Reading was cancelled",
 };
 
-function FileCard({ source, file, pages, state, hasRevision, onReprocess }: { source: SourceDetail; file: FileContent; pages: number | null; state: string | undefined; hasRevision: boolean; onReprocess?: () => Promise<void> }) {
+export interface FileReadingProps {
+  source: SourceDetail;
+  file: FileContent;
+  structure: ReturnType<typeof useStructure>;
+  onInspectCitation?: ((citation: ConversationCitation) => void) | undefined;
+}
+
+function originalCitation(source: SourceDetail, page?: number): ConversationCitation {
+  return {
+    kind: "library", sourceId: source.id, sourceTitle: source.title,
+    assertionId: null, quote: "", status: "verified", confidence: 1,
+    ...(page === undefined
+      ? { id: `view-${source.id}`, locator: "Original" }
+      : { id: `page-${source.id}-${page}`, locator: `Page ${page}`, anchor: { page } }),
+  };
+}
+
+function FileCard({ source, file, pages, state, hasRevision, onReprocess, onInspectCitation }: Omit<FileReadingProps, "structure"> & {
+  pages: number | null;
+  state: string | undefined;
+  hasRevision: boolean;
+  onReprocess?: () => Promise<void>;
+}) {
   const asset = source.asset;
   const name = asset?.originalName ?? file.fileName ?? source.title;
   const type = mediaTypeLabel(asset?.mediaType ?? file.mediaType, name);
   const size = asset?.sizeBytes ?? file.sizeBytes;
   const [retrying, setRetrying] = useState(false);
   const [viewing, setViewing] = useState(false);
+  const viewOriginal = () => {
+    if (onInspectCitation) onInspectCitation(originalCitation(source));
+    else setViewing(true);
+  };
   const viewable = Boolean(asset && (asset.mediaType === "application/pdf" || /\.pdf$/i.test(asset.originalName)));
   const working = state ? WORKING.includes(state) : false;
   const layout = viewable && hasRevision;
@@ -293,23 +325,21 @@ function FileCard({ source, file, pages, state, hasRevision, onReprocess }: { so
           </em>
         )}
       </span>
-      {viewable && <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" onClick={() => setViewing(true)}><Eye size={13} />View original</button>}
+      {viewable && <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" onClick={viewOriginal}><Eye size={13} />View original</button>}
       {asset && <a className="gx-btn gx-btn-quiet gx-btn-sm" href={sourceAssetUrl(asset.id)} download={asset.originalName}><Download size={13} />Download</a>}
-      {viewing && <EvidencePanel citation={{ id: `view-${source.id}`, kind: "library", sourceId: source.id, sourceTitle: source.title, assertionId: null, quote: "", locator: "Original", status: "verified", confidence: 1 }} onClose={() => setViewing(false)} />}
+      {viewing && !onInspectCitation && <EvidencePanel citation={originalCitation(source)} onClose={() => setViewing(false)} />}
     </div>
   );
 }
 
-export interface FileReadingProps {
-  source: SourceDetail;
-  file: FileContent;
-  structure: ReturnType<typeof useStructure>;
-}
-
-export function DocumentBody({ source, file, structure }: FileReadingProps) {
+export function DocumentBody({ source, file, structure, onInspectCitation }: FileReadingProps) {
   const asset = source.asset;
   const original = asset && asset.sizeBytes <= ORIGINAL_TEXT_LIMIT ? readableOriginal(asset.mediaType, asset.originalName) : null;
   const [originalPage, setOriginalPage] = useState<number | null>(null);
+  const openPage = (page: number) => {
+    if (onInspectCitation) onInspectCitation(originalCitation(source, page));
+    else setOriginalPage(page);
+  };
   const blocks = useMemo(() => readerBlocks(structure.data?.blocks ?? []), [structure.data]);
   const pages = useMemo(() => {
     // The file's own page count when the reading recorded it, not the last page with content.
@@ -328,7 +358,7 @@ export function DocumentBody({ source, file, structure }: FileReadingProps) {
     </button>
   ) : null;
   let content;
-  if (document) content = <CanonicalReader document={document} continuation={continuation} onOpenPage={asset ? setOriginalPage : undefined} onReprocess={structure.reprocess} />;
+  if (document) content = <CanonicalReader document={document} continuation={continuation} onOpenPage={asset ? openPage : undefined} onReprocess={structure.reprocess} />;
   else if (original && asset) content = <OriginalText assetId={asset.id} mode={original} title={source.title} />;
   else if (blocks.length) content = <DocumentReader blocks={blocks} />;
   else if (file.extracted.trim()) content = <PlainText text={file.extracted} />;
@@ -336,14 +366,14 @@ export function DocumentBody({ source, file, structure }: FileReadingProps) {
   else content = <p className="gx-item-empty-line">{warning ?? "No readable text was found. The original file is preserved and can be downloaded."}</p>;
   return (
     <div className="gx-reader">
-      <FileCard source={source} file={file} pages={pages} state={state} hasRevision={Boolean(structure.data?.revisionId ?? source.processing?.revisionId)} onReprocess={structure.reprocess} />
-      {state === "ready" || state === "partial" ? <PaperCard sourceId={source.id} revisionId={structure.data?.revisionId} /> : null}
+      <FileCard source={source} file={file} pages={pages} state={state} hasRevision={Boolean(structure.data?.revisionId ?? source.processing?.revisionId)} onReprocess={structure.reprocess} onInspectCitation={onInspectCitation} />
+      {state === "ready" || state === "partial" ? <PaperCard sourceId={source.id} revisionId={structure.data?.revisionId ?? source.processing?.revisionId ?? null} /> : null}
       <ContextNote text={file.context} />
       {warning && blocks.length > 0 && <p className="gx-reader-warning"><CircleAlert size={13} />{warning}</p>}
       {structure.error && <p className="gx-reader-warning" role="alert">{structure.error}</p>}
       {content}
       {!document && continuation}
-      {originalPage !== null && <EvidencePanel citation={{ id: `page-${source.id}-${originalPage}`, kind: "library", sourceId: source.id, sourceTitle: source.title, assertionId: null, quote: "", locator: `Page ${originalPage}`, status: "verified", confidence: 1, anchor: { page: originalPage } }} onClose={() => setOriginalPage(null)} />}
+      {originalPage !== null && !onInspectCitation && <EvidencePanel citation={originalCitation(source, originalPage)} onClose={() => setOriginalPage(null)} />}
     </div>
   );
 }
