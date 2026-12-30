@@ -47,8 +47,8 @@ export function DeckSlide(props: DeckSlideProps) {
     const data = parseDeckSlide(layout ?? (first ? "title" : null), body, attrs);
     return data.layout === "chart" ? data : null;
   }, [clean, style, layout, first, body, attrs]);
-  if (clean && style) {
-    return <DesignedSlide html={clean} style={style} brand={theme === "brand" ? brand : null} chart={chart} numbers={numbers} sources={sources} onCite={onCite} onFitChange={onFitChange} layout={layout ?? (first ? "title" : null)} lang={/[\u3400-\u9fff]/.test(body) ? "zh-CN" : undefined} />;
+  if (clean && style && (!chart || clean.hasChartSlot)) {
+    return <DesignedSlide design={clean} style={style} brand={theme === "brand" ? brand : null} chart={chart} numbers={numbers} sources={sources} onCite={onCite} onFitChange={onFitChange} layout={layout ?? (first ? "title" : null)} lang={/[\u3400-\u9fff]/.test(body) ? "zh-CN" : undefined} />;
   }
   return <TemplateSlide {...props} />;
 }

@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AnswerBody } from "../../../pages/AnswerBody";
 import { saveBlob } from "../../../saveBlob";
 import { ImageLightbox } from "../../ImageLightbox";
+import { PrintCodeContext } from "./CodeBlock";
+import { LiveMarkdownContext } from "./components";
 import { DIAGRAM_PALETTE } from "./diagramTheme";
 import { hasSingleSvgRoot, prepareSvg, sanitizeSvg } from "./svg";
 
@@ -78,7 +80,11 @@ describe.each([
   it("keeps streaming source behind Code and updates it until the fence closes", async () => {
     const user = userEvent.setup();
     const partial = source.split("\n")[0]!;
-    const { container, rerender } = render(<AnswerBody content={fence(language, partial, false)} numbers={[]} />);
+    const { container, rerender } = render(
+      <LiveMarkdownContext.Provider value={true}>
+        <AnswerBody content={fence(language, partial, false)} numbers={[]} />
+      </LiveMarkdownContext.Provider>,
+    );
     const loading = screen.getByRole("status");
     expect(loading).toHaveClass("gx-md-picture-loading");
     expect(loading).toHaveTextContent("Drawing diagram…");
@@ -89,17 +95,33 @@ describe.each([
     await user.click(screen.getByRole("button", { name: "Code" }));
     expect(container.querySelector("pre code")?.textContent).toBe(partial);
     expect(screen.queryByRole("status")).toBeNull();
-    rerender(<AnswerBody content={fence(language, source, false)} numbers={[]} />);
+    rerender(
+      <LiveMarkdownContext.Provider value={true}>
+        <AnswerBody content={fence(language, source, false)} numbers={[]} />
+      </LiveMarkdownContext.Provider>,
+    );
     expect(container.querySelector("pre code")?.textContent).toBe(source);
     await user.click(screen.getByRole("button", { name: "Picture" }));
     expect(screen.getByRole("status")).toHaveTextContent("Drawing diagram…");
     expect(container.querySelector("pre")).toBeNull();
     expect(mermaid.render).not.toHaveBeenCalled();
     expect(createUrl).not.toHaveBeenCalled();
-    rerender(<AnswerBody content={fence(language, source)} numbers={[]} />);
+    rerender(
+      <LiveMarkdownContext.Provider value={true}>
+        <AnswerBody content={fence(language, source)} numbers={[]} />
+      </LiveMarkdownContext.Provider>,
+    );
     const image = await screen.findByRole("img");
     expect(image.parentElement).toHaveAttribute("data-diagram-surface", "themed");
     expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("shows Code with an incomplete notice when a settled fence is unclosed", () => {
+    const partial = source.split("\n")[0]!;
+    const { container } = render(<AnswerBody content={fence(language, partial, false)} numbers={[]} />);
+    expect(screen.getByRole("status")).toHaveTextContent("Incomplete diagram — showing source.");
+    expect(screen.getByRole("button", { name: "Picture" })).toBeDisabled();
+    expect(container.querySelector("pre code")?.textContent).toBe(partial);
   });
 
   it("redraws in both themes and releases every superseded URL", async () => {
@@ -381,7 +403,7 @@ describe("Mermaid picture cards", () => {
       startOnLoad: false, securityLevel: "strict", htmlLabels: false,
       flowchart: expect.objectContaining({ htmlLabels: false, useMaxWidth: false }), theme: "base",
       themeVariables: expect.objectContaining({ background: DIAGRAM_PALETTE.light.bg, dropShadow: "none" }),
-      secure: expect.arrayContaining(["securityLevel", "maxTextSize", "htmlLabels"]),
+      secure: expect.arrayContaining(["securityLevel", "startOnLoad", "htmlLabels", "useMaxWidth", "maxTextSize"]),
     }));
   });
 
@@ -438,5 +460,143 @@ describe("Mermaid picture cards", () => {
     expect(container.querySelector("pre code")?.textContent).toBe(source);
     expect(screen.getByRole("button", { name: "Save SVG" })).toBeDisabled();
     expect(mermaid.render).not.toHaveBeenCalled();
+  });
+});
+
+describe("visual canvas cards", () => {
+  const visualSource = `<style>.box { padding: 12px; background-color: var(--card); color: var(--ink); }</style>
+<div class="box"><svg viewBox="0 0 20 20"><defs><linearGradient id="g"><stop offset="0" stop-color="#405f7b"/><stop offset="1" stop-color="#85564a"/></linearGradient></defs><rect width="20" height="20" fill="url(#g)"/></svg><span>Canvas</span></div>`;
+
+  it("mounts a ShadowRoot with no authored <style>, no Save SVG, and fresh ID scoping in VisualLightbox", async () => {
+    const user = userEvent.setup();
+    const { container } = render(<AnswerBody content={fence("visual", visualSource)} numbers={[]} />);
+    expect(screen.getByRole("button", { name: "Visual" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByRole("button", { name: "Save SVG" })).toBeNull();
+    const host = container.querySelector<HTMLElement>(".gx-visual-host")!;
+    const root = host.shadowRoot!;
+    expect(root.querySelectorAll("style")).toHaveLength(1);
+    expect(root.querySelector("style")!.textContent).toContain(":host");
+    expect(root.querySelector("style")!.textContent).not.toContain(".box");
+    expect(root.querySelector("[class]")).toBeNull();
+    expect(root.querySelector("span")?.textContent).toBe("Canvas");
+    const inlineId = root.querySelector("defs")!.firstElementChild!.getAttribute("id")!;
+    expect(root.querySelector("rect")!.getAttribute("fill")).toBe(`url(#${inlineId})`);
+
+    // Expand opens a second fresh ID-scoped ShadowRoot.
+    await user.click(screen.getByRole("button", { name: "Expand" }));
+    const dialog = screen.getByRole("dialog", { name: "Visual" });
+    const modalHost = dialog.querySelector<HTMLElement>(".gx-visual-host")!;
+    const modalId = modalHost.shadowRoot!.querySelector("defs")!.firstElementChild!.getAttribute("id")!;
+    expect(modalId).not.toBe(inlineId);
+    expect(modalHost.shadowRoot!.querySelector("rect")!.getAttribute("fill")).toBe(`url(#${modalId})`);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("uses paper backing with light default ink in dark mode for unthemed opaque light visuals", () => {
+    document.documentElement.dataset.theme = "dark";
+    const literal = `<div style="background-color: #ffffff; padding: 10px">Paper note</div>`;
+    const { container } = render(<AnswerBody content={fence("visual", literal)} numbers={[]} />);
+    const canvas = container.querySelector<HTMLElement>(".gx-visual-canvas")!;
+    expect(canvas).toHaveAttribute("data-diagram-surface", "paper");
+    const host = container.querySelector<HTMLElement>(".gx-visual-host")!;
+    expect(host.shadowRoot!.querySelector("style")!.textContent).toContain(`color: ${DIAGRAM_PALETTE.light.ink}`);
+  });
+
+  it("handles open streaming vs settled incomplete visual fences and leaves html fences as CodeBlock", () => {
+    const partial = `<div style="padding: 8px">Half`;
+    const { container: live } = render(
+      <LiveMarkdownContext.Provider value={true}>
+        <AnswerBody content={fence("visual", partial, false)} numbers={[]} />
+      </LiveMarkdownContext.Provider>,
+    );
+    expect(within(live).getByRole("status")).toHaveTextContent("Drawing visual…");
+    expect(live.querySelector(".gx-visual-host")).toBeNull();
+
+    const { container: settled } = render(<AnswerBody content={fence("visual", partial, false)} numbers={[]} />);
+    expect(within(settled).getByRole("status")).toHaveTextContent("Incomplete visual — showing source.");
+    expect(within(settled).getByRole("button", { name: "Visual" })).toBeDisabled();
+    expect(settled.querySelector("pre code")?.textContent).toBe(partial);
+
+    const { container: htmlBlock } = render(<AnswerBody content={fence("html", "<div>Literal HTML</div>")} numbers={[]} />);
+    expect(htmlBlock.querySelector(".gx-visual-host")).toBeNull();
+    expect(htmlBlock.querySelector("pre code")?.textContent).toBe("<div>Literal HTML</div>");
+  });
+
+  it("renders visual and svg synchronously in light theme without toolbar chrome while printing", () => {
+    document.documentElement.dataset.theme = "dark";
+    const { container } = render(
+      <PrintCodeContext.Provider value={true}>
+        <AnswerBody content={`${fence("visual", visualSource)}\n\n${fence("svg", themedSvg)}`} numbers={[]} />
+      </PrintCodeContext.Provider>,
+    );
+    expect(container.querySelector(".gx-md-picture-toolbar")).toBeNull();
+    const visualHost = container.querySelector<HTMLElement>(".gx-visual-host")!;
+    expect(visualHost.shadowRoot!.querySelector("div")!.style.getPropertyValue("color")).toBe("rgb(38, 38, 42)");
+    expect(container.querySelector("img")).toHaveAttribute("src", expect.stringMatching(/^blob:/));
+  });
+
+  it("scales wide visuals proportionally in print mode without scrolling", () => {
+    const clientSpy = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains("gx-visual-print-outer") ? 500 : 0;
+    });
+    const scrollWSpy = vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains("gx-visual-host") ? 1000 : 0;
+    });
+    const scrollHSpy = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains("gx-visual-print-inner") ? 400 : 0;
+    });
+    try {
+      const { container } = render(
+        <PrintCodeContext.Provider value={true}>
+          <AnswerBody content={fence("visual", `<div style="width: 1000px">Wide</div>`)} numbers={[]} />
+        </PrintCodeContext.Provider>,
+      );
+      const outer = container.querySelector<HTMLElement>(".gx-visual-print-outer")!;
+      const inner = container.querySelector<HTMLElement>(".gx-visual-print-inner")!;
+      const host = container.querySelector<HTMLElement>(".gx-visual-host")!;
+      expect(host.shadowRoot!.querySelector("style")!.textContent).toContain("overflow: visible");
+      expect(inner.style.transform).toBe("scale(0.5)");
+      expect(inner.style.transformOrigin).toBe("top left");
+      expect(inner.style.width).toBe("1000px");
+      expect(outer.style.height).toBe("200px");
+    } finally {
+      clientSpy.mockRestore();
+      scrollWSpy.mockRestore();
+      scrollHSpy.mockRestore();
+    }
+  });
+
+  it("re-measures print scaling when a hidden print root becomes visible via beforeprint / ResizeObserver", () => {
+    let outerWidth = 0;
+    const clientSpy = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains("gx-visual-print-outer") ? outerWidth : 0;
+    });
+    const scrollWSpy = vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains("gx-visual-host") ? 1000 : 0;
+    });
+    const scrollHSpy = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains("gx-visual-print-inner") ? 400 : 0;
+    });
+    try {
+      const { container } = render(
+        <PrintCodeContext.Provider value={true}>
+          <AnswerBody content={fence("visual", `<div style="width: 1000px">Wide</div>`)} numbers={[]} />
+        </PrintCodeContext.Provider>,
+      );
+      const outer = container.querySelector<HTMLElement>(".gx-visual-print-outer")!;
+      const inner = container.querySelector<HTMLElement>(".gx-visual-print-inner")!;
+      expect(inner.style.transform).toBe("");
+
+      outerWidth = 500;
+      act(() => { window.dispatchEvent(new Event("beforeprint")); });
+      expect(inner.style.transform).toBe("scale(0.5)");
+      expect(inner.style.transformOrigin).toBe("top left");
+      expect(outer.style.height).toBe("200px");
+    } finally {
+      clientSpy.mockRestore();
+      scrollWSpy.mockRestore();
+      scrollHSpy.mockRestore();
+    }
   });
 });

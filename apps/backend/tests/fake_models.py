@@ -611,7 +611,7 @@ def studio_task(request: dict[str, Any]) -> str:
 
 def is_outlining(request: dict[str, Any]) -> bool:
     task = studio_task(request)
-    return "planning a written report" in task or "presentation strategist" in task
+    return "planning a written report" in task or "Plan the storyline of a" in task
 
 
 WRITER_MARK = "as instructed, changing only what the instruction needs:"
@@ -673,19 +673,19 @@ def output_replies(
         if "lead analyst" in task:
             return json.dumps({"answer": title})
         if is_outlining(request):
-            if "presentation strategist" in task:
+            if "Plan the storyline of a" in task:
                 return json.dumps({"title": title, "slides": [
                     {"title": row["heading"],
                      "layout": "title" if not i else row.get("layout", "points")}
                     for i, row in enumerate(rows)
                 ]})
             return json.dumps({"title": title, "sections": rows})
-        if "senior partner reviewing a storyline" in task:
+        if "Review this storyline before any slide is written." in task:
             return '{"verdict":"ready"}'
         if "\n\nYour report:\n\n" in task:
             return task.rsplit("\n\nYour report:\n\n", 1)[1]
-        if "presentation writer" in task or "Write the report" in task:
-            deck = "presentation writer" in task
+        if "Write the full deck below" in task or "Write the report" in task:
+            deck = "Write the full deck below" in task
             approved = re.findall(r"^\d+\. (.+?) — goal: ", task, re.M)
             headings = approved or [row["heading"] for row in rows]
             parts = [

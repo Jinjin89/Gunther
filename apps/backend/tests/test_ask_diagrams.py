@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import re
 
 import pytest
 from fake_models import agent_replies, model
@@ -16,33 +15,46 @@ from evals.sse import read_events
 from gunther import agent
 from gunther.ask_transcript import AskTranscriptStore
 from gunther.ask_turns import SessionConflict
-from gunther.context import tokens
 from gunther.evidence import Toolbox
 from gunther.models import KnowledgeSession
 
 
 def test_diagram_guidance_is_compact_and_keeps_citations_in_prose():
     fmt = agent.FORMAT
-    assert len(fmt) < 1600
-    assert tokens(fmt) - tokens(agent._PREVIOUS_FORMAT) <= 160
+    assert 80 <= len(fmt.split()) <= 115
+    assert len(fmt) < len(agent._PREVIOUS_DIAGRAM_FORMAT)
     assert agent._policy().count(fmt) == 1
-    previous = agent._PREVIOUS_FORMAT.splitlines()
-    assert fmt.splitlines()[:2] == previous[:2]
-    assert fmt.splitlines()[-3:] == previous[-3:]
     for instruction in (
-        "At most one diagram", "if asked", "simple facts", "definitions", "short lists",
-        "Markdown tables", "exact comparisons", "takeaway", "No new claims",
-        "Prefer ```mermaid", "flowchart LR", "shallow TD", "sequenceDiagram", "stateDiagram-v2",
-        "3–7", "CJK", 'A("Input") --> B("Review")', "classDef", "%%{init}%%",
-        "Only for spatial", "self-contained ```svg", 'viewBox="0 0 680 H"', "180–400",
-        "system sans-serif", "Margin", "No foreignObject", "[n]/[?]",
-        "before or after a block, never inside code, math or a drawing",
+        "```python",
+        "Markdown tables",
+        "```visual",
+        "```svg",
+        "```mermaid",
+        "viewBox",
+        "without scripts, links, embedded pages or external resources",
+        "Visual blocks support theme vars --bg, --surface, --card, --line, --ink, "
+        "--muted, --edge, --accent, --blue, --green, --amber (and -soft).",
+        "$$...$$",
+        "a single $ is a dollar sign",
+        "Source numbers and [?] stay in prose or tables, never code, math or pictures.",
+        "Visual blocks add no new claims.",
+        "run_python",
+        "never present hand-drawn data as computed",
+        "No other HTML.",
     ):
         assert instruction in fmt
-    assert set(re.findall(r"--d-[a-z-]+", fmt)) == {
-        "--d-bg", "--d-card", "--d-surface", "--d-line", "--d-ink", "--d-muted", "--d-edge",
-        "--d-accent", "--d-accent-soft", "--d-blue", "--d-blue-soft", "--d-green", "--d-green-soft",
-    }
+    for removed in (
+        "At most one diagram",
+        "Prefer ```mermaid",
+        "flowchart LR",
+        "3–7",
+        "680",
+        "--d-",
+        "classDef",
+        "%%{init}%%",
+        "system sans-serif",
+    ):
+        assert removed not in fmt
 
 
 def test_compatible_digests_match_shipped_profiles():
@@ -50,18 +62,25 @@ def test_compatible_digests_match_shipped_profiles():
     # Keep these independent of today's policy builder and the checkout's git history.
     pre_feeds = "4afea7bdf72c0f6ddd93bfe533ee81aa63abee75337f3f167631d26f8991ca24"  # a7b8d03
     pre_diagrams = "cefcf663c2c3f4b9b96efd3556f3c9a49868b65554c8f51e99c8127c60c05de6"  # 40a48e7
+    diagram_v2 = "0676c6c8d5bf8f146f77d49d8937a9e93114f2d59a4a017682e9951327f83b5b"  # 97a8d83
     assert hashlib.sha256(agent._PREVIOUS_FORMAT.encode()).hexdigest() == (
         "b7440ce02f3730246f8b1eb4a385c753a30c2142e5014dce8bda92e3e42b0731"
     )
+    assert hashlib.sha256(agent._PREVIOUS_DIAGRAM_FORMAT.encode()).hexdigest() == (
+        "6d0a5c79d8f59163c38dec8b48c5d6233cdf028607269627476a1e9f9328bd22"
+    )
     info, tools = model(), Toolbox()
     assert agent.pre_feeds_profile_digest(info, "high", tools) == pre_feeds
+    assert agent.diagram_profile_digest(info, "high", tools) == diagram_v2
     assert agent.compatible_profile_digests(info, "high", tools, feeds_enabled=False) == (
-        frozenset({pre_feeds, pre_diagrams})
+        frozenset({pre_feeds, pre_diagrams, diagram_v2})
     )
     assert agent.compatible_profile_digests(info, "high", tools, feeds_enabled=True) == (
-        frozenset({pre_diagrams})
+        frozenset({pre_diagrams, diagram_v2})
     )
-    assert agent.effective_profile_digest(info, "high", tools) not in {pre_feeds, pre_diagrams}
+    assert agent.effective_profile_digest(info, "high", tools) not in {
+        pre_feeds, pre_diagrams, diagram_v2,
+    }
 
 
 @pytest.mark.parametrize(("build", "feeds", "accepted"), [
@@ -69,6 +88,8 @@ def test_compatible_digests_match_shipped_profiles():
     ("a7b8d03", True, False),
     ("40a48e7", False, True),
     ("40a48e7", True, True),
+    ("97a8d83", False, True),
+    ("97a8d83", True, True),
     ("unrelated", False, False),
 ])
 def test_paused_web_approval_binds_only_a_compatible_epoch(
@@ -79,7 +100,10 @@ def test_paused_web_approval_binds_only_a_compatible_epoch(
     pre_feeds = build == "a7b8d03"
     # Pause under a consistent historical policy, schema and transcript chain.
     core = agent._INTRO + agent._INSTRUCTIONS if pre_feeds else agent.CORE_SYSTEM
-    policy = agent._policy(core, fmt=agent._PREVIOUS_FORMAT)
+    historical_fmt = (
+        agent._PREVIOUS_DIAGRAM_FORMAT if build == "97a8d83" else agent._PREVIOUS_FORMAT
+    )
+    policy = agent._policy(core, fmt=historical_fmt)
     if build == "unrelated":
         policy += "\nUnrelated instructions."
     with monkeypatch.context() as old:

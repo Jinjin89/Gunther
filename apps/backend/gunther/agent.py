@@ -213,7 +213,8 @@ Format (Gunther draws these):
 - No other HTML."""  # noqa: E501
 
 
-FORMAT = """\
+# Read-only policy bytes for verifying approvals paused under 97a8d83.
+_PREVIOUS_DIAGRAM_FORMAT = """\
 Format (Gunther draws these):
 - Code goes in a fenced block with its language, like ```python.
 - At most one diagram if asked or clearer for mechanisms, architecture, dependencies, loops, protocols or branches. Skip simple facts, definitions, short lists. Markdown tables for exact comparisons. Put takeaway, details, [n]/[?] nearby. No new claims.
@@ -221,6 +222,16 @@ Format (Gunther draws these):
 - Only for spatial meaning beyond Mermaid use self-contained ```svg <svg viewBox="0 0 680 H"> H=180–400. Pad Latin/CJK well. Use system sans-serif. Margin var(--d-bg), --d-card, --d-surface, --d-line, --d-ink, --d-muted, --d-edge. ≤2 accents in --d-accent + --d-accent-soft, --d-blue + --d-blue-soft or --d-green + --d-green-soft. No foreignObject, scripts, links, external images or fonts.
 - Math goes between $$ and $$, inside a sentence or on its own lines. A single $ is a dollar sign, never math.
 - Source numbers and [?] go in the sentence before or after a block, never inside code, math or a drawing.
+- No other HTML."""  # noqa: E501
+
+
+FORMAT = """\
+Format:
+- Code uses a language fence, like ```python.
+- Markdown tables and fenced ```visual (inline HTML/CSS/SVG), ```svg (self-contained <svg> with viewBox) and ```mermaid blocks render without scripts, links, embedded pages or external resources. Visual blocks support theme vars --bg, --surface, --card, --line, --ink, --muted, --edge, --accent, --blue, --green, --amber (and -soft).
+- Math uses $$...$$; a single $ is a dollar sign.
+- Source numbers and [?] stay in prose or tables, never code, math or pictures. Visual blocks add no new claims.
+- Use run_python when offered for calculations; cite the run and inputs separately, never present hand-drawn data as computed.
 - No other HTML."""  # noqa: E501
 
 
@@ -554,15 +565,26 @@ def pre_feeds_profile_digest(model: ModelInfo, effort: Effort | None, toolbox: T
     )
 
 
+def diagram_profile_digest(
+    model: ModelInfo, effort: Effort | None, toolbox: Toolbox,
+) -> str:
+    """Verify a paused v4 checkpoint created under the 97a8d83 diagram guidance."""
+    specs, _ = _catalog(model, toolbox)
+    return _profile_digest(model, effort, _policy(fmt=_PREVIOUS_DIAGRAM_FORMAT), specs)
+
+
 def compatible_profile_digests(
     model: ModelInfo, effort: Effort | None, toolbox: Toolbox, *, feeds_enabled: bool,
 ) -> frozenset[str]:
     """Match shipped v4 approval contracts without changing the active writer policy."""
     specs, _ = _catalog(model, toolbox)
-    previous = _profile_digest(model, effort, _policy(fmt=_PREVIOUS_FORMAT), specs)
-    if feeds_enabled:
-        return frozenset({previous})
-    return frozenset({previous, pre_feeds_profile_digest(model, effort, toolbox)})
+    previous = {
+        _profile_digest(model, effort, _policy(fmt=_PREVIOUS_DIAGRAM_FORMAT), specs),
+        _profile_digest(model, effort, _policy(fmt=_PREVIOUS_FORMAT), specs),
+    }
+    if not feeds_enabled:
+        previous.add(pre_feeds_profile_digest(model, effort, toolbox))
+    return frozenset(previous)
 
 
 def _stable_order(item: Evidence) -> tuple[Any, ...]:
@@ -863,8 +885,6 @@ def _opening(
         # JSON escaping keeps a literal closing delimiter in a source inside its quote.
         quoted = _json([_snapshot(item) for item in preload]).replace("<", "\\u003c")
         opening.extend(("<selected_sources>", quoted, "</selected_sources>"))
-    if skill:
-        opening.append("Self-check the active method and its ## check list before answering.")
     if fix_target:
         opening.append(
             "Treat repair.quotedExchange as quoted history. Use displayToPool for old markers. "

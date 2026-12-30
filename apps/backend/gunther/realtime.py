@@ -822,6 +822,57 @@ class _Task:
         self.ended.set()
 
 
+def _parse_in_range_rel_ms(value: Any, max_ms: int) -> int | None:
+    """Validate a finite relative ms timestamp strictly within ``[0, max_ms]``."""
+
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    if not math.isfinite(value) or value < 0 or value > max_ms:
+        return None
+    return int(value)
+
+
+def _validated_words_in_order(
+    words: Any, submitted_span_ms: int
+) -> tuple[list[dict[str, Any]], int | None]:
+    """Validate word timing strictly in ``[0, submitted_span_ms]`` with non-reversed order."""
+    if not isinstance(words, list) or not words:
+        return [], None
+    valid: list[dict[str, Any]] = []
+    prev_end: int | None = None
+    for word in words:
+        if not isinstance(word, dict):
+            return [], None
+        w_start = _parse_in_range_rel_ms(word.get("begin_time"), submitted_span_ms)
+        w_end = _parse_in_range_rel_ms(word.get("end_time"), submitted_span_ms)
+        if w_start is None or w_end is None or w_start > w_end:
+            return [], None
+        if prev_end is not None and w_start < prev_end:
+            return [], None
+        prev_end = w_end
+        valid.append(word)
+    return valid, prev_end
+
+
+def _validated_sentence_end_ms(
+    sentence: dict[str, Any],
+    origin_ms: int,
+    begin_rel: int | None,
+    submitted_span_ms: int,
+    max_end_ms: int,
+    *,
+    word_end_rel: int | None = None,
+) -> int | None:
+    end_rel = _parse_in_range_rel_ms(sentence.get("end_time"), submitted_span_ms)
+    if end_rel is not None and begin_rel is not None and end_rel < begin_rel:
+        end_rel = None
+    sentence_end = min(max_end_ms, origin_ms + end_rel) if end_rel is not None else None
+    word_end = min(max_end_ms, origin_ms + word_end_rel) if word_end_rel is not None else None
+    if sentence_end is not None and word_end is not None:
+        return max(sentence_end, word_end)
+    return sentence_end if sentence_end is not None else word_end
+
+
 class _LiveStream:
     """Qwen's streaming model heard through one live socket, for one client.
 
@@ -880,8 +931,26 @@ class _LiveStream:
         self.active_draft_id: str | None = None
         self.active_draft_text: str = ""
         self.active_draft_start_ms: int = max(0, offset_ms)
+        self.active_draft_end_ms: int | None = None
+        # Observation boundary of the original task when the active draft was published.
+        self.active_draft_observed_end_ms: int | None = None
         self.replay_preserved_text: str = ""
         self.replay_active: bool = False
+        self.replay_preserved_start_ms: int = max(0, offset_ms)
+        self.replay_preserved_end_ms: int | None = None
+        # Conservative upper bound from the original task when the preserved draft was untimed.
+        self.replay_preserved_bound_ms: int | None = None
+        self.replay_task_number: int = 0
+        # Ordered untimed provisional finals keyed by (task.number, raw_sid).
+        self.replay_provisional_finals: dict[tuple[int, Any], str] = {}
+        # Published finals whose end_ms may exceed contiguous confirmed_until_byte:
+        # (emit_start_ms, emit_end_ms, piece_id, normalized_text).
+        self.published_beyond_confirmed: list[tuple[int, int, str, str]] = []
+        # Buffered replay finals awaiting overlapping coverage of the preserved interval:
+        # (raw_sid, emit_start_ms, emit_end_ms, coverage_end_ms, confirmed_byte, spoken, sentences).
+        self.replay_pending_finals: list[
+            tuple[Any, int, int, int, int, str, list[dict[str, Any]]]
+        ] = []
         # Finish each task at the next pending boundary:
         # (byte_offset, until_ms, is_client_commit, deadline).
         self.flush_marks: deque[tuple[int, int, bool, float | None]] = deque()
@@ -929,12 +998,132 @@ class _LiveStream:
         self._piece_seq += 1
         return f"{self.tag}-{self._piece_seq}"
 
+    def _clear_replay_guard(self) -> None:
+        self.replay_preserved_text = ""
+        self.replay_active = False
+        self.replay_preserved_start_ms = self.client_ack_ms
+        self.replay_preserved_end_ms = None
+        self.replay_preserved_bound_ms = None
+        self.replay_task_number = 0
+        self.replay_provisional_finals.clear()
+        self.replay_pending_finals.clear()
+
+    def _record_published_final(
+        self, start_ms: int, end_ms: int, piece_id: str, text: str
+    ) -> None:
+        norm = _normalize_spacing(text)
+        if not norm:
+            return
+        if not any(
+            s == start_ms and e == end_ms and t == norm
+            for s, e, _, t in self.published_beyond_confirmed
+        ):
+            self.published_beyond_confirmed.append((start_ms, end_ms, piece_id, norm))
+
+    def _is_already_published(self, start_ms: int, end_ms: int, text: str) -> bool:
+        norm = _normalize_spacing(text)
+        return bool(norm) and any(
+            s == start_ms and e == end_ms and t == norm
+            for s, e, _, t in self.published_beyond_confirmed
+        )
+
+    def _prune_published_beyond_confirmed(self, confirmed_byte: int) -> None:
+        self.published_beyond_confirmed = [
+            entry
+            for entry in self.published_beyond_confirmed
+            if entry[1] * BYTES_PER_MS > confirmed_byte
+        ]
+
     def _clear_active_draft(self) -> None:
         self.active_draft_id = None
         self.active_draft_text = ""
         self.active_draft_start_ms = self.client_ack_ms
-        self.replay_preserved_text = ""
-        self.replay_active = False
+        self.active_draft_end_ms = None
+        self.active_draft_observed_end_ms = None
+        self._clear_replay_guard()
+
+    def _replay_target_end_ms(self) -> int | None:
+        if self.replay_preserved_end_ms is not None:
+            return self.replay_preserved_end_ms
+        return self.replay_preserved_bound_ms
+
+    def _replay_buffer_covered(self) -> bool:
+        target_end = self._replay_target_end_ms()
+        if target_end is None or not self.replay_pending_finals:
+            return False
+        # Merge intervals continuously from preserved_start (allowing tiny shifted-start
+        # slack) so a suffix-only final or endpoint touch cannot close the whole draft.
+        if target_end == self.replay_preserved_start_ms:
+            return any(
+                item[1] <= target_end and item[3] >= target_end
+                for item in self.replay_pending_finals
+            )
+        intervals = sorted(
+            (item[1], item[3])
+            for item in self.replay_pending_finals
+            if item[1] < target_end and item[3] > self.replay_preserved_start_ms
+        )
+        if not intervals or intervals[0][0] > self.replay_preserved_start_ms + 50:
+            return False
+        frontier = intervals[0][1]
+        for i_start, i_end in intervals[1:]:
+            if i_start > frontier + 150:
+                break
+            frontier = max(frontier, i_end)
+        return frontier >= target_end
+
+    def _retire_piece_mappings(self, task: _Task, piece_id: str, keep_sid: Any = None) -> None:
+        for sid, mapped in list(task.sentence_pieces.items()):
+            if mapped == piece_id and sid != keep_sid:
+                task.sentence_pieces.pop(sid, None)
+
+    async def _flush_replay_pending(self, task: _Task) -> None:
+        preserved_id = self.active_draft_id or self._next_piece_id()
+        target_end = self._replay_target_end_ms()
+        pending = sorted(self.replay_pending_finals, key=lambda item: (item[1], item[3]))
+        self._retire_piece_mappings(task, preserved_id)
+        self._clear_active_draft()
+        await self._emit_buffered_finals(
+            task, pending, first_piece_id=preserved_id, contiguous_end=target_end
+        )
+
+    async def _emit_buffered_finals(
+        self,
+        task: _Task,
+        pending: list[tuple[Any, int, int, int, int, str, list[dict[str, Any]]]],
+        *,
+        first_piece_id: str | None = None,
+        contiguous_end: int | None = None,
+    ) -> None:
+        events: list[dict[str, Any]] = []
+        max_confirmed = 0
+        max_end = 0
+        for idx, (
+            raw_sid, emit_start_ms, emit_end_ms, cov_end_ms, confirmed_byte, spoken, sentences
+        ) in enumerate(pending):
+            if (
+                self._is_duplicate_final(task, raw_sid, emit_start_ms, emit_end_ms, spoken)
+                or self._is_already_published(emit_start_ms, emit_end_ms, spoken)
+            ):
+                continue
+            piece_id = first_piece_id if idx == 0 and first_piece_id else self._next_piece_id()
+            self._record_settled(task, raw_sid, emit_start_ms, emit_end_ms, spoken)
+            self._record_published_final(emit_start_ms, emit_end_ms, piece_id, spoken)
+            if contiguous_end is None or emit_start_ms <= contiguous_end:
+                max_confirmed = max(max_confirmed, confirmed_byte)
+                contiguous_end = max(contiguous_end or 0, cov_end_ms)
+            max_end = max(max_end, emit_end_ms)
+            events.append(_piece_event(piece_id, emit_start_ms, emit_end_ms, spoken, sentences))
+        if max_confirmed:
+            task.confirmed_until_byte = max(task.confirmed_until_byte, max_confirmed)
+            self._confirm_until_byte(max_confirmed)
+            self._prune_published_beyond_confirmed(task.confirmed_until_byte)
+        self.failures = 0
+        self._disarm_vad_rotation()
+        for event in events:
+            await self.send(event)
+        if max_end and not self.gone:
+            self.client_ack_ms = max(self.client_ack_ms, max_end)
 
     def _active_finish_deadline(self) -> float | None:
         if self.flush_marks and self.flush_marks[0][3] is not None:
@@ -1405,60 +1594,178 @@ class _LiveStream:
                 for sid, mapped in list(task.sentence_pieces.items()):
                     if mapped == stale_id:
                         task.sentence_pieces.pop(sid, None)
+            valid_words, word_end_rel = _validated_words_in_order(
+                sentence.get("words"), submitted_span_ms
+            )
+            partial_end_ms = _validated_sentence_end_ms(
+                sentence,
+                origin_ms,
+                begin_rel,
+                submitted_span_ms,
+                submitted_end_ms,
+                word_end_rel=word_end_rel,
+            )
+            # Resolve replay coverage BEFORE mutating task.sentence_pieces so a suppressed
+            # early or disjoint partial can never claim active_draft_id.
+            if self.replay_active and self.active_draft_id is not None:
+                owned_by_other = (
+                    raw_sid is not None
+                    and raw_sid not in task.sentence_pieces
+                    and self.active_draft_id in task.sentence_pieces.values()
+                )
+                if not owned_by_other:
+                    target_end = self._replay_target_end_ms()
+                    positive_overlap = (
+                        partial_end_ms is not None
+                        and self.replay_preserved_end_ms is not None
+                        and start_ms < self.replay_preserved_end_ms
+                        and partial_end_ms >= self.replay_preserved_end_ms
+                    )
+                    if (
+                        task.number <= self.replay_task_number
+                        or self.replay_pending_finals
+                        or target_end is None
+                        or not positive_overlap
+                    ):
+                        return
+                    self._retire_piece_mappings(task, self.active_draft_id, keep_sid=raw_sid)
+                    self._clear_replay_guard()
             piece_id = self._resolve_piece_id(task, raw_sid, is_final=False)
-            if self.replay_active and piece_id == self.active_draft_id:
-                if len(text.strip()) < len(self.replay_preserved_text.strip()):
-                    return
-                self.replay_active = False
-                self.replay_preserved_text = ""
             if self.active_draft_id is None or self.active_draft_id == piece_id:
                 self.active_draft_id = piece_id
                 self.active_draft_text = text
                 self.active_draft_start_ms = start_ms
+                self.active_draft_end_ms = partial_end_ms
+                self.active_draft_observed_end_ms = submitted_end_ms
             await self.send(_piece_event(piece_id, start_ms, None, text))
             return
-        end_rel = _parse_rel_ms(sentence.get("end_time"), submitted_span_ms)
+        valid_words, word_end_rel = _validated_words_in_order(
+            sentence.get("words"), submitted_span_ms
+        )
+        validated_end_ms = _validated_sentence_end_ms(
+            sentence,
+            origin_ms,
+            begin_rel,
+            submitted_span_ms,
+            submitted_end_ms,
+            word_end_rel=word_end_rel,
+        )
+        end_rel = _parse_in_range_rel_ms(sentence.get("end_time"), submitted_span_ms)
         if end_rel is not None and begin_rel is not None and end_rel < begin_rel:
-            end_rel = begin_rel
-        end_rel_ms = end_rel if end_rel is not None else (begin_rel if begin_rel is not None else 0)
-        end_ms = min(submitted_end_ms, origin_ms + end_rel_ms)
-        if text.strip() and end_ms <= start_ms:
-            end_ms = max(start_ms + 1, submitted_end_ms)
+            end_rel = None
+        # Derive display span once: prefer validated in-range sentence/word end.
+        if validated_end_ms is not None:
+            display_end_ms = validated_end_ms
+        else:
+            fallback_rel = begin_rel if begin_rel is not None else 0
+            display_end_ms = min(submitted_end_ms, origin_ms + fallback_rel)
+            if text.strip() and display_end_ms <= start_ms:
+                display_end_ms = max(start_ms + 1, submitted_end_ms)
         sentences = _sentences_with_fallback(
-            sentence.get("words") or [],
+            valid_words,
             text,
             start_ms,
-            end_ms,
+            display_end_ms,
             origin_ms,
             max_end_ms=submitted_end_ms,
         )
         candidate_text = (
             join_sentences_text([item["text"] for item in sentences]) if sentences else ""
         )
-        if self._is_duplicate_final(task, raw_sid, start_ms, end_ms, candidate_text):
+        emit_start_ms = sentences[0]["start_ms"] if sentences else start_ms
+        emit_end_ms = sentences[-1]["end_ms"] if sentences else display_end_ms
+        if (
+            self._is_duplicate_final(task, raw_sid, emit_start_ms, emit_end_ms, candidate_text)
+            or self._is_already_published(emit_start_ms, emit_end_ms, candidate_text)
+        ):
             return
-        confirmed_byte = min(
-            task.submitted_until, task.start_byte + max(0, end_rel_ms) * BYTES_PER_MS
+        validated_end_rel_ms = (
+            max(0, validated_end_ms - origin_ms) if validated_end_ms is not None else None
         )
+        confirmed_byte = (
+            min(task.submitted_until, task.start_byte + validated_end_rel_ms * BYTES_PER_MS)
+            if validated_end_rel_ms is not None
+            else task.start_byte
+        )
+        # During replay, keep untimed/partial/disjoint finals provisional and buffer split
+        # finals until contiguous validated timing covers the preserved draft extent.
+        if self.replay_active and self.active_draft_id is not None:
+            if task.number <= self.replay_task_number:
+                return
+            target_end = self._replay_target_end_ms()
+            if not sentences:
+                if (
+                    target_end is None
+                    or validated_end_ms is None
+                    or validated_end_ms < target_end
+                ):
+                    return
+                if self._replay_buffer_covered():
+                    await self._flush_replay_pending(task)
+                    return
+                disjoint = sorted(
+                    (item for item in self.replay_pending_finals if item[1] >= target_end),
+                    key=lambda item: (item[1], item[3]),
+                )
+                if self.active_draft_text.strip() or self.replay_preserved_text.strip():
+                    await self._promote_active_draft(confirmed_byte, task=task, raw_sid=raw_sid)
+                    if task.retired or self.task is not task:
+                        return
+                    task.confirmed_until_byte = max(task.confirmed_until_byte, confirmed_byte)
+                    self._confirm_until_byte(confirmed_byte)
+                    self._prune_published_beyond_confirmed(task.confirmed_until_byte)
+                    self._disarm_vad_rotation()
+                else:
+                    self._clear_active_draft()
+                if disjoint:
+                    await self._emit_buffered_finals(
+                        task, disjoint, contiguous_end=validated_end_ms
+                    )
+                return
+            if target_end is None or validated_end_ms is None:
+                # Retain untimed replay finals per (task.number, raw_sid) for terminal settlement.
+                if candidate_text.strip():
+                    self.replay_provisional_finals[(task.number, raw_sid)] = candidate_text.strip()
+                return
+            spoken = candidate_text
+            norm_spoken = _normalize_spacing(spoken)
+            already_buffered = any(
+                b_start == emit_start_ms
+                and b_cov == validated_end_ms
+                and _normalize_spacing(b_text) == norm_spoken
+                for _, b_start, _, b_cov, _, b_text, _ in self.replay_pending_finals
+            )
+            if not already_buffered:
+                self.replay_pending_finals.append(
+                    (
+                        raw_sid,
+                        emit_start_ms,
+                        emit_end_ms,
+                        validated_end_ms,
+                        confirmed_byte,
+                        spoken,
+                        sentences,
+                    )
+                )
+            if self._replay_buffer_covered():
+                await self._flush_replay_pending(task)
+            return
         # If this final belongs to a newer sentence confirming past an older unfinalized draft,
         # seal the superseded draft first so it never stays stuck as active_draft_id.
         if (
-            not self.replay_active
-            and self.active_draft_id is not None
+            self.active_draft_id is not None
             and raw_sid is not None
             and raw_sid not in task.sentence_pieces
             and self.active_draft_id in task.sentence_pieces.values()
         ):
             stale_id = self.active_draft_id
             await self._promote_active_draft(
-                min(task.submitted_until, max(task.start_byte, start_ms * BYTES_PER_MS)),
+                min(task.submitted_until, max(task.start_byte, emit_start_ms * BYTES_PER_MS)),
                 task=task,
             )
             if task.retired or self.task is not task:
                 return
-            for sid, mapped in list(task.sentence_pieces.items()):
-                if mapped == stale_id:
-                    task.sentence_pieces.pop(sid, None)
+            self._retire_piece_mappings(task, stale_id)
         has_draft_for_sentence = raw_sid is not None and raw_sid in task.sentence_pieces
         piece_id = self._resolve_piece_id(task, raw_sid, is_final=True)
         if not sentences:
@@ -1469,37 +1776,38 @@ class _LiveStream:
                     await self._promote_active_draft(confirmed_byte, task=task, raw_sid=raw_sid)
                     if task.retired or self.task is not task:
                         return
-                    if end_rel is not None:
+                    if validated_end_rel_ms is not None:
                         task.confirmed_until_byte = max(task.confirmed_until_byte, confirmed_byte)
                         self._confirm_until_byte(confirmed_byte)
                     self._disarm_vad_rotation()
                 else:
                     self._clear_active_draft()
-            elif not has_draft_for_sentence and not self.active_draft_id and end_rel is not None:
+            elif (
+                not has_draft_for_sentence
+                and not self.active_draft_id
+                and validated_end_rel_ms is not None
+            ):
                 task.confirmed_until_byte = max(task.confirmed_until_byte, confirmed_byte)
                 self._confirm_until_byte(confirmed_byte)
             return
-        start_ms, end_ms = sentences[0]["start_ms"], sentences[-1]["end_ms"]
         spoken = candidate_text
         if (
-            self.replay_active
-            and piece_id == self.active_draft_id
-            and len(spoken.strip()) < len(self.replay_preserved_text.strip())
+            self._is_duplicate_final(task, raw_sid, emit_start_ms, emit_end_ms, spoken)
+            or self._is_already_published(emit_start_ms, emit_end_ms, spoken)
         ):
-            spoken = self.replay_preserved_text.strip()
-            sentences = [{"start_ms": start_ms, "end_ms": end_ms, "text": spoken}]
-        if self._is_duplicate_final(task, raw_sid, start_ms, end_ms, spoken):
             return
-        self._record_settled(task, raw_sid, start_ms, end_ms, spoken)
+        self._record_settled(task, raw_sid, emit_start_ms, emit_end_ms, spoken)
+        self._record_published_final(emit_start_ms, emit_end_ms, piece_id, spoken)
         task.confirmed_until_byte = max(task.confirmed_until_byte, confirmed_byte)
         self.failures = 0
         self._confirm_until_byte(confirmed_byte)
+        self._prune_published_beyond_confirmed(task.confirmed_until_byte)
         self._disarm_vad_rotation()
         if self.active_draft_id == piece_id:
             self._clear_active_draft()
-        await self.send(_piece_event(piece_id, start_ms, end_ms, spoken, sentences))
+        await self.send(_piece_event(piece_id, emit_start_ms, emit_end_ms, spoken, sentences))
         if not self.gone:
-            self.client_ack_ms = max(self.client_ack_ms, end_ms)
+            self.client_ack_ms = max(self.client_ack_ms, emit_end_ms)
 
     # Keeping a task going -----------------------------------------------------
 
@@ -1683,9 +1991,13 @@ class _LiveStream:
         """Finalize the visible tail draft in place instead of hanging or wiping text."""
 
         text = (
-            self.replay_preserved_text
-            if len(self.replay_preserved_text.strip()) > len(self.active_draft_text.strip())
-            else self.active_draft_text
+            join_sentences_text(list(self.replay_provisional_finals.values()))
+            if self.replay_active and self.replay_provisional_finals
+            else (
+                self.replay_preserved_text
+                if self.replay_active and self.replay_preserved_text.strip()
+                else self.active_draft_text
+            )
         ).strip()
         if not text:
             self._clear_active_draft()
@@ -1819,11 +2131,33 @@ class _LiveStream:
         self.sent = 0
         if task is not None:
             assert task.start_byte is not None
-            # Preserve the active draft across reconnect; replay replaces the same slot
-            # and shorter replay partials cannot overwrite the longer preserved text.
+            # Preserve the active draft across reconnect using validated timing ONLY for
+            # replay_preserved_end_ms, and the original task's observation boundary as a
+            # conservative upper bound when the original draft was untimed.
+            # Discard superseded pending finals because the new attempt resubmits all
+            # unconfirmed PCM from the resume offset.
             if self.active_draft_text.strip():
-                if len(self.active_draft_text.strip()) > len(self.replay_preserved_text.strip()):
+                self.replay_pending_finals.clear()
+                self.replay_provisional_finals.clear()
+                if not self.replay_active:
                     self.replay_preserved_text = self.active_draft_text
+                    self.replay_preserved_start_ms = self.active_draft_start_ms
+                    self.replay_preserved_end_ms = self.active_draft_end_ms
+                    self.replay_preserved_bound_ms = (
+                        self.active_draft_end_ms
+                        if self.active_draft_end_ms is not None
+                        else self.active_draft_observed_end_ms
+                    )
+                    self.replay_task_number = task.number
+                else:
+                    if self.active_draft_end_ms is not None and (
+                        self.replay_preserved_end_ms is None
+                        or self.active_draft_end_ms >= self.replay_preserved_end_ms
+                    ):
+                        self.replay_preserved_text = self.active_draft_text
+                        self.replay_preserved_end_ms = self.active_draft_end_ms
+                        self.replay_preserved_bound_ms = self.active_draft_end_ms
+                    self.replay_task_number = max(self.replay_task_number, task.number)
                 self.replay_active = True
             resume = max(task.start_byte, task.confirmed_until_byte)
             while self.chunks and self.chunks[0].end <= resume:
@@ -1833,7 +2167,15 @@ class _LiveStream:
                 first = self.chunks[0]
                 self.chunks[0] = _Chunk(first.start + cut, first.data[cut:])
             if self.chunks and self.chunks[0].start > resume:
+                gap_end_ms = self.chunks[0].start // BYTES_PER_MS
                 await self.gap(resume, self.chunks[0].start, "connection")
+                if self.replay_active:
+                    target_end = self._replay_target_end_ms()
+                    if target_end is not None and gap_end_ms >= target_end:
+                        # The entire preserved interval was evicted; replay can never cover it.
+                        self._clear_replay_guard()
+                    elif gap_end_ms > self.replay_preserved_start_ms:
+                        self.replay_preserved_start_ms = gap_end_ms
         await asyncio.sleep(RECONNECT_BACKOFF[self.failures - 1])
 
     async def _start_task(self) -> None:

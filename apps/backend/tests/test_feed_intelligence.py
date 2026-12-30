@@ -538,8 +538,10 @@ def test_ask_turns_persists_feed_context_across_epoch_cut_and_stopped_turn(sessi
 
 
 def test_brief_rejects_excess_ids_and_stale_publish_and_triage_rechecks_cache(sessions) -> None:
+    from gunther.llm import StructuredOutputError
+
     group_id, item_ids = _seed_group_with_items(sessions, focus="Battery refining")
-    # Excess (>6) IDs cluster is rejected (not silently truncated) and clears overview.
+    # Excess (>6) IDs cluster is rejected at the aligned draft schema boundary.
     seven_ids = [*item_ids, "e1", "e2", "e3", "e4", "e5"]
     excess_reply = json.dumps({
         "overview": "Unverified excess claim.",
@@ -559,9 +561,8 @@ def test_brief_rejects_excess_ids_and_stale_publish_and_triage_rechecks_cache(se
         ],
     })
     svc = FeedIntelligenceService(sessions, gateway(FakeProvider(excess_reply)))
-    brief = svc.generate_brief(group_id, "en")
-    assert len(brief.clusters) == 1
-    assert brief.overview == ""
+    with pytest.raises(StructuredOutputError):
+        svc.generate_brief(group_id, "en")
 
     # Focus changed mid-brief raises ValueError without overwriting newer brief.
     class FocusMutatingGateway:
@@ -650,7 +651,9 @@ def test_brief_clears_overview_on_empty_or_sixth_invalid_cluster(sessions) -> No
     assert len(brief_a.clusters) == 1
     assert brief_a.overview == ""
 
-    # (b) 5 valid clusters + 6th cluster with invented ID -> overview cleared.
+    # (b) 5 valid clusters + 6th cluster is rejected at the aligned draft schema boundary.
+    from gunther.llm import StructuredOutputError
+
     valid_cluster = {
         "headline": "Valid",
         "summary": "Grounded.",
@@ -670,9 +673,8 @@ def test_brief_clears_overview_on_empty_or_sixth_invalid_cluster(sessions) -> No
         ],
     })
     svc_b = FeedIntelligenceService(sessions, gateway(FakeProvider(sixth_bad_reply)))
-    brief_b = svc_b.generate_brief(group_id, "en", force=True)
-    assert len(brief_b.clusters) == 5
-    assert brief_b.overview == ""
+    with pytest.raises(StructuredOutputError):
+        svc_b.generate_brief(group_id, "en", force=True)
 
 
 def test_late_triage_revision_a_does_not_delete_newer_revision_b(sessions) -> None:
@@ -738,6 +740,8 @@ def test_setup_plan_returns_bound_bridge_origin_for_rsshub_proposal(sessions) ->
 
 
 def test_brief_clears_overview_on_valid_sixth_cluster_overflow(sessions) -> None:
+    from gunther.llm import StructuredOutputError
+
     group_id, item_ids = _seed_group_with_items(sessions, focus="Battery supply chain")
     item_a, item_b = item_ids
     overflow_reply = json.dumps({
@@ -761,11 +765,8 @@ def test_brief_clears_overview_on_valid_sixth_cluster_overflow(sessions) -> None
         ],
     })
     svc = FeedIntelligenceService(sessions, gateway(FakeProvider(overflow_reply)))
-    brief = svc.generate_brief(group_id, "en")
-    assert len(brief.clusters) == 5
-    assert [c.id for c in brief.citations] == [item_a]
-    assert item_b not in {c.id for c in brief.citations}
-    assert brief.overview == ""
+    with pytest.raises(StructuredOutputError):
+        svc.generate_brief(group_id, "en")
 
 
 def test_brief_excludes_redacted_and_url_exposes_endpoint_items(sessions, monkeypatch) -> None:
@@ -898,4 +899,41 @@ def test_subscription_input_rejects_group_id_with_create_group() -> None:
             group_id="grp_1",
             create_group=FeedGroupCreateInput(name="Tech"),
         )
+
+
+def test_brief_draft_bounds_match_output_and_setup_schema_avoids_real_cik() -> None:
+    from pydantic import ValidationError
+
+    from gunther import feed_intelligence as fi
+
+    assert fi._BriefDraft.model_fields["clusters"].metadata
+    with pytest.raises(ValidationError):
+        fi._BriefDraft(
+            overview="ok",
+            clusters=[
+                fi._BriefClusterDraft(
+                    headline="h", summary="s", why_it_matters="w", item_ids=["1"],
+                )
+                for _ in range(fi.BRIEF_MAX_CLUSTERS + 1)
+            ],
+        )
+    with pytest.raises(ValidationError):
+        fi._BriefClusterDraft(
+            headline="h",
+            summary="s",
+            why_it_matters="w",
+            item_ids=[str(i) for i in range(fi.BRIEF_MAX_CLUSTER_IDS + 1)],
+        )
+
+    setup_prompt = fi.FeedIntelligenceService._setup_system(
+        manifest=[], allowed_watch=fi.ALLOWED_WATCH_ADAPTERS, language="en",
+    )
+    assert "0000320193" not in setup_prompt
+    assert "cs.AI" not in setup_prompt
+
+    # Wire headroom prevents a slightly over-length triage reason from failing schema validation.
+    over = fi._TriageItemDraft(
+        item_id="i1", signal="high", reason="r" * (fi.TRIAGE_MAX_REASON_CHARS + 1),
+    )
+    assert len(over.reason) == fi.TRIAGE_MAX_REASON_CHARS + 1
 

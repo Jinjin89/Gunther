@@ -2,6 +2,7 @@ import { ExternalLink, ImageIcon } from "lucide-react";
 import { createContext, useContext, useEffect, useState, type ComponentProps, type ComponentType } from "react";
 import type { Components, UrlTransform } from "react-markdown";
 import { sourceAssetUrl } from "../../../api";
+import { isLoopbackHost } from "../../../externalLinks";
 import { CodeBlock, type CodeBlockProps } from "./CodeBlock";
 import { MathFormula } from "./MathFormula";
 import { PictureCard } from "./PictureCard";
@@ -11,10 +12,20 @@ const EMBEDDED_IMAGE = /^data:(image\/(?:png|jpe?g|gif|webp))(?=[;,])/i;
 const BLOB_IMAGE = /^blob:/i;
 const RETAINED_IMAGE = /^gunther-asset:([A-Za-z0-9_-]{1,160})$/;
 const InsideLink = createContext(false);
+export const LiveMarkdownContext = createContext(false);
 
 export function safeHref(href: string | null | undefined): string | null {
   const value = (href ?? "").trim();
-  return SAFE_LINK.test(value) ? value : null;
+  if (!SAFE_LINK.test(value)) return null;
+  if (/^https?:/i.test(value)) {
+    try {
+      const host = new URL(value).hostname;
+      if (!host.replace(/\.+$/, "") || isLoopbackHost(host)) return null;
+    } catch {
+      return null;
+    }
+  }
+  return value;
 }
 
 export const markdownUrlTransform: UrlTransform = (url, key) => {
@@ -45,6 +56,7 @@ const blockRenderers = new Map<string, ComponentType<CodeBlockProps>>([
   ["default", CodeBlock],
   ["svg", PictureCard],
   ["mermaid", PictureCard],
+  ["visual", PictureCard],
   ["math", function DisplayMath({ code }) { return <MathFormula tex={code} displayMode />; }],
 ]);
 
@@ -73,8 +85,9 @@ export const richComponents = {
     if (retained) return <img className="gx-md-image" src={sourceAssetUrl(retained[1]!)} alt={alt ?? ""} loading="lazy" />;
     const imageUrl = embedded?.source === url ? embedded.url : BLOB_IMAGE.test(url) ? url : undefined;
     if (imageUrl) return <img className="gx-md-image" src={imageUrl} alt={alt ?? ""} />;
-    return !insideLink && SAFE_LINK.test(url)
-      ? <a className="gx-md-image-link" href={url} target="_blank" rel="noreferrer noopener" title="Remote images are not loaded. Open the image in your browser."><ImageIcon size={13} />{label}<ExternalLink size={11} /></a>
+    const safeLink = safeHref(url);
+    return !insideLink && safeLink
+      ? <a className="gx-md-image-link" href={safeLink} target="_blank" rel="noreferrer noopener" title="Remote images are not loaded. Open the image in your browser."><ImageIcon size={13} />{label}<ExternalLink size={11} /></a>
       : <span className="gx-md-image-link"><ImageIcon size={13} />{label}</span>;
   },
   pre: ({ node, children }) => {

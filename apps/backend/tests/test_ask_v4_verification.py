@@ -36,6 +36,8 @@ from gunther.ask_transcript import (
 from gunther.claim_checks import (
     REPORT_CHECKS_TOOL,
     ClaimChecks,
+    _lookup_tokens,
+    _rank_held_candidates,
     check_claims,
     validate_typed_support,
 )
@@ -876,3 +878,81 @@ def test_inventory_omits_code_equations_svg_and_diagrams():
     outcome, _, _ = _verify(audit, draft, {1: Evidence("library", "A", "first")})
     assert outcome.coverage["considered"] == 1 and outcome.checked
     assert outcome.text == draft
+
+
+def test_unsourced_claims_checks_short_text_and_skips_blank():
+    calls = []
+
+    class ShortAudit:
+        def complete_json(self, _model, _schema, **_kwargs):
+            calls.append(_kwargs["prompt"])
+            return SimpleNamespace(claims=["GDP rose 5%."]), SimpleNamespace()
+
+    checker = ClaimChecks()
+    checker.gateway = ShortAudit()
+    checker.check_effort = "low"
+    assert checker.unsourced_claims(model(), "   \n  ") == []
+    assert not calls
+    assert checker.unsourced_claims(model(), "GDP rose 5%.") == ["GDP rose 5%."]
+    assert len(calls) == 1
+
+
+def test_lookup_tokens_keep_short_acronyms_numbers_and_cjk_bigrams():
+    tokens = _lookup_tokens("The RNA and GDP at p<0.05 rose 12% in 2024.")
+    assert {"rna", "gdp", "0.05", "rose", "12%", "2024"} <= tokens
+    assert "the" not in tokens and "in" not in tokens and "and" not in tokens and "p" not in tokens
+    assert _lookup_tokens("IL-2 mRNA p53") >= {"il", "2", "mrna", "p53"}
+    assert _lookup_tokens("细胞分化") == {"细胞", "胞分", "分化"}
+    assert _lookup_tokens("的") == {"的"}
+    assert not (_lookup_tokens("我的研究") & _lookup_tokens("他的结论"))
+
+
+def test_lookup_weak_held_overlap_still_searches_library_and_ranks_past_slot_eight():
+    # (a) Unrelated held passage sharing only filler words or one common CJK char
+    # must NOT suppress library search.
+    filler_held = [
+        Evidence("library", "Filler", "The note is in the book.", ref=1),
+        Evidence("library", "CJK", "我的书在桌上。", ref=2),
+    ]
+    ranked, strong = _rank_held_candidates("The observatory closed in 2001.", filler_held)
+    assert not strong and ranked == []
+    cjk_ranked, cjk_strong = _rank_held_candidates("他的猫在睡觉。", filler_held)
+    assert not cjk_strong and cjk_ranked == []
+
+    # Verify via look_up() that weak held overlap triggers search_library and promotes hit.
+    extra = Evidence("library", "Target", "The observatory closed in 2001.")
+    weak = Evidence("library", "Weak", "The archive closed in 1995.", ref=1)
+    fake = FakeProvider('{"claims":[{"claim":1,"supports":[1]}]}')
+    target = model("custom", kind="compatible")
+    agent = AskAgent(gateway(fake, target))
+    lib_queries = []
+    adopted = []
+
+    def search_library(query):
+        lib_queries.append(query)
+        return [extra]
+
+    draft = "The observatory closed in 2001 [?]."
+    agent.look_up(
+        target, draft,
+        Toolbox((Tool("search_library", "Search", search_library, "the library"),)),
+        lambda item: (adopted.append(item), replace(item, ref=2))[1],
+        [], [], lambda _: None, pool=[weak], coverage={"claims": check_claims(draft, {})},
+    )
+    assert lib_queries == ["The observatory closed in 2001"]
+    assert adopted == [extra]
+
+    # (b) Relevant held passage past slot 8 is ranked into the top 8 (slot 0).
+    pool = [
+        Evidence("library", f"Noise {i}", f"The study mentions sample {i}.", ref=i + 1)
+        for i in range(10)
+    ]
+    best = Evidence(
+        "library", "Best",
+        "The randomized RNA cohort reached GDP growth of 12% at p<0.05 in 2024.", ref=11,
+    )
+    pool.append(best)
+    ranked_pool, is_strong = _rank_held_candidates(
+        "RNA cohort GDP growth 12% at 0.05 in 2024", pool,
+    )
+    assert is_strong and ranked_pool[0] == best

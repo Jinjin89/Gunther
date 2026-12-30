@@ -32,27 +32,35 @@ Small scopes are preloaded once into the opening user turn when they fit within 
 
 ## Answer format
 
-Gunther saves answers as Markdown. Answers and notes share the rendering rules below.
+Gunther saves answers as Markdown. Answers, notes and reports share the rendering rules below.
 
-Ask is guided to include at most one diagram when you request one or when it makes a process, system or branching decision easier to follow. The guidance favours prose for simple facts, definitions and short lists, and Markdown tables for exact comparisons. Ask should explain the takeaway nearby and draw only what the surrounding text supports. Check the diagram against the cited prose before relying on it.
+Markdown tables and fenced `` ```visual ``, `` ```svg `` and `` ```mermaid `` blocks are optional. The model chooses whether and how to use them, and the renderer validates each block without executing scripts or loading external resources.
 
 | For | Write | Gunther shows |
 | --- | --- | --- |
 | Code | A fenced block with a language, such as `` ```python `` or `` ~~~python `` | Code with a language label and Copy. Supported languages get syntax colours. Long blocks can be expanded. |
-| Diagram | A `` ```mermaid `` block | Ask's default for flows, relationships, protocols and states. The picture card offers Picture, Code, Copy, Save and Expand. |
-| Spatial drawing | A `` ```svg `` block with one self-contained, unprefixed `<svg>` root and a `viewBox`. Explicit `width` and `height` also work. | Ask uses SVG when the layout carries meaning Mermaid cannot express, such as a layered schematic or a two-by-two map. |
+| Visual | A `` ```visual `` block with declarative static inline HTML/CSS/SVG and an optional attribute-free leading passive `<style>` (allowlisted tag, `.class`, and combinator rules; `@media` blocks skipped) | Compiled into checked inline properties so no author stylesheet enters the `ShadowRoot`, rendered inside `PictureCard` with **Visual \| Code**, **Copy source**, **Expand** (`VisualLightbox`) and synchronous light-theme print. No **Save SVG** button is shown for `visual`. |
+| Diagram | A `` ```mermaid `` block | Rendered in strict mode as a local `blob:` `<img>` inside `PictureCard` with **Picture \| Code**, **Copy source**, **Save SVG** and **Expand** (`ImageLightbox`). |
+| Spatial drawing | A `` ```svg `` block with one self-contained, unprefixed `<svg>` root and a `viewBox` (explicit `width` and `height` also work) | Sanitized and rendered as a local `blob:` `<img>` inside `PictureCard` with **Picture \| Code**, **Copy source**, **Save SVG**, **Expand** (`ImageLightbox`) and synchronous light-theme print. |
 | Math | `$$…$$` inline, opening and closing `$$` on separate lines for a display formula, or a `` ```math `` block for display | KaTeX typesets the formula. Wide display formulas scroll sideways. |
-| Other fence | A fenced block with any other language label or with the label left blank | A code block that preserves the source. |
+| Other fence | A fenced block with any other language label (including `` ```html ``) or with the label left blank | A code block that preserves the source. |
 
-A single `$` stays a dollar sign, so `$5 and $10` display as prices. Place citations and Checker marks such as `[?]` in the prose before or after a block. Citation handling and claim checks skip code, math and pictures.
+A single `$` stays a dollar sign, so `$5 and $10` display as prices. Citations (`[n]`) and Checker marks such as `[?]` stay in prose or tables and are skipped inside protected blocks (`code`, `math`, `visual`, `svg`, `mermaid`). Visual blocks add no new claims. When `run_python` is offered for calculations, cite the run and inputs separately and never present hand-drawn data as computed.
 
-Mermaid diagrams and SVG drawings that use Margin colours such as `var(--d-ink)` adapt to light and dark themes. **Save** exports a standalone SVG with concrete colours. Themed exports use the light palette, and Mermaid diagrams include an opaque background.
+Theme tokens differ by render path:
 
-Mermaid runs in strict mode. Gunther sanitizes SVG drawings, removes external references and displays each result as a local blob image. KaTeX disables commands that can load resources or add HTML.
+- `` ```visual `` blocks expose Margin light/dark semantic tokens (`--bg`, `--surface`, `--card`, `--line`, `--ink`, `--muted`, `--edge`, `--accent`, `--accent-soft`, `--blue`, `--blue-soft`, `--green`, `--green-soft`, `--amber`, `--amber-soft`, `--font-sans`, `--font-serif`, `--font-mono`) and all 13 `--d-*` aliases.
+- Standalone `` ```svg `` drawings resolve the 13 `--d-*` aliases (`--d-bg`, `--d-surface`, `--d-card`, `--d-line`, `--d-ink`, `--d-muted`, `--d-edge`, `--d-accent`, `--d-accent-soft`, `--d-blue`, `--d-blue-soft`, `--d-green`, `--d-green-soft`).
+- `` ```mermaid `` diagrams use the renderer's light/dark `themeVariables` palette.
+- Designed Slides (`"slide"` profile of `staticFragment.ts`) use their own slide style variables (`--bg`, `--text`, `--panel`, `--accent`, `--font-head`, etc.).
 
-Use fenced SVG for new drawings. An older standalone HTML block containing one valid, unprefixed `<svg>` can also become a picture. Other HTML displays as text. Read-aloud uses the answer structure to describe diagrams in words.
+In dark mode, unthemed literal-light visuals and SVGs sit on a paper mat (`data-diagram-surface="paper"`) with light default ink. **Save SVG** exports standalone `svg` and `mermaid` drawings with concrete colours using the light palette (Mermaid diagrams include an opaque background).
 
-The desktop shares the Markdown components across answer and note views. The backend uses the same format in its writer instructions, citation checks and narration. [Desktop Markdown](../apps/desktop/src/components/markdown/rich) · [Writer instructions](../apps/backend/gunther/agent.py) · [Markup parser](../apps/backend/gunther/markup.py) · [Citations](../apps/backend/gunther/citations.py) · [Read-aloud](../apps/backend/gunther/tts_narration.py)
+One shared static fragment sanitizer (`staticFragment.ts`, used with `"visual"` for Ask/Notes/Reports and `"slide"` for Designed Slides) performs inert `<template>` parsing, isolated DOMPurify sanitization, `@csstools/css-tokenizer` positive CSS property/value validation, and per-instance SVG `defs` ID scoping. For `visual`, an optional leading passive stylesheet (allowlisted tag, `.class`, and combinator rules; `@media` blocks skipped) is compiled into checked inline properties and stripped before mounting, so no author stylesheet enters the `ShadowRoot`. Mermaid runs in strict mode, standalone SVGs are sanitized and mounted as local `blob:` images, and KaTeX disables commands that can load resources or add HTML.
+
+Use fenced `` ```visual ``, `` ```svg `` or `` ```mermaid `` for new visuals and drawings. Older standalone HTML blocks containing one valid, unprefixed `<svg>` remain readable through the legacy converter. Other HTML displays as text. Read-aloud (`tts_narration.py`) classifies `visual`, `svg` and `mermaid` fences as visuals and describes them in words without reading raw markup or code.
+
+The desktop shares the Markdown components across answer, note and report views. The backend uses the same format in its writer instructions, citation checks and narration. [Desktop Markdown](../apps/desktop/src/components/markdown/rich) · [Static fragment sanitizer](../apps/desktop/src/design/staticFragment.ts) · [Writer instructions](../apps/backend/gunther/agent.py) · [Markup parser](../apps/backend/gunther/markup.py) · [Citations](../apps/backend/gunther/citations.py) · [Read-aloud](../apps/backend/gunther/tts_narration.py)
 
 ## Evidence and checking
 

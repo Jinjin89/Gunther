@@ -65,3 +65,15 @@ def test_two_inline_formulas_leave_the_prose_between_them_visible():
     assert not markup.blocks
     [(start, end)] = markup.prose_ranges()
     assert source[start:end] == " relates to [1] "
+
+
+def test_visual_fence_is_protected_and_excluded_from_prose_ranges():
+    source = "Intro [1].\n\n```visual\n<div>Claim [3]</div>\n```\n\nOutro [2]."
+    markup = parse_markup(source)
+    [block] = markup.blocks
+    assert block.kind == "fence"
+    assert block.language == "visual"
+    prose = "".join(source[start:end] for start, end in markup.prose_ranges())
+    assert "[3]" not in prose
+    assert "Intro [1]." in prose and "Outro [2]." in prose
+    assert check_citations(source, {1, 2}) == (source, [1, 2])

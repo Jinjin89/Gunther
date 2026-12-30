@@ -778,7 +778,7 @@ def test_rewriting_a_legacy_slide_fits_its_table_without_requesting_a_design() -
         system = request["messages"][0]["content"]
         if "Slide 2 as written:" in studio_task(request):
             return fitted
-        assert "world-class presentation designer" not in system
+        assert "Design ONE slide of a deck as HTML." not in system
         return replies(request)
 
     fake = FakeProvider(reply)

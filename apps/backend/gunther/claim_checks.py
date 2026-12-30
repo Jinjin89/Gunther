@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 import unicodedata
 from bisect import bisect_right
@@ -162,7 +163,7 @@ table rows and notes. Never omit a sentence. Give a verdict:
 - "unsourced": it states a fact but cites no source;
 - "nonfactual": it states no checkable fact (a greeting, question or editorial transition).
 Sentences marked [?] were written from memory: give each one that states a fact the \
-verdict "unsourced". A factual title is a claim too.
+verdict "unsourced".
 Judge only against the sources shown, not against what you know. A source that is \
 merely about the same subject does not support a sentence.
 For a run receipt, "supported" means the reported computation or tool response matches
@@ -209,6 +210,79 @@ def _lookup_claims(text: str, spans: Sequence[tuple[int, int]]) -> Iterator[_Loo
     ends = [end for _, end in spans]
     for start, marker, claim in leads_in(text, len(text)):
         yield _LookupClaim(bisect_right(ends, marker) + 1, start, marker, claim)
+
+
+_CJK_CLASS = r"\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af"
+_CJK_RUN = re.compile(rf"[{_CJK_CLASS}]+")
+_RAW_LOOKUP_TOKEN = re.compile(
+    rf"[{_CJK_CLASS}]+"
+    rf"|\d+(?:[.,]\d+)*%?"
+    rf"|[^\W_{_CJK_CLASS}]+"
+)
+
+
+def _lookup_tokens(text: str) -> set[str]:
+    """Extract informative tokens: CJK bigrams, numbers, acronyms/IDs, and words (len >= 4)."""
+    tokens: set[str] = set()
+    for match in _RAW_LOOKUP_TOKEN.finditer(text):
+        raw = match.group(0)
+        if _CJK_RUN.fullmatch(raw):
+            if len(raw) == 1:
+                tokens.add(raw)
+            else:
+                tokens.update(raw[i:i + 2] for i in range(len(raw) - 1))
+        elif raw[0].isdigit():
+            tokens.add(raw)
+        elif (
+            len(raw) >= 4
+            or (
+                len(raw) >= 2
+                and (
+                    raw.isupper()
+                    or any(ch.isdigit() for ch in raw)
+                    or any(ch.isupper() for ch in raw[1:])
+                )
+            )
+        ):
+            tokens.add(raw.casefold())
+    return tokens
+
+
+def _rank_held_candidates(
+    query: str, held: Sequence[Evidence],
+) -> tuple[list[Evidence], bool]:
+    """Score held passages by IDF-weighted token overlap and report whether the best is strong."""
+    query_tokens = _lookup_tokens(query)
+    if not query_tokens or not held:
+        return [], False
+    doc_tokens = [_lookup_tokens(_passage(item)) for item in held]
+    df: Counter[str] = Counter()
+    for tokens in doc_tokens:
+        for token in tokens:
+            if token in query_tokens:
+                df[token] += 1
+    total_docs = len(held) + 1
+    idf = {token: math.log(1.0 + total_docs / (df[token] + 1.0)) for token in query_tokens}
+    query_idf_total = sum(idf.values())
+    scored: list[tuple[float, int, int, Evidence]] = []
+    for index, (item, tokens) in enumerate(zip(held, doc_tokens, strict=True)):
+        shared = query_tokens & tokens
+        if not shared:
+            continue
+        score = sum(idf[token] for token in shared)
+        scored.append((score, len(shared), -index, item))
+    scored.sort(key=lambda row: (row[0], row[1], row[2]), reverse=True)
+    if not scored:
+        return [], False
+    best_score, best_overlap, _, _ = scored[0]
+    best_coverage = best_score / query_idf_total if query_idf_total > 0 else 0.0
+    single_token_ok = len(query_tokens) > 1 or len(next(iter(query_tokens))) >= 2
+    best_strong = (
+        single_token_ok
+        and best_overlap >= min(2, len(query_tokens))
+        and best_coverage >= 0.5
+    )
+    return [row[3] for row in scored], best_strong
 
 
 def _candidates(items: Iterable[Evidence]) -> list[Evidence]:
@@ -1086,7 +1160,7 @@ class ClaimChecks:
         text = "\n\n".join(
             text[start:end] for start, end in parse_markup(text).prose_ranges(include_inline=True)
         )
-        if len(text) < 40:
+        if not text.strip():
             return []
         try:
             with trace.step("audit", "Marking claims that have no source") as auditing:
@@ -1549,13 +1623,13 @@ class ClaimChecks:
 
         for number, lead in enumerate(leads):
             query = " ".join(lead.text.split())[:300]
-            words = set(re.findall(r"\w{4,}", query.casefold()))
-            candidates = _candidates(
-                item for item in held
-                if words & set(re.findall(r"\w{4,}", _passage(item).casefold()))
-            )
-            if not candidates:
-                candidates = _candidates(search_library(query))
+            ranked_held, strong = _rank_held_candidates(query, held)
+            if strong:
+                candidates = _candidates(ranked_held)
+            else:
+                # Weak held overlap must never suppress library search.
+                # Keep library retrieval order ahead of weaker held lexical hits.
+                candidates = _candidates([*search_library(query), *ranked_held])
             if candidates:
                 found.append((number, candidates))
 

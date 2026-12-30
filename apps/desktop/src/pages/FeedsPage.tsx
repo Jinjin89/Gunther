@@ -351,7 +351,7 @@ function StreamEntry({
   const translatedTitle = translation?.title?.trim();
   const headline = translatedTitle || item.title;
   const translatedSummary = translation?.summary?.trim();
-  const summary = (translatedSummary || item.summary).replace(/^####[ \t]+.*$/gm, "").trim();
+  const summary = (translatedSummary || item.summary).replace(/^#{1,6}[ \t]+.*$/gm, "").trim();
   const byline = item.authors.length > 2 ? `${item.authors[0]} et al.` : item.authors.join(", ");
   const deck = [cat === "papers" || cat === "discussions" ? byline : "", summary].filter(Boolean).join(" — ");
   const firstMedia = item.media[0];
@@ -890,7 +890,7 @@ function useCardTranslations(
     const candidates = page.items.filter((item) => {
       const key = readerKeyFor(item);
       return (
-        item.language !== target &&
+        item.confirmedLanguage !== target &&
         item.translation?.targetLanguage !== target &&
         !cards.has(key) &&
         !inFlight.current.has(key)
@@ -914,9 +914,14 @@ function useCardTranslations(
           });
           if (gen !== generation.current) return;
           const byId = new Map(result.translations.map((value) => [value.itemId, value]));
+          const skipped = new Set(result.skippedIds ?? []);
           setCards((prior) => {
             const next = new Map(prior);
             for (const item of batch) {
+              if (skipped.has(item.id)) {
+                next.set(readerKeyFor(item), null);
+                continue;
+              }
               const value = byId.get(item.id);
               const matches =
                 value?.scope === "card" &&
@@ -959,8 +964,8 @@ function useArticleTranslation(
   const [retry, setRetry] = useState(0);
   const conflict = useEffectEvent(onConflict);
   const source = reader ? "reader" : "feed";
-  const language = reader?.language ?? item?.language;
-  const enabled = !!target && target !== language;
+  const confirmedLanguage = reader ? reader.confirmedLanguage : item?.confirmedLanguage;
+  const enabled = !!target && target !== confirmedLanguage;
   const id = item?.id;
   const expectedVersion = item?.versionDigest;
   const contentDigest = reader?.contentDigest ?? "";

@@ -48,7 +48,7 @@ export function externalLinkFor(target: EventTarget | null, pageOrigin: string):
   if (url.protocol === "mailto:") return url.href;
   if (url.protocol !== "http:" && url.protocol !== "https:") return null;
   // Links to Gunther's own service carry its private token; they never leave the app.
-  if (isLoopbackHost(url.hostname)) return null;
+  if (!url.hostname.replace(/\.+$/, "") || isLoopbackHost(url.hostname)) return null;
   if (url.origin === pageOrigin && anchor.target !== "_blank") return null;
   return url.href;
 }
@@ -94,7 +94,7 @@ export async function openExternalUrl(rawUrl: string): Promise<boolean> {
   if (parsed.protocol === "mailto:") {
     // Allow mailto links directly.
   } else if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-    if (parsed.username || parsed.password || isLoopbackHost(parsed.hostname)) return false;
+    if (parsed.username || parsed.password || !parsed.hostname.replace(/\.+$/, "") || isLoopbackHost(parsed.hostname)) return false;
   } else {
     return false;
   }

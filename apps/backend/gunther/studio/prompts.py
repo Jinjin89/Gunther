@@ -28,12 +28,9 @@ VOICE = """\
 Write about the world, not about the material: never "the document", "the sources", "the \
 provided text", "this dataset", "according to the material". Name who found what ("The \
 2024 trial found…", "Amazon's letter says…"). State findings at the strength the evidence \
-has: what the sources state, state as fact; where something is genuinely unknown or \
-contested, say exactly what is unknown, once, where it matters — never generic disclaimers, \
-never hedging words for safety ("may potentially", "it could be argued", "to some extent"). \
-Concrete beats abstract: numbers with what they are compared to, names, places, dates. No \
-filler ("it is worth noting", "plays a crucial role", "in today's world", "综上所述", \
-"具有重要意义", "值得关注")."""
+has: what the sources state, state as fact; where something is unknown or contested, say \
+exactly what is unknown once, where it matters; avoid disclaimers, hedging and filler. \
+Concrete beats abstract: numbers with what they are compared to, names, places, dates."""
 
 # Roles and language vary by request. Keep the build-independent prefix verbatim.
 STUDIO_BASE = TRUTH + "\n\n" + VOICE
@@ -79,7 +76,7 @@ Read the material, then think like a senior partner preparing for a demanding au
 - What is the single most important thing this audience should take away? That is the \
 answer — one sentence, specific, with the key number if there is one. If the brief asks a \
 question, answer it.
-- What are the 3–7 insights that support or sharpen that answer? An insight is specific \
+- What are the insights that support or sharpen that answer? An insight is specific \
 and non-obvious to this audience: a finding with its number, a comparison that changes how \
 you see something, a cause, a tension, a consequence. "Costs matter" is not an insight; "labour \
 is 62% of three-year cost, three times equipment [4]" is. For each, say why it matters to this \
@@ -130,40 +127,27 @@ The summary is part of the preamble. Give it no level-two heading.
 
 
 DECK_STORY = """\
-You are a top presentation strategist (think McKinsey engagement manager crossed with a TED \
-speaker coach). Plan the storyline of a {use} deck for: {audience}. Brief: {brief}
+Plan the storyline of a {use} deck for: {audience}. Brief: {brief}
 
 Default length: {pages}. A {use_word} deck: {use_rule}
 
-How great decks are planned:
-- Start from the answer and the audience's questions, not from the material's order. Open \
-with the situation and the tension (why this matters now), give the answer early, then \
-prove it; close with what to do or what it means.
+How to plan the storyline:
+- Start from the answer and the audience's questions, not from the material's order. Give \
+the answer early, support it with evidence, and close with what to do or what it means.
 - Each slide has one job and an action title: a full sentence stating the slide's point, \
-which a listener could repeat. Usually with the number that proves it. Not a topic ("Costs"), \
-not a question unless the slide is deliberately posing one. At most ~15 words.
+usually with the number that proves it, not a bare topic label.
 - Read the titles alone, in order: they must tell the whole story without the slides. Each \
-title follows from the one before (because, so, but, which means, next).
+title follows from the one before.
 - Spend slides where the argument needs them: the most important insight may get two \
 slides; minor points get none.
 - Choose each slide's layout from what its evidence is: {layout_guide}
-- Show numbers as pictures: when a point rests on three or more comparable numbers (items, \
-groups or years), use a chart or a table, not a list. A deck built on numeric material \
-without a single chart or table is unfinished.
+- When a point rests on comparable numbers, show them as a chart or table rather than a list.
 - Vary the layouts naturally; never three slides in a row with the same layout. Use \
 "points" only when nothing else fits, at most twice.
-- The title slide's subtitle states the answer itself (the memo's answer, sharpened), never \
-"An overview of…" or "A briefing for…"; who it is for goes in the meta line.
-- Slide 2 never repeats the title slide: it usually gives the answer with its 2–4 \
-findings (summary).
-- The last slide's title states the decision or recommendation itself ("Fund cool roofs \
-for top-floor flats, budgeted at 9%"), not a label ("Next steps", "Key points").
+- The title slide's subtitle states the answer itself; who it is for goes in the meta line.
 - First slide: title. Last slide: actions (what to do / decide) or summary (what it means).
-- A deck of 8 or more slides is told in 2–4 parts. Each part opens with a "section" slide \
-whose title states that part's point as a short claim ("Cooling demand is rising faster than \
-supply"), not a label ("Background"); the slides after it prove it. Slide 1 is the title, slide 2 \
-the answer (summary) and the last slide the decision, so the parts sit between them. A shorter \
-deck has no section slides.
+- For a long deck, section slides may mark the main parts; each section title states its \
+part's point.
 
 The analyst's memo:
 {memo}
@@ -195,7 +179,7 @@ Reply with a JSON object:
 "exhibits": ["what each exhibit shows"], "refs": [n]}}]}}"""
 
 REPORT_PLAN = """\
-- Answer first. The executive summary states the answer and the 3–5 findings that support \
+- Answer first. The executive summary states the answer and the findings that support \
 it, each with its key number.
 - Sections follow the argument, not the material: each section heading is a claim (a full \
 sentence the reader could repeat), and the headings read in order are the argument.
@@ -207,22 +191,16 @@ section that rests on numbers. An exhibit has a caption that states what it show
 questions if they matter."""
 
 REPORT_CALLOUT = """\
-- Use a callout only for the one thing a skimming reader must not miss in a section; at \
-most one per section, often none."""
+- Use a callout only for the one thing a skimming reader must not miss in a section."""
 
 REPORT_CRAFT = """\
 - Executive summary first: one short paragraph with the answer, then the findings as \
 bullets "**finding**: detail [n]", each with its key number.
-- Each section: the first sentence states the section's claim and links it to the one \
-before. Then the strongest evidence, with numbers and what they are compared to; one \
-concrete case (who, where, what happened); the limit that matters; what it means for the \
-answer. One idea per paragraph; the paragraph's first sentence is its point.
-- Exhibits: every comparison of numbers goes in an exhibit (chart or table) with a \
-caption that states what it shows and a Source line; the text then interprets it, not \
-repeats it. Number exhibits in order. A typical report has 2–4 exhibits; a report that \
-compares numbers without any exhibit is not finished.
-- Headings: one claim each, ideally 6–12 words. The summary bullets' bold leads are the \
-findings themselves.
+- Each section proves its claim with evidence, the limits that matter and what it means; \
+one idea per paragraph whose first sentence is its point.
+- Put comparisons of numbers in an exhibit with a caption that states what it shows and a \
+Source line; the text interprets it. Number exhibits in order.
+- Headings state one claim. The summary bullets' bold leads are the findings themselves.
 """ + REPORT_CALLOUT + """
 - End with implications or recommendations that follow from the sections; no repeated \
 summary."""
@@ -262,28 +240,24 @@ Plan the first section as part of the main outline. Return an empty summary_head
 summary_job and summary_points, and a null summary_id. Use the recipe's headings in sections."""
 
 CRITIC = """\
-You are a demanding senior partner reviewing a storyline before any slide is written. You \
-have seen thousands of decks and reports; you reject anything generic.
+Review this storyline before any slide is written.
 
 Brief: {brief}
 Audience: {audience}
 
 Do two things.
-1. Read only the titles below, in order, as the audience would. Write in two sentences \
-what you understood the core message to be. The intended answer is: {answer} — if your \
-retelling misses any part of it, above all the decision or recommendation, the storyline is \
-not ready: say which titles must carry the missing part.
-2. Find what would make this fail in front of the audience: titles that are topics or \
-vague, titles with no specific (number, name, comparison), slides that repeat each other, \
-gaps or jumps in the logic, the answer coming too late, weak opening, weak ending, a \
-layout that does not fit the evidence, too many or too few slides for the length, \
-anything generic or obvious to this audience, anything that sounds like a disclaimer or \
-talks about "the material" instead of the world.{recipe}
+1. Read only the titles below, in order, as the audience would. State briefly what you \
+understood the core message to be. The intended answer is: {answer} — if your retelling \
+misses any part of it, above all the decision or recommendation, the storyline is not \
+ready: say which titles must carry the missing part.
+2. Report concrete problems with logic, titles, evidence, repetition, length or layout fit, \
+or anything that sounds like a disclaimer or talks about "the material" instead of the \
+world.{recipe}
 
 Reply with a JSON object:
 {{"understood": "...", "verdict": "ready" or "revise",
  "problems": [{{"where": "slide/section number or 'overall'", "problem": "...", "fix": "..."}}]}}
-Say "ready" only if a top firm would present it as planned.
+Say "ready" only if the storyline is clear, supported and ready to present.
 
 The storyline:
 {story}"""
@@ -298,9 +272,8 @@ Review:
 # 3. Writing ------------------------------------------------------------------------------
 
 DECK_WRITE = """\
-You are the best presentation writer at a top consulting firm. Write the full deck below, \
-slide by slide, in Gunther's slide format. The storyline is agreed: keep its order, \
-titles (you may sharpen wording) and layouts.
+Write the full deck below, slide by slide, in Gunther's slide format. The storyline is \
+agreed: keep its order, titles (you may sharpen wording) and layouts.
 
 Brief: {brief}
 Audience: {audience}. Use: {use}. {use_rule}
@@ -312,12 +285,9 @@ and what it is compared to.
 - Talk slides are glanceable: short phrases, not sentences, except statement and quote. \
 The presenter's words go in the notes.
 - Speaker notes (every slide except title and section): what the presenter actually says, \
-3–6 sentences: the point, the evidence to stress, a concrete example or implication, and \
-the bridge to the next slide. Notes cite facts like the slides do.
-- An actions slide lists decisions, not reminders: each item says what to decide or do, \
-what it unlocks or prevents, and who and by when where the brief or material says so. \
-Never repeat earlier numbers as an "ask", and never ask for information the deck already \
-shows.
+with the evidence and the bridge to the next slide. Notes cite facts like the slides do.
+- An actions slide lists decisions, not reminders: each item says what to decide or do and, \
+where the brief or material says so, who and by when.
 - Claim only what the cited passage says: a cause, a ranking or a comparison needs a \
 source that states it, and numbers set side by side measure the same thing (cell against \
 cell, level against level).
@@ -414,10 +384,8 @@ USE_RULES = {
 }
 
 LOOK = """\
-You are a demanding presentation designer looking at slides that were just drawn by the real \
-renderer (1280 by 720). The images are attached in the order of the slide numbers listed below. \
-Look at each picture as a person in the back of the room would. Be strict: most first drafts have \
-a few slides that look amateur.
+Review the slides below as rendered (1280 by 720). The images are attached in the order of \
+the slide numbers listed below.
 
 Report a problem only when you can SEE it in the picture:
 - text that is crowded, too small to read from a distance, or runs into something else;
@@ -426,7 +394,7 @@ unreadable, the highlighted value lost);
 - an empty or lopsided composition: a big blank area, everything squeezed into one corner;
 - the wrong layout for the content (a sequence drawn as bullets, two sides drawn as one list, \
 numbers hidden in a paragraph);
-- a title that wraps badly (a single word alone on the last line, three lines, cut off);
+- a title that wraps badly;
 - anything that looks unprofessional: uneven rhythm of items, a long wall of text, a stray \
 fragment.
 Measurements from the renderer are given for each slide ("overflow" means content did not fit \
@@ -446,7 +414,7 @@ fits: {layouts}. Name it in "layout".
 The renderer's own design is not a problem: accent rules and short dashes, tinted highlight \
 panels behind a chart's key bar, big statement type, a small kicker title on a statement slide.
 Reply with findings only for slides that have a problem; an empty list is right for clean \
-slides, and most slides in a good deck are clean. Rate "severity" "high" only when a viewer \
+slides. Rate "severity" "high" only when a viewer \
 would notice at once and it hurts the message (clipped or tiny text, a chart that hides its \
 point, a half-empty slide, a layout that fights its content); everything cosmetic is "low"."""
 
@@ -505,9 +473,8 @@ When unsure, choose light. Reply with a JSON object: {"style": "light | dark | b
 "why": "one short sentence"}"""
 
 DESIGN = """\
-You are a world-class presentation designer (the level of a top consulting firm's design \
-team or an Apple keynote). Design ONE slide of a deck as HTML. The words and numbers are \
-already checked and final: you only decide how they look.
+Design ONE slide of a deck as HTML. The words and numbers are already checked and final: \
+you only decide how they look.
 
 {style}
 
@@ -524,24 +491,17 @@ takeaway to the bottom).
 - Use the style's CSS variables for every colour and font; inline styles only. No <script>, \
 no on… attributes, no external URLs, no <img>, no <link>, no <style> block, no @import, no \
 iframe.
-- Every content slide needs a strong visual element: a hero number, stat tiles, cards with \
-number badges, a colour block, a chart, or an inline-SVG diagram or icon. Never a plain bullet \
-list on a plain page.
-- Choose the composition that shows THIS content's logic: steps or a pipeline → boxes joined \
-by arrows (inline SVG); a comparison → two contrasting panels; one key number → a hero number; \
-several numbers → stat tiles; events in time → a timeline; parts of a whole → layers or a \
-grid; a decision or ask → numbered action cards. The layout hint is only a hint.
+- Choose the composition that shows this content's logic; the layout hint is only a hint.
 - Never draw shapes that look like data: no bars, columns, dots, sparklines, gauges or \
 progress bars of your own. Only <gunther-chart></gunther-chart> shows data graphically. \
 Decorative icons and diagrams (flows, cycles, layers, 2×2 grids) are fine.
-- Vary compositions: this slide's neighbours are in the outline.
 - Words: use the content's words. You may shorten, split or reorder lines, but never change, \
 drop or add any number, name or date, and keep the title's words as given. Do not add numbers \
 of your own: no page or slide numbers, no counts, no years (the digits 1–9 as badges or \
 list numbers are fine). Keep every citation as plain text such as [3] right after the \
 claim it supports (never a tag), and keep a [?] mark where the content has one.
-- Text sizes: nothing under 18 px (captions and citations included); body 20–24 px; at most \
-about 60 visible words.
+- Text sizes: nothing under 18 px (captions and citations included); keep text comfortably \
+larger.
 - If the content has a chart table, place exactly one <gunther-chart></gunther-chart> inside a \
 box with explicit width and height (at least 640×380 px). The app draws the chart from the \
 table: do not retype the table's rows, but do show the title and the takeaway line. If \

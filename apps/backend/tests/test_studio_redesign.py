@@ -32,7 +32,7 @@ def dressed(request):
     """The fake designer, marking the style it was shown and any request about the look."""
 
     system = str(request["messages"][0]["content"])
-    if "world-class presentation designer" in system:
+    if "Design ONE slide of a deck as HTML." in system:
         # The fake designer reads the content between its markers: take the request off first.
         plain = {"messages": [{"content": system.split("\n\nChange to make in this design")[0]
                                + "\n\nReply with the HTML only"}]}  # fmt: skip
@@ -100,7 +100,10 @@ def test_a_restyle_repairs_a_failed_design_once_or_leaves_it_plain(repaired):
 
     def route(request):
         system = str(request["messages"][0]["content"])
-        if "world-class" in system and 'Its content (layout hint "stats")' in system:
+        if (
+            "Design ONE slide of a deck as HTML." in system
+            and 'Its content (layout hint "stats")' in system
+        ):
             attempts.append(system)
             if len(attempts) == 1 or not repaired:
                 return '<section class="slide"><h2>Big trial</h2></section>'
@@ -165,7 +168,7 @@ def studio_deck(tmp_path, inner):
             designs = [
                 str(r["messages"][0]["content"])
                 for r in fake.requests[before:]
-                if "world-class presentation designer" in str(r["messages"][0]["content"])
+                if "Design ONE slide of a deck as HTML." in str(r["messages"][0]["content"])
             ]
             return result["artifact"], designs
 
@@ -217,7 +220,7 @@ def test_review_saves_checked_words_and_a_skip_if_redesign_fails(tmp_path):
         system = request["messages"][0]["content"]
         if "You are a demanding senior partner" in system:
             return '{"changes":[{"part":2,"instruction":"Lead with the sample size."}]}'
-        if "world-class presentation designer" in system and "back the result" in system:
+        if "Design ONE slide of a deck as HTML." in system and "back the result" in system:
             return '<section class="slide"><h2>Unrelated heading</h2></section>'
         return studio_inner(request)
 
@@ -358,7 +361,7 @@ def lookable(findings=None, inner=None):
 
     def route(request):
         prompt = request_text(request)
-        if "demanding presentation designer" in prompt or "A designer looked at" in prompt:
+        if "Review the slides below as rendered" in prompt or "A designer looked at" in prompt:
             return looks(request)
         return designer(request)
 
@@ -425,7 +428,10 @@ def test_template_slides_keep_the_old_path_beside_designed_ones(tmp_path):
     def route(request):
         system = str(request["messages"][0]["content"])
         # Slide 2 cannot be designed (fails the guard twice): the template draws it.
-        if "world-class" in system and 'Its content (layout hint "stats")' in system:
+        if (
+            "Design ONE slide of a deck as HTML." in system
+            and 'Its content (layout hint "stats")' in system
+        ):
             return "<section>no</section>"
         return lookable()(request)
 

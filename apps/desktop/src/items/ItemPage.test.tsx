@@ -1085,6 +1085,27 @@ describe("source pages", () => {
     expect(within(table).getByText("CD3E")).toBeVisible();
   });
 
+  it("does not promote short unpunctuated lines to headings without explicit heading blocks", async () => {
+    api.source.mockResolvedValue(source({
+      kind: "file",
+      title: "Notes PDF",
+      content: "# Original file\n\nFile: notes.pdf\nMedia type: application/pdf\nSize: 1024 bytes\nSHA-256: def",
+      asset: { id: "ast_2", contentHash: "def", originalName: "notes.pdf", mediaType: "application/pdf", sizeBytes: 1024, downloadUrl: "", createdAt: "" },
+    }));
+    const block = (id: string, kind: string, content: string, charStart: number, headings: string[] = []) => ({
+      id, parentId: null, kind, content, locator: "Page 1", headings, anchor: { page: 1, charStart, charEnd: charStart + content.length },
+    });
+    api.sourceStructure.mockResolvedValue(structure([
+      block("b1", "heading", "Explicit Heading", 0, ["Explicit Heading"]),
+      block("b2", "paragraph", "Short line", 18, ["Explicit Heading"]),
+      block("b3", "paragraph", "Continues with Capital", 29, ["Explicit Heading"]),
+    ]));
+    renderPage();
+    expect(await screen.findByRole("heading", { name: "Explicit Heading" })).toBeVisible();
+    expect(screen.getByText("Short line Continues with Capital")).toBeVisible();
+    expect(document.querySelector(".gx-document-lead")).toBeNull();
+  });
+
   it.each([null, "tesseract"])("shows saved text and the current OCR warning with provider %s", async (ocrProvider) => {
     api.source.mockResolvedValue(olderPhoto());
     const warning = "The OCR engine could not recognise any lines.";

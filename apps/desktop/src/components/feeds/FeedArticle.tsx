@@ -844,10 +844,10 @@ export function FeedArticle({
             </p>
           ) : (
             summary.split(/\n+/).map((line, index) => {
-              // Abstract section labels in feed summaries use a level-four heading.
-              const heading = /^####[ \t]+(.+)$/.exec(line.trim());
+              // Treat any Markdown ATX heading line as a section label in plain summary fallback.
+              const heading = /^(#{1,6})[ \t]+(.+)$/.exec(line.trim());
               return heading
-                ? <h4 key={index} className="feed-block-h3" dir="auto" lang={langFor(sourceLang)}>{heading[1]}</h4>
+                ? <h4 key={index} className="feed-block-h3" dir="auto" lang={langFor(sourceLang)}>{heading[2]}</h4>
                 : <p key={index} dir="auto" lang={langFor(sourceLang)}><LinkifiedText text={line} /></p>;
             })
           )

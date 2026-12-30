@@ -24,7 +24,7 @@ from gunther.markup import parse_markup
 from gunther.tts_providers import TtsError
 
 # Bump when the rules below change what a message is read as, so old clips are remade.
-NARRATION_VERSION = 3
+NARRATION_VERSION = 4
 MAX_DESCRIBED_PARTS = 12
 
 PartKind = Literal["table", "image", "code", "math", "diagram"]
@@ -51,9 +51,9 @@ _TABLE_SEPARATOR = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*
 
 _INSTRUCTIONS = {
     "table": (
-        "Explain this table as it would be said to a listener who cannot see it. Say what it "
-        "compares and what stands out: the highest, the lowest, trends, differences. Do not "
-        "read it cell by cell or row by row unless it has only a few cells."
+        "Explain this table as it would be said to a listener who cannot see it: what it "
+        "compares and what matters for the answer. Do not read it cell by cell or row by row "
+        "unless it is small."
     ),
     "image": (
         "Describe this picture for a listener who cannot see it: what it shows and what it "
@@ -63,20 +63,17 @@ _INSTRUCTIONS = {
         "Explain what this code does in plain words for a listener who cannot see it. Do not "
         "read symbols, brackets or punctuation aloud; name key functions and steps."
     ),
-    "math": (
-        "Say this formula in words, the way a teacher would read it aloud, then say in a short "
-        "phrase what it means."
-    ),
+    "math": "Say this formula in words, then say briefly what it means.",
     "diagram": (
-        "Say in one or two plain sentences what this diagram shows, for a listener who cannot "
-        "see it. Do not read the code."
+        "Say plainly what this visual shows, for a listener who cannot see it. Do not read its "
+        "markup or code."
     ),
 }
 _SYSTEM = (
     "You write a passage that will be read aloud by a voice. {task} Reply with the spoken "
-    "passage only: short and to the point, two to four plain sentences, no markdown, no lists, no "
-    "brackets, and no mention of 'the table above' or of being an AI. Use the language the "
-    "text around it is written in."
+    "passage only: short and to the point, plain sentences, no markdown, no lists, no "
+    "brackets, and refer to the content directly rather than as 'the table above' or as being "
+    "an AI. Use the language the text around it is written in."
 )
 
 
@@ -113,7 +110,7 @@ def split_answer(markdown: str) -> list[str | Part]:
         kind: PartKind = "code"
         if block.kind == "math_block" or lang == "math":
             kind = "math"
-        elif block.kind == "svg" or lang in {"svg", "mermaid"}:
+        elif block.kind == "svg" or lang in {"svg", "mermaid", "visual"}:
             kind = "diagram"
         body = block.body.strip() if kind == "math" else block.body.removesuffix("\n")
         out.append(Part(kind, body))

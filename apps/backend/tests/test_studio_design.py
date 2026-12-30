@@ -62,7 +62,10 @@ def test_a_deck_records_its_style_and_every_slide_carries_a_design_block():
     assert any(e["step"] == "design" and e["state"] == "done" for e in agents.trail)
     detail = next(e["detail"] for e in agents.trail if e["step"] == "design")
     assert detail == "3 slides designed"
-    designs = [r for r in fake.requests if "world-class" in str(r["messages"][0]["content"])]
+    designs = [
+        r for r in fake.requests
+        if "Design ONE slide of a deck as HTML." in str(r["messages"][0]["content"])
+    ]
     assert len(designs) == 3 and all(r.get("max_tokens", 16000) >= 16000 for r in designs)
 
 
@@ -99,7 +102,10 @@ def test_citations_inside_a_design_follow_the_text_renumbering():
 def test_a_slide_that_fails_the_guard_twice_is_drawn_plainly_and_noted():
     def route(request):
         system = str(request["messages"][0]["content"])
-        if "world-class" in system and 'Its content (layout hint "stats")' in system:
+        if (
+            "Design ONE slide of a deck as HTML." in system
+            and 'Its content (layout hint "stats")' in system
+        ):
             return '<section class="slide"><h2>Big trial</h2><p>412 buildings</p></section>'
         return router(request)
 
@@ -121,7 +127,10 @@ def test_a_slide_fixed_on_the_second_try_keeps_the_better_design():
 
     def route(request):
         system = str(request["messages"][0]["content"])
-        if "world-class" in system and 'Its content (layout hint "stats")' in system:
+        if (
+            "Design ONE slide of a deck as HTML." in system
+            and 'Its content (layout hint "stats")' in system
+        ):
             seen["stats"] += 1
             if seen["stats"] == 1:
                 return '<section class="slide"><h2>x</h2></section>'
@@ -134,7 +143,7 @@ def test_a_slide_fixed_on_the_second_try_keeps_the_better_design():
 
 def test_a_failure_in_designing_never_fails_the_build():
     def route(request):
-        if "world-class" in str(request["messages"][0]["content"]):
+        if "Design ONE slide of a deck as HTML." in str(request["messages"][0]["content"]):
             raise RuntimeError("the designer fell over")
         return router(request)
 
@@ -271,7 +280,7 @@ def test_the_styles_are_shipped_with_the_backend():
 def test_the_deck_story_asks_for_parts_in_long_decks():
     from gunther.studio import prompts as P
 
-    assert '"section" slide' in P.DECK_STORY and "8 or more slides" in P.DECK_STORY
+    assert "section slides may mark the main parts" in P.DECK_STORY
     section = "<!-- layout: section -->\n# Cooling demand is rising faster than supply"
     assert fmt.check_slide(fmt.parse_slide(section), first=False) == []
     assert DECK  # the shared fixture still loads
@@ -284,7 +293,10 @@ def test_a_plain_slide_the_look_rewrites_stays_on_the_template_path_and_designs_
 
     def route(request):
         system = str(request["messages"][0]["content"])
-        if "world-class" in system and 'Its content (layout hint "stats")' in system:
+        if (
+            "Design ONE slide of a deck as HTML." in system
+            and 'Its content (layout hint "stats")' in system
+        ):
             return "<section>no</section>"  # slide 2 fails the guard twice: it is drawn plainly
         return looks(request)
 

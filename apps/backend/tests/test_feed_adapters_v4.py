@@ -19,7 +19,7 @@ from gunther.feed_adapters import (
     FeedBridgeConfig,
     FeedHttp,
     infer_category,
-    is_google_news_wrapper_url,
+    is_interstitial_url,
     reader_capability_for,
 )
 from gunther.feed_pack import export_opml, parse_opml
@@ -135,12 +135,12 @@ def test_rss_source_publisher_fallback(http: FeedHttp) -> None:
     assert result.entries[0].venue == "Daily Paper"
 
 
-def test_google_news_wrapper_url_and_reader_capability() -> None:
+def test_interstitial_url_and_reader_capability() -> None:
     wrapper = "https://news.google.com/rss/articles/CBMiSkh0dHBz"
-    assert is_google_news_wrapper_url(wrapper) is True
-    assert is_google_news_wrapper_url("https://NEWS.GOOGLE.COM./rss/articles/abc") is True
-    assert is_google_news_wrapper_url("https://example.org/article") is False
-    assert is_google_news_wrapper_url("") is False
+    assert is_interstitial_url(wrapper) is True
+    assert is_interstitial_url("https://NEWS.GOOGLE.COM./rss/articles/abc") is True
+    assert is_interstitial_url("https://example.org/article") is False
+    assert is_interstitial_url("") is False
 
     assert reader_capability_for(wrapper, (), {}) == "none"
     assert reader_capability_for("https://example.org/article", (), {}) == "web"
@@ -319,7 +319,7 @@ def test_trending_sources_parse_correctly(http: FeedHttp) -> None:
       </item></channel></rss>"""
     http.fetcher.respond(trends_xml, content_type="application/rss+xml")
     gt = adapter.fetch({"source": "google_trends", "geo": "US"}, http)
-    assert gt.entries[0].guid == "gtrends:US:2026-12-28:quantum chip"
+    assert gt.entries[0].guid == "gtrends:US:dated:2026-12-28:quantum chip"
     assert gt.entries[0].url == "https://n1.example.org/a"
     gt_meta = gt.entries[0].extra["_trending"]
     assert gt_meta["heat_label"] == "200K+ searches"
@@ -360,7 +360,7 @@ def test_trending_sources_parse_correctly(http: FeedHttp) -> None:
     ])
     v2ex = adapter.fetch({"source": "v2ex_hot"}, http)
     assert v2ex.entries[0].guid == "v2ex:987654"
-    assert v2ex.entries[0].language == "zh"
+    assert v2ex.entries[0].language is None
     assert v2ex.entries[0].extra["_trending"]["heat_kind"] == "replies"
     assert v2ex.entries[0].extra["_trending"]["heat_value"] == 88
 
@@ -540,3 +540,199 @@ def test_catalog_json_v4_entries_normalize_cleanly() -> None:
         for key in ("title", "title_zh", "publisher", "reason", "description", "description_zh"):
             assert entry[key].strip()
         ADAPTERS[entry["adapter"]].normalize(entry["config"])
+
+
+def test_google_trends_without_pub_date_keeps_stable_guid(http: FeedHttp) -> None:
+    trends_xml = """<rss version="2.0" xmlns:ht="https://trends.google.com/trending/rss">
+      <channel><title>Daily Search Trends</title>
+        <item>
+          <title>  Quantum   Chip </title>
+          <ht:approx_traffic>50K+</ht:approx_traffic>
+        </item>
+        <item>
+          <guid>provider-123</guid>
+          <title>Second Topic</title>
+        </item>
+      </channel></rss>"""
+    http.fetcher.respond(trends_xml, content_type="application/rss+xml")
+    result = ADAPTERS["trending"].fetch({"source": "google_trends", "geo": "US"}, http)
+    assert result.entries[0].guid == "gtrends:US:undated:quantum chip"
+    assert result.entries[1].guid == "gtrends:US:id:provider-123"
+
+
+def test_google_trends_disjoint_keys_avoid_guid_and_title_collision(http: FeedHttp) -> None:
+    def fetch_xml(items_xml: str):
+        xml = f"""<rss version="2.0" xmlns:ht="https://trends.google.com/trending/rss">
+          <channel><title>Trends</title>{items_xml}</channel></rss>"""
+        http.fetcher.respond(xml, content_type="application/rss+xml")
+        return ADAPTERS["trending"].fetch({"source": "google_trends", "geo": "US"}, http)
+
+    item_guid = "<item><guid>alpha</guid><title>Other Title</title></item>"
+    item_undated = "<item><title>Alpha</title></item>"
+    item_dated = (
+        "<item><title>Alpha</title><pubDate>Mon, 28 Dec 2026 10:00:00 GMT</pubDate></item>"
+    )
+
+    first = fetch_xml(item_guid + item_undated + item_dated)
+    second = fetch_xml(item_undated + item_dated + item_guid)
+    assert len({e.guid for e in first.entries}) == 3
+    assert {e.guid for e in first.entries} == {e.guid for e in second.entries}
+    assert {
+        "gtrends:US:id:alpha",
+        "gtrends:US:undated:alpha",
+        "gtrends:US:dated:2026-12-28:alpha",
+    } == {e.guid for e in first.entries}
+
+
+def test_arxiv_preserves_explicit_xml_language_and_omits_synthetic_default(http: FeedHttp) -> None:
+    atom = """<feed xmlns="http://www.w3.org/2005/Atom">
+      <title>arXiv</title>
+      <entry xml:lang="zh-Hans">
+        <id>http://arxiv.org/abs/2501.00001v1</id>
+        <title>Chinese Title</title>
+        <summary>Summary</summary>
+      </entry>
+      <entry>
+        <id>http://arxiv.org/abs/2501.00002v1</id>
+        <title>Untagged Title</title>
+        <summary>Summary</summary>
+      </entry>
+    </feed>"""
+    http.fetcher.respond(atom, content_type="application/atom+xml")
+    result = ADAPTERS["arxiv"].fetch({"categories": ["cs.AI"], "query": ""}, http)
+    assert result.entries[0].language == "zh"
+    assert result.entries[1].language is None
+
+
+def test_legacy_gtrends_dated_entry_reconciles_and_retires_stale_rank(tmp_path: Path) -> None:
+    from sqlalchemy import select
+
+    from gunther import feeds as feeds_mod
+    from gunther.database import Base, create_database_engine, create_session_factory
+    from gunther.models import FeedEntry, FeedItem, FeedSubscription, utc_now
+
+    engine = create_database_engine(f"sqlite+pysqlite:///{tmp_path / 'trends.sqlite'}")
+    try:
+        Base.metadata.create_all(engine)
+        factory = create_session_factory(engine)
+        now = utc_now()
+        with factory.begin() as db:
+            sub = FeedSubscription(
+                id="sub_tr", adapter="trending", title="Trends", category="trending",
+                config_json=json.dumps({"source": "google_trends", "geo": "US"}),
+                config_fingerprint="fp_tr", enabled=True, last_fetched_at=now,
+            )
+            item = FeedItem(
+                id="fi_tr",
+                url="https://news.example.org/q",
+                canonical_url="https://news.example.org/q",
+                title="Quantum chip", summary="", state="read", bookmarked=False,
+                first_seen_at=now, version_digest="v1", extra_json="{}",
+            )
+            db.add_all([sub, item])
+            db.flush()
+            db.add(FeedEntry(
+                subscription_id=sub.id,
+                item_id=item.id,
+                guid="gtrends:US:2026-12-28:quantum chip",
+                first_seen_at=now,
+                trending_json=json.dumps({"rank": 1, "heat_kind": "searches"}),
+            ))
+
+        refreshed_entry = feeds.FeedEntry(
+            guid="gtrends:US:dated:2026-12-28:quantum chip",
+            url="https://news.example.org/q",
+            title="Quantum chip",
+            extra={
+                "_legacy_guid": "gtrends:US:2026-12-28:quantum chip",
+                "_trending": {"rank": 8, "heat_kind": "searches"},
+            },
+        )
+        with factory.begin() as db:
+            sub = db.get(FeedSubscription, "sub_tr")
+            feeds_mod._publish(
+                db, sub,
+                feeds.FetchResult(
+                    title="Google Trends · US",
+                    entries=(refreshed_entry,),
+                    final_url="https://trends.google.com/trending/rss?geo=US",
+                ),
+            )
+        with factory() as db:
+            items = db.scalars(select(FeedItem)).all()
+            entries = db.scalars(select(FeedEntry)).all()
+            assert len(items) == 1
+            assert items[0].state == "read"
+            assert len(entries) == 1
+            assert entries[0].guid == "gtrends:US:dated:2026-12-28:quantum chip"
+            assert json.loads(entries[0].trending_json)["rank"] == 8
+    finally:
+        engine.dispose()
+
+
+def test_legacy_gtrends_explicit_alias_reconciles_provider_guid_with_changed_url(
+    tmp_path: Path,
+) -> None:
+    from sqlalchemy import select
+
+    from gunther import feeds as feeds_mod
+    from gunther.database import Base, create_database_engine, create_session_factory
+    from gunther.models import FeedEntry, FeedItem, FeedSubscription, utc_now
+
+    engine = create_database_engine(f"sqlite+pysqlite:///{tmp_path / 'trends_id.sqlite'}")
+    try:
+        Base.metadata.create_all(engine)
+        factory = create_session_factory(engine)
+        now = utc_now()
+        with factory.begin() as db:
+            sub = FeedSubscription(
+                id="sub_tr2", adapter="trending", title="Trends", category="trending",
+                config_json=json.dumps({"source": "google_trends", "geo": "US"}),
+                config_fingerprint="fp_tr2", enabled=True, last_fetched_at=now,
+            )
+            item = FeedItem(
+                id="fi_tr2",
+                url="https://old.example.org/story",
+                canonical_url="https://old.example.org/story",
+                title="Quantum chip", summary="", state="read", bookmarked=True,
+                first_seen_at=now, version_digest="v1", extra_json="{}",
+            )
+            db.add_all([sub, item])
+            db.flush()
+            db.add(FeedEntry(
+                subscription_id=sub.id,
+                item_id=item.id,
+                guid="gtrends:US:2026-12-28:quantum chip",
+                first_seen_at=now,
+                trending_json=json.dumps({"rank": 1, "heat_kind": "searches"}),
+            ))
+
+        refreshed = feeds.FeedEntry(
+            guid="gtrends:US:id:provider-999",
+            url="https://new.example.org/story",
+            title="Quantum chip",
+            extra={
+                "_legacy_guid": "gtrends:US:2026-12-28:quantum chip",
+                "_trending": {"rank": 4, "heat_kind": "searches"},
+            },
+        )
+        with factory.begin() as db:
+            sub = db.get(FeedSubscription, "sub_tr2")
+            feeds_mod._publish(
+                db, sub,
+                feeds.FetchResult(
+                    title="Google Trends · US",
+                    entries=(refreshed,),
+                    final_url="https://trends.google.com/trending/rss?geo=US",
+                ),
+            )
+        with factory() as db:
+            items = db.scalars(select(FeedItem)).all()
+            entries = db.scalars(select(FeedEntry)).all()
+            assert len(items) == 1
+            assert items[0].state == "read" and items[0].bookmarked is True
+            assert len(entries) == 1
+            assert entries[0].guid == "gtrends:US:id:provider-999"
+            assert json.loads(entries[0].trending_json)["rank"] == 4
+    finally:
+        engine.dispose()

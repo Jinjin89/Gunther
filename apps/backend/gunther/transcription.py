@@ -248,21 +248,45 @@ def qwen_text(payload: object) -> str:
         return ""
 
 
-def qwen_heard_nothing(response: httpx.Response) -> bool:
+def _json_object(response: httpx.Response) -> dict[str, Any] | None:
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _qwen_suggested_model() -> str:
+    from gunther.speech_registry import PRESETS
+
+    models = PRESETS.get("qwen").models if "qwen" in PRESETS else ()
+    return models[0] if models else "a supported Qwen-Audio model"
+
+
+def qwen_allows_empty_400_silence(model: str) -> bool:
+    """Legacy Qwen-Audio 3.0 answers silence with HTTP 400 and an empty JSON object."""
+
+    return qwen_upload_id(model).startswith("qwen-audio-3.0")
+
+
+def qwen_heard_nothing(response: httpx.Response, *, allow_empty_object: bool = False) -> bool:
     """Qwen refuses audio with no speech in it (a pause, only noise) instead of returning ''.
 
-    Qwen-Audio 3.1 says ASR_RESPONSE_HAVE_NO_WORDS; Qwen-Audio 3.0 answers silence with
-    a 400 whose body is an empty JSON object.
+    Qwen-Audio 3.1 returns JSON code/message ``ASR_RESPONSE_HAVE_NO_WORDS``; legacy
+    Qwen-Audio 3.0 answers silence with a 400 whose body is an empty JSON object.
     """
 
     if response.status_code != 400:
         return False
-    if "ASR_RESPONSE_HAVE_NO_WORDS" in response.text:
-        return True
-    try:
-        return response.json() == {}
-    except ValueError:
+    payload = _json_object(response)
+    if payload is None:
         return False
+    if payload == {}:
+        return allow_empty_object
+    return (
+        payload.get("code") == "ASR_RESPONSE_HAVE_NO_WORDS"
+        or payload.get("message") == "ASR_RESPONSE_HAVE_NO_WORDS"
+    )
 
 
 def _qwen_upload_request(
@@ -283,7 +307,7 @@ def _qwen_upload_request(
 async def try_qwen_model(
     client: httpx.AsyncClient, base_url: str, api_key: str, model: str
 ) -> str | None:
-    """Send half a second of silence to a model's upload id; what is wrong, or None if it answers.
+    """Send half a second of silence to a model's upload id; what is wrong, or None if healthy.
 
     Qwen's model list leaves out the Qwen-Audio recognisers, so asking the model is the
     only reliable check.
@@ -296,20 +320,46 @@ async def try_qwen_model(
         )
     except httpx.HTTPError:
         return f"{model}: Qwen did not answer. Try again."
-    if response.status_code < 400 or qwen_heard_nothing(response):
+    status = response.status_code
+    if 200 <= status < 300:
+        payload = _json_object(response)
+        if payload is None:
+            return f"{model}: Qwen returned an unexpected response (HTTP {status})."
+        try:
+            _parse_qwen_text(payload)
+        except ListenError:
+            return f"{model}: Qwen returned an unexpected response format."
         return None
-    if response.status_code in (401, 403):
+    if qwen_heard_nothing(response, allow_empty_object=qwen_allows_empty_400_silence(model)):
+        return None
+    if 300 <= status < 400:
+        return f"{model}: Qwen redirected the request (HTTP {status}). Check the server URL."
+    if status in (401, 403):
         return "Qwen did not accept this API key."
-    text = response.text
-    if response.status_code == 404 or "Model not exist" in text:
+    payload = _json_object(response)
+    code = str(payload.get("code") or "") if payload else ""
+    message = str(payload.get("message") or "") if payload else ""
+    lowered_message = message.lower()
+    if (
+        status == 404
+        or code in {"ModelNotFound", "MODEL_NOT_FOUND"}
+        or "model not exist" in lowered_message
+    ):
         return f"{model}: Qwen has no model with this id."
-    if "Input should be" in text:
+    if status == 429:
+        return f"{model}: Qwen rate-limited or ran out of quota (HTTP 429). Try again later."
+    if 500 <= status < 600:
+        return f"{model}: Qwen is temporarily unavailable (HTTP {status}). Try again."
+    if "input should be" in lowered_message:
+        suggested = _qwen_suggested_model()
         return (
             f"{model} takes an older kind of request. "
-            "Use a Qwen-Audio model such as qwen-audio-3.1-asr-flash."
+            f"Use a Qwen-Audio model such as {suggested}."
         )
-    # Anything else came from the model itself (silence it could not read), so it exists.
-    return None
+    detail = message.strip()[:160]
+    if detail:
+        return f"{model}: Qwen rejected the test request (HTTP {status}): {detail}"
+    return f"{model}: Qwen rejected the test request (HTTP {status})."
 
 
 @dataclass(frozen=True)
@@ -367,7 +417,9 @@ async def transcribe_upload(
             raise
         response = await client.post(**request)
 
-    if choice.kind == "qwen" and qwen_heard_nothing(response):
+    if choice.kind == "qwen" and qwen_heard_nothing(
+        response, allow_empty_object=qwen_allows_empty_400_silence(choice.model)
+    ):
         return UploadedTranscript("")
     response.raise_for_status()
     payload = response.json()

@@ -24,11 +24,10 @@ export function renderMermaid(source: string, theme: DiagramTheme = currentDiagr
       ...sizes,
       startOnLoad: false,
       securityLevel: "strict",
+      arrowMarkerAbsolute: false,
       secure: [
-        ...(defaults.secure ?? []), "htmlLabels", "theme", "look", "dropShadow", "useMaxWidth",
-        "themeVariables", "themeCSS", "fontFamily", "fontSize", "layout", "arrowMarkerAbsolute",
-        "curve", "nodeSpacing", "rankSpacing", "padding", "diagramPadding", "mirrorActors",
-        "actorMargin", "messageMargin",
+        ...(defaults.secure ?? []), "securityLevel", "startOnLoad", "htmlLabels", "useMaxWidth", "maxTextSize", "maxEdges",
+        "themeCSS", "arrowMarkerAbsolute",
       ],
       htmlLabels: false,
       flowchart: {

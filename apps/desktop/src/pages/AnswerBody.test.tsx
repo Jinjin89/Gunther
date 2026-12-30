@@ -334,13 +334,13 @@ describe("LiveAnswer", () => {
     state = applyAnswerEvent(state, { ...recheck, state: "running" });
     const { rerender } = render(<LiveAnswer state={state} />);
     expect(screen.getByText("Checked citations")).toBeVisible();
-    expect(screen.getByText("Checking the revision")).toBeVisible();
-    expect(screen.getByRole("status")).toHaveTextContent("Checking the revision…");
+    expect(screen.getByText("Checking citations")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent("Checking citations…");
 
     state = applyAnswerEvent(state, { ...recheck, state: "done", error: "Recheck unavailable" });
     rerender(<LiveAnswer state={state} />);
     expect(screen.getByText("Checked the revision")).toBeVisible();
-    expect(screen.getByRole("status")).toHaveTextContent("Revising to follow the method…");
+    expect(screen.getByRole("status")).toHaveTextContent("Revising answer…");
     expect(screen.getByText("Recheck unavailable")).toBeVisible();
 
     state = applyAnswerEvent(state, { ...revise, state: "done" });
@@ -355,8 +355,8 @@ describe("LiveAnswer", () => {
     } as const;
     const state = applyAnswerEvent({ text: "Draft.", steps: [] }, { ...lookup, state: "running" });
     const { rerender } = render(<LiveAnswer state={state} />);
-    expect(within(screen.getByRole("listitem")).getByText("Checking your library for a claim")).toBeVisible();
-    expect(screen.getByRole("status")).toHaveTextContent(/^Checking your library for a claim…$/);
+    expect(within(screen.getByRole("listitem")).getByText("Searching your library")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent(/^Searching your library…$/);
     expect(screen.queryByText(/Water boils/)).toBeNull();
 
     const done = applyAnswerEvent(state, { ...lookup, state: "done", found: 1 });
@@ -407,6 +407,16 @@ describe("AgentSteps", () => {
     const step = screen.getByRole("listitem");
     expect(within(step).getByText("Checking citations")).toBeVisible();
     expect(step.querySelector("svg.spin")).toBeInTheDocument();
+  });
+
+  it("preserves context suffix after ' · ' and normalizes underscored action tools", () => {
+    render(<AgentSteps steps={[
+      { tool: "web_fetch", label: "Fetched page · example.org", query: "", found: 0, error: null, running: true },
+      { tool: "web_fetch", label: "Fetched page", query: "", found: 0, error: null, status: "completed" },
+    ]} />);
+    const [running, done] = screen.getAllByRole("listitem");
+    expect(within(running!).getByText("Fetching web page · example.org")).toBeVisible();
+    expect(done!.querySelector("svg.lucide-earth")).toBeInTheDocument();
   });
 
   it("shows each search and what it found, and failures", () => {

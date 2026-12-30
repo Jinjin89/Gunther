@@ -70,7 +70,7 @@ def test_automatic_target_keeps_the_shape_minimum_when_the_limit_is_divided():
 
 
 def slides_reply(request, *, deck=DECK):
-    if "presentation strategist" in request_text(request):
+    if "Plan the storyline of a" in request_text(request):
         return dispatch("slides")(request)
     return router(request, deck=deck)
 
@@ -83,7 +83,7 @@ def slides_reply(request, *, deck=DECK):
         ("study_guide", "report", "Study guide", "Go from the basics to the advanced", 12),
         ("faq", "report", "FAQ", "Use one reader question as the heading", 16),
         ("timeline", "report", "Timeline", "Put events in chronological order", 16),
-        ("slides", "slides", "Slides", "slides that repeat each other", 14),
+        ("slides", "slides", "Slides", "Report concrete problems with logic, titles", 14),
     ],
 )
 def test_catalog_types_build_with_their_recipe_and_save_their_label(
@@ -150,7 +150,9 @@ def test_catalog_types_build_with_their_recipe_and_save_their_label(
     assert (result["kind"], result["style"], result["outputType"]) == (shape, style, label)
     assert listed[0]["outputType"] == label
     tasks = [request_text(request) for request in fake.requests]
-    critic = next(task for task in tasks if "demanding senior partner" in task)
+    critic = next(
+        task for task in tasks if "Review this storyline before any slide is written." in task
+    )
     assert recipe in critic
     assert any(f"The outline can have up to {limit}" in task for task in tasks)
     assert any(section["checked"] for section in result["sections"])
@@ -205,8 +207,8 @@ def test_slides_use_language_and_soft_length_are_explicit(
         changed = request | {"language": "French"}
         assert build(client, base, changed)[-1][1]["status"] == 409
     tasks = [request_text(request) for request in fake.requests]
-    writer = next(task for task in tasks if "presentation writer" in task)
-    planner = next(task for task in tasks if "presentation strategist" in task)
+    writer = next(task for task in tasks if "Write the full deck below" in task)
+    planner = next(task for task in tasks if "Plan the storyline of a" in task)
     assert expected_length in planner
     assert expected_language in planner and expected_language in writer
     assert "Write in English." not in writer

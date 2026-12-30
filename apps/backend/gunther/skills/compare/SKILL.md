@@ -6,20 +6,15 @@ Compare only what the sources say. Do not take a side the evidence does not take
 
 ## plan
 
-Find each position's own source first: the paper, note or page where that side states its claim. Then look for evidence about the point where they disagree: the data, the method, the period or the scope each one used. Search for each position separately before searching for them together.
+Find each position's own source first: the paper, note or page where that side states its claim. Then look for evidence about the point where they disagree: the data, the method, the period or the scope each one used.
 
 ## write
 
-Start with a short answer: what is compared, and the main agreement and the main disagreement, in two or three sentences.
+Start with a short answer: what is compared, and the main agreement and the main disagreement.
 
-Then, for each point of comparison:
+Then, for each point of comparison, state what each side claims and on what evidence with its source number, where they agree, where they conflict and the likely reason (method, data, scope or date) or a plain statement that none is evident, and what evidence would settle it.
 
-- what each side claims, and on what evidence, with its source number;
-- where they agree;
-- where they conflict, and the likely reason (method, data, scope or date), or a plain statement that none is evident;
-- what evidence would settle it.
-
-Use a table only when there are three or more points to compare. Never merge two sources into one claim: say whose claim it is.
+Use a table when it makes the comparison clearer. Never merge two sources into one claim: say whose claim it is.
 
 ## check
 

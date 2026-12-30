@@ -404,7 +404,7 @@ def test_multi_experiment_map_pixels_story_writer_revision_and_design(tmp_path, 
     assert saved["purpose"]["purpose"] == "explain_study" and saved["study_map"]
     assert built.approach["review_status"] == "ready"
     assert built.approach["allowed_assets"] == ["ast_signal"]
-    assert not any("lead analyst" in t or "presentation strategist" in t for t in tasks)
+    assert not any("lead analyst" in t or "Plan the storyline of a" in t for t in tasks)
     assert not fmt.check_deck(built.content, read=True, notes_required=False, scientific=True)
 
 
@@ -991,7 +991,7 @@ def test_explicit_business_purpose_uses_the_existing_general_prompts(tmp_path):
     assert built.approach["purpose"] == "general"
     tasks = [request_text(r).split(P.TASK_BOUNDARY)[-1] for r in fake.requests]
     assert any("lead analyst" in t for t in tasks)
-    assert any("presentation strategist" in t for t in tasks)
+    assert any("Plan the storyline of a" in t for t in tasks)
     assert not any(t.startswith("Build the study map") for t in tasks)
 
 

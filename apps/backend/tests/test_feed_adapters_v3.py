@@ -264,7 +264,7 @@ def test_openalex_ignores_hostile_offsets_without_expanding_gaps(http):
 
 @pytest.mark.parametrize(("key", "value"), [
     ("cik", ""), ("cik", "0"), ("cik", "１２"), ("cik", "12345678901"),
-    ("forms", ["10-K", "8 K"]), ("forms", []), ("forms", ["../../x"]),
+    ("forms", ["10-K", "8\nK"]), ("forms", []), ("forms", ["../../x"]),
 ])
 def test_sec_rejects_invalid_row_selectors(key, value):
     with pytest.raises(ValueError):
@@ -296,6 +296,15 @@ def test_edgar_joins_rows_and_filters_forms_before_limiting(http, document):
     assert result.suggested_category == "releases"
     assert entry.extra["filing"]["reportDate"] == "2025-03-31"
     assert entry.blocks[0]["kind"] == "table" and ["Items", "1.01"] in entry.blocks[0]["rows"]
+
+
+def test_edgar_allows_normalized_internal_spaces_in_forms(http):
+    record = submissions()
+    record["filings"]["recent"]["form"] = ["SC 13G", "sc  13d/a"]
+    http.fetcher.respond(record)
+    result = poll(http, "sec_edgar", cik="42", forms=["sc  13g", "SC 13D/A"], max_results=5)
+    assert result.resolved_config["forms"] == ["SC 13D/A", "SC 13G"]
+    assert len(result.entries) == 2
 
 
 @pytest.mark.parametrize(("field", "invalid"), [
@@ -404,7 +413,7 @@ def test_arxiv_atom_preserves_publication_and_verified_version(http):
         <summary>Text</summary>
       </entry></feed>""")
     entry, = poll(http, "arxiv", categories=["cs.LG"]).entries
-    assert entry.depth == "abstract" and entry.language == "en"
+    assert entry.depth == "abstract" and entry.language is None
     assert entry.published_at.month == 1 and entry.extra["updatedAt"].startswith("2025-02")
     assert "arxiv:2501.12345" in entry.identifiers
     assert entry.extra["arxivVersion"] == "2501.12345v2"

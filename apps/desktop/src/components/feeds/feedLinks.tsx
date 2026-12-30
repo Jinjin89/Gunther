@@ -1,7 +1,7 @@
 import type { FeedInlineLinkOut, FeedItemOut } from "@gunther/contracts";
 import { Copy, ExternalLink } from "lucide-react";
 import type { ReactNode } from "react";
-import { isLoopbackHost as isSharedLoopbackHost } from "../../externalLinks";
+import { isLoopbackHost } from "../../externalLinks";
 
 const IDENTIFIER_LABELS: Record<string, string> = {
   doi: "DOI",
@@ -16,12 +16,6 @@ const IDENTIFIER_PATTERNS: Record<string, RegExp> = {
   pmid: /^\d+$/,
   pmcid: /^PMC\d+$/i,
 };
-
-function isLoopbackHost(rawHost: string): boolean {
-  if (isSharedLoopbackHost(rawHost)) return true;
-  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
-  return !host || host.endsWith(".localhost") || host === "::" || host === "0:0:0:0:0:0:0:0" || host === "0:0:0:0:0:0:0:1";
-}
 
 /** Validates an external http(s) URL before rendering it as a clickable link. */
 export function safeExternalUrl(raw: string | null | undefined): URL | null {
@@ -38,7 +32,7 @@ export function safeExternalUrl(raw: string | null | undefined): URL | null {
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") return null;
   if (url.username || url.password) return null;
-  if (isLoopbackHost(url.hostname)) return null;
+  if (!url.hostname.replace(/\.+$/, "") || isLoopbackHost(url.hostname)) return null;
   if (url.href.length > 4096) return null;
   return url;
 }

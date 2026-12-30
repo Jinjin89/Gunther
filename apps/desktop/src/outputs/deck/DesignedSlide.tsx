@@ -14,6 +14,7 @@ import { Chart } from "./Charts";
 import { designCss } from "./designStyles";
 import { measureDesigned } from "./measureDesigned";
 import type { DeckData } from "./parseDeck";
+import type { PreparedStaticFragment } from "../../design/staticFragment";
 import { sanitizeDesign } from "./sanitizeDesign";
 import { CitationButton } from "../../components/evidence/CitationButton";
 
@@ -83,20 +84,20 @@ function markCitations(root: ParentNode, numbers: number[], sources: string[] | 
   return slots;
 }
 
-/** The whole slide's HTML ready to draw, or null when nothing of it is left after cleaning. */
-export function useCleanDesign(html: string | null | undefined): string | null {
-  return useMemo(() => (html ? sanitizeDesign(html) || null : null), [html]);
+/** The whole slide's design validated and ready to mount, or null when nothing usable remains. */
+export function useCleanDesign(html: string | null | undefined): PreparedStaticFragment | null {
+  return useMemo(() => (html ? sanitizeDesign(html) : null), [html]);
 }
 
 /**
- * A designed slide: the model's HTML for it, cleaned, drawn in a shadow root on a fixed 1280 x 720 stage (scaled to fit its
+ * A designed slide: the model's HTML for it, validated, mounted in a shadow root on a fixed 1280 x 720 stage (scaled to fit its
  * box, which is the stage itself in the deck) with the base CSS and the deck's style. The slide's chart table is drawn in
  * the `<gunther-chart>` it leaves; citation marks behave as the template slides'. `data-ready` turns "true" when fonts and
  * the chart are drawn, which is what the headless renderer waits for.
  */
-export function DesignedSlide({ html, style, brand = null, chart, numbers, sources, onCite, onFitChange, layout, lang }: {
-  /** Already cleaned (useCleanDesign). */
-  html: string;
+export function DesignedSlide({ design, style, brand = null, chart, numbers, sources, onCite, onFitChange, layout, lang }: {
+  /** Already validated (useCleanDesign / sanitizeDesign). */
+  design: PreparedStaticFragment;
   style: DeckStyle;
   /** The imported template, drawn over the style, or null. */
   brand?: BrandTheme | null | undefined;
@@ -124,9 +125,7 @@ export function DesignedSlide({ html, style, brand = null, chart, numbers, sourc
     sheet.textContent = css;
     const frame = document.createElement("div");
     frame.className = "stage";
-    const template = document.createElement("template");
-    template.innerHTML = html;
-    frame.append(template.content);
+    frame.append(design.instantiate(document));
     const slide = frame.querySelector<HTMLElement>(".slide") ?? frame.firstElementChild as HTMLElement | null;
     if (slide && lang) slide.setAttribute("lang", lang);
     // The chart goes where the first placeholder is; any other is dropped.
@@ -136,7 +135,7 @@ export function DesignedSlide({ html, style, brand = null, chart, numbers, sourc
     root.replaceChildren(sheet, frame);
     setCitationSlots(citations);
     setSlot(frame.querySelector<HTMLElement>("gunther-chart"));
-  }, [html, css, numbers, sources, lang, interactive]);
+  }, [design, css, numbers, sources, lang, interactive]);
 
   // Scaled to fit its box: the stage is 1280 x 720 whatever the box is.
   useLayoutEffect(() => {
@@ -151,7 +150,7 @@ export function DesignedSlide({ html, style, brand = null, chart, numbers, sourc
     const watcher = new ResizeObserver(fit);
     watcher.observe(element);
     return () => watcher.disconnect();
-  }, [html, css]);
+  }, [design, css]);
 
   useEffect(() => {
     let alive = true;
@@ -167,7 +166,7 @@ export function DesignedSlide({ html, style, brand = null, chart, numbers, sourc
     const frames = [0, 0];
     frames[0] = requestAnimationFrame(() => { frames[1] = requestAnimationFrame(() => onFitChange(1, measureDesigned(element).overflow.length > 0)); });
     return () => { cancelAnimationFrame(frames[0]!); cancelAnimationFrame(frames[1]!); };
-  }, [fonts, html, css, chart, onFitChange]);
+  }, [fonts, design, css, chart, onFitChange]);
 
   const highlighted = !!chart?.categories.some((category) => category.highlight) && chart.series.length === 1;
   useLayoutEffect(() => { if (slot) slot.dataset.highlight = String(highlighted); }, [slot, highlighted]);

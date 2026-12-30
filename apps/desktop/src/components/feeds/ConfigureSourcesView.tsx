@@ -67,6 +67,7 @@ import {
   isFeedAdapter,
   isRadarOrFilingAdapter,
   isWatchAdapter,
+  supportsExcerptAutoRead,
 } from "./streamDescriptions";
 import "./configureSources.css";
 
@@ -195,15 +196,6 @@ function hostOf(url: string): string {
   } catch {
     return "";
   }
-}
-
-function canAutoRead(adapter: FeedAdapterKind, category: FeedCategory): boolean {
-  return category !== "papers"
-    && adapter !== "arxiv"
-    && adapter !== "pubmed"
-    && adapter !== "europe_pmc"
-    && adapter !== "openalex"
-    && adapter !== "sec_edgar";
 }
 
 function canPreviewConfig(adapter: FeedAdapterKind, config: Record<string, unknown>): boolean {
@@ -469,7 +461,7 @@ function InlineStreamEditor({
       />
     </div>
 
-    {(policy === "on_open" || canAutoRead(stream.adapter, category)) && (
+    {(policy === "on_open" || supportsExcerptAutoRead(stream.adapter, category)) && (
       <ReaderPolicy value={policy} onChange={setPolicy} disabled={disabled} />
     )}
 
@@ -1258,7 +1250,7 @@ export function ConfigureSourcesView({
         category: watchCategory,
         groupId: activeTargetGroupId,
         refreshIntervalMinutes: watchInterval,
-        readerPolicy: canAutoRead(watchPreview.adapter, watchCategory) ? watchPolicy : "manual",
+        readerPolicy: supportsExcerptAutoRead(watchPreview.adapter, watchCategory) ? watchPolicy : "manual",
       }));
       if (seq !== requestSeq.current) return;
       onSubscribed(sub);
@@ -1337,7 +1329,7 @@ export function ConfigureSourcesView({
         category: websiteCategory,
         groupId: activeTargetGroupId,
         refreshIntervalMinutes: websiteInterval,
-        readerPolicy: canAutoRead(websitePreview.adapter, websiteCategory) ? websitePolicy : "manual",
+        readerPolicy: supportsExcerptAutoRead(websitePreview.adapter, websiteCategory) ? websitePolicy : "manual",
       }));
       if (seq !== requestSeq.current) return;
       onSubscribed(sub);
@@ -2351,7 +2343,7 @@ export function ConfigureSourcesView({
                       <CategorySelect value={watchCategory} onChange={setWatchCategory} disabled={Boolean(addBusy)} />
                       <RefreshInterval value={watchInterval} onChange={setWatchInterval} disabled={Boolean(addBusy)} />
                     </div>
-                    {canAutoRead(watchPreview.adapter, watchCategory) && (
+                    {supportsExcerptAutoRead(watchPreview.adapter, watchCategory) && (
                       <ReaderPolicy value={watchPolicy} onChange={setWatchPolicy} disabled={Boolean(addBusy)} />
                     )}
                     <div className="cs-editor-footer">
@@ -2444,7 +2436,7 @@ export function ConfigureSourcesView({
                       <CategorySelect value={websiteCategory} onChange={setWebsiteCategory} disabled={Boolean(addBusy)} />
                       <RefreshInterval value={websiteInterval} onChange={setWebsiteInterval} disabled={Boolean(addBusy)} />
                     </div>
-                    {canAutoRead(websitePreview.adapter, websiteCategory) && (
+                    {supportsExcerptAutoRead(websitePreview.adapter, websiteCategory) && (
                       <ReaderPolicy value={websitePolicy} onChange={setWebsitePolicy} disabled={Boolean(addBusy)} />
                     )}
                     <div className="cs-editor-footer">

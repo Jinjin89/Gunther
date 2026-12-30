@@ -57,6 +57,7 @@ from gunther.feed_adapters import (
     extract_structured_blocks_ex,
     filter_block_resources,
     infer_category,
+    is_interstitial_url,
     pmc_fulltext_url,
     reader_capability_for,
     url_exposes_endpoint,
@@ -1058,6 +1059,43 @@ def _scrub_retired_endpoints(session, _item_ids, endpoints: set[str], *, bridges
         ).execution_options(synchronize_session=False))
 
 
+_LANGUAGE_EXPLICIT_VERSION = 2
+def _has_confirmed_language(extra: dict[str, Any]) -> bool:
+    """Only accept item-level explicit language declarations written at v2+ provenance."""
+    return (
+        bool(extra.get("_language_explicit"))
+        and extra.get("_language_explicit_v", 0) >= _LANGUAGE_EXPLICIT_VERSION
+    )
+
+
+def _reconcile_legacy_guids(session, subscription_id: str, entries) -> None:
+    """Reconcile unique, unclaimed explicit ``_legacy_guid`` aliases in place."""
+    claims: dict[str, list[str]] = defaultdict(list)
+    for entry in entries:
+        legacy = (entry.extra or {}).get("_legacy_guid")
+        if isinstance(legacy, str) and legacy and legacy != entry.guid:
+            claims[legacy].append(entry.guid)
+    # Only reconcile aliases claimed unambiguously by a single incoming entry.
+    pairs = {legacy: targets[0] for legacy, targets in claims.items() if len(targets) == 1}
+    if not pairs:
+        return
+    existing = set(session.scalars(
+        select(Entry.guid).where(
+            Entry.subscription_id == subscription_id,
+            Entry.guid.in_(_json_values(list(pairs.keys()) + list(pairs.values()))),
+        )
+    ).all())
+    for legacy_guid, new_guid in pairs.items():
+        if legacy_guid in existing and new_guid not in existing:
+            session.execute(
+                update(Entry)
+                .where(Entry.subscription_id == subscription_id, Entry.guid == legacy_guid)
+                .values(guid=new_guid)
+                .execution_options(synchronize_session=False)
+            )
+            existing.add(new_guid)
+
+
 def _apply_fields(
     entry: FeedEntry, item: FeedItem, identifiers, polling_urls, subscription_id, previous, retired,
 ):
@@ -1081,6 +1119,10 @@ def _apply_fields(
         title, summary, extra.get("_blocks", ()), explicit=entry.language,
     )
     extra["_language_explicit"] = explicit
+    if explicit:
+        extra["_language_explicit_v"] = _LANGUAGE_EXPLICIT_VERSION
+    else:
+        extra.pop("_language_explicit_v", None)
     fields = {
         "url": entry.url, "canonical_url": entry.url, "title": title,
         "language": language,
@@ -1175,7 +1217,8 @@ def _needs_rehydration(session, subscription_id):
 
 
 def _retain(
-    session, subscription_id, now, *, observed=None, incomplete=False, is_trending: bool = False,
+    session, subscription_id, now, *, observed=None, observed_guids=None,
+    incomplete=False, is_trending: bool = False,
 ):
     stream = Entry.subscription_id == subscription_id
     _compact_dismissed(session, subscription_id, now)
@@ -1217,8 +1260,13 @@ def _retain(
                 ~FeedItem.bookmarked,
                 ~other_live_holder,
             ).values(state="read").execution_options(synchronize_session=False))
+            stale_clause = (
+                ~Entry.guid.in_(_json_values(observed_guids))
+                if observed_guids is not None
+                else ~present
+            )
             session.execute(update(Entry).where(
-                stream, ~present, Entry.trending_json.is_not(None),
+                stream, stale_clause, Entry.trending_json.is_not(None),
             ).values(trending_json=None).execution_options(synchronize_session=False))
         session.execute(update(Entry).where(
             stream, present, Entry.absent_since.is_not(None),
@@ -1303,6 +1351,7 @@ def _ingest(
     for entry in entries:
         unique.setdefault(entry.guid, entry)
     observations = [(entry, _identity(entry)) for entry in unique.values()]
+    _reconcile_legacy_guids(session, subscription_id, unique.values())
     trending_by_guid = {}
     items, publishers, indexed, keys, links = _load_candidates(
         session, subscription_id, observations,
@@ -1403,7 +1452,7 @@ def _ingest(
     if changed_items:
         _drop_orphans(session, changed_items)
     _retain(
-        session, subscription_id, now, observed=links.values(),
+        session, subscription_id, now, observed=links.values(), observed_guids=unique.keys(),
         incomplete=incomplete, is_trending=is_trending,
     )
     new_unread = {key for key in new if items[key].state == "unread"}
@@ -1639,7 +1688,9 @@ def _enrich(
             pdf_url=pdf_url, title=item.title,
             summary=item.summary, authors=json.loads(item.authors_json), venue=item.venue,
             identifiers=identifiers, published_at=_utc(item.published_at),
-            language=item.language, depth=item.depth,
+            language=item.language,
+            confirmed_language=item.language if _has_confirmed_language(extra) else None,
+            depth=item.depth,
             reader_capability=capability, auto_reader_eligible=eligible,
             auto_reader_subscription_id=owner if eligible else None,
             translation=translations.get(item.id),
@@ -1685,7 +1736,7 @@ class _TranslationSource:
     summary_only: bool = False
 
     def already_in(self, target):
-        return self.language == target and (target == "zh" or self.explicit)
+        return self.explicit and self.language == target
 
     @classmethod
     def card(cls, item: FeedItem, extra=None):
@@ -1694,7 +1745,7 @@ class _TranslationSource:
         return cls(
             item.id, item.version_digest, card_source_digest(item.title, item.summary),
             item.language, item.title, extra.get("_cache_gen", 0),
-            extra.get("_language_explicit", False), summary=item.summary,
+            _has_confirmed_language(extra), summary=item.summary,
         )
 
     @classmethod
@@ -1720,7 +1771,7 @@ class _TranslationSource:
                 blocks = [{"kind": "paragraph", "text": item.summary}]
             digest = article_source_digest(blocks, title=title)
             language = item.language
-            explicit = extra.get("_language_explicit", False)
+            explicit = _has_confirmed_language(extra)
             truncated = extra.get("truncated", False)
         return cls(
             item.id, item.version_digest, digest,
@@ -1891,6 +1942,8 @@ def _fetch_reader(http: FeedHttp, item: FeedItem) -> tuple[FeedReaderOut, bool]:
                     minutes, truncated = document.reading_minutes, document.truncated
                     title, declared = document.title, document.language
                     byline = ", ".join(document.authors)[:MAX_TITLE]
+    if kind == "web" and is_interstitial_url(item.url):
+        raise ValueError("This entry has no readable public link.")
     if kind != "pmc_jats":
         url = arxiv_html_url(ids, extra) if kind == "arxiv_html" else item.url
         try:
@@ -1919,6 +1972,7 @@ def _fetch_reader(http: FeedHttp, item: FeedItem) -> tuple[FeedReaderOut, bool]:
     reader = FeedReaderOut(
         item_id=item.id, url=item.url, final_url=final_url, host=urlsplit(final_url).hostname or "",
         title=title, source_kind=kind, language=language,
+        confirmed_language=language if explicit else None,
         byline=byline or ", ".join(json.loads(item.authors_json))[:MAX_TITLE] or None,
         blocks=list(blocks), images=list(images), word_count=len(text.split()),
         reading_minutes=minutes or 1, truncated=truncated,
@@ -1928,6 +1982,9 @@ def _fetch_reader(http: FeedHttp, item: FeedItem) -> tuple[FeedReaderOut, bool]:
 
 def _reader_output(item, data, *, cached):
     fields = {key: value for key, value in data.items() if not key.startswith("_")}
+    fields["confirmed_language"] = (
+        fields.get("language") if data.get("_language_explicit") else None
+    )
     retired = _suppressed_endpoints(json.loads(item.extra_json))
     if retired:
         if any(retired.exposes(fields.get(key)) for key in ("url", "final_url")):

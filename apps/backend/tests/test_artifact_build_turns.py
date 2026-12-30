@@ -89,7 +89,7 @@ def deck_worker(request):
     if is_orchestrating(request):
         return plan_worker(request)
     prompt = request_text(request)
-    if "presentation strategist" in prompt:
+    if "Plan the storyline of a" in prompt:
         return dispatch("slides")(request)
     if "Write the report" in prompt:
         return plan_worker(request)
@@ -757,7 +757,7 @@ def test_conversation_make_preserves_theme_from_the_exact_text_edit(tmp_path):
 
         def changed_deck(request):
             result = deck_worker(request)
-            if "presentation writer" in request_text(request):
+            if "Write the full deck below" in request_text(request):
                 return result.replace("Plan with the adjusted figure", "Use the adjusted figure")
             return result
 
@@ -884,7 +884,7 @@ def test_pre_upgrade_checkpoint_reopens_with_its_request_options(tmp_path, monke
         assert resumed["options"] == shown["options"] and resumed["planStatus"] == "ready"
         saved = done(output_turn(client, base, cid, approve_request(resumed)))["artifact"]
         assert "theme: ink" in saved["content"] and saved["provenance"]["language"] == "French"
-        assert sum("presentation strategist" in request_text(r) for r in fake.requests[calls:]) == 1
+        assert sum("Plan the storyline of a" in request_text(r) for r in fake.requests[calls:]) == 1
         assert not any(
             "lead analyst" in request_text(r)
             or "You own the presentation purpose" in request_text(r)

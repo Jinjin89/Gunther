@@ -459,13 +459,15 @@ def test_parts_that_cannot_be_read_as_written_are_found() -> None:
 
 
 def test_diagram_and_math_fences_use_the_shared_parser() -> None:
+    assert tts_narration.NARRATION_VERSION == 4
     parts = tts_narration.split_answer(
         "- A diagram\n\n  ~~~~mermaid label\n  graph TD\n  A --> B\n  ~~~~\n\n"
-        "```svg\n<svg/>\n```\n\n```math\nx^2\n```"
+        "```svg\n<svg/>\n```\n\n```visual\n<div>Card</div>\n```\n\n```math\nx^2\n```"
     )
     assert [p for p in parts if isinstance(p, tts_narration.Part)] == [
         tts_narration.Part("diagram", "graph TD\nA --> B"),
         tts_narration.Part("diagram", "<svg/>"),
+        tts_narration.Part("diagram", "<div>Card</div>"),
         tts_narration.Part("math", "x^2"),
     ]
 
@@ -482,7 +484,22 @@ def test_a_diagram_is_described_even_for_a_voice_that_reads_structure() -> None:
     assert script.described
     assert script.text == "Before.\n\nThe flow moves from the input to the result.\n\nAfter."
     [request] = fake.requests
-    assert "Do not read the code." in str(request["messages"][0]["content"])
+    assert "Do not read its markup or code." in str(request["messages"][0]["content"])
+
+
+def test_a_visual_block_is_described_even_for_a_voice_that_reads_structure() -> None:
+    import asyncio
+
+    fake = FakeProvider("Two stages lead from input to output.")
+    script = asyncio.run(tts_narration.narrate(
+        "Before.\n\n```visual\n<div class='flow'>Input to Output</div>\n```\n\nAfter.",
+        gateway(fake),
+        understands_structure=True,
+    ))
+    assert script.described
+    assert script.text == "Before.\n\nTwo stages lead from input to output.\n\nAfter."
+    [request] = fake.requests
+    assert "Do not read its markup or code." in str(request["messages"][0]["content"])
 
 
 def test_a_supplier_that_reads_structure_needs_no_narrator() -> None:

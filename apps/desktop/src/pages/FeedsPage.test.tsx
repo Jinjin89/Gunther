@@ -1580,4 +1580,95 @@ describe("Wave 3 polish", () => {
     await waitFor(() => expect(api.updateItemState).toHaveBeenCalledWith(workspaceId, { itemIds: ["bio-dismiss"], state: "dismissed" }));
     expect(screen.queryByText("Stale cluster")).not.toBeInTheDocument();
   });
+
+  it("strips and renders general Markdown ATX heading levels in plain summary fallback", async () => {
+    const item = entry("atx-1", "Multi-level summary", {
+      summary: "## Background\nAlpha context.\n\n### Findings\nBeta result.\n\n###### Appendix\nGamma note.",
+      blocks: [],
+    });
+    api.listItems.mockResolvedValue(page([item]));
+    const { user } = setup();
+    const row = (await screen.findByRole("button", { name: "Multi-level summary" })).closest(".feed-entry")!;
+    expect(row.textContent).not.toContain("## Background");
+    expect(row.textContent).not.toContain("### Findings");
+    expect(row.textContent).not.toContain("###### Appendix");
+    expect(row.textContent).toContain("Alpha context.");
+
+    await user.click(within(row as HTMLElement).getByRole("button", { name: "Multi-level summary" }));
+    const article = within(screen.getByRole("article"));
+    expect(article.getByRole("heading", { name: "Background" })).toBeVisible();
+    expect(article.getByRole("heading", { name: "Findings" })).toBeVisible();
+    expect(article.getByRole("heading", { name: "Appendix" })).toBeVisible();
+  });
+
+  it("translates items with inferred language when confirmedLanguage is null and does not inherit reader language from listing", async () => {
+    const mixed = entry("mixed-1", "Mixed language post", {
+      language: "en",
+      confirmedLanguage: null,
+      summary: "English lead with 中文核心内容。",
+      blocks: [block("paragraph", "English lead with 中文核心内容。")],
+    });
+    const skippedItem = entry("skip-1", "Skipped post", {
+      language: "en",
+      confirmedLanguage: null,
+      summary: "Already English body.",
+      blocks: [block("paragraph", "Already English body.")],
+    });
+    const confirmedEn = entry("en-1", "Confirmed English post", {
+      language: "en",
+      confirmedLanguage: "en",
+      summary: "Declared English text.",
+      blocks: [block("paragraph", "Declared English text.")],
+    });
+    const splitPrefs: FeedPreferencesOut = { displayMode: "bilingual", readingLanguage: "en", viewMode: "split" };
+    api.getPreferences.mockResolvedValue(splitPrefs);
+    api.listItems.mockResolvedValue(page([mixed, skippedItem, confirmedEn]));
+    api.translateCards.mockResolvedValue({
+      translations: [translated(mixed, { targetLanguage: "en", title: "Translated mixed post" })],
+      skippedIds: [skippedItem.id],
+    });
+    api.loadReader.mockResolvedValue({
+      itemId: confirmedEn.id,
+      contentDigest: "reader-digest-1",
+      sourceKind: "web",
+      language: "en",
+      confirmedLanguage: null,
+      url: confirmedEn.canonicalUrl,
+      finalUrl: confirmedEn.canonicalUrl,
+      host: confirmedEn.host,
+      title: confirmedEn.title,
+      byline: null,
+      blocks: [block("paragraph", "Reader body with 中文段落。")],
+      images: [],
+      truncated: false,
+      cached: true,
+      wordCount: 5,
+      readingMinutes: 1,
+    });
+    api.translateArticle.mockResolvedValue(translated(confirmedEn, {
+      scope: "article",
+      targetLanguage: "en",
+      sourceDigest: "reader-digest-1",
+      blocks: [{ index: 0, text: "Reader body with Chinese paragraph.", items: null, caption: null, headers: null, rows: null }],
+    }));
+
+    const { user } = setup();
+    await screen.findByRole("button", { name: "Translated mixed post" });
+    expect(api.translateCards).toHaveBeenCalledOnce();
+    const batchCall = api.translateCards.mock.calls[0]![1];
+    expect(batchCall.itemIds).toEqual([mixed.id, skippedItem.id]);
+    expect(batchCall.targetLanguage).toBe("en");
+
+    // Select the confirmed-English listing item, then load its reader which has confirmedLanguage: null.
+    await user.click(screen.getByRole("button", { name: confirmedEn.title }));
+    await user.click(button("Read full"));
+    await waitFor(() => expect(api.translateArticle).toHaveBeenCalledWith(workspaceId, confirmedEn.id, {
+      source: "reader",
+      targetLanguage: "en",
+      expectedVersion: confirmedEn.versionDigest,
+      expectedContentDigest: "reader-digest-1",
+    }));
+    // Skipped card stays cached as null and is not re-requested on re-render/selection.
+    expect(api.translateCards).toHaveBeenCalledOnce();
+  });
 });

@@ -61,8 +61,8 @@ function pinPaint(stage: HTMLElement): void {
 
 /** One slide, or null when its design is empty or could not be drawn. */
 export async function captureDesignedSlide(job: DesignedJob): Promise<DesignedCapture | null> {
-  const html = sanitizeDesign(job.html);
-  if (!html) return null;
+  const design = sanitizeDesign(job.html);
+  if (!design || (job.chart && !design.hasChartSlot)) return null;
   const { toPng, getFontEmbedCSS } = await import("html-to-image");
   const holder = document.createElement("div");
   holder.id = "export-designed";
@@ -70,7 +70,7 @@ export async function captureDesignedSlide(job: DesignedJob): Promise<DesignedCa
   document.body.append(holder);
   const root = createRoot(holder);
   try {
-    root.render(<DesignedSlide html={html} style={job.style} brand={job.brand} chart={job.chart} numbers={job.numbers} sources={job.sources} lang={job.lang} layout={job.layout} />);
+    root.render(<DesignedSlide design={design} style={job.style} brand={job.brand} chart={job.chart} numbers={job.numbers} sources={job.sources} lang={job.lang} layout={job.layout} />);
     await waitForSlides("#export-designed .dk-designed", 1, 15000);
     const host = holder.querySelector<HTMLElement>(".dk-designed")!;
     const stage = host.shadowRoot?.querySelector<HTMLElement>(".stage");

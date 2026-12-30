@@ -28,6 +28,8 @@ describe("safeExternalUrl", () => {
     expect(safeExternalUrl("http://[::1]:8000/")).toBeNull();
     expect(safeExternalUrl("http://[::ffff:127.0.0.1]/")).toBeNull();
     expect(safeExternalUrl("https://localhost./foo")).toBeNull();
+    expect(safeExternalUrl("http://./foo")).toBeNull();
+    expect(safeExternalUrl("https://.../foo")).toBeNull();
     expect(safeExternalUrl("https://example.org/has space")).toBeNull();
     expect(safeExternalUrl(`https://example.org/${"a".repeat(4096)}`)).toBeNull();
   });

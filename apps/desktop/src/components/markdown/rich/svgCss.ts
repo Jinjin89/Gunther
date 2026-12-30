@@ -3,7 +3,7 @@ import { isTokenWhiteSpaceOrComment, tokenize, TokenType, type CSSToken } from "
 // These functions can construct an image or URL from a string rather than a url() token.
 const RESOURCE_FUNCTIONS = new Set(["image", "image-set", "-webkit-image-set", "src"]);
 
-function closingParen(tokens: CSSToken[], index: number): number {
+export function closingParen(tokens: CSSToken[], index: number): number {
   let depth = 1;
   while (++index < tokens.length) {
     const kind = tokens[index]?.[0];

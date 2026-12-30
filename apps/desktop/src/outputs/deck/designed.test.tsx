@@ -11,7 +11,7 @@ import { fixture } from "./fixtures";
 import { sourceLine } from "./inlineTokens";
 import { withDeckMarker } from "./marker";
 import { parseDeck } from "./parseDeck";
-import { safeStyle, sanitizeDesign } from "./sanitizeDesign";
+import { sanitizeDesign } from "./sanitizeDesign";
 import type { BrandTheme } from "./brand";
 
 const SOURCES = ["Harlow 2024 · p. 3", "Okafor 2025", "Lindqvist 2023", "City data 2025", "Survey 2024", "Review 2019", "Plan 2026", "Interviews 2025", "Memo 2025", "A", "B", "C"];
@@ -72,31 +72,42 @@ describe("a designed deck is read", () => {
 });
 
 describe("the sanitiser", () => {
-  it("removes scripts, event handlers, pictures, frames, styles and external addresses", () => {
+  it("removes scripts, event handlers, pictures, frames, styles and external addresses and turns links passive", () => {
     const dirty = `<section class="slide" onclick="x()" style="background:url(https://evil.example/a.png);color:red"><script>alert(1)</script>
       <img src="https://evil.example/a.png"><iframe src="https://evil.example"></iframe><link rel="stylesheet" href="https://evil.example/a.css"><style>@import "https://evil.example";</style>
       <a href="https://evil.example" onmouseover="x()">out</a><a href="javascript:alert(1)">js</a><a href="#note">in</a>
-      <svg viewBox="0 0 10 10" onload="x()"><foreignObject><div>x</div></foreignObject><rect fill="url(https://evil.example/f)" width="5" height="5"/><circle fill="url(#grad)" r="2"/><text>kept</text></svg><p>words</p></section>`;
-    const clean = sanitizeDesign(dirty);
-    for (const bad of ["script", "onclick", "onload", "onmouseover", "<img", "iframe", "<link", "<style", "evil.example", "javascript", "foreignObject", "foreignobject"]) expect(clean.toLowerCase(), bad).not.toContain(bad.toLowerCase());
-    expect(clean).toContain('href="#note"');
-    expect(clean).toContain("color:red");
-    expect(clean).toContain("url(#grad)");
-    expect(clean).toContain("<text>kept</text>");
-    expect(clean).toContain("<p>words</p>");
+      <svg viewBox="0 0 10 10" onload="x()"><defs><linearGradient id="grad"><stop offset="0" stop-color="#112233"/><stop offset="1" stop-color="#445566"/></linearGradient></defs><foreignObject><div>x</div></foreignObject><rect fill="url(https://evil.example/f)" width="5" height="5"/><circle fill="url(#grad)" r="2"/><circle fill="url(#missing)" r="1"/><text>kept</text></svg><p>words</p></section>`;
+    const prepared = sanitizeDesign(dirty);
+    expect(prepared).not.toBeNull();
+    const host = document.createElement("div");
+    host.append(prepared!.instantiate(document));
+    const html = host.innerHTML;
+    for (const bad of ["script", "onclick", "onload", "onmouseover", "<img", "iframe", "<link", "<style", "evil.example", "javascript", "foreignObject", "foreignobject", "<a ", "href="]) {
+      expect(html.toLowerCase(), bad).not.toContain(bad.toLowerCase());
+    }
+    expect(host.querySelectorAll("span")).toHaveLength(3);
+    expect([...host.querySelectorAll("span")].map((el) => el.textContent)).toEqual(["out", "js", "in"]);
+    expect(host.querySelector("section")?.style.getPropertyValue("color")).toBe("red");
+    const gradId = host.querySelector("linearGradient")!.getAttribute("id")!;
+    expect(gradId).toMatch(/^gxv-\d+-s\d+-grad$/);
+    const circles = host.querySelectorAll("circle");
+    expect(circles[0]!.getAttribute("fill")).toBe(`url(#${gradId})`);
+    expect(circles[1]!.getAttribute("fill")).toBeNull();
+    expect(host.querySelector("rect")?.getAttribute("fill")).toBeNull();
+    expect(host.querySelector("text")?.textContent).toBe("kept");
+    expect(host.querySelector("p")?.textContent).toBe("words");
   });
 
   it("keeps the chart placeholder and drops its attributes", () => {
-    expect(sanitizeDesign('<section class="slide"><gunther-chart onclick="x()"></gunther-chart></section>')).toBe('<section class="slide"><gunther-chart></gunther-chart></section>');
-  });
-
-  it("keeps only the safe declarations of a style attribute", () => {
-    expect(safeStyle("color:red; background: url('https://x.example/a.png'); width:3px")).toBe("color:red; width:3px");
-    expect(safeStyle("fill:url(#g)")).toBe("fill:url(#g)");
+    const prepared = sanitizeDesign('<section class="slide"><gunther-chart onclick="x()"></gunther-chart></section>');
+    expect(prepared?.hasChartSlot).toBe(true);
+    const host = document.createElement("div");
+    host.append(prepared!.instantiate(document));
+    expect(host.innerHTML).toBe('<section class="slide"><gunther-chart></gunther-chart></section>');
   });
 
   it("leaves nothing of a design that is only unsafe", () => {
-    expect(sanitizeDesign("<script>alert(1)</script>")).toBe("");
+    expect(sanitizeDesign("<script>alert(1)</script>")).toBeNull();
   });
 });
 
@@ -106,7 +117,7 @@ describe("a designed slide", () => {
   const chart = deck.slides[2]!.data.layout === "chart" ? deck.slides[2]!.data : null;
 
   it("is drawn in a shadow root with the base CSS and the deck's style", async () => {
-    const { container } = render(<DesignedSlide html={sanitizeDesign(html)} style="bold" chart={null} numbers={NUMBERS} />);
+    const { container } = render(<DesignedSlide design={sanitizeDesign(html)!} style="bold" chart={null} numbers={NUMBERS} />);
     await flush();
     const root = shadow(container);
     expect(root.querySelector("h2")?.textContent).toContain("Savings halve");
@@ -120,7 +131,7 @@ describe("a designed slide", () => {
 
   it("turns citation marks in the text into the template slides' marks, and opens the evidence on a click", async () => {
     const onCite = vi.fn();
-    const { container } = render(<DesignedSlide html={sanitizeDesign(html)} style="light" chart={null} numbers={NUMBERS} sources={SOURCES} onCite={onCite} />);
+    const { container } = render(<DesignedSlide design={sanitizeDesign(html)!} style="light" chart={null} numbers={NUMBERS} sources={SOURCES} onCite={onCite} />);
     await flush();
     const root = shadow(container);
     const marks = [...root.querySelectorAll("sup.dk-cite")];
@@ -157,7 +168,7 @@ describe("a designed slide", () => {
       id: "source-1", sourceId: "report", sourceTitle: "Original report", assertionId: null,
       quote: "Review took less time.", locator: "p. 3", status: "verified", confidence: 1,
     }]}>
-      <DesignedSlide html={sanitizeDesign(html)} style="light" chart={null} numbers={NUMBERS} onCite={onCite} />
+      <DesignedSlide design={sanitizeDesign(html)!} style="light" chart={null} numbers={NUMBERS} onCite={onCite} />
     </CitationDetails.Provider>);
     await flush();
     const mark = shadow(container).querySelector<HTMLButtonElement>('button[aria-label="Inspect citation 1"]')!;
@@ -168,7 +179,7 @@ describe("a designed slide", () => {
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
   });
   it("draws plain marks, not buttons, where nothing opens (print)", async () => {
-    const { container } = render(<DesignedSlide html={sanitizeDesign(html)} style="light" chart={null} numbers={NUMBERS} />);
+    const { container } = render(<DesignedSlide design={sanitizeDesign(html)!} style="light" chart={null} numbers={NUMBERS} />);
     await flush();
     expect(shadow(container).querySelectorAll("button")).toHaveLength(0);
     expect(shadow(container).querySelectorAll("sup.dk-cite")).toHaveLength(3);
@@ -176,7 +187,7 @@ describe("a designed slide", () => {
 
   it("draws the slide's chart table where the placeholder is, with the style's colours", async () => {
     expect(chart).not.toBeNull();
-    const { container } = render(<DesignedSlide html={sanitizeDesign(html)} style="light" chart={chart} numbers={NUMBERS} />);
+    const { container } = render(<DesignedSlide design={sanitizeDesign(html)!} style="light" chart={chart} numbers={NUMBERS} />);
     await flush();
     const place = shadow(container).querySelector("gunther-chart")!;
     expect(place.querySelector("svg")).not.toBeNull();
@@ -188,7 +199,7 @@ describe("a designed slide", () => {
   it("lays the chart out inside the placeholder's own box, never larger", async () => {
     const size = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(640);
     const high = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(380);
-    const { container } = render(<DesignedSlide html={sanitizeDesign('<section class="slide"><div style="width:640px;height:380px"><gunther-chart></gunther-chart></div></section>')} style="light" chart={chart} numbers={NUMBERS} />);
+    const { container } = render(<DesignedSlide design={sanitizeDesign('<section class="slide"><div style="width:640px;height:380px"><gunther-chart></gunther-chart></div></section>')!} style="light" chart={chart} numbers={NUMBERS} />);
     await flush();
     const svg = shadow(container).querySelector("gunther-chart svg")!;
     expect(Number(svg.getAttribute("width"))).toBeLessThanOrEqual(640);
@@ -201,7 +212,7 @@ describe("a designed slide", () => {
 
   it("draws every grouping of citations as one raised mark without brackets", async () => {
     for (const text of ["2028 [1][8][10]", "2028 [1, 8, 10]", "2028 [1,8,10]"]) {
-      const { container, unmount } = render(<DesignedSlide html={sanitizeDesign(`<section class="slide"><p>${text}</p></section>`)} style="light" chart={null} numbers={NUMBERS} />);
+      const { container, unmount } = render(<DesignedSlide design={sanitizeDesign(`<section class="slide"><p>${text}</p></section>`)!} style="light" chart={null} numbers={NUMBERS} />);
       await flush();
       const p = shadow(container).querySelector("p")!;
       expect([...p.querySelectorAll("sup.dk-cite")].map((m) => m.textContent), text).toEqual(["1,8,10"]);
@@ -211,13 +222,13 @@ describe("a designed slide", () => {
   });
 
   it("draws nothing in the placeholder without a chart table", async () => {
-    const { container } = render(<DesignedSlide html={sanitizeDesign(html)} style="light" chart={null} numbers={NUMBERS} />);
+    const { container } = render(<DesignedSlide design={sanitizeDesign(html)!} style="light" chart={null} numbers={NUMBERS} />);
     await flush();
     expect(shadow(container).querySelector("gunther-chart")?.childElementCount).toBe(0);
   });
 
   it("keeps only the first placeholder", async () => {
-    const { container } = render(<DesignedSlide html={sanitizeDesign(html.replace("</section>", "<gunther-chart></gunther-chart></section>"))} style="light" chart={null} numbers={NUMBERS} />);
+    const { container } = render(<DesignedSlide design={sanitizeDesign(html.replace("</section>", "<gunther-chart></gunther-chart></section>"))!} style="light" chart={null} numbers={NUMBERS} />);
     await flush();
     expect(shadow(container).querySelectorAll("gunther-chart")).toHaveLength(1);
   });
@@ -253,6 +264,10 @@ describe("DeckSlide and SlideFace", () => {
     const unsafe = render(<DeckSlide {...props(1)} design="<script>alert(1)</script>" style="light" />);
     await flush();
     expect(unsafe.container.querySelector(".dk-face")).not.toBeNull();
+    unsafe.unmount();
+    const chartless = render(<DeckSlide {...props(2)} design='<section class="slide"><p>No chart slot</p></section>' style="light" />);
+    await flush();
+    expect(chartless.container.querySelector(".dk-face")).not.toBeNull();
   });
 
   it("is the path SlideFace takes for a v2 deck's designed slide", async () => {

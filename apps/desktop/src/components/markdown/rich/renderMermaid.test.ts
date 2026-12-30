@@ -22,7 +22,7 @@ const overrides = {
 it.each([
   ["light", "frontmatter", `---\nconfig: ${JSON.stringify(overrides)}\n---`],
   ["dark", "init directive", `%%{init: ${JSON.stringify(overrides)}}%%`],
-] as const)("keeps the %s Margin theme after parsing a diagram's %s", async (theme, _kind, config) => {
+] as const)("keeps security and sizing invariants in %s theme after parsing a diagram's %s", async (theme, _kind, config) => {
   const effectiveConfig = vi.fn();
   vi.spyOn(mermaid, "render").mockImplementation(async (_id, source) => {
     // Use the real configuration parser without depending on SVG layout in jsdom.
@@ -32,40 +32,21 @@ it.each([
   });
 
   const markup = await renderMermaid(`${config}\n${flow}`, theme);
-  const p = DIAGRAM_PALETTE[theme];
   expect(effectiveConfig).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     htmlLabels: false,
     securityLevel: "strict",
-    theme: "base",
-    look: "classic",
     arrowMarkerAbsolute: false,
-    fontFamily: diagramSystemFont(),
-    flowchart: expect.objectContaining({
-      htmlLabels: false, useMaxWidth: false, curve: "basis",
-      nodeSpacing: 34, rankSpacing: 46, padding: 12, diagramPadding: 16,
-    }),
-    sequence: expect.objectContaining({
-      useMaxWidth: false, mirrorActors: false, actorMargin: 44, messageMargin: 32,
-    }),
-    themeVariables: expect.objectContaining({
-      background: p.bg,
-      primaryColor: p.card, primaryBorderColor: p.line, primaryTextColor: p.ink,
-      textColor: p.ink, nodeTextColor: p.ink, titleColor: p.ink,
-      secondaryColor: p.surface, secondaryBorderColor: p.line, secondaryTextColor: p.ink,
-      tertiaryColor: p.accentSoft, tertiaryBorderColor: p.accent, tertiaryTextColor: p.ink,
-      lineColor: p.edge, arrowheadColor: p.edge, edgeLabelBackground: p.bg,
-      clusterBkg: p.surface, clusterBorder: p.line,
-      actorBkg: p.card, actorBorder: p.line, actorTextColor: p.ink,
-      signalColor: p.edge, signalTextColor: p.ink,
-      noteBkgColor: p.accentSoft, noteBorderColor: p.accent, noteTextColor: p.ink,
-      fontFamily: diagramSystemFont(), fontSize: "14px", dropShadow: "none",
-    }),
+    flowchart: expect.objectContaining({ htmlLabels: false, useMaxWidth: false }),
+    sequence: expect.objectContaining({ useMaxWidth: false }),
     secure: expect.arrayContaining([
-      ...(mermaid.mermaidAPI.defaultConfig.secure ?? []), "htmlLabels", "theme", "look", "dropShadow",
-      "themeVariables", "themeCSS", "fontFamily", "fontSize", "layout", "arrowMarkerAbsolute",
-      "useMaxWidth", "curve", "nodeSpacing", "rankSpacing", "padding", "diagramPadding", "mirrorActors",
+      ...(mermaid.mermaidAPI.defaultConfig.secure ?? []), "securityLevel", "startOnLoad", "htmlLabels", "useMaxWidth", "maxTextSize", "maxEdges",
+      "themeCSS", "arrowMarkerAbsolute",
     ]),
   }));
+  const secureKeys = mermaid.mermaidAPI.getConfig().secure ?? [];
+  for (const unlocked of ["theme", "look", "dropShadow", "themeVariables", "fontFamily", "fontSize", "curve", "nodeSpacing", "rankSpacing", "padding", "diagramPadding", "mirrorActors", "actorMargin", "messageMargin"]) {
+    expect(secureKeys, unlocked).not.toContain(unlocked);
+  }
   expect(mermaid.mermaidAPI.getConfig().themeCSS).toBe(mermaid.mermaidAPI.defaultConfig.themeCSS);
 
   const root = new DOMParser().parseFromString(markup, "image/svg+xml").documentElement;
@@ -78,6 +59,26 @@ it.each([
   const prepared = prepareSvg(markup, { theme, isMermaid: true });
   expect(prepared.themed).toBe(true);
   expect(prepared.svg.match(/data-gx-backdrop=/g)).toHaveLength(1);
+});
+
+it("applies the Margin baseline palette when the diagram supplies no overrides", async () => {
+  const effectiveConfig = vi.fn();
+  vi.spyOn(mermaid, "render").mockImplementation(async (_id, source) => {
+    await mermaid.parse(source);
+    effectiveConfig(mermaid.mermaidAPI.getConfig());
+    return { diagramType: "flowchart", svg: '<svg viewBox="0 0 100 40"><g/></svg>' };
+  });
+  await renderMermaid(flow, "dark");
+  const p = DIAGRAM_PALETTE.dark;
+  expect(effectiveConfig).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    theme: "base",
+    look: "classic",
+    fontFamily: diagramSystemFont(),
+    themeVariables: expect.objectContaining({
+      background: p.bg, primaryColor: p.card, primaryBorderColor: p.line, primaryTextColor: p.ink,
+      fontFamily: diagramSystemFont(), fontSize: "14px", dropShadow: "none",
+    }),
+  }));
 });
 
 it("waits for fonts, tolerates a failed font load and cleans up the measurement container", async () => {

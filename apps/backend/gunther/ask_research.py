@@ -52,18 +52,6 @@ class Notes:
     core_question: str = ""
     done_when: str = ""
 
-    def status(self, sub_id: str) -> str:
-        """ "open" (nothing yet), "thin" (one source) or "covered" (two or more)."""
-
-        count = len(
-            {
-                finding.source_key or str(finding.ref)
-                for finding in self.findings
-                if finding.serves == sub_id
-            }
-        )
-        return "open" if not count else "thin" if count == 1 else "covered"
-
 
 # Short text for preserving orientation when full snapshots leave the window.
 POOL_GLANCE_CHARS = 300

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -15,13 +14,13 @@ from sqlalchemy.orm import Session
 
 from gunther.content import feed_excerpt, feed_search_tokens
 from gunther.feed_language import block_text
-from gunther.feed_translate import article_source_digest, card_source_digest
+from gunther.feed_translate import article_source_digest, card_source_digest, strip_bounded_urls
 from gunther.library_lookup import normalize_feed_identifiers
 from gunther.models import FeedEntry, FeedItem, FeedItemTranslation, FeedSubscription, utc_now
 
 CONTEXT_CHARS = 6000
 SNIPPET_CHARS = 900
-_VERSION = "1"
+_VERSION = "2"
 _BATCH = 200
 _EFFECTIVE = func.coalesce(FeedItem.published_at, FeedItem.first_seen_at)
 _MAP = table("feed_search_map", column("row_id"), column("item_id"))
@@ -86,12 +85,23 @@ def install_feed_search_schema(connection: Connection) -> None:
             connection.exec_driver_sql(sql)
 
 
+def _current_schema_version(connection: Connection) -> str | None:
+    return connection.exec_driver_sql(
+        "SELECT value FROM feed_search_state WHERE key='schema_version'"
+    ).scalar()
+
+
 def ensure_schema(session: Session) -> None:
     connection = session.connection()
     install_feed_search_schema(connection)
-    if connection.exec_driver_sql(
-        "SELECT value FROM feed_search_state WHERE key='schema_version'"
-    ).scalar() != _VERSION:
+    if _current_schema_version(connection) == _VERSION:
+        return
+    # Acquire an immediate write lock on SQLite before rechecking/backfilling so
+    # concurrent upgrades serialize cleanly instead of raising SQLITE_BUSY_SNAPSHOT.
+    driver = connection.connection.driver_connection
+    if connection.dialect.name == "sqlite" and not driver.in_transaction:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+    if _current_schema_version(connection) != _VERSION:
         backfill_feed_search(session)
 
 
@@ -160,7 +170,7 @@ def _fields(row, privacy):
 
 def _tokens(*values):
     # Publishers may use a URL as a fallback title or embed links in prose.
-    prose = re.sub(r"https?://\S+", " ", " ".join(values), flags=re.I)
+    prose = strip_bounded_urls(" ".join(values))
     return list(feed_search_tokens(prose, index=True))
 
 
@@ -303,6 +313,34 @@ def _hits(rows, privacy, terms):
         )
 
 
+def _preflight_upgrade(session: Session) -> None:
+    """Upgrade a stale FTS schema under BEGIN IMMEDIATE before opening a search snapshot."""
+    owns_tx = not session.in_transaction()
+    if owns_tx:
+        connection = session.connection()
+        if connection.dialect.name == "sqlite":
+            driver = connection.connection.driver_connection
+            install_feed_search_schema(connection)
+            if _current_schema_version(connection) == _VERSION:
+                session.rollback()
+                return
+            if driver.in_transaction:
+                session.rollback()
+                connection = session.connection()
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            install_feed_search_schema(connection)
+            if _current_schema_version(connection) != _VERSION and _privacy(session).complete:
+                backfill_feed_search(session)
+                session.commit()
+            else:
+                session.rollback()
+            return
+    connection = session.connection()
+    install_feed_search_schema(connection)
+    if _current_schema_version(connection) != _VERSION:
+        backfill_feed_search(session)
+
+
 def _snapshot(session):
     connection = session.connection()
     if not connection.connection.driver_connection.in_transaction:
@@ -330,6 +368,8 @@ def search_feeds(
                  if not key.startswith("url:")), None)
     value = work.partition(":")[2] if work else query
     terms = list(dict.fromkeys(feed_search_tokens(value)))[:32]
+    if terms:
+        _preflight_upgrade(session)
     _snapshot(session)
     privacy = _privacy(session)
     if terms and privacy.complete:

@@ -66,6 +66,19 @@ export function isRadarOrFilingAdapter(adapter: string): boolean {
   return adapter === "trending" || adapter === "sec_edgar";
 }
 
+const EXCERPT_AUTO_READ_ADAPTERS: ReadonlySet<string> = new Set([
+  "rss_atom",
+  "page_links",
+  "sitemap",
+  "rsshub",
+  "web_watch",
+]);
+
+/** True for article/web stream adapters eligible to auto-load full text on open. */
+export function supportsExcerptAutoRead(adapter: string, category: string): boolean {
+  return category !== "papers" && EXCERPT_AUTO_READ_ADAPTERS.has(adapter);
+}
+
 export function isFeedAdapter(adapter: string, config?: Record<string, unknown>): boolean {
   return !isWatchAdapter(adapter, config) && !isRadarOrFilingAdapter(adapter);
 }

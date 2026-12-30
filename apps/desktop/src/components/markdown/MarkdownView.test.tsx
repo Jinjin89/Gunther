@@ -93,6 +93,15 @@ describe("MarkdownView", () => {
     ]);
   });
 
+  it("blocks loopback and dot-only http(s) links while allowing external web and mailto links", () => {
+    render(<MarkdownView source={"[a](http://127.0.0.1:8080/api) [b](http://localhost:3000) [c](http://[::1]:8000) [d](http://sub.localhost/x) [e](http://0.0.0.0/) [dot](http://./path) [dots](http://.../path) [ok](https://example.com) [mail](mailto:hi@example.com)"} />);
+    for (const label of ["a", "b", "c", "d", "e", "dot", "dots"]) {
+      expect(screen.getByText(label).closest("a"), label).toBeNull();
+    }
+    expect(screen.getByRole("link", { name: "ok" })).toHaveAttribute("href", "https://example.com");
+    expect(screen.getByRole("link", { name: "mail" })).toHaveAttribute("href", "mailto:hi@example.com");
+  });
+
   it("shows read-only tasks without toggles and an empty placeholder for blank text", () => {
     const { rerender } = render(<MarkdownView source={"- [x] done"} />);
     expect(screen.queryByRole("checkbox")).toBeNull();

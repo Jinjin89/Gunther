@@ -2640,6 +2640,7 @@ export interface FeedItemOut extends FeedPreviewEntryOut {
   translation: FeedTranslationOut | null;
   libraryMatches: FeedLibraryMatchOut[];
   extra: Record<string, unknown>;
+  confirmedLanguage?: string | null;
 }
 
 export interface FeedCountsOut {
@@ -2688,6 +2689,7 @@ export interface FeedReaderOut {
   contentDigest?: string | null;
   sourceKind: "web" | "arxiv_html" | "pmc_jats";
   language: FeedLanguage | null;
+  confirmedLanguage?: string | null;
   url: string;
   finalUrl: string;
   host: string;

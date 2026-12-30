@@ -7,8 +7,8 @@ from typing import Any, Literal
 
 FeedLanguage = Literal["zh", "en", "other"]
 
-# Short labels give too little evidence. Allow Latin technical terms in Chinese
-# prose and require a stronger majority for the less distinctive Latin script.
+# Display/UI fallback hints only: short labels give too little evidence, and script
+# share never authorizes suppressing a user-requested translation.
 MIN_LETTERS = 20
 HAN_SHARE = 0.30
 LATIN_SHARE = 0.80

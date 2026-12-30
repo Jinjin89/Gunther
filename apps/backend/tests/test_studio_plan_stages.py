@@ -106,7 +106,7 @@ def dispatch(type_id, *, direct_draft=None, repair=None, report_rows=REPORT_ROWS
                 "title": "Trial findings", **SUMMARY,
                 "sections": report_rows, "angle": "Compare cautiously",
             })
-        if "presentation strategist" in task:
+        if "Plan the storyline of a" in task:
             return json.dumps({
                 "title": "Cool roofs", "requested_minutes": 8,
                 "slides": [
@@ -173,7 +173,7 @@ def test_stages_checkpoint_the_plan_before_any_writer_and_approve_without_replan
     calls = [task_of(r) for r in fake.requests]
     def writer(task):
         return task.startswith("Write the complete") or any(
-            phrase in task for phrase in ("Write the report", "presentation writer")
+            phrase in task for phrase in ("Write the report", "Write the full deck below")
         )
 
     assert not any(writer(task) for task in calls)
@@ -183,7 +183,7 @@ def test_stages_checkpoint_the_plan_before_any_writer_and_approve_without_replan
     else:
         assert plan.proposal.count.mode == "exact"
         assert plan.proposal.count.value == len(plan.outline)
-        critic = "You are a demanding senior partner reviewing"
+        critic = "Review this storyline before any slide is written."
         assert sum(task.startswith(critic) for task in calls) == 1
     assert all(has_preferences(task) for task in calls)
     assert "write_key" not in snapshots[-1]
@@ -204,8 +204,8 @@ def test_stages_checkpoint_the_plan_before_any_writer_and_approve_without_replan
     calls = [task_of(r) for r in fake.requests]
     assert sum(writer(task) for task in calls) == 1
     planners = (
-        "lead analyst", "strategist", "planning a written report",
-        "senior partner reviewing a storyline", "Propose the direction",
+        "lead analyst", "Plan the storyline of a", "planning a written report",
+        "Review this storyline before any slide is written.", "Propose the direction",
     )
     assert not any(phrase in task for task in calls for phrase in planners)
     for request in fake.requests:

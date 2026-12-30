@@ -1,4 +1,4 @@
-"""Locate Markdown code, math and diagrams in the original source text."""
+"""Locate Markdown code, math and protected visual blocks in the original source text."""
 
 from __future__ import annotations
 

@@ -130,7 +130,7 @@ def router(request, deck=DECK):
         return json.dumps({"purpose": "general", "reason": "A general briefing"})
     if "Choose the visual style" in system:
         return json.dumps({"style": "light", "why": "A calm research brief"})
-    if "world-class presentation designer" in system:
+    if "Design ONE slide of a deck as HTML." in system:
         return designed(system)
     if "lead analyst" in system:
         return json.dumps(
@@ -144,7 +144,7 @@ def router(request, deck=DECK):
                 "title": "Cool roofs",
             }
         )
-    if "presentation strategist" in system:
+    if "Plan the storyline of a" in system:
         slides = fmt.split_slides(deck)
         return json.dumps(
             {
@@ -160,9 +160,9 @@ def router(request, deck=DECK):
                 ],
             }
         )
-    if "senior partner" in system:
+    if "Review this storyline before any slide is written." in system:
         return json.dumps({"understood": "Saving halves", "verdict": "ready", "problems": []})
-    if "presentation writer" in system:
+    if "Write the full deck below" in system:
         return deck
     if "core message" in system:
         return re.search(r"^Subtitle: (.*)$", system, re.M).group(1)
@@ -232,9 +232,12 @@ def test_a_deck_is_made_in_the_new_format_and_an_unstated_chart_value_becomes_a_
     asked = [
         request_text(r)[:40]
         for r in fake.requests
-        if "designer" not in request_text(r) and "Choose the visual" not in request_text(r)
+        if (
+            "Design ONE slide of a deck as HTML." not in request_text(r)
+            and "Choose the visual" not in request_text(r)
+        )
     ]
-    writers = [r for r in fake.requests if "presentation writer" in request_text(r)]
+    writers = [r for r in fake.requests if "Write the full deck below" in request_text(r)]
     assert len(writers) == 1
     assert len(asked) <= 11
 
@@ -268,7 +271,7 @@ def test_direct_build_draws_a_chart_only_when_each_cited_row_is_supported(tmp_pa
 
     def reply(request):
         task = request_text(request)
-        if "presentation writer" in task or "Write the report" in task:
+        if "Write the full deck below" in task or "Write the report" in task:
             return proposed
         if "A fact-checker compared" in task:
             return task.split("Part 1:\n", 1)[1].split("\n\nUnsupported in part", 1)[0]
@@ -502,7 +505,7 @@ def test_a_direct_deck_rebuild_keeps_approved_headings_through_repairs(
             return base_slides[2].replace(
                 "## Weather adjustment halves the saving", "## The adjusted estimate is lower"
             )
-        return draft if "presentation writer" in task else router(request)
+        return draft if "Write the full deck below" in task else router(request)
 
     fake = FakeProvider(router)
     with app_for(tmp_path, fake) as client:
@@ -555,7 +558,7 @@ def test_report_repair_cannot_add_a_section_or_displace_the_existing_work(monkey
 def test_studio_build_checks_the_written_count_against_the_storyline():
     def wrong_count(request):
         reply = router(request)
-        if "presentation strategist" in request_text(request):
+        if "Plan the storyline of a" in request_text(request):
             story = json.loads(reply)
             story.update(requested_count=2, slides=story["slides"][:2])
             return json.dumps(story)
@@ -578,7 +581,7 @@ def test_storyline_repair_keeps_the_requested_count_and_evidence_context(drops_p
 
     def reply(request):
         task = request_text(request)
-        if "presentation strategist" in task:
+        if "Plan the storyline of a" in task:
             if "Your storyline:" not in task:
                 return json.dumps({"title": "Pilot", "requested_count": 3,
                                    "requested_minutes": 8, "slides": slides})
@@ -587,7 +590,7 @@ def test_storyline_repair_keeps_the_requested_count_and_evidence_context(drops_p
             amended = [*slides[:2], {**slides[2], "title": "The duration sets the scope"}]
             return json.dumps({"title": "Pilot", "requested_count": 2, "requested_minutes": 3,
                                "slides": amended[::2] if drops_part else amended})
-        if "senior partner reviewing a storyline" in task:
+        if "Review this storyline before any slide is written." in task:
             if changes:
                 return '{"verdict":"ready"}'
             return json.dumps({"verdict": "revise", "problems": [
@@ -622,13 +625,13 @@ def test_planning_a_deck_waits_for_approval_and_keeps_its_target_minutes(tmp_pat
             memo = json.loads(reply)
             memo["insights"][0]["refs"] = [1, 2]
             return json.dumps(memo)
-        if "presentation strategist" in prompt:
+        if "Plan the storyline of a" in prompt:
             story = json.loads(reply)
             story.update(requested_count=3, requested_minutes=8)
             for page, text in zip(story["slides"], fmt.split_slides(DECK), strict=True):
                 page["title"] = fmt.parse_slide(text).title
             return json.dumps(story)
-        if "presentation writer" in prompt:
+        if "Write the full deck below" in prompt:
             assert "speaker notes for a talk lasting 8 minutes" in prompt
         return reply
 
@@ -653,7 +656,7 @@ def test_planning_a_deck_waits_for_approval_and_keeps_its_target_minutes(tmp_pat
         assert planned["outcome"] == "planned" and versions_of(client) == []
         assert planned["plan"]["proposal"]["targetMinutes"] == 8
         assert sum("lead analyst" in request_text(r) for r in fake.requests) == 1
-        assert not any("presentation writer" in request_text(r) for r in fake.requests)
+        assert not any("Write the full deck below" in request_text(r) for r in fake.requests)
         result = done(approve_output(
             client, base, "planned-deck", "timed_deck", "approve_timed_deck", planned,
         ))
@@ -716,8 +719,8 @@ def test_a_conversation_can_rebuild_a_saved_deck_and_rewrite_one_slide(tmp_path)
         replanned = done(turn(client, base_id, "talk", goal))
         assert replanned["outcome"] == "saved", replanned["reply"]
         tasks = [request_text(r) for r in fake.requests[before:]]
-        assert any("presentation writer" in task for task in tasks)
-        assert not any("presentation strategist" in task for task in tasks)
+        assert any("Write the full deck below" in task for task in tasks)
+        assert not any("Plan the storyline of a" in task for task in tasks)
         assert not any("Choose the visual style" in task for task in tasks)
         cover = fmt.parse_slide(fmt.split_slides(replanned["artifact"]["content"])[0])
         assert cover.attrs["theme"] == "ink" and cover.attrs["style"] == "dark"
@@ -747,7 +750,7 @@ def test_a_failed_approved_build_retries_without_writing_an_extra_version(tmp_pa
 
     def inner(request):
         system = request_text(request)
-        if fail_writer and "presentation writer" in system:
+        if fail_writer and "Write the full deck below" in system:
             raise ModelError("The connection broke")
         if "knowledge assertions" in system:
             return json.dumps({"assertions": []})
@@ -764,7 +767,7 @@ def test_a_failed_approved_build_retries_without_writing_an_extra_version(tmp_pa
         planned = done(events)
         failed = approve_output(client, base_id, "talk", plan_id, "approval_failed", planned)[-1]
         assert failed[0] == "error" and "The connection broke" in failed[1]["detail"]
-        assert sum("presentation writer" in request_text(r) for r in fake.requests) == 1
+        assert sum("Write the full deck below" in request_text(r) for r in fake.requests) == 1
         progress = kept(client, "talk")[0].works[0].studio_progress
         assert progress["memo"] and progress["storyline"] and versions_of(client) == []
 
@@ -775,9 +778,9 @@ def test_a_failed_approved_build_retries_without_writing_an_extra_version(tmp_pa
         ))
         assert resumed["outcome"] == "saved" and resumed["artifact"]["versionNumber"] == 1
         tasks = [request_text(request) for request in fake.requests[before:]]
-        assert any("presentation writer" in task for task in tasks)
+        assert any("Write the full deck below" in task for task in tasks)
         assert not any(
-            "lead analyst" in task or "presentation strategist" in task for task in tasks
+            "lead analyst" in task or "Plan the storyline of a" in task for task in tasks
         )
 
 
@@ -788,7 +791,7 @@ def test_a_failed_build_resumes_after_its_memo_and_storyline():
 
     def failing(request):
         system = request_text(request)
-        if "presentation writer" in system and calls["writer"] == 0:
+        if "Write the full deck below" in system and calls["writer"] == 0:
             calls["writer"] += 1
             raise ModelError("The connection broke")
         return router(request)
@@ -808,7 +811,7 @@ def test_a_failed_build_resumes_after_its_memo_and_storyline():
         resume=dict(saved),
     )
     again = [request_text(r) for r in fake.requests[before:]]
-    assert not any("lead analyst" in s or "presentation strategist" in s for s in again)
+    assert not any("lead analyst" in s or "Plan the storyline of a" in s for s in again)
     assert "design: v2" in built.content
 
 
@@ -829,7 +832,7 @@ def test_stopping_at_story_completion_keeps_only_a_matching_checkpoint(changed):
             StudioAgents(gateway(fake), use="talk"), model(), "high", spec, evidence, Notes(),
             stop, checkpoint=checkpoint.update,
         )
-    assert not any("presentation writer" in request_text(r) for r in fake.requests)
+    assert not any("Write the full deck below" in request_text(r) for r in fake.requests)
     if changed == "brief":
         spec = replace(spec, brief="A revised 10-minute talk")
     elif changed == "citation_revision":
@@ -846,9 +849,9 @@ def test_stopping_at_story_completion_keeps_only_a_matching_checkpoint(changed):
         resume=checkpoint,
     )
     tasks = [request_text(r) for r in fake.requests[before:]]
-    assert any("presentation writer" in task for task in tasks)
+    assert any("Write the full deck below" in task for task in tasks)
     assert any("lead analyst" in task for task in tasks) == (changed != "nothing")
-    assert any("presentation strategist" in task for task in tasks) == (changed != "nothing")
+    assert any("Plan the storyline of a" in task for task in tasks) == (changed != "nothing")
 
 
 def test_report_rebuild_fingerprints_style_intent_and_replays_legacy(tmp_path, monkeypatch):
@@ -944,7 +947,7 @@ POINTS = (
 def looking_router(rewrite=POINTS, findings=None):
     def route(request):
         system = request_text(request)
-        if "demanding presentation designer" in system:
+        if "Review the slides below as rendered" in system:
             return json.dumps({"findings": findings or []})
         if "A designer looked at these slides" in system:
             return rewrite
@@ -1072,7 +1075,7 @@ def test_partial_image_review_keeps_measurements_and_successful_findings(tmp_pat
 
     def reply(request):
         task = request_text(request)
-        if "demanding presentation designer" in task and "Image 1 = slide 2" in task:
+        if "Review the slides below as rendered" in task and "Image 1 = slide 2" in task:
             raise ModelError("Image review disconnected.")
         return successful(request)
 

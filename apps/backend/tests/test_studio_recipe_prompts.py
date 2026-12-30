@@ -14,7 +14,7 @@ for: {audience}. Brief: {brief}
 Default length: {pages}.
 
 How great reports are planned:
-- Answer first. The executive summary states the answer and the 3–5 findings that support \
+- Answer first. The executive summary states the answer and the findings that support \
 it, each with its key number.
 - Sections follow the argument, not the material: each section heading is a claim (a full \
 sentence the reader could repeat), and the headings read in order are the argument.
@@ -47,18 +47,12 @@ Audience: {audience}.
 Craft:
 - Executive summary first: one short paragraph with the answer, then the findings as \
 bullets "**finding**: detail [n]", each with its key number.
-- Each section: the first sentence states the section's claim and links it to the one \
-before. Then the strongest evidence, with numbers and what they are compared to; one \
-concrete case (who, where, what happened); the limit that matters; what it means for the \
-answer. One idea per paragraph; the paragraph's first sentence is its point.
-- Exhibits: every comparison of numbers goes in an exhibit (chart or table) with a \
-caption that states what it shows and a Source line; the text then interprets it, not \
-repeats it. Number exhibits in order. A typical report has 2–4 exhibits; a report that \
-compares numbers without any exhibit is not finished.
-- Headings: one claim each, ideally 6–12 words. The summary bullets' bold leads are the \
-findings themselves.
-- Use a callout only for the one thing a skimming reader must not miss in a section; at \
-most one per section, often none.
+- Each section proves its claim with evidence, the limits that matter and what it means; \
+one idea per paragraph whose first sentence is its point.
+- Put comparisons of numbers in an exhibit with a caption that states what it shows and a \
+Source line; the text interprets it. Number exhibits in order.
+- Headings state one claim. The summary bullets' bold leads are the findings themselves.
+- Use a callout only for the one thing a skimming reader must not miss in a section.
 - End with implications or recommendations that follow from the sections; no repeated \
 summary.
 - {length}
@@ -77,28 +71,23 @@ Write the whole report now, starting with the line <!-- report: v2 --> and then 
 Output only the report."""
 
 ORIGINAL_CRITIC = """\
-You are a demanding senior partner reviewing a storyline before any slide is written. You \
-have seen thousands of decks and reports; you reject anything generic.
+Review this storyline before any slide is written.
 
 Brief: {brief}
 Audience: {audience}
 
 Do two things.
-1. Read only the titles below, in order, as the audience would. Write in two sentences \
-what you understood the core message to be. The intended answer is: {answer} — if your \
-retelling misses any part of it, above all the decision or recommendation, the storyline is \
-not ready: say which titles must carry the missing part.
-2. Find what would make this fail in front of the audience: titles that are topics or \
-vague, titles with no specific (number, name, comparison), slides that repeat each other, \
-gaps or jumps in the logic, the answer coming too late, weak opening, weak ending, a \
-layout that does not fit the evidence, too many or too few slides for the length, \
-anything generic or obvious to this audience, anything that sounds like a disclaimer or \
-talks about "the material" instead of the world.
+1. Read only the titles below, in order, as the audience would. State briefly what you \
+understood the core message to be. The intended answer is: {answer} — if your retelling \
+misses any part of it, above all the decision or recommendation, the storyline is not \
+ready: say which titles must carry the missing part.
+2. Report concrete problems with logic, titles, evidence, repetition, length or layout fit, \
+or anything that sounds like a disclaimer or talks about "the material" instead of the world.
 
 Reply with a JSON object:
 {{"understood": "...", "verdict": "ready" or "revise",
  "problems": [{{"where": "slide/section number or 'overall'", "problem": "...", "fix": "..."}}]}}
-Say "ready" only if a top firm would present it as planned.
+Say "ready" only if the storyline is clear, supported and ready to present.
 
 The storyline:
 {story}"""

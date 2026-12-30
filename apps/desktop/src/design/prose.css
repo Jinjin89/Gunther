@@ -251,16 +251,57 @@ button.gx-md-task:active { transform: scale(0.88); }
   border-radius: var(--gx-radius-md);
   background: var(--gx-canvas);
 }
-.gx-md-picture-canvas[data-diagram-surface="paper"], .gx-lightbox-stage img.gx-lightbox-picture.is-paper {
+.gx-md-picture-canvas.gx-visual-canvas {
+  display: block;
+}
+.gx-visual-host {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  contain: content;
+  isolation: isolate;
+}
+.gx-visual-host:focus-visible { outline-offset: -2px; }
+.gx-lightbox-stage.gx-lightbox-visual-stage {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  overflow: auto;
+}
+.gx-lightbox-visual {
+  width: min(1040px, 92vw);
+  max-height: 84vh;
+  padding: 20px 24px;
+  overflow: auto;
+  border-radius: var(--gx-radius-md);
+  background: var(--gx-canvas);
+}
+.gx-md-picture-canvas[data-diagram-surface="paper"],
+.gx-lightbox-stage img.gx-lightbox-picture.is-paper,
+.gx-lightbox-visual.is-paper {
   background: var(--gx-media-paper);
 }
+.gx-md-picture.is-printing {
+  overflow: visible;
+  border-color: var(--gx-line);
+  break-inside: avoid;
+}
+.gx-md-picture.is-printing .gx-md-picture-canvas,
+.gx-md-picture.is-printing .gx-visual-host {
+  max-height: none;
+  overflow: visible;
+}
+.gx-visual-print-outer { width: 100%; overflow: visible; }
+.gx-visual-print-inner { width: 100%; }
 .gx-md-picture-status { padding: 8px 14px 0; color: var(--gx-muted); font: var(--gx-text-xs)/1.5 var(--gx-font-sans); }
 .gx-md-picture > .gx-md-code { margin: 0; border: 0; border-radius: 0; }
 .gx-md-image { max-width: 100%; height: auto; border-radius: var(--gx-radius-md); border: 1px solid var(--gx-line); }
 @media screen {
   :root[data-theme="dark"] .gx-md-picture-canvas[data-diagram-surface="themed"],
   :root[data-theme="dark"] .gx-md-picture-loading,
-  :root[data-theme="dark"] .gx-lightbox-stage .gx-lightbox-picture:not(.is-paper) { background: var(--gx-sidebar); }
+  :root[data-theme="dark"] .gx-lightbox-stage .gx-lightbox-picture:not(.is-paper),
+  :root[data-theme="dark"] .gx-lightbox-visual:not(.is-paper) { background: var(--gx-sidebar); }
   :root[data-theme="dark"] .gx-md-picture-canvas[data-diagram-surface="paper"] {
     margin: 6px;
     border-radius: var(--gx-radius-sm);

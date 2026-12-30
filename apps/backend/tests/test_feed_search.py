@@ -719,3 +719,137 @@ def test_local_read_prefers_valid_reader_then_native_then_summary_without_writes
         read_feed_item(db, "gone")
     assert set(statements) <= {"SELECT", "BEGIN"}
     assert pending in db.new
+
+
+def test_bounded_url_stripping_preserves_adjacent_chinese_prose(db):
+    post(
+        db,
+        "mixed",
+        title="研究速递",
+        summary="详见 https://example.com/a，该研究指出量子计算取得新突破。",
+    )
+    ensure_schema(db)
+    assert find(db, "该研究") == ["mixed"]
+    assert find(db, "量子") == ["mixed"]
+    assert find(db, "example") == []
+
+
+def test_schema_version_bump_rebuilds_stale_v1_index_once(db, monkeypatch):
+    post(
+        db,
+        "mixed",
+        title="研究速递",
+        summary="详见 https://example.com/a，该研究指出量子计算取得新突破。",
+    )
+    ensure_schema(db)
+    # Simulate an older version "1" workspace without rebuilding until ensure_schema runs.
+    db.execute(text("UPDATE feed_search_state SET value='1' WHERE key='schema_version'"))
+    db.execute(text("DELETE FROM feed_search_fts"))
+    db.execute(text("DELETE FROM feed_search_map"))
+    calls = 0
+    real_backfill = feed_search.backfill_feed_search
+
+    def counted(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_backfill(*args, **kwargs)
+
+    monkeypatch.setattr(feed_search, "backfill_feed_search", counted)
+    ensure_schema(db)
+    assert calls == 1
+    assert find(db, "量子") == ["mixed"]
+    ensure_schema(db)
+    assert calls == 1
+
+
+def test_two_connection_concurrent_fts_v2_upgrade(tmp_path, monkeypatch):
+    from threading import Barrier, Lock, Thread
+
+    engine = create_database_engine(f"sqlite+pysqlite:///{tmp_path / 'fts.sqlite'}")
+    try:
+        Base.metadata.create_all(engine)
+        factory = create_session_factory(engine)
+        with factory.begin() as session:
+            post(session, "mixed", title="研究", summary="详见 https://example.com/a，量子突破")
+        with factory.begin() as session:
+            install_feed_search_schema(session.connection())
+            session.execute(text(
+                "INSERT OR REPLACE INTO feed_search_state VALUES ('schema_version', '1')"
+            ))
+
+        backfills = 0
+        lock = Lock()
+        real_backfill = feed_search.backfill_feed_search
+
+        def counted(*args, **kwargs):
+            nonlocal backfills
+            with lock:
+                backfills += 1
+            return real_backfill(*args, **kwargs)
+
+        monkeypatch.setattr(feed_search, "backfill_feed_search", counted)
+        barrier = Barrier(2)
+        errors: list[BaseException] = []
+
+        def worker():
+            try:
+                with factory() as session:
+                    barrier.wait(timeout=5)
+                    ensure_schema(session)
+                    session.commit()
+                    assert find(session, "量子") == ["mixed"]
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t1, t2 = Thread(target=worker), Thread(target=worker)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+        assert not errors
+        assert backfills == 1
+        with factory() as session:
+            assert session.connection().exec_driver_sql(
+                "SELECT value FROM feed_search_state WHERE key='schema_version'"
+            ).scalar() == "2"
+    finally:
+        engine.dispose()
+
+
+def test_two_connection_concurrent_search_feeds_upgrades_v1_to_v2(tmp_path):
+    from threading import Barrier, Thread
+
+    engine = create_database_engine(f"sqlite+pysqlite:///{tmp_path / 'search_fts.sqlite'}")
+    try:
+        Base.metadata.create_all(engine)
+        factory = create_session_factory(engine)
+        with factory.begin() as session:
+            post(session, "mixed", title="研究", summary="详见 https://example.com/a，量子突破")
+        with factory.begin() as session:
+            install_feed_search_schema(session.connection())
+            session.execute(text(
+                "INSERT OR REPLACE INTO feed_search_state VALUES ('schema_version', '1')"
+            ))
+
+        barrier = Barrier(2)
+        results: list[list[str]] = []
+        errors: list[BaseException] = []
+
+        def worker():
+            try:
+                with factory() as session:
+                    barrier.wait(timeout=5)
+                    hits = search_feeds(session, "量子", now=NOW).hits
+                    results.append([h.item_id for h in hits])
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t1, t2 = Thread(target=worker), Thread(target=worker)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+        assert not errors
+        assert results == [["mixed"], ["mixed"]]
+    finally:
+        engine.dispose()

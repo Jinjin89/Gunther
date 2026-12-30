@@ -433,8 +433,6 @@ input.gx-item-title.is-editable { display: block; border: 0; background: transpa
 }
 .gx-page-break { margin: 2.2em 0 1.4em; display: flex; align-items: center; gap: 12px; color: var(--gx-faint); font-family: var(--gx-font-sans); font-size: calc(10.5px * var(--gx-fs, 1)); font-weight: 650; letter-spacing: 0.06em; text-transform: uppercase; }
 .gx-page-break::before, .gx-page-break::after { content: ""; height: 1px; flex: 1; background: var(--gx-line); }
-.gx-document-lead { margin: 1.6em 0 0.4em !important; color: var(--gx-ink); font-family: var(--gx-font-sans); font-size: calc(14px * var(--gx-fs, 1)); font-weight: 650; letter-spacing: -0.005em; }
-.gx-document-lead:first-child { margin-top: 0 !important; }
 .gx-document-figure, .gx-document-equation { display: flex; align-items: center; gap: 8px; color: var(--gx-muted); font-family: var(--gx-font-sans); font-size: calc(13px * var(--gx-fs, 1)); }
 .gx-document-table { padding: 12px; overflow-x: auto; border: 1px solid var(--gx-line); border-radius: 10px; font-size: calc(12px * var(--gx-fs, 1)); }
 .gx-reading-skeleton { display: grid; gap: 12px; max-width: 70ch; }

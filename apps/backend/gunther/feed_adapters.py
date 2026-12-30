@@ -1954,15 +1954,20 @@ def arxiv_html_url(identifiers: Sequence[str], extra: Mapping[str, Any]) -> str 
     return None
 
 
-def is_google_news_wrapper_url(url: str) -> bool:
-    """Return True when a URL points to Google News's interstitial wrapper host."""
+_INTERSTITIAL_HOSTS: dict[str, str] = {
+    "news.google.com": "Links resolve to an interstitial wrapper rather than the article.",
+}
+
+
+def is_interstitial_url(url: str) -> bool:
+    """Return True when a URL points to a known non-article interstitial host."""
     if not isinstance(url, str) or not url.strip():
         return False
     try:
         host = (urlsplit(url).hostname or "").rstrip(".").casefold()
     except ValueError:
         return False
-    return host == "news.google.com"
+    return host in _INTERSTITIAL_HOSTS
 
 
 def reader_capability_for(
@@ -1972,7 +1977,7 @@ def reader_capability_for(
         return "pmc_jats"
     if arxiv_html_url(identifiers, extra):
         return "arxiv_html"
-    if is_google_news_wrapper_url(url):
+    if is_interstitial_url(url):
         return "none"
     return "web" if _url(url) else "none"
 
@@ -2367,7 +2372,7 @@ def _atom(root, final, access_key=None, *, redact_endpoints: Sequence[str] = ())
             categories=(c.get("term") for c in item.findall(ATOM + "category")),
             pdf_url=_atom_link(item, entry_base, pdf=True),
             identifiers=chain((guid,), _explicit(item)), metadata=metadata,
-            language="en" if paper else item.get(XML_LANG) or root.get(XML_LANG),
+            language=item.get(XML_LANG) or root.get(XML_LANG),
             depth="abstract" if paper else None,
             redact_endpoints=redact_endpoints,
         )
@@ -3539,7 +3544,7 @@ class _Arxiv:
             "sortOrder": "descending", "max_results": 30,
         })
         result = _fetch_feed("https://export.arxiv.org/api/query?" + params, http)
-        entries = tuple(replace(e, depth="abstract", language="en") for e in result.entries)
+        entries = tuple(replace(e, depth="abstract") for e in result.entries)
         label = config["query"] or ", ".join(config["categories"])
         return _resolved(
             replace(result, title="arXiv · " + label[:140], entries=entries),
@@ -3859,6 +3864,15 @@ class _OpenAlex:
         )
 
 
+def _normalize_sec_form(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = re.sub(r" +", " ", raw.strip()).upper()
+    if not cleaned or not re.fullmatch(r"[A-Z0-9][A-Z0-9 /-]{0,19}", cleaned):
+        return None
+    return cleaned
+
+
 class _SecEdgar:
     forms = ("10-K", "10-Q", "8-K", "20-F", "6-K")
     columns = (
@@ -3875,9 +3889,10 @@ class _SecEdgar:
             raise ValueError("Choose at least one SEC filing form.")
         selected = set()
         for raw in forms:
-            if not isinstance(raw, str) or not re.fullmatch(r"[A-Za-z0-9/-]{1,20}", raw):
+            normalized = _normalize_sec_form(raw)
+            if normalized is None:
                 raise ValueError("Enter valid SEC form codes.")
-            selected.add(raw.upper())
+            selected.add(normalized)
         return {
             "cik": cik.zfill(10), "forms": sorted(selected), "max_results": _max_results(config),
         }
@@ -3905,12 +3920,15 @@ class _SecEdgar:
         name = _squash(issuer.get("name"), MAX_TITLE) or f"CIK {cik}"
         entries = []
         skipped = 0
-        selected = set(config["forms"])
+        selected = {
+            norm for item in config["forms"] if (norm := _normalize_sec_form(item)) is not None
+        }
         for index, form in enumerate(columns["form"]):
-            if not isinstance(form, str) or not form or form != form.strip():
+            normalized_form = _normalize_sec_form(form)
+            if normalized_form is None:
                 skipped += 1
                 continue
-            if form not in selected:
+            if normalized_form not in selected:
                 continue
             row = {key: column[index] for key, column in columns.items()}
             # Missing history is unsafe even when the corrupt row follows a full window.
@@ -4244,7 +4262,6 @@ def _parse_hf_papers(body: bytes, _cfg: dict, _final: str) -> FetchResult:
             date=date if isinstance(date, str) else "",
             identifiers=identifiers,
             depth="abstract" if summary else "link",
-            language="en",
             metadata={"_trending": _trending_meta(
                 rank=len(entries) + 1,
                 heat_label=f"{upvotes} upvotes" if upvotes is not None else None,
@@ -4300,13 +4317,29 @@ def _parse_google_trends(body: bytes, cfg: dict, _final: str) -> FetchResult:
         url = related_links[0]["url"] if related_links else explore_url
         pub_date = _text(item, "pubDate")
         parsed_date = _date(pub_date) if pub_date else None
-        day = (
-            parsed_date.date().isoformat()
-            if parsed_date
-            else datetime.now(UTC).date().isoformat()
-        )
-        guid = f"gtrends:{geo}:{day}:{title.casefold()}"
+        raw_guid = _text(item, "guid")
+        normalized_title = " ".join(title.split()).casefold()
+        if raw_guid:
+            guid = f"gtrends:{geo}:id:{raw_guid.strip()}"
+        elif parsed_date:
+            guid = f"gtrends:{geo}:dated:{parsed_date.date().isoformat()}:{normalized_title}"
+        else:
+            guid = f"gtrends:{geo}:undated:{normalized_title}"
         summary = related_links[0]["text"] if related_links else ""
+        metadata: dict[str, Any] = {
+            "_trending": _trending_meta(
+                rank=len(entries) + 1,
+                heat_label=f"{traffic} searches" if traffic else None,
+                heat_value=heat_value,
+                heat_kind="searches" if heat_value is not None else None,
+                discussion_url=explore_url,
+                related_links=related_links,
+            ),
+        }
+        if parsed_date:
+            metadata["_legacy_guid"] = (
+                f"gtrends:{geo}:{parsed_date.date().isoformat()}:{normalized_title}"
+            )
         entry = _entry(
             url,
             guid=guid,
@@ -4315,14 +4348,7 @@ def _parse_google_trends(body: bytes, cfg: dict, _final: str) -> FetchResult:
             venue="Google Trends",
             date=pub_date,
             depth="link",
-            metadata={"_trending": _trending_meta(
-                rank=len(entries) + 1,
-                heat_label=f"{traffic} searches" if traffic else None,
-                heat_value=heat_value,
-                heat_kind="searches" if heat_value is not None else None,
-                discussion_url=explore_url,
-                related_links=related_links,
-            )},
+            metadata=metadata,
         )
         if entry is None:
             skipped += 1
@@ -4414,7 +4440,6 @@ def _parse_v2ex_hot(body: bytes, _cfg: dict, _final: str) -> FetchResult:
             authors=(author,) if isinstance(author, str) and author.strip() else (),
             venue=venue,
             date=_epoch_iso(row.get("created")),
-            language="zh",
             metadata={"_trending": _trending_meta(
                 rank=len(entries) + 1,
                 heat_label=f"{replies} replies" if replies is not None else None,
@@ -4484,7 +4509,6 @@ def _parse_wikimedia_top(body: bytes, cfg: dict, final: str) -> FetchResult:
         raise ValueError("Wikimedia did not return an article list.")
     project = cfg["project"]
     item_date = _wikimedia_item_date(first_item, final)
-    lang = project.split(".", 1)[0].split("-", 1)[0]
     entries = []
     skipped = 0
     for row in _objects(articles):
@@ -4508,7 +4532,6 @@ def _parse_wikimedia_top(body: bytes, cfg: dict, final: str) -> FetchResult:
             title=title,
             venue=project,
             date=item_date,
-            language=lang,
             depth="link",
             metadata={"_trending": _trending_meta(
                 rank=len(entries) + 1,

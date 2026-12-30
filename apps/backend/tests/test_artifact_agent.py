@@ -435,7 +435,7 @@ def test_studio_understand_and_replan_refresh_the_approach_after_narrowing_scope
                     "title": "Estimates", "summary_heading": "How estimates are collected",
                     "sections": [],
                 })
-            assert "senior partner reviewing a storyline" in prompt
+            assert "Review this storyline before any slide is written." in prompt
             return '{"verdict":"ready"}'
 
         fake.replies[:] = [orchestrator_replies([{"actions": [
@@ -469,9 +469,9 @@ def test_studio_replan_migrates_a_saved_plan_within_its_constraints(tmp_path: Pa
 
     def planner(request):
         prompt = str(request["messages"][-1]["content"])
-        if "senior partner reviewing a storyline" in prompt:
+        if "Review this storyline before any slide is written." in prompt:
             return '{"verdict": "ready"}'
-        assert "presentation strategist" in prompt and "lead analyst" not in prompt
+        assert "Plan the storyline of a" in prompt and "lead analyst" not in prompt
         assert counts in prompt and "Avoid jargon" in prompt
         assert "requested_count" in prompt and "requested_minutes" in prompt
         assert instruction in prompt and "Garden" not in prompt
@@ -623,7 +623,7 @@ def test_a_clarifying_answer_plans_the_deck_until_explicit_approval(
             [] if use_settings else [("Measurements", "you")]
         )
         assert versions_of(client) == []
-        assert all("presentation writer" not in studio_task(r) for r in fake.requests[before:])
+        assert all("Write the full deck below" not in studio_task(r) for r in fake.requests[before:])
 
         approved = built(approve_output(client, base_id, cid, plan_id, "approve_lab_deck", result))
         saved = approved["artifact"]
@@ -727,7 +727,7 @@ def test_understand_and_plan_share_the_checkpointed_preparation(
         assert done(events)["plan"]["planStatus"] == "ready"
         tasks = [studio_task(request) for request in fake.requests]
         assert sum("lead analyst" in task for task in tasks) == 1
-        assert sum("presentation strategist" in task for task in tasks) == 1
+        assert sum("Plan the storyline of a" in task for task in tasks) == 1
         assert versions_of(client) == []
 
 
@@ -941,7 +941,7 @@ def test_a_changed_goal_makes_only_what_depends_on_it_out_of_date(tmp_path: Path
             task = studio_task(request)
             if "lead analyst" in task:
                 return '{"answer":"Compare coating and labour costs."}'
-            if "presentation strategist" in task:
+            if "Plan the storyline of a" in task:
                 return json.dumps({"title": "Markers", "slides": [
                     {"id": item.id, "title": item.heading, "layout": layout,
                      "job": item.goal if i == 0 else "Explain the cost"}

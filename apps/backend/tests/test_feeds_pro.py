@@ -177,7 +177,10 @@ def test_card_misses_batch_deduplicate_hydrate_and_invalidate(client, model):
     http = transport(client)
     http.responses[FEED] = response(rss(
         article(title=ENGLISH), article("next", title=ENGLISH, url=PAPER + "/next"),
-        article("native", title=CHINESE, url=PAPER + "/native"),
+        article(
+            "native", title=CHINESE, url=PAPER + "/native",
+            extra="<dc:language>zh</dc:language>",
+        ),
     ))
     subscribe(client)
     listing = page(client)
@@ -814,3 +817,125 @@ def test_paired_device_can_read_cached_translation_but_cannot_request_one(client
     listing, = page(client, **TARGET)["items"]
     assert listing["translation"]["cached"] and listing["sources"][0]["title"] == "Rss Atom"
     assert len(model.calls) == calls and len(transport(client).calls) == 1
+
+
+def test_han_script_hint_does_not_suppress_translation_without_explicit_language():
+    hinted = feeds._TranslationSource(
+        item_id="i1", version="v1", digest="d1",
+        language="zh", title="中文", generation=0, explicit=False,
+    )
+    confirmed = feeds._TranslationSource(
+        item_id="i2", version="v1", digest="d2",
+        language="zh", title="中文", generation=0, explicit=True,
+    )
+    assert hinted.already_in("zh") is False
+    assert confirmed.already_in("zh") is True
+
+
+def test_protected_spans_share_scanner_and_preserve_chinese_and_currency():
+    from gunther import feed_translate as ft
+
+    protected, values = ft._protect("详见 https://example.com/a，花费 ₹500 与 `foo_bar`。")
+    assert values == ["https://example.com/a", "₹500", "`foo_bar`"]
+    assert protected == "详见 ⟦N0⟧，花费 ⟦N1⟧ 与 ⟦N2⟧。"
+
+    for value_cell in ("₹500", "$1,234.56M", "(−3.2%)", "PMID:12345", "2025-01-01"):
+        cell_protected, _ = ft._protect(value_cell)
+        assert not ft._has_translatable_text(cell_protected), value_cell
+    for text_cell in ("Revenue ($M)", "营收", "See `x`"):
+        cell_protected, _ = ft._protect(text_cell)
+        assert ft._has_translatable_text(cell_protected), text_cell
+
+    prompt = ft._system("zh")
+    for banned in ("financial", "LaTeX", "ticker"):
+        assert banned.lower() not in prompt.lower()
+
+    # Unicode path, IDN host, balanced parens, and adjacent Chinese punctuation.
+    uni_protected, uni_values = ft._protect(
+        "参考 https://example.org/研究报告，结论；见 https://例え.jp/パス_(a)。"
+    )
+    assert uni_values == ["https://example.org/研究报告", "https://例え.jp/パス_(a)"]
+    assert uni_protected == "参考 ⟦N0⟧，结论；见 ⟦N1⟧。"
+    assert "研究报告" not in ft.strip_bounded_urls("参考 https://example.org/研究报告，结论")
+    assert "结论" in ft.strip_bounded_urls("参考 https://example.org/研究报告，结论")
+
+
+def test_confirmed_language_is_exposed_only_for_explicit_declarations(client):
+    _, inferred = listed(client, title=ENGLISH, language=None)
+    assert inferred["language"] == "en"
+    assert inferred["confirmedLanguage"] is None
+
+    explicit_feed = PAPER + "/explicit.xml"
+    http = transport(client)
+    http.responses[explicit_feed] = response(rss(
+        article(
+            "explicit", url=PAPER + "/explicit", title=ENGLISH,
+            extra="<dc:language>en</dc:language>",
+        ),
+    ))
+    subscribe(client, {**request(explicit_feed)})
+    items = page(client)["items"]
+    explicit = next(i for i in items if i["url"] == PAPER + "/explicit")
+    assert explicit["language"] == "en"
+    assert explicit["confirmedLanguage"] == "en"
+
+    # Legacy item with _language_explicit=True but no _language_explicit_v >= 2 is unconfirmed.
+    with sessions(client).begin() as db:
+        legacy = db.scalar(select(FeedItem).where(FeedItem.url == PAPER + "/explicit"))
+        extra = json.loads(legacy.extra_json)
+        extra.pop("_language_explicit_v", None)
+        extra["_language_explicit"] = True
+        legacy.extra_json = json.dumps(extra)
+        assert feeds._TranslationSource.card(legacy, extra).already_in("en") is False
+    items_after = page(client)["items"]
+    legacy_out = next(i for i in items_after if i["url"] == PAPER + "/explicit")
+    assert legacy_out["confirmedLanguage"] is None
+
+
+def test_single_pass_unicode_url_scanner_handles_cjk_marks_parens_and_ipv6():
+    from gunther import feed_translate as ft
+
+    cases = [
+        (
+            "https://example.org/佐々木，结论",
+            ["https://example.org/佐々木"],
+            "⟦N0⟧，结论",
+        ),
+        (
+            "(https://example.org/研究)结论",
+            ["https://example.org/研究"],
+            "(⟦N0⟧)结论",
+        ),
+        (
+            "See https://[::1]:8080/path and https://en.wikipedia.org/wiki/Foo_(bar).",
+            ["https://[::1]:8080/path", "https://en.wikipedia.org/wiki/Foo_(bar)"],
+            "See ⟦N0⟧ and ⟦N1⟧.",
+        ),
+        (
+            "见 https://例え.jp/パス。",
+            ["https://例え.jp/パス"],
+            "见 ⟦N0⟧。",
+        ),
+        (
+            "Run `curl https://example.org/研究 --output report` now.",
+            ["`curl https://example.org/研究 --output report`"],
+            "Run ⟦N0⟧ now.",
+        ),
+        (
+            "见 https://example.org/📊/研究，结论。",
+            ["https://example.org/📊/研究"],
+            "见 ⟦N0⟧，结论。",
+        ),
+    ]
+    for source, expected_urls, expected_protected in cases:
+        protected, values = ft._protect(source)
+        assert values == expected_urls, source
+        assert protected == expected_protected, source
+        if not expected_urls[0].startswith("`"):
+            stripped = ft.strip_bounded_urls(source)
+            for url in expected_urls:
+                assert url not in stripped
+    assert "结论" in ft.strip_bounded_urls("(https://example.org/研究)结论")
+    assert "结论" in ft.strip_bounded_urls("见 https://example.org/📊/研究，结论。")
+    assert "📊" not in ft.strip_bounded_urls("见 https://example.org/📊/研究，结论。")
+    assert "佐々木" not in ft.strip_bounded_urls("https://example.org/佐々木，结论")

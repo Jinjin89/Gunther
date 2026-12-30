@@ -2713,6 +2713,7 @@ class FeedItemOut(FeedPreviewEntryOut):
     auto_reader_subscription_id: str | None = None
     translation: FeedTranslationOut | None = None
     library_matches: list[FeedLibraryMatchOut] = Field(default_factory=list)
+    confirmed_language: FeedLanguage | None = None
     extra: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -2762,6 +2763,7 @@ class FeedReaderOut(ApiModel):
     content_digest: str | None = None
     source_kind: Literal["web", "arxiv_html", "pmc_jats"] = "web"
     language: FeedLanguage | None = None
+    confirmed_language: FeedLanguage | None = None
     url: str
     final_url: str
     host: str

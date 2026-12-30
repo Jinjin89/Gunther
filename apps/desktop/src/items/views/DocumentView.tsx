@@ -97,7 +97,6 @@ export type ReaderBlock =
   | { kind: "page"; page: number }
   | { kind: "heading"; depth: number; text: string }
   | { kind: "paragraph"; text: string }
-  | { kind: "lead"; text: string }
   | { kind: "table"; table: DelimitedTable | null; text: string }
   | { kind: "figure"; text: string }
   | { kind: "equation"; text: string };
@@ -173,19 +172,10 @@ function readerBlocks(blocks: ContentBlock[]): ReaderBlock[] {
       flushTable();
       const start = block.anchor.charStart;
       const headings = block.headings.join("/");
-      // Extracted text cannot tell a wrapped line from a new one. A short line
-      // without closing punctuation, followed by a capitalised line, reads as
-      // a run-in heading (a PDF section title) rather than the start of a sentence.
-      const previous: string = paragraph?.text ?? "";
-      const endsLine = ref === undefined && previous.length > 0 && previous.length < 64 && !/[.!?:;,)\]"”’]$/.test(previous) && /^[A-Z0-9“"(]/.test(block.content);
-      const continues = paragraph !== null && !endsLine && (
+      const continues = paragraph !== null && (
         (ref !== undefined && ref === paragraph.ref)
         || (start !== undefined && paragraph.end !== undefined && start - paragraph.end <= 1 && headings === paragraph.headings)
       );
-      if (endsLine && paragraph && start !== undefined && paragraph.end !== undefined && start - paragraph.end <= 1) {
-        result.push({ kind: "lead", text: previous });
-        paragraph = null;
-      }
       if (continues && paragraph) {
         paragraph.text += ref !== undefined && ref === paragraph.ref ? block.content : ` ${block.content}`;
         paragraph.end = block.anchor.charEnd;
@@ -215,8 +205,6 @@ function DocumentReader({ blocks }: { blocks: ReaderBlock[] }) {
             return block.table ? <DataTable key={index} table={block.table} /> : <pre key={index} className="gx-document-table">{block.text}</pre>;
           case "figure":
             return <p key={index} className="gx-document-figure"><ImageIcon size={14} />{block.text === "Figure" ? "Figure" : block.text}</p>;
-          case "lead":
-            return <p key={index} className="gx-document-lead">{block.text}</p>;
           case "equation":
             return <p key={index} className="gx-document-equation"><Sigma size={14} /><code>{block.text}</code></p>;
           default:

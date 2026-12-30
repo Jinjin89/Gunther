@@ -250,7 +250,7 @@ def test_studio_can_revise_an_older_slide_layout_and_keeps_the_titles_accent(
     assert fourth["provenance"]["approach"] == first["provenance"]["approach"] | {
         "refMap": {"1": 1, "2": 2},
     }
-    assert not any("world-class presentation designer" in r["messages"][0]["content"]
+    assert not any("Design ONE slide of a deck as HTML." in r["messages"][0]["content"]
                    for r in fake.requests)
     assert [item.get("layout") for item in fourth["outline"]] == ["title", "text", "takeaways"]
 

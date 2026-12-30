@@ -337,6 +337,113 @@ export interface StreamConfigFieldsProps {
  * Shared typed config editor used by both inline stream editing (`Your Sources`)
  * and new watch creation (`+ Add Sources`).
  */
+function normalizeSecForm(raw: string): string {
+  return raw.trim().replace(/\s+/g, " ").toUpperCase();
+}
+
+function SecEdgarFields({
+  config,
+  onChange,
+  disabled,
+  primaryInputRef,
+}: Omit<StreamConfigFieldsProps, "adapter">) {
+  const patch = (changes: Record<string, unknown>) => onChange({ ...config, ...changes });
+  const [customForm, setCustomForm] = useState("");
+  const seen = new Set<string>();
+  const forms: string[] = [];
+  for (const raw of asStringArray(config.forms)) {
+    const normalized = normalizeSecForm(raw);
+    if (normalized && !seen.has(normalized)) {
+      seen.add(normalized);
+      forms.push(normalized);
+    }
+  }
+  const allForms: string[] = [...SEC_FILING_FORMS];
+  for (const form of forms) {
+    if (!allForms.includes(form)) allForms.push(form);
+  }
+  const cik = asString(config.cik);
+
+  const addCustomForm = () => {
+    const normalized = normalizeSecForm(customForm);
+    if (!normalized) return;
+    if (!forms.includes(normalized)) patch({ forms: [...forms, normalized] });
+    setCustomForm("");
+  };
+
+  return <div className="cs-config-fields">
+    <div className="cs-chip-row" role="group" aria-label="Filing forms">
+      {allForms.map((form) => {
+        const active = forms.includes(form);
+        return <button
+          key={form}
+          type="button"
+          className={`gx-chip${form === "8-K" ? " is-highlight" : ""}`}
+          disabled={disabled}
+          aria-pressed={active}
+          onClick={() => patch({ forms: active ? forms.filter((item) => item !== form) : [...forms, form] })}
+        >
+          {form === "8-K" ? "8-K · Material Events" : form}
+        </button>;
+      })}
+    </div>
+    <div className="cs-url-line">
+      <label className="cs-field">Add custom filing form
+        <input
+          className="cs-input is-mono"
+          disabled={disabled}
+          value={customForm}
+          placeholder="e.g. SC 13G, SC 13D/A, S-1"
+          onChange={(event) => setCustomForm(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              event.stopPropagation();
+              addCustomForm();
+            }
+          }}
+        />
+      </label>
+      <button
+        type="button"
+        className="gx-btn gx-btn-quiet gx-btn-sm"
+        disabled={disabled || !normalizeSecForm(customForm)}
+        onClick={addCustomForm}
+      >
+        Add form
+      </button>
+    </div>
+    <div className="cs-chip-row" role="group" aria-label="Example issuers">
+      {SEC_ISSUERS.map(([issuer, code]) => (
+        <button
+          key={code}
+          type="button"
+          className="gx-chip"
+          disabled={disabled}
+          aria-pressed={cik === code}
+          onClick={() => {
+            patch({ cik: code });
+            primaryInputRef?.current?.focus();
+          }}
+        >
+          {issuer} · {code}
+        </button>
+      ))}
+    </div>
+    <label className="cs-field">Issuer CIK
+      <input
+        ref={primaryInputRef}
+        className="cs-input is-mono"
+        disabled={disabled}
+        value={cik}
+        placeholder="1–10 digits, e.g. 0001045810"
+        onChange={(event) => patch({ cik: event.target.value })}
+      />
+      <small className="cs-hint">Use the issuer’s SEC Central Index Key and select at least one filing form. 8-K captures material events immediately.</small>
+    </label>
+  </div>;
+}
+
 export function StreamConfigFields({
   adapter,
   config,
@@ -662,55 +769,13 @@ export function StreamConfigFields({
       </div>;
     }
 
-    case "sec_edgar": {
-      const forms = asStringArray(config.forms);
-      const cik = asString(config.cik);
-      return <div className="cs-config-fields">
-        <div className="cs-chip-row" role="group" aria-label="Filing forms">
-          {SEC_FILING_FORMS.map((form) => {
-            const active = forms.includes(form);
-            return <button
-              key={form}
-              type="button"
-              className={`gx-chip${form === "8-K" ? " is-highlight" : ""}`}
-              disabled={disabled}
-              aria-pressed={active}
-              onClick={() => patch({ forms: active ? forms.filter((item) => item !== form) : [...forms, form] })}
-            >
-              {form === "8-K" ? "8-K · Material Events" : form}
-            </button>;
-          })}
-        </div>
-        <div className="cs-chip-row" role="group" aria-label="Example issuers">
-          {SEC_ISSUERS.map(([issuer, code]) => (
-            <button
-              key={code}
-              type="button"
-              className="gx-chip"
-              disabled={disabled}
-              aria-pressed={cik === code}
-              onClick={() => {
-                patch({ cik: code });
-                primaryInputRef?.current?.focus();
-              }}
-            >
-              {issuer} · {code}
-            </button>
-          ))}
-        </div>
-        <label className="cs-field">Issuer CIK
-          <input
-            ref={primaryInputRef}
-            className="cs-input is-mono"
-            disabled={disabled}
-            value={cik}
-            placeholder="1–10 digits, e.g. 0001045810"
-            onChange={(event) => patch({ cik: event.target.value })}
-          />
-          <small className="cs-hint">Use the issuer’s SEC Central Index Key and select at least one filing form. 8-K captures material events immediately.</small>
-        </label>
-      </div>;
-    }
+    case "sec_edgar":
+      return <SecEdgarFields
+        config={config}
+        onChange={onChange}
+        disabled={disabled}
+        primaryInputRef={primaryInputRef}
+      />;
 
     case "web_watch":
       return <WebWatchFields

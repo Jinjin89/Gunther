@@ -9,7 +9,7 @@ import type { Root } from "mdast";
 import { useMemo, useRef, type ReactNode } from "react";
 import Markdown, { type Components } from "react-markdown";
 import { CitationButton } from "../components/evidence/CitationButton";
-import { MarkdownLink, markdownUrlTransform, richComponents } from "../components/markdown/rich/components";
+import { LiveMarkdownContext, MarkdownLink, markdownUrlTransform, richComponents } from "../components/markdown/rich/components";
 import { richRemarkPlugins } from "../components/markdown/rich/plugins";
 import { remarkCitations } from "../components/markdown/rich/remarkCitations";
 import { BrandMark } from "../design/BrandMark";
@@ -160,12 +160,33 @@ export function usedSkill(skill: NonNullable<ConversationContext["skill"]>): str
   return `Used: ${skill.title}${skill.auto ? " (picked by Ask)" : ""}`;
 }
 
-function runningLabel(label: string): string {
-  if (label.startsWith("Checked ")) {
-    return label.replace(/^Checked /, "Checking ").replace(/: “.*$/, "");
-  }
-  return label.replace(/^Searched/, "Searching").replace(/^Read /, "Reading ")
-    .replace(/^Revised /, "Revising ");
+const RUNNING_STEP_LABELS: Readonly<Record<string, string>> = {
+  search_library: "Searching your library",
+  search_web: "Searching the web",
+  search_feeds: "Searching feeds",
+  read_source: "Reading source",
+  check: "Checking citations",
+  revise: "Revising answer",
+  frame: "Planning answer",
+  run_python: "Running Python",
+  write_file: "Writing file",
+  "web.fetch": "Fetching web page",
+  "library.save": "Saving to library",
+  "library.organize": "Organizing library",
+  "folder.export": "Exporting folder",
+  command: "Running command",
+  mcp: "Calling tool",
+};
+
+function runningLabel(step: Pick<AnswerStep, "tool" | "label">): string {
+  const normalized = step.tool.replaceAll("_", ".");
+  const base = RUNNING_STEP_LABELS[step.tool]
+    ?? RUNNING_STEP_LABELS[normalized]
+    ?? RUNNING_STEP_LABELS[normalized.split(".", 1)[0] ?? ""]
+    ?? null;
+  if (!base) return step.label;
+  const sep = step.label.indexOf(" · ");
+  return sep >= 0 ? `${base}${step.label.slice(sep)}` : base;
 }
 
 // Saved step dictionaries keep their wire keys. Live steps use the desktop names.
@@ -214,7 +235,8 @@ export function AgentSteps({ steps }: { steps: AnswerStep[] }) {
   if (!steps.length) return null;
   return <ol className="message-steps" aria-label="How this was answered">
     {steps.map((step, index) => {
-      const action = actionIcons.get(step.tool) ?? actionIcons.get(step.tool.split(".", 1)[0] ?? "");
+      const normalizedTool = step.tool.replaceAll("_", ".");
+      const action = actionIcons.get(step.tool) ?? actionIcons.get(normalizedTool) ?? actionIcons.get(normalizedTool.split(".", 1)[0] ?? "");
       const Icon = action ?? STEP_ICONS.get(step.tool) ?? Library;
       const running = step.running ?? step.status === "running";
       const error = running ? null : step.error || (step.status === "failed" ? "Failed" : null);
@@ -224,7 +246,7 @@ export function AgentSteps({ steps }: { steps: AnswerStep[] }) {
         ? `${result} ${result === 1 ? "result" : "results"}` : result;
       return <li key={step.stepId ?? step.callId ?? index} className={error ? "is-error" : ""}>
         {running ? <LoaderCircle size={12} className="spin" /> : error ? <CircleAlert size={12} /> : <Icon size={12} />}
-        <span>{running ? runningLabel(step.label) : step.label}</span>
+        <span>{running ? runningLabel(step) : step.label}</span>
         {detail !== null && <small>{detail}</small>}
         {!running && typeof elapsed === "number" && Number.isFinite(elapsed) && elapsed >= 0 &&
           <small className="gx-step-duration">{(elapsed / 1000).toFixed(1)}s</small>}
@@ -305,7 +327,9 @@ export function LiveAnswer({ state, className = "" }: { state: LiveAnswerState; 
       : state.research && <LiveResearch research={state.research} />}
     <AgentSteps steps={state.steps} />
     {state.text && <div className="message-body">
-      <AnswerBody content={state.text} numbers={[]} hideCitations />
+      <LiveMarkdownContext.Provider value={true}>
+        <AnswerBody content={state.text} numbers={[]} hideCitations />
+      </LiveMarkdownContext.Provider>
     </div>}
     {state.checking
       ? <div className="live-wait gx-claim-check" role="status">
@@ -313,7 +337,7 @@ export function LiveAnswer({ state, className = "" }: { state: LiveAnswerState; 
       </div>
       : (!state.text || activeStep) && <div className="live-wait" role="status">
         <span><i /><i /><i /></span>
-        <small>{activeStep && state.text ? runningLabel(activeStep.label) + "…"
+        <small>{activeStep && state.text ? runningLabel(activeStep) + "…"
           : state.steps.length ? "Reading what it found…" : "Working out what to look up…"}</small>
       </div>}
   </article>;
