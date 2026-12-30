@@ -107,6 +107,31 @@ jobs:
           uv run --frozen --project apps/backend pytest -q \
             apps/backend/tests/test_actions_runtime.py::test_selftest \
             apps/backend/tests/test_actions_runtime.py::test_confined_python_smoke
+      - name: Show the latest runner crash and Seatbelt denials
+        if: failure() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          python3 - <<'PY' || true
+          import json
+          from pathlib import Path
+
+          reports = Path.home() / "Library/Logs/DiagnosticReports"
+          latest = max(reports.glob("gunther-runner*.ips"), key=lambda p: p.stat().st_mtime_ns, default=None)
+          if latest:
+              with latest.open(encoding="utf-8") as report:
+                  print(latest.name, report.readline().strip())
+                  crash = json.load(report)
+              print(json.dumps({k: crash.get(k) for k in ("procName", "exception", "termination")}))
+              for index, thread in enumerate(crash.get("threads", [])):
+                  if index == crash.get("faultingThread") or thread.get("triggered"):
+                      print("Crashed thread", index)
+                      for frame in thread.get("frames", []):
+                          print(json.dumps(frame))
+                      break
+          PY
+          /usr/bin/log show --last 2m --style compact \
+            --predicate 'eventMessage CONTAINS[c] "sandbox" AND eventMessage CONTAINS[c] "deny"' \
+            | tail -n 40 || true
 
   backend-tests:
     name: Backend tests and Linux containment runner

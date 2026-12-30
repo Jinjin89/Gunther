@@ -317,6 +317,9 @@ def tree_files(root: Path):
                 if left < 0:
                     raise ValueError("Too many entries in snapshot")
                 info = entry.stat(follow_symlinks=False)
+                # Windows directory entries omit the device and link count.
+                if fd is None and not is_link(info):
+                    info = os.stat(entry.path, follow_symlinks=False)
                 if info.st_dev != device or is_link(info) or entry.name.casefold() == ".gunther":
                     raise ValueError("Cannot snapshot links, protected folders or mount points")
                 child = path / safe_name(entry.name)

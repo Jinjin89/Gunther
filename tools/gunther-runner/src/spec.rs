@@ -206,6 +206,9 @@ impl RunSpec {
         for key in ["TMPDIR", "TEMP", "TMP"] {
             vars.insert(key.into(), tmp.to_string_lossy().into_owned());
         }
+        // AppContainer startup needs LOCALAPPDATA in the explicit child environment.
+        #[cfg(windows)]
+        vars.insert("LOCALAPPDATA".into(), tmp.to_string_lossy().into_owned());
         vars.insert(
             "MPLCONFIGDIR".into(),
             tmp.join("mpl").to_string_lossy().into_owned(),
@@ -253,6 +256,8 @@ mod tests {
         let env = spec.environment();
         assert_eq!(env["TZ"], "UTC");
         assert_eq!(env["PYTHONUTF8"], "1");
+        #[cfg(windows)]
+        assert_eq!(Path::new(&env["LOCALAPPDATA"]), spec.work_dir.join("tmp"));
         assert_eq!(Path::new(&env["MPLCONFIGDIR"]), Path::new("/work/tmp/mpl"));
         assert!(!env.contains_key("LD_PRELOAD") && !env.contains_key("API_KEY"));
     }

@@ -456,7 +456,7 @@ pub fn spawn(
     stderr: PipeWriter,
 ) -> Result<Process, Failure> {
     let profile = Profile::new(spec, exe).map_err(at("prepare"))?;
-    launch(spec, exe, args, stdout, stderr, profile).map_err(at("spawn"))
+    launch(spec, exe, args, stdout, stderr, profile)
 }
 
 fn launch(
@@ -466,13 +466,13 @@ fn launch(
     stdout: PipeWriter,
     stderr: PipeWriter,
     profile: Profile,
-) -> io::Result<Process> {
+) -> Result<Process, Failure> {
     let exe = profile.canary.as_deref().unwrap_or(exe);
     let caps = SECURITY_CAPABILITIES {
         AppContainerSid: profile.sid,
         ..Default::default()
     };
-    let stdin = File::open("NUL")?;
+    let stdin = File::open("NUL").map_err(at("spawn"))?;
     let handles = [
         stdin.as_raw_handle(),
         stdout.as_raw_handle(),
@@ -492,12 +492,12 @@ fn launch(
     unsafe {
         let raw = CreateJobObjectW(null(), null());
         if raw.is_null() {
-            return Err(io::Error::last_os_error());
+            return Err(at("spawn")(io::Error::last_os_error()));
         }
         let job = OwnedHandle::from_raw_handle(raw);
         let port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1);
         if port.is_null() {
-            return Err(io::Error::last_os_error());
+            return Err(at("spawn")(io::Error::last_os_error()));
         }
         let port = OwnedHandle::from_raw_handle(port);
         let association = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
@@ -509,7 +509,8 @@ fn launch(
             JobObjectAssociateCompletionPortInformation,
             std::ptr::from_ref(&association).cast(),
             size_of_val(&association) as u32,
-        ))?;
+        ))
+        .map_err(at("spawn"))?;
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             | JOB_OBJECT_LIMIT_JOB_MEMORY
@@ -522,27 +523,35 @@ fn launch(
             JobObjectExtendedLimitInformation,
             (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
             size_of_val(&limits) as u32,
-        ))?;
+        ))
+        .map_err(at("spawn"))?;
         let mut bytes = 0;
         InitializeProcThreadAttributeList(null_mut(), 3, 0, &mut bytes);
         let mut buffer = vec![0usize; bytes.div_ceil(size_of::<usize>())];
         let list = buffer.as_mut_ptr().cast();
-        check(InitializeProcThreadAttributeList(list, 3, 0, &mut bytes))?;
+        check(InitializeProcThreadAttributeList(list, 3, 0, &mut bytes)).map_err(at("spawn"))?;
         let attrs = Attributes(list);
         let opt_out = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
-        attrs.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &caps)?;
-        attrs.set(
-            PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
-            &opt_out,
-        )?;
+        attrs
+            .set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &caps)
+            .map_err(at("spawn"))?;
+        attrs
+            .set(
+                PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+                &opt_out,
+            )
+            .map_err(at("spawn"))?;
         for h in handles {
             check(SetHandleInformation(
                 h,
                 HANDLE_FLAG_INHERIT,
                 HANDLE_FLAG_INHERIT,
-            ))?;
+            ))
+            .map_err(at("spawn"))?;
         }
-        attrs.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
+        attrs
+            .set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)
+            .map_err(at("spawn"))?;
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = size_of_val(&startup) as u32;
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -565,7 +574,8 @@ fn launch(
             wide(&spec.work_dir).as_ptr(),
             &startup.StartupInfo,
             &mut info,
-        ))?;
+        ))
+        .map_err(at("spawn:CreateProcessW"))?;
         let process = OwnedHandle::from_raw_handle(info.hProcess);
         let thread = OwnedHandle::from_raw_handle(info.hThread);
         if AssignProcessToJobObject(raw, info.hProcess) == 0
@@ -573,7 +583,7 @@ fn launch(
         {
             let err = io::Error::last_os_error();
             TerminateProcess(info.hProcess, 1);
-            return Err(err);
+            return Err(at("spawn:resume")(err));
         }
         Ok(Process {
             process,

@@ -4,14 +4,16 @@ import csv
 import hashlib
 import json
 import os
+import stat
 import sys
 import threading
 import venv
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 from zipfile import ZipFile, ZipInfo
 
 import pytest
@@ -52,7 +54,7 @@ from gunther.models import (
 from gunther.schemas import McpServerInput, ToolApprovalDecisionInput, ToolDeliverableOut
 from gunther.service import KnowledgeService
 from gunther.service_records import HOME_SCOPE
-from gunther.tools import python_tool
+from gunther.tools import python_tool, staging
 from gunther.tools.commands_tool import register_command
 from gunther.tools.deliverables import FORMULA_NOTICE, inspect_deliverable
 from gunther.tools.folders_tool import stage_folder_export, validate_authorized_folder
@@ -328,6 +330,36 @@ def test_snapshot_forbids_protected_paths_links_and_oversize(tmp_path):
     file.write_bytes(b"changed")
     original = tmp_path / "copy" / file.name
     assert original.read_bytes() == b"x,y\n" and not original.is_symlink()
+
+
+def test_path_scan_refreshes_windows_entry_metadata(tmp_path, monkeypatch):
+    folder = tmp_path / "inputs"
+    folder.mkdir()
+    file = folder / "input.csv"
+    file.write_bytes(b"x,y\n")
+    cached = SimpleNamespace(st_dev=0, st_nlink=0, st_mode=stat.S_IFREG, st_file_attributes=0)
+    entry = SimpleNamespace(name=file.name, path=str(file), stat=Mock(return_value=cached))
+    refresh = Mock(wraps=os.stat)
+    monkeypatch.setattr(staging, "directory", lambda path: nullcontext(None))
+    monkeypatch.setattr(
+        staging, "os", SimpleNamespace(scandir=lambda path: nullcontext([entry]), stat=refresh)
+    )
+
+    assert list(staging.tree_files(folder)) == [Path(file.name)]
+    entry.stat.assert_called_once_with(follow_symlinks=False)
+    refresh.assert_called_once_with(entry.path, follow_symlinks=False)
+
+    os.link(file, tmp_path / "second")
+    with pytest.raises(ValueError, match="single-link"):
+        list(staging.tree_files(folder))
+
+    # Never replace a link or junction observed during enumeration with a later stat.
+    refresh.reset_mock()
+    for mode, attributes in [(stat.S_IFLNK, 0), (stat.S_IFDIR, stat.FILE_ATTRIBUTE_REPARSE_POINT)]:
+        cached.st_mode, cached.st_file_attributes = mode, attributes
+        with pytest.raises(ValueError, match="Cannot snapshot links"):
+            list(staging.tree_files(folder))
+    refresh.assert_not_called()
 
 
 def _seed(session):

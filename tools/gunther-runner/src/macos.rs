@@ -42,11 +42,13 @@ fn metadata_ancestors(spec: &RunSpec, executables: &BTreeSet<PathBuf>) -> BTreeS
 }
 
 fn profile(spec: &RunSpec, exe: &Path, runner: &Path) -> io::Result<String> {
+    // The loader reads the root directory during startup. Keep that grant literal.
     let mut profile = String::from(
         r#"(version 1)
 (deny default)
 (deny process-fork)
 (allow sysctl-read)
+(allow file-read-data (literal "/"))
 (allow file-read* file-map-executable process-exec
     (subpath "/System/Library") (subpath "/System/Volumes/Preboot/Cryptexes")
     (subpath "/System/Cryptexes") (subpath "/usr/lib") (subpath "/usr/share")
@@ -346,6 +348,8 @@ mod tests {
             1
         );
         assert!(!rules.contains("(allow file-read-metadata (subpath"));
+        assert!(rules.contains("(allow file-read-data (literal \"/\"))"));
+        assert!(!rules.contains("(allow file-read-data (subpath \"/\"))"));
         assert!(!rules.contains("(allow network*)"));
         assert!(rules.ends_with("(deny file-read* file-write* (subpath \"/protected/vault\"))\n"));
     }
