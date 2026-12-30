@@ -707,10 +707,16 @@ mod tests {
 
     // Inspect the actual inherited ACL, including entries on newly created files.
     fn grants(path: &Path, sid: PSID) -> io::Result<u32> {
+        use windows_sys::Win32::{
+            Security::{
+                AclSizeInformation, GetAce, GetAclInformation, ACCESS_ALLOWED_ACE, ACE_HEADER,
+                ACL_SIZE_INFORMATION, INHERIT_ONLY_ACE,
+            },
+            System::SystemServices::ACCESS_ALLOWED_ACE_TYPE,
+        };
+
         let mut acl = null_mut();
         let mut descriptor = null_mut();
-        let mut count = 0;
-        let mut entries = null_mut();
         unsafe {
             code(GetNamedSecurityInfoW(
                 wide(path).as_ptr(),
@@ -722,22 +728,38 @@ mod tests {
                 null_mut(),
                 &mut descriptor,
             ))?;
-            let status = GetExplicitEntriesFromAclW(acl, &mut count, &mut entries);
-            let mut mask = 0;
-            if status == ERROR_SUCCESS {
-                for i in 0..count as usize {
-                    let entry = &*entries.add(i);
-                    if entry.Trustee.TrusteeForm == TRUSTEE_IS_SID
-                        && EqualSid(entry.Trustee.ptstrName.cast(), sid) != 0
+            // GetAce borrows entries from the descriptor, including inherited grants.
+            let result = (|| {
+                if acl.is_null() {
+                    return Err(io::Error::other("expected a DACL"));
+                }
+                let mut info = ACL_SIZE_INFORMATION::default();
+                check(GetAclInformation(
+                    acl,
+                    std::ptr::from_mut(&mut info).cast(),
+                    size_of_val(&info) as u32,
+                    AclSizeInformation,
+                ))?;
+                let mut mask = 0;
+                for i in 0..info.AceCount {
+                    let mut raw = null_mut();
+                    check(GetAce(acl, i, &mut raw))?;
+                    let header = &*raw.cast::<ACE_HEADER>();
+                    if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE
+                        || u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0
                     {
-                        mask |= entry.grfAccessPermissions;
+                        continue;
+                    }
+                    let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
+                    let entry_sid = &raw mut (*ace).SidStart;
+                    if EqualSid(entry_sid.cast(), sid) != 0 {
+                        mask |= (*ace).Mask;
                     }
                 }
-                LocalFree(entries.cast());
-            }
+                Ok(mask)
+            })();
             LocalFree(descriptor);
-            code(status)?;
-            Ok(mask)
+            result
         }
     }
 
