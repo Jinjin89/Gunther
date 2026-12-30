@@ -1,11 +1,13 @@
-use crate::spec::RunSpec;
+use crate::{at, spec::RunSpec, Failure, MonitoredProcess, Sha256};
 use std::{
     env,
-    ffi::OsStr,
-    fs::File,
-    io::{self, PipeWriter},
+    ffi::{c_void, OsStr},
+    fmt::Write as _,
+    fs::{self, File},
+    io::{self, PipeWriter, Read, Seek},
     os::windows::{
         ffi::OsStrExt,
+        fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
@@ -15,15 +17,34 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Security::{
-        Authorization::*, FreeSid, Isolation::*, DACL_SECURITY_INFORMATION, PSID,
-        SECURITY_CAPABILITIES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        Authorization::*, FreeSid, GetLengthSid, GetTokenInformation, Isolation::*, TokenUser,
+        DACL_SECURITY_INFORMATION, PSID, SECURITY_CAPABILITIES, SECURITY_MAX_SID_SIZE,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_QUERY, TOKEN_USER,
     },
-    Storage::FileSystem::{DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE},
+    Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_GENERIC_EXECUTE,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
+    },
     System::{
-        JobObjects::*, LibraryLoader::*, Threading::*,
-        WindowsProgramming::PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT,
+        JobObjects::*, LibraryLoader::*, SystemServices::JOB_OBJECT_MSG_JOB_MEMORY_LIMIT,
+        Threading::*, WindowsProgramming::PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT,
     },
 };
+
+// The locked windows-sys features omit Win32_System_IO. Job notifications
+// return a process ID in the opaque OVERLAPPED slot, never a pointer to read.
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateIoCompletionPort(file: HANDLE, port: HANDLE, key: usize, concurrency: u32) -> HANDLE;
+    fn GetQueuedCompletionStatus(
+        port: HANDLE,
+        message: *mut u32,
+        key: *mut usize,
+        overlapped: *mut *mut c_void,
+        timeout: u32,
+    ) -> i32;
+}
+
 pub const MODE: &str = "lpac+job";
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain([0]).collect()
@@ -50,13 +71,111 @@ pub fn init() -> io::Result<()> {
     }
 }
 
+fn acl_mutex() -> io::Result<OwnedHandle> {
+    // TokenUser writes a TOKEN_USER followed by its SID into one aligned buffer.
+    #[repr(C)]
+    struct UserInfo {
+        token: TOKEN_USER,
+        sid: [u8; SECURITY_MAX_SID_SIZE as usize],
+    }
+    let mut info = UserInfo {
+        token: TOKEN_USER::default(),
+        sid: [0; SECURITY_MAX_SID_SIZE as usize],
+    };
+    unsafe {
+        let mut raw = null_mut();
+        check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw))?;
+        let token = OwnedHandle::from_raw_handle(raw);
+        let mut used = 0;
+        check(GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            std::ptr::from_mut(&mut info).cast(),
+            size_of::<UserInfo>() as u32,
+            &mut used,
+        ))?;
+        let sid = info.token.User.Sid;
+        let mut name = String::from(r"Global\Gunther.Actions.DACL.");
+        for byte in std::slice::from_raw_parts(sid.cast::<u8>(), GetLengthSid(sid) as usize) {
+            write!(name, "{byte:02x}").unwrap();
+        }
+        let mutex = CreateMutexW(null(), 0, wide(name).as_ptr());
+        if mutex.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedHandle::from_raw_handle(mutex))
+    }
+}
+
+struct AclGuard<'a>(&'a OwnedHandle);
+impl<'a> AclGuard<'a> {
+    fn lock(mutex: &'a OwnedHandle) -> io::Result<Self> {
+        // Both results confer ownership. Always read the current DACL under
+        // the lock, including after an interrupted writer abandoned it.
+        match unsafe { WaitForSingleObject(mutex.as_raw_handle(), INFINITE) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self(mutex)),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+}
+impl Drop for AclGuard<'_> {
+    fn drop(&mut self) {
+        unsafe { ReleaseMutex(self.0.as_raw_handle()) };
+    }
+}
+
+// File identity also covers alternate spellings and hard links to the
+// installed supervisor, including when the selftest uses it as the target.
+fn file_id(file: &File) -> io::Result<(u32, u32, u32)> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { check(GetFileInformationByHandle(file.as_raw_handle(), &mut info))? };
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
+fn image_digest(mut image: &File) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    let mut buf = [0; 8192];
+    loop {
+        let n = image.read(&mut buf)?;
+        if n == 0 {
+            return Ok(hash.finalize());
+        }
+        hash.update(&buf[..n]);
+    }
+}
+
 struct Profile {
     name: Vec<u16>,
     sid: PSID,
     grants: Vec<PathBuf>,
+    mutex: OwnedHandle,
+    canary: Option<PathBuf>,
+    verified_image: Option<File>,
 }
 impl Profile {
-    fn new(spec: &RunSpec) -> io::Result<Self> {
+    fn new(spec: &RunSpec, exe: &Path) -> io::Result<Self> {
+        let supervisor = env::current_exe()?.canonicalize()?;
+        if spec
+            .runtime_dirs
+            .iter()
+            .chain(&spec.input_dirs)
+            .chain([&spec.work_dir])
+            .any(|root| supervisor.starts_with(root))
+        {
+            return Err(crate::spec::invalid(
+                "directory grant would include the installed runner",
+            ));
+        }
+        let installed = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(supervisor)?;
+        let installed_id = file_id(&installed)?;
+        let mutex = acl_mutex()?;
         let name = wide(format!(
             "Gunther.Actions.{}.{}",
             std::process::id(),
@@ -83,6 +202,9 @@ impl Profile {
             name,
             sid,
             grants: vec![],
+            mutex,
+            canary: None,
+            verified_image: None,
         };
         let rx = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
         for path in &spec.runtime_dirs {
@@ -95,19 +217,63 @@ impl Profile {
             &spec.work_dir,
             FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
         )?;
-        p.grant(&env::current_exe()?, rx)?;
+        let target = spec.executable.canonicalize()?;
         if !spec
             .runtime_dirs
             .iter()
-            .any(|path| spec.executable.starts_with(path))
+            .any(|root| target.starts_with(root))
+            && file_id(&File::open(&target)?)? != installed_id
         {
-            p.grant(&spec.executable, rx)?;
+            p.grant(&target, rx)?;
+        }
+        if file_id(&File::open(exe)?)? == installed_id {
+            p.stage_canary(installed, spec)?;
         }
         Ok(p)
     }
+
+    fn stage_canary(&mut self, mut installed: File, spec: &RunSpec) -> io::Result<()> {
+        let probe = env::current_dir()?.canonicalize()?;
+        let path = probe.join(format!("gunther-canary-{}.exe", std::process::id()));
+        spec.check_allowed(&path)?;
+        if path.starts_with(&spec.work_dir) {
+            return Err(crate::spec::invalid(
+                "canary must be outside the work directory",
+            ));
+        }
+        let mut copy = File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&path)?;
+        self.canary = Some(path.clone());
+        let copy_id = file_id(&copy)?;
+        io::copy(&mut installed, &mut copy)?;
+        drop(copy);
+
+        // Reopen the actual bytes read-only, holding the handle against
+        // replacement or modification through CreateProcessW.
+        let image = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)?;
+        installed.rewind()?;
+        if file_id(&image)? != copy_id || image_digest(&installed)? != image_digest(&image)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "canary image identity or digest mismatch",
+            ));
+        }
+        self.verified_image = Some(image);
+        self.grant(&path, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)
+    }
     fn grant(&mut self, path: &Path, mask: u32) -> io::Result<()> {
-        self.acl(path, mask)?;
-        self.grants.push(path.to_owned());
+        let path = path.canonicalize()?;
+        if !self.grants.contains(&path) {
+            self.acl(&path, mask)?;
+            self.grants.push(path);
+        }
         Ok(())
     }
     fn acl(&self, path: &Path, mask: u32) -> io::Result<()> {
@@ -134,6 +300,7 @@ impl Profile {
                 ..Default::default()
             },
         };
+        let _guard = AclGuard::lock(&self.mutex)?;
         unsafe {
             code(GetNamedSecurityInfoW(
                 name.as_ptr(),
@@ -166,6 +333,10 @@ impl Drop for Profile {
     fn drop(&mut self) {
         for path in self.grants.iter().rev() {
             let _ = self.acl(path, 0);
+        }
+        if let Some(path) = &self.canary {
+            self.verified_image.take();
+            let _ = fs::remove_file(path);
         }
         unsafe {
             FreeSid(self.sid);
@@ -214,10 +385,42 @@ impl Drop for Attributes {
 pub struct Process {
     process: OwnedHandle,
     job: OwnedHandle,
+    port: OwnedHandle,
     _profile: Profile,
 }
-impl Process {
-    pub fn poll(&mut self) -> io::Result<Option<i32>> {
+impl MonitoredProcess for Process {
+    fn memory_bytes(&self) -> io::Result<Option<u64>> {
+        // The job enforces its aggregate memory limit in the kernel.
+        Ok(None)
+    }
+
+    fn job_memory_limit_hit(&self) -> io::Result<bool> {
+        let mut hit = false;
+        loop {
+            let mut message = 0;
+            let mut key = 0;
+            let mut overlapped = null_mut();
+            let received = unsafe {
+                GetQueuedCompletionStatus(
+                    self.port.as_raw_handle(),
+                    &mut message,
+                    &mut key,
+                    &mut overlapped,
+                    0,
+                )
+            };
+            if received == 0 {
+                let e = io::Error::last_os_error();
+                if overlapped.is_null() && e.raw_os_error() == Some(WAIT_TIMEOUT as i32) {
+                    return Ok(hit);
+                }
+                return Err(e);
+            }
+            hit |= message == JOB_OBJECT_MSG_JOB_MEMORY_LIMIT;
+        }
+    }
+
+    fn poll(&mut self) -> io::Result<Option<i32>> {
         unsafe {
             match WaitForSingleObject(self.process.as_raw_handle(), 0) {
                 WAIT_TIMEOUT => Ok(None),
@@ -230,12 +433,17 @@ impl Process {
             }
         }
     }
-}
-impl Drop for Process {
-    fn drop(&mut self) {
+
+    fn finish(self, kill_requested: bool) -> bool {
         unsafe {
-            TerminateJobObject(self.job.as_raw_handle(), 1);
-            WaitForSingleObject(self.process.as_raw_handle(), 400);
+            let process = self.process.as_raw_handle();
+            let running = WaitForSingleObject(process, 0) != WAIT_OBJECT_0;
+            // Terminate any remaining descendants even after the primary
+            // process exits. The job also retains KILL_ON_JOB_CLOSE.
+            let sent = TerminateJobObject(self.job.as_raw_handle(), 1) != 0
+                || (running && TerminateProcess(process, 1) != 0);
+            let stopped = sent && WaitForSingleObject(process, INFINITE) == WAIT_OBJECT_0;
+            kill_requested && running && stopped
         }
     }
 }
@@ -246,8 +454,20 @@ pub fn spawn(
     args: &[String],
     stdout: PipeWriter,
     stderr: PipeWriter,
+) -> Result<Process, Failure> {
+    let profile = Profile::new(spec, exe).map_err(at("prepare"))?;
+    launch(spec, exe, args, stdout, stderr, profile).map_err(at("spawn"))
+}
+
+fn launch(
+    spec: &RunSpec,
+    exe: &Path,
+    args: &[String],
+    stdout: PipeWriter,
+    stderr: PipeWriter,
+    profile: Profile,
 ) -> io::Result<Process> {
-    let profile = Profile::new(spec)?;
+    let exe = profile.canary.as_deref().unwrap_or(exe);
     let caps = SECURITY_CAPABILITIES {
         AppContainerSid: profile.sid,
         ..Default::default()
@@ -275,10 +495,28 @@ pub fn spawn(
             return Err(io::Error::last_os_error());
         }
         let job = OwnedHandle::from_raw_handle(raw);
+        let port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1);
+        if port.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let port = OwnedHandle::from_raw_handle(port);
+        let association = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+            CompletionKey: raw,
+            CompletionPort: port.as_raw_handle(),
+        };
+        check(SetInformationJobObject(
+            raw,
+            JobObjectAssociateCompletionPortInformation,
+            std::ptr::from_ref(&association).cast(),
+            size_of_val(&association) as u32,
+        ))?;
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags =
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_JOB_MEMORY;
-        limits.JobMemoryLimit = spec.memory_limit_mb as usize * 1024 * 1024;
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | JOB_OBJECT_LIMIT_JOB_MEMORY
+            | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        // Leave room for a venv launcher and its base interpreter.
+        limits.BasicLimitInformation.ActiveProcessLimit = 4;
+        limits.JobMemoryLimit = spec.memory_limit_bytes() as usize;
         check(SetInformationJobObject(
             raw,
             JobObjectExtendedLimitInformation,
@@ -340,6 +578,7 @@ pub fn spawn(
         Ok(Process {
             process,
             job,
+            port,
             _profile: profile,
         })
     }

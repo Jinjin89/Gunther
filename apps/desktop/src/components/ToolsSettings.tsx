@@ -103,28 +103,49 @@ function useResource<T>(load: () => Promise<T>, label: string) {
 }
 
 function RuntimeSettings({ onNotify }: Props) {
-  const { data: status, busy, change, feedback, setError } = useResource(toolsApi.getRuntime, "the Python runtime");
+  const { data: status, busy: updating, change, feedback, setError } = useResource(toolsApi.getRuntime, "the Python runtime");
   const [editor, setEditor] = useState<"clear" | "import" | null>(null);
+  const [picking, setPicking] = useState(false);
+  const busy = updating || picking;
   const contained = status?.runnerAvailable && status.containmentOk && status.containmentMode !== "unavailable";
+  const starterFailed = Boolean(contained && status.starterReady && !status.available);
+  const unavailable = <Badge state="error">Unavailable — Tools disabled</Badge>;
+
+  function notifyRuntimeUpdate(message: string) {
+    window.dispatchEvent(new CustomEvent("gunther:tools-runtime-updated"));
+    onNotify(message);
+  }
+
+  function verify() {
+    void change("Verifying the sandbox…", async () => {
+      const result = await toolsApi.getRuntime(true);
+      notifyRuntimeUpdate(result.runnerAvailable && result.containmentOk && !result.starterReady
+        ? "Sandbox verified. Set up the Python starter pack to run tools."
+        : result.available ? "Sandbox and Python verified." : result.detail || "Check the Python runtime.");
+      return result;
+    });
+  }
 
   function setup(path?: string) {
     void change(path ? "Importing the starter pack…" : "Setting up Python…", async () => {
       const result = await toolsApi.setupRuntime(path);
-      window.dispatchEvent(new CustomEvent("gunther:tools-runtime-updated"));
       setEditor(null);
-      onNotify(result.available ? "Python is ready." : result.detail || "Check the Python runtime.");
+      notifyRuntimeUpdate(result.available ? "Python is ready." : result.detail || "Check the Python runtime.");
       return result;
     });
   }
   async function choosePack() {
     setError("");
     if (!isTauriRuntime()) return setEditor("import");
+    setPicking(true);
     try {
       const path = await open({ title: "Import offline pack", multiple: false, directory: false,
         filters: [{ name: "Starter pack", extensions: ["zip", "tar.gz", "tgz", "gz"] }] });
       if (typeof path === "string") setup(path);
     } catch {
       setError("Could not open the file picker.");
+    } finally {
+      setPicking(false);
     }
   }
 
@@ -132,20 +153,25 @@ function RuntimeSettings({ onNotify }: Props) {
     <div className="setting-heading"><ShieldCheck size={16} /><span><strong>Python runtime</strong>
       <small>uv installs Python 3.12 and its packages. Scripts run locally with networking off.</small></span></div>
     {status && <>
-      <Row title={status.runnerAvailable ? "Runner installed" : "Runner unavailable"}
-        actions={<Badge state={contained ? "configured" : "error"}>{contained ? status.containmentMode : "Unavailable — Tools disabled"}</Badge>}>
-        {status.detail && <small>{status.detail}</small>}
+      <Row title={contained ? "Sandbox ready" : status.runnerAvailable ? "Runner installed — sandbox check failed" : "Runner unavailable"}
+        actions={contained ? <Badge state="configured">{status.containmentMode}</Badge> : unavailable}>
+        {!starterFailed && status.detail && <small>{status.detail}</small>}
         {status.pythonPath && <small>{status.pythonPath}</small>}
         {!status.uvPath && <small>Install uv to set up or import Python packages.</small>}
       </Row>
-      <Row title={status.starterReady ? "Starter pack ready" : "Starter pack not installed"}
-        actions={<small>{formatBytes(status.diskBytes)} on disk</small>}>
+      <Row title={starterFailed ? "Starter pack check failed" : status.starterReady ? "Starter pack ready" : "Starter pack not installed"}
+        actions={<>
+          {starterFailed && unavailable}
+          <small>{formatBytes(status.diskBytes)} on disk</small>
+        </>}>
+        {starterFailed && status.detail && <small>{status.detail}</small>}
         <small>{status.starterPackages.join(", ")}</small>
       </Row>
       {!editor && <div className="setting-row" style={wrap}>
         <div className="service-actions" style={wrap}>
           <button type="button" className={primary} disabled={busy || !status.uvPath || status.starterReady} onClick={() => setup()}>Set up Python</button>
           <button type="button" className={quiet} disabled={busy || !status.uvPath} onClick={() => void choosePack()}>Import offline pack…</button>
+          <button type="button" className={quiet} disabled={busy} onClick={verify}>Verify</button>
         </div>
         <button type="button" className={ghost} disabled={busy || (!status.diskBytes && !status.starterReady)}
           onClick={() => { setError(""); setEditor("clear"); }}>Clear cache</button>
@@ -162,9 +188,8 @@ function RuntimeSettings({ onNotify }: Props) {
         <button type="button" className={ghost} disabled={busy} onClick={() => { setEditor(null); setError(""); }}>Cancel</button>
         <button type="button" className={quiet} disabled={busy} onClick={() => void change("Clearing the cache…", async () => {
           const result = await toolsApi.clearRuntimeCache();
-          window.dispatchEvent(new CustomEvent("gunther:tools-runtime-updated"));
           setEditor(null);
-          onNotify("Python cache cleared.");
+          notifyRuntimeUpdate("Python cache cleared.");
           return result;
         })}>Confirm clear</button>
       </>}><small>Set up Python again before running scripts. Saved library files will stay in place.</small></Row>}
@@ -229,9 +254,10 @@ function McpSettings({ onNotify }: Props) {
   }
   return <section aria-label="MCP servers">
     <div className="setting-heading"><Plug size={16} /><span><strong>MCP servers</strong>
-      <small>Test a trusted server to discover its tools. Enable it here and select it in Ask.</small></span></div>
+      <small>Test a trusted server to discover its tools. Local stdio servers run unsandboxed with your user and network access.</small></span></div>
     {data?.map((server) => {
       const drifted = server.policy?.schemaDrifted === true;
+      const stdio = server.transport === "stdio";
       return <Row key={server.id} title={server.name} actions={<>
         <label className="service-switch">
           <input type="checkbox" role="switch" aria-label={`Enable ${server.name}`} checked={Boolean(server.enabled)}
@@ -256,8 +282,9 @@ function McpSettings({ onNotify }: Props) {
             return servers.filter((item) => item.id !== server.id);
           }, "Could not remove this server.")}>Remove</button>
       </>}>
-        <small><Badge>{server.transport === "stdio" ? "stdio" : "Streamable HTTP"}</Badge>{" "}
+        <small><Badge>{stdio ? "stdio" : "Streamable HTTP"}</Badge>{" "}
           {drifted && <Badge state="error">Schema changed</Badge>}</small>
+        <small>{stdio ? "Local process · unsandboxed" : "HTTPS endpoint"}</small>
         {testing[server.id] && <small role="status">{testing[server.id]}</small>}
       </Row>;
     })}
@@ -285,17 +312,22 @@ function McpSettings({ onNotify }: Props) {
 }
 
 function FolderSettings({ onNotify }: Props) {
-  const { data, busy, change, feedback, setError } = useResource(toolsApi.listFolders, "authorized folders");
+  const { data, busy: updating, change, feedback, setError } = useResource(toolsApi.listFolders, "authorized folders");
   const [path, setPath] = useState<string | null>(null);
+  const [picking, setPicking] = useState(false);
+  const busy = updating || picking;
 
   async function chooseFolder() {
     setError("");
     if (!isTauriRuntime()) return setPath("");
+    setPicking(true);
     try {
       const picked = await open({ directory: true, multiple: false, title: "Authorize a folder" });
       if (typeof picked === "string") setPath(picked);
     } catch {
       setError("Could not open the folder picker.");
+    } finally {
+      setPicking(false);
     }
   }
 

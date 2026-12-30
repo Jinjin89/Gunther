@@ -110,8 +110,8 @@ class _Setup(ApiModel):
 
 
 @router.get("/tools/runtime", response_model=ToolRuntimeStatusOut)
-def runtime_status(ctx: Desktop):
-    return asdict(ctx.manager().status())
+def runtime_status(ctx: Desktop, verify: bool = False):
+    return asdict(ctx.manager().status(verify=verify))
 
 
 @router.post("/tools/runtime/setup", response_model=ToolRuntimeStatusOut)

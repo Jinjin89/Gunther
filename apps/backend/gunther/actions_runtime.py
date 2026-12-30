@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -30,15 +31,33 @@ from packaging.requirements import Requirement
 from packaging.tags import compatible_tags, cpython_tags
 from packaging.utils import canonicalize_name, parse_wheel_filename
 
-STARTER_PACKAGES: tuple[str, ...] = (
-    "numpy",
-    "pandas",
-    "matplotlib",
-    "pillow",
-    "openpyxl",
-    "pypdf",
-    "python-docx",
-)
+logger = logging.getLogger(__name__)
+
+# Map the distribution names used in package plans to Python's import names.
+_STARTER_MODULES = {
+    "numpy": "numpy",
+    "pandas": "pandas",
+    "matplotlib": "matplotlib",
+    "pillow": "PIL",
+    "openpyxl": "openpyxl",
+    "pypdf": "pypdf",
+    "python-docx": "docx",
+}
+STARTER_PACKAGES: tuple[str, ...] = tuple(_STARTER_MODULES)
+
+# Check the guest's own import path and packages under the same policy as a real run.
+_STARTER_PROBE = f"""\
+import sys, sysconfig
+from importlib import import_module
+from pathlib import Path
+
+assert sys.prefix != sys.base_prefix
+assert Path(sysconfig.get_path("purelib")) in map(Path, sys.path)
+assert sys.flags.utf8_mode and sys.stdout.encoding.lower() == "utf-8"
+for module in {tuple(_STARTER_MODULES.values())!r}:
+    import_module(module)
+print("✓")
+"""
 
 
 @dataclass(frozen=True)
@@ -71,6 +90,15 @@ class RunnerOutcome:
     containment_detail: str = ""
     error: str | None = None
     stdout_sha256: str = ""
+    failure_stage: str | None = None
+    failure_errno: int | None = None
+
+    def failure_detail(self, stage: str) -> str:
+        """Keep native diagnostics intact and label failures from older runners."""
+        stage = self.failure_stage or stage
+        reason = self.containment_detail.strip() or (self.error or "").replace("_", " ")
+        reason = reason or "Isolation was not verified."
+        return reason if reason.startswith(f"{stage}:") else f"{stage}: {reason}"
 
 
 @dataclass(frozen=True)
@@ -87,6 +115,20 @@ class RuntimeStatus:
     containment_ok: bool
     detail: str = ""
     disk_bytes: int = 0
+
+
+@dataclass(frozen=True)
+class _StarterCheck:
+    ok: bool
+    detail: str = ""
+    containment_ok: bool = True
+    cacheable: bool = True
+
+
+@dataclass
+class _PendingCheck:
+    ready: threading.Event = field(default_factory=threading.Event)
+    result: _StarterCheck | None = None
 
 
 @dataclass(frozen=True)
@@ -133,6 +175,10 @@ _STARTER_DIGESTS = {
     "55c63d9dcfd99d346b5de3561d5565a4295332c79a297bd773c946fd2f09457d",  # Windows arm64
 }
 _CACHE_LOCK = threading.RLock()
+_CheckKey = tuple[str, str, str]
+_STARTER_CHECK_LOCK = threading.Lock()
+_STARTER_CHECK_CACHE: dict[_CheckKey, _StarterCheck] = {}
+_PENDING_CHECKS: dict[_CheckKey, _PendingCheck] = {}
 _LEASE_LOCK = threading.Lock()
 _leased_venvs: dict[Path, int] = {}
 _WINDOWS = sys.platform == "win32"
@@ -189,6 +235,87 @@ def _sha(path: Path) -> str:
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def _is_link(path: Path) -> bool:
+    return path.is_symlink() or path.is_junction()
+
+
+def _walk(root: Path) -> Iterator[tuple[Path, list[str]]]:
+    """Do not descend through reparse points while inspecting or maintaining the runtime."""
+    if _is_link(root):
+        return
+    for directory, dirs, files in root.walk():
+        dirs[:] = sorted(name for name in dirs if not _is_link(directory / name))
+        yield directory, files
+
+
+def _entries(root: Path) -> Iterator[Path]:
+    for directory, files in _walk(root):
+        yield directory
+        for name in sorted(files):
+            yield directory / name
+
+
+def _starter_identity(env: Path, python: Path, base_python: Path) -> str:
+    # The starter directory name binds the wheel lock. Fingerprint the launcher, interpreter
+    # and installed file metadata without reading every package's contents on each poll.
+    identity = hashlib.sha256()
+    for path in dict.fromkeys((env / "pyvenv.cfg", python.resolve(), base_python)):
+        identity.update(_sha(path).encode())
+    for entry in _entries(env):
+        relative = entry.relative_to(env)
+        if "site-packages" in relative.parts:
+            info = entry.lstat()
+            identity.update(os.fsencode(relative))
+            identity.update(f"\0{info.st_size}\0{info.st_mtime_ns}\0".encode())
+    return identity.hexdigest()
+
+
+def _venv_config(env: Path) -> dict[str, str]:
+    config = env / "pyvenv.cfg"
+    if _is_link(config) or not config.is_file():
+        raise RuntimeError("Python environment unavailable")
+    fields = {}
+    for line in config.read_text(encoding="utf-8").splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            key = key.strip().lower()
+            if key in fields:
+                raise RuntimeError("Duplicate Python environment setting")
+            fields[key] = value.strip()
+    return fields
+
+
+def redact_host_paths(text: str, *roots: Path | None, venv: Path | None = None) -> str:
+    """Remove known host prefixes before bounding a diagnostic, retaining relative filenames."""
+    if not text:
+        return text
+    base = Path(getattr(sys, "_base_executable", None) or sys.executable)
+    paths = [*roots, Path.home(), Path(sys.base_prefix), Path(sys.prefix), base.parent, venv]
+    with suppress(OSError, RuntimeError):
+        paths.append(base.resolve().parent)
+    if venv is not None:
+        with suppress(OSError, RuntimeError, ValueError):
+            if home := _venv_config(venv).get("home"):
+                paths.append(venv / home)
+    prefixes = set()
+    for path in paths:
+        if path is not None and path != path.parent:
+            prefixes.add(str(path))
+            with suppress(OSError, RuntimeError, ValueError):
+                resolved = path.resolve()
+                if resolved != resolved.parent:
+                    prefixes.add(str(resolved))
+    if not prefixes:
+        return text
+    patterns = []
+    for prefix in sorted(prefixes, key=len, reverse=True):
+        if _WINDOWS:
+            patterns.append(re.escape(prefix.replace("\\", "/")).replace("/", r"[\\/]+"))
+        else:
+            patterns.append(re.escape(prefix))
+    return re.sub("|".join(patterns), "<host>", text, flags=re.IGNORECASE if _WINDOWS else 0)
+
+
 def _verify_packaged_binary(path: Path) -> str | None:
     if not getattr(sys, "frozen", False):
         return None
@@ -198,7 +325,7 @@ def _verify_packaged_binary(path: Path) -> str | None:
     manifest = root / f"{path.stem}-manifest.json"
     error = f"Packaged {path.name} SHA-256 verification failed"
     try:
-        if path.is_symlink() or manifest.is_symlink():
+        if _is_link(path) or _is_link(manifest):
             raise RuntimeError(error)
         record = json.loads(manifest.read_text(encoding="utf-8"))
         digest = _sha(path)
@@ -247,17 +374,17 @@ def _cache_access(stop_event: threading.Event | None) -> Iterator[None]:
 
 def _seal(root: Path) -> None:
     if os.name == "posix":
-        for path in [*root.rglob("*"), root]:
-            if not path.is_symlink():
+        for path in _entries(root):
+            if not _is_link(path):
                 path.chmod(stat.S_IMODE(path.stat().st_mode) & ~0o222)
 
 
 def _discard(root: Path) -> None:
-    if root.is_symlink():
+    if _is_link(root):
         raise ValueError("Refusing to clear a linked runtime directory")
     if root.is_dir():
-        for directory, _, _ in os.walk(root):
-            Path(directory).chmod(0o700)
+        for directory, _ in _walk(root):
+            directory.chmod(0o700)
         shutil.rmtree(root)
 
 
@@ -626,7 +753,7 @@ class RuntimeManager:
                 else:
                     assert local is not None
                     src = local / name
-                    if src.is_symlink() or not src.is_file():
+                    if _is_link(src) or not src.is_file():
                         raise ValueError(f"Missing wheel {name}")
                     shutil.copyfile(src, dest)
                 if _sha(dest) != digest:
@@ -652,7 +779,7 @@ class RuntimeManager:
         target = self._dir("venvs") / name
         if target.exists():
             if (
-                target.is_symlink()
+                _is_link(target)
                 or not (target / _BIN).is_file()
                 or (target / "requirements.txt").read_bytes() != plan.lock_text.encode()
             ):
@@ -742,6 +869,7 @@ class RuntimeManager:
             pointer = stage / "starter"
             pointer.write_text(target.name.removeprefix("starter-"), encoding="ascii")
             pointer.replace(self.runtime_dir / "starter")
+            self._invalidate_starter_checks()
         return self.status()
 
     @contextmanager
@@ -765,47 +893,142 @@ class RuntimeManager:
 
     def clear_cache(self) -> RuntimeStatus:
         with _CACHE_LOCK, _LEASE_LOCK:
-            (self.runtime_dir / "starter").unlink(missing_ok=True)
-            active = {env for env in _leased_venvs if env.is_relative_to(self.runtime_dir)}
             cache = self.runtime_dir / "cache"
+            venvs = self.runtime_dir / "venvs"
+            python = self.runtime_dir / "python"
+            if any(_is_link(path) for path in (self.runtime_dir, cache, venvs, python)):
+                raise ValueError("Refusing to clear a linked runtime directory")
+            (self.runtime_dir / "starter").unlink(missing_ok=True)
+            self._invalidate_starter_checks()
+            active = {env for env in _leased_venvs if env.is_relative_to(self.runtime_dir)}
             if not any(env.is_relative_to(cache) for env in active):
                 _discard(cache)
-            venvs = self.runtime_dir / "venvs"
             if active:
-                if venvs.is_symlink():
-                    raise ValueError("Refusing to clear a linked runtime directory")
                 # All these environments can share the same managed base interpreter.
                 for env in venvs.glob("*"):
                     if not any(leased.is_relative_to(env) for leased in active):
                         _discard(env)
             else:
                 _discard(venvs)
-                _discard(self.runtime_dir / "python")
+                _discard(python)
         return self.status()
 
-    def status(self) -> RuntimeStatus:
+    def _invalidate_starter_checks(self) -> None:
+        # A probe already running against the old installation must not republish its result.
+        with _STARTER_CHECK_LOCK:
+            for checks in (_STARTER_CHECK_CACHE, _PENDING_CHECKS):
+                for key in tuple(checks):
+                    if Path(key[1]).parent == self.runtime_dir / "venvs":
+                        del checks[key]
+
+    def _probe_starter(self, env: Path) -> _StarterCheck:
+        with tempfile.TemporaryDirectory(dir=self._dir("staging")) as directory:
+            work = Path(directory)
+            script = work / "verify.py"
+            script.write_text(_STARTER_PROBE, encoding="utf-8")
+            result = self.run_python(
+                script_path=script, work_dir=work, input_dirs=[], lock_venv=env, timeout_seconds=90,
+            )
+        if result.ok and result.canary_ok and result.stdout.strip() == "✓":
+            return _StarterCheck(True)
+        if not result.error or result.error == "command_failed":
+            detail = "starter: Confined Python could not verify its environment or imports."
+        else:
+            detail = redact_host_paths(
+                result.failure_detail("starter"), work, self.runtime_dir, venv=env,
+            )
+        return _StarterCheck(
+            False, detail,
+            containment_ok=result.error not in {"containment_unavailable", "containment_breach"},
+            cacheable=result.failure_errno is None
+            and result.error not in {"timeout", "cancelled", "memory_limit"},
+        )
+
+    def _shared_probe(self, env: Path, key: _CheckKey, force: bool) -> _StarterCheck:
+        with _STARTER_CHECK_LOCK:
+            if not force and key in _STARTER_CHECK_CACHE:
+                return _STARTER_CHECK_CACHE[key]
+            pending = _PENDING_CHECKS.get(key)
+            if pending is None:
+                # Retain only the current identity for this environment.
+                for old in tuple(_STARTER_CHECK_CACHE):
+                    if old[1] == key[1]:
+                        del _STARTER_CHECK_CACHE[old]
+                owner = _PENDING_CHECKS[key] = _PendingCheck()
+        if pending is not None:
+            # Coalesce fast concurrent reads, but only wait one polling interval for a cold start.
+            if pending.ready.wait(0.05) and pending.result is not None:
+                return pending.result
+            return _StarterCheck(False, "starter: Verification in progress.", cacheable=False)
+        try:
+            owner.result = self._probe_starter(env)
+        finally:
+            with _STARTER_CHECK_LOCK:
+                if _PENDING_CHECKS.get(key) is owner:
+                    del _PENDING_CHECKS[key]
+                    if owner.result is not None and owner.result.cacheable:
+                        _STARTER_CHECK_CACHE[key] = owner.result
+                else:
+                    owner.result = _StarterCheck(False, "starter: The installation changed.")
+                owner.ready.set()
+        return owner.result
+
+    def _starter_check(self, *, force: bool) -> _StarterCheck:
+        try:
+            with self._lease_venv(None) as env:
+                self._runner()
+                python, _, base_python, _ = self._interpreter(env)
+                identity = _starter_identity(env, python, base_python)
+                return self._shared_probe(env, (self._runner_sha256, str(env), identity), force)
+        except (OSError, RuntimeError, ValueError):
+            logger.exception("Could not verify the Python starter pack")
+            return _StarterCheck(False, "starter: Could not verify the Python starter pack.")
+
+    def verify_starter(self, *, force: bool = False) -> tuple[bool, str]:
+        """Share one confined probe per runner and sealed starter across requests."""
+        check = self._starter_check(force=force)
+        return check.ok, check.detail
+
+    def status(self, *, verify: bool = False) -> RuntimeStatus:
         runner = self.runner_path
         check = self.selftest()
-        starter = self._starter()
-        size = sum(
-            path.stat().st_size
-            for path in self.runtime_dir.rglob("*")
-            if not path.is_symlink() and path.is_file()
+        runner_available = bool(
+            runner and runner.is_file() and os.access(runner, os.X_OK)
+            and check.containment_mode != "unavailable"
         )
+        contained = runner_available and check.ok and check.canary_ok
+        starter_check = _StarterCheck(False, "Set up the Python starter pack to run tools.")
+        try:
+            starter = self._starter()
+        except (OSError, RuntimeError, ValueError):
+            logger.exception("Could not read the Python starter pack")
+            starter = None
+            starter_check = _StarterCheck(False, "starter: Could not read the Python starter pack.")
+        if contained and starter is not None:
+            starter_check = self._starter_check(force=verify)
+        elif verify:
+            self._invalidate_starter_checks()
+        detail = starter_check.detail if contained else check.failure_detail("selftest")
+        size = 0
+        for directory, files in _walk(self.runtime_dir):
+            for name in files:
+                # Temporary files can disappear during a concurrent install or probe.
+                with suppress(OSError):
+                    info = (directory / name).lstat()
+                    if stat.S_ISREG(info.st_mode):
+                        size += info.st_size
         return RuntimeStatus(
-            available=check.ok and starter is not None,
+            available=contained and starter_check.ok,
             runner_path=str(runner) if runner else None,
-            runner_available=check.containment_mode != "unavailable",
+            runner_available=runner_available,
             uv_path=str(self.uv_path) if self.uv_path else None,
             python_path=str(starter / _BIN) if starter else None,
             runtime_dir=str(self.runtime_dir),
             starter_ready=starter is not None,
             starter_packages=STARTER_PACKAGES,
             containment_mode=check.containment_mode,
-            containment_ok=check.ok and check.canary_ok,
-            detail=check.containment_detail
-            or check.error
-            or ("" if starter else "Set up the Python starter pack to run tools."),
+            containment_ok=contained and starter_check.containment_ok,
+            detail=redact_host_paths(detail or check.containment_detail, self.runtime_dir, runner),
             disk_bytes=size,
         )
 
@@ -816,6 +1039,7 @@ class RuntimeManager:
                 spec = RunnerSpec(executable=str(runner), args=(), work_dir=work)
                 return self._invoke(spec, selftest=True)
         except (RuntimeError, OSError, ValueError) as exc:
+            logger.exception("Containment runner self-test failed")
             return RunnerOutcome(
                 False,
                 -1,
@@ -826,8 +1050,9 @@ class RuntimeManager:
                 "",
                 False,
                 "unavailable",
-                str(exc),
-                "containment_unavailable",
+                "selftest: Could not verify the containment runner.",
+                "containment_unavailable", failure_stage="selftest",
+                failure_errno=getattr(exc, "errno", None),
             )
 
     def _runner(self) -> Path:
@@ -927,19 +1152,11 @@ class RuntimeManager:
     ) -> RunnerOutcome:
         return self._invoke(spec, stop_event=stop_event)
 
-    def _interpreter(self, env: Path) -> tuple[Path, Path, str]:
+    def _interpreter(self, env: Path) -> tuple[Path, Path, Path, str]:
         python = env / _BIN
-        config = env / "pyvenv.cfg"
-        if not python.is_file() or not config.is_file() or config.is_symlink():
+        if not python.is_file():
             raise RuntimeError("Python environment unavailable")
-        fields = {}
-        for line in config.read_text(encoding="utf-8").splitlines():
-            key, sep, value = line.partition("=")
-            if sep:
-                key = key.strip().lower()
-                if key in fields:
-                    raise RuntimeError("Duplicate Python environment setting")
-                fields[key] = value.strip()
+        fields = _venv_config(env)
         python_version = fields.get("version_info", fields.get("version", ""))
         if not python_version.startswith("3.12."):
             raise RuntimeError("Tools require CPython 3.12")
@@ -963,7 +1180,7 @@ class RuntimeManager:
             or (executable != expected.resolve() and not (_WINDOWS and executable == python))
         ):
             raise RuntimeError("Untrusted Python environment home or interpreter")
-        return python, base, python_version
+        return python, base, expected.resolve(), python_version
 
     def run_python(
         self,
@@ -977,7 +1194,7 @@ class RuntimeManager:
     ) -> RunnerOutcome:
         self._runner()
         with self._lease_venv(lock_venv) as env:
-            python, base, self._python_version = self._interpreter(env)
+            python, base, _, self._python_version = self._interpreter(env)
             work = work_dir.resolve()
             inputs = tuple(p.resolve() for p in input_dirs)
             if any(work.is_relative_to(v) or v.is_relative_to(work) for v in self.vault_paths):
@@ -989,12 +1206,13 @@ class RuntimeManager:
             return self.run_confined(
                 RunnerSpec(
                     executable=str(python),
-                    args=("-I", str(script)),
+                    args=("-I", "-X", "utf8", "-B", str(script)),
                     work_dir=str(work),
                     input_dirs=tuple(map(str, inputs)),
                     runtime_dirs=(str(env), str(base)),
                     timeout_seconds=timeout_seconds,
                     allow_network=False,
+                    extra_env={"MPLBACKEND": "Agg"},
                 ),
                 stop_event=stop_event,
             )

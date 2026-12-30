@@ -1,6 +1,6 @@
 import type { McpServerOut, ToolRuntimeStatusOut } from "@gunther/contracts";
 import { open } from "@tauri-apps/plugin-dialog";
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AnswerStoppedError, AnswerStreamError } from "../api";
@@ -19,6 +19,10 @@ const ready: ToolRuntimeStatusOut = {
   diskBytes: 2 * 1024 * 1024, pythonPath: "/runtime/bin/python", detail: "",
 };
 const empty = { ...ready, available: false, starterReady: false, pythonPath: null, diskBytes: 0 };
+const failedCheck = {
+  ...ready, available: false, runnerAvailable: true, containmentMode: "seatbelt", containmentOk: false, uvPath: null,
+  detail: "pre_exec:setrlimit(RLIMIT_NOFILE): Invalid argument (os error 22)",
+};
 const server: McpServerOut = {
   id: "s1", name: "Reference tools", transport: "stdio", command: ["/bin/tool", "private-argument"],
   enabled: false, envKeys: ["DEMO_KEY"], pinnedSchemaDigest: "pin", lastCheckedAt: null, createdAt: "",
@@ -33,6 +37,12 @@ const setup = () => {
   return user;
 };
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
 beforeEach(() => {
   routes.clear();
   requests.length = 0;
@@ -43,7 +53,7 @@ beforeEach(() => {
     const key = `${init.method ?? "GET"} ${url.slice(url.indexOf("/api/") + 4)}`;
     requests.push({ key, url, body: init.body && JSON.parse(String(init.body)), headers: new Headers(init.headers), signal: init.signal });
     if (!routes.has(key)) throw new Error(`Unexpected request ${key}`);
-    const result = routes.get(key);
+    const result = await routes.get(key);
     return result instanceof Response ? result : Response.json(result);
   }));
 });
@@ -104,17 +114,129 @@ describe("Tools settings", () => {
     expect(open).not.toHaveBeenCalled();
   });
 
-  it("shows a failed containment check and retries an independent failed list", async () => {
-    routes.set("GET /tools/runtime", { ...empty, runnerAvailable: false, containmentOk: false, detail: "Runner missing" });
+  it("shows a missing runner and retries an independent failed list", async () => {
+    routes.set("GET /tools/runtime", {
+      ...empty, runnerPath: null, runnerAvailable: false, containmentMode: "unavailable", containmentOk: false, detail: "Runner missing",
+    });
     routes.set("GET /tools/skills", new Response(null, { status: 503 }));
     const user = setup();
     expect(await screen.findByText("Unavailable — Tools disabled")).toBeVisible();
+    expect(screen.getByText("Runner unavailable")).toBeVisible();
     expect(screen.getByText("Runner missing")).toBeVisible();
     expect(screen.getByRole("alert")).toHaveTextContent("Could not load skills");
     expect(button("Add MCP server")).toBeEnabled();
     routes.set("GET /tools/skills", []);
     await user.click(button("Retry"));
     expect(await screen.findByText("No skills available.")).toBeVisible();
+  });
+
+  it("shows an unavailable runner when a binary has a path but failed verification", async () => {
+    const detail = "validate: Runner checksum mismatch";
+    routes.set("GET /tools/runtime", {
+      ...ready, available: false, runnerAvailable: false, containmentMode: "unavailable", containmentOk: false, detail,
+    });
+    setup();
+    expect(await screen.findByText("Runner unavailable")).toBeVisible();
+    expect(screen.getByText(detail)).toBeVisible();
+    expect(screen.getByText("Unavailable — Tools disabled")).toHaveClass("is-error");
+    expect(screen.queryByText("Runner installed — sandbox check failed")).toBeNull();
+  });
+
+  it("shows the failed sandbox stage for an installed runner and keeps setup details visible", async () => {
+    routes.set("GET /tools/runtime?verify=true", failedCheck);
+    const user = setup();
+    await user.click(await screen.findByRole("button", { name: "Verify" }));
+    expect(await screen.findByText("Runner installed — sandbox check failed")).toBeVisible();
+    expect(screen.getByText("Unavailable — Tools disabled")).toHaveClass("is-error");
+    expect(screen.getByText(failedCheck.detail)).toBeVisible();
+    expect(screen.getByText("/runtime/bin/python")).toBeVisible();
+    expect(screen.getByText("Install uv to set up or import Python packages.")).toBeVisible();
+    expect(notify).toHaveBeenCalledWith(failedCheck.detail);
+  });
+
+  it("attributes a failed Python probe only to the installed starter pack", async () => {
+    const detail = "starter: Python package import failed";
+    routes.set("GET /tools/runtime", { ...ready, available: false, detail });
+    setup();
+    const sandbox = within((await screen.findByText("Sandbox ready")).closest<HTMLElement>(".setting-row")!);
+    expect(sandbox.getByText(ready.containmentMode)).toHaveClass("is-configured");
+    expect(sandbox.queryByText(detail)).toBeNull();
+    expect(sandbox.queryByText("Unavailable — Tools disabled")).toBeNull();
+    const starter = within(screen.getByText("Starter pack check failed").closest<HTMLElement>(".setting-row")!);
+    expect(starter.getByText("Unavailable — Tools disabled")).toHaveClass("is-error");
+    expect(starter.getByText(detail)).toBeVisible();
+    expect(starter.getByText("numpy, pandas")).toBeVisible();
+    expect(starter.getByText("2.0 MB on disk")).toBeVisible();
+    expect(screen.queryByText("Starter pack ready")).toBeNull();
+  });
+
+  it("confirms sandbox verification and prompts for setup when the starter pack is missing", async () => {
+    routes.set("GET /tools/runtime?verify=true", { ...empty, detail: "Set up the Python starter pack to run tools." });
+    const user = setup();
+    await user.click(await screen.findByRole("button", { name: "Verify" }));
+    expect(await screen.findByText("Starter pack not installed")).toBeVisible();
+    expect(screen.getByText("Sandbox ready")).toBeVisible();
+    expect(notify).toHaveBeenCalledWith("Sandbox verified. Set up the Python starter pack to run tools.");
+  });
+
+  it("verifies on demand after a failure and broadcasts the updated runtime", async () => {
+    routes.set("GET /tools/runtime", failedCheck);
+    const check = deferred<ToolRuntimeStatusOut>();
+    routes.set("GET /tools/runtime?verify=true", check.promise);
+    const getRuntime = vi.spyOn(toolsApi, "getRuntime");
+    const user = setup();
+    expect(await screen.findByText("Runner installed — sandbox check failed")).toBeVisible();
+    expect(getRuntime).toHaveBeenCalledWith();
+    const updated = vi.fn();
+    window.addEventListener("gunther:tools-runtime-updated", updated, { once: true });
+    await user.click(button("Verify"));
+    expect(getRuntime).toHaveBeenLastCalledWith(true);
+    expect(requests.at(-1)?.key).toBe("GET /tools/runtime?verify=true");
+    expect(button("Verify")).toBeDisabled();
+    expect(screen.getByText("Verifying the sandbox…")).toBeVisible();
+    expect(updated).not.toHaveBeenCalled();
+    check.resolve(ready);
+    expect(await screen.findByText("Sandbox ready")).toBeVisible();
+    expect(screen.getByText(ready.containmentMode)).toHaveClass("is-configured");
+    expect(screen.queryByText(failedCheck.detail)).toBeNull();
+    expect(button("Verify")).toBeEnabled();
+    expect(updated).toHaveBeenCalledOnce();
+    expect(notify).toHaveBeenCalledWith("Sandbox and Python verified.");
+  });
+
+  it("locks runtime actions while picking a pack and imports the selected archive", async () => {
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    const archive = deferred<string | null>();
+    vi.mocked(open).mockReturnValueOnce(archive.promise);
+    routes.set("GET /tools/runtime", { ...empty, diskBytes: 1024 });
+    routes.set("POST /tools/runtime/setup", ready);
+    const user = setup();
+    await user.click(await screen.findByRole("button", { name: "Import offline pack…" }));
+    for (const name of ["Set up Python", "Import offline pack…", "Verify", "Clear cache"]) {
+      expect(button(name)).toBeDisabled();
+    }
+    await user.click(button("Verify"));
+    expect(requests.some(({ key }) => key === "GET /tools/runtime?verify=true")).toBe(false);
+    archive.resolve("/offline.zip");
+    expect(await screen.findByText("Starter pack ready")).toBeVisible();
+    expect(requests.at(-1)).toMatchObject({ key: "POST /tools/runtime/setup", body: { offlineArchive: "/offline.zip" } });
+    expect(button("Verify")).toBeEnabled();
+  });
+
+  it("locks folder changes until the native folder picker is dismissed", async () => {
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    const folder = deferred<string | null>();
+    vi.mocked(open).mockReturnValueOnce(folder.promise);
+    routes.set("GET /tools/folders", [{ id: "f", alias: "Tables", rootPath: "/data", readOnly: true }]);
+    const user = setup();
+    const authorize = await screen.findByRole("button", { name: "Authorize folder…" });
+    await user.click(authorize);
+    expect(authorize).toBeDisabled();
+    expect(button("Remove Tables")).toBeDisabled();
+    folder.resolve(null);
+    await waitFor(() => expect(authorize).toBeEnabled());
+    expect(button("Remove Tables")).toBeEnabled();
+    expect(screen.queryByLabelText("Folder path")).toBeNull();
   });
 
   it("uses native pickers, honors cancellation and binds folder access to the picked path", async () => {
@@ -158,6 +280,21 @@ describe("Tools settings", () => {
     await user.click(button("Save command"));
     expect(requests.at(-1)?.body).toMatchObject({ name: "Report", executablePath: "/my tools/report",
       argvTemplate: [{ type: "literal", value: "--output" }, { type: "output_file", name: "result" }] });
+  });
+
+  it("discloses local MCP access and identifies each server's transport", async () => {
+    routes.set("GET /tools/mcp", [server, {
+      ...server, id: "s2", name: "Web tools", transport: "http", command: [], url: "https://example.org/mcp",
+    }]);
+    setup();
+    const servers = within(screen.getByRole("region", { name: "MCP servers" }));
+    expect(servers.getByText(/Local stdio servers run unsandboxed with your user and network access/)).toBeVisible();
+    const local = within((await servers.findByText(server.name)).closest<HTMLElement>(".setting-row")!);
+    const remote = within(servers.getByText("Web tools").closest<HTMLElement>(".setting-row")!);
+    expect(local.getByText("stdio")).toBeVisible();
+    expect(local.getByText("Local process · unsandboxed")).toBeVisible();
+    expect(remote.getByText("Streamable HTTP")).toBeVisible();
+    expect(remote.getByText("HTTPS endpoint")).toBeVisible();
   });
 
   it("toggles and tests a server, flags schema drift and never renders sensitive output", async () => {

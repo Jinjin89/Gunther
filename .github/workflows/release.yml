@@ -45,13 +45,17 @@ jobs:
           - name: macOS (Apple Silicon)
             os: macos-latest
             assets: dmg/*.dmg
+            packaged_runner: apps/desktop/src-tauri/target/release/bundle/macos/Gunther.app/Contents/Helpers/GuntherBackend.app/Contents/MacOS/gunther-runner
+          # Windows and Linux installers include the frozen backend directory as a resource.
           - name: Windows
             os: windows-latest
             assets: nsis/*-setup.exe msi/*.msi
+            packaged_runner: apps/backend/.pyinstaller/dist/gunther-backend/_internal/gunther-runner.exe
           # The oldest supported runner, so the AppImage runs on older glibc.
           - name: Linux
             os: ubuntu-22.04
             assets: appimage/*.AppImage deb/*.deb
+            packaged_runner: apps/backend/.pyinstaller/dist/gunther-backend/_internal/gunther-runner
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     defaults:
@@ -138,6 +142,39 @@ jobs:
           NO_STRIP: "true"
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: node scripts/build-desktop.mjs --verbose
+
+      - name: Verify the packaged containment runner
+        env:
+          GUNTHER_DESKTOP_SIDECAR: "1"
+          GUNTHER_RUNNER_PATH: ${{ github.workspace }}/${{ matrix.packaged_runner }}
+        run: |
+          test -f "$GUNTHER_RUNNER_PATH"
+          test -s "$GUNTHER_RUNNER_PATH"
+          test -x "$GUNTHER_RUNNER_PATH"
+          uv run --frozen --directory apps/backend python - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          from gunther.actions_runtime import _verify_packaged_binary
+
+          sys.frozen = True
+          runner = Path(os.environ["GUNTHER_RUNNER_PATH"])
+          _verify_packaged_binary(runner)
+          uv = runner.with_name("uv" + runner.suffix)
+          manifests = runner.parent.with_name("Resources") if runner.parent.name == "MacOS" else runner.parent
+          if os.path.lexists(uv) or os.path.lexists(manifests / "uv-manifest.json"):
+              _verify_packaged_binary(uv)
+          PY
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            # Ubuntu 22.04 may lack Landlock ABI 3. Quality runs the live checks on 24.04.
+            cargo test --locked --manifest-path tools/gunther-runner/Cargo.toml
+            "$GUNTHER_RUNNER_PATH" --invalid-flag | jq -e -s 'length == 1 and .[0].error == "invalid_arguments"'
+          else
+            uv run --frozen --project apps/backend pytest -q \
+              apps/backend/tests/test_actions_runtime.py::test_selftest \
+              apps/backend/tests/test_actions_runtime.py::test_confined_python_smoke
+          fi
 
       - name: Attach the installer to the draft release
         env:

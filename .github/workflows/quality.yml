@@ -57,7 +57,8 @@ jobs:
           node-version: 22
           cache: npm
           package-manager-cache: false
-      - uses: astral-sh/setup-uv@v9.0.0
+      - &backend_uv
+        uses: astral-sh/setup-uv@v9.0.0
         with:
           enable-cache: true
           cache-local-path: ${{ github.workspace }}/.uv-cache
@@ -73,30 +74,54 @@ jobs:
           node --check scripts/smoke_desktop_ui.mjs
           node --test scripts/build-step.test.mjs scripts/parser-inputs.test.mjs
 
+  containment-runner:
+    name: Containment runner (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - *backend_uv
+      - uses: dtolnay/rust-toolchain@stable
+      - &runner_cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/gunther-runner
+      - &check_runner
+        name: Build and verify the containment runner
+        shell: bash
+        env:
+          GUNTHER_DESKTOP_SIDECAR: "1"
+        run: |
+          cargo build --locked --release --manifest-path tools/gunther-runner/Cargo.toml
+          cargo test --locked --manifest-path tools/gunther-runner/Cargo.toml
+          runner="$PWD/tools/gunther-runner/target/release/gunther-runner"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            runner="$(cygpath -m "$runner.exe")"
+          fi
+          test -x "$runner"
+          export GUNTHER_RUNNER_PATH="$runner"
+          uv run --frozen --project apps/backend pytest -q \
+            apps/backend/tests/test_actions_runtime.py::test_selftest \
+            apps/backend/tests/test_actions_runtime.py::test_confined_python_smoke
+
   backend-tests:
     name: Backend tests and Linux containment runner
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v9.0.0
-        with:
-          enable-cache: true
-          cache-local-path: ${{ github.workspace }}/.uv-cache
-          cache-dependency-glob: "apps/backend/uv.lock"
-          python-version: "3.12"
+      - *backend_uv
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: tools/gunther-runner
-      - name: Build and verify Linux containment runner
+      - *runner_cache
+      - name: Report Linux containment support
         run: |
-          set -eu
           uname -r
           cat /sys/kernel/security/lsm 2>/dev/null || true
-          cargo build --locked --release --manifest-path tools/gunther-runner/Cargo.toml
-          cargo test --locked --manifest-path tools/gunther-runner/Cargo.toml
-          env GUNTHER_DESKTOP_SIDECAR=1 UV_CACHE_DIR=.uv-cache uv run --frozen --project apps/backend pytest -q apps/backend/tests/test_actions_runtime.py::test_selftest
+      - *check_runner
       - name: Run backend test suite
         run: env GUNTHER_DESKTOP_SIDECAR=1 UV_CACHE_DIR=.uv-cache uv run --frozen --project apps/backend pytest -q apps/backend
 
@@ -155,12 +180,7 @@ jobs:
           node-version: 22
           cache: npm
           package-manager-cache: false
-      - uses: astral-sh/setup-uv@v9.0.0
-        with:
-          enable-cache: true
-          cache-local-path: ${{ github.workspace }}/.uv-cache
-          cache-dependency-glob: "apps/backend/uv.lock"
-          python-version: "3.12"
+      - *backend_uv
       - name: Install JavaScript dependencies exactly
         run: npm ci
       - name: Sync backend environment
@@ -212,12 +232,7 @@ jobs:
           node-version: 22
           cache: npm
           package-manager-cache: false
-      - uses: astral-sh/setup-uv@v9.0.0
-        with:
-          enable-cache: true
-          cache-local-path: ${{ github.workspace }}/.uv-cache
-          cache-dependency-glob: "apps/backend/uv.lock"
-          python-version: "3.12"
+      - *backend_uv
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -248,3 +263,30 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.device.audio-input' /tmp/gunther-entitlements.plist)" = "true"
           /usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$app/Contents/Info.plist" >/dev/null
           test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")" = "11.0"
+      - name: Verify the packaged macOS containment runner
+        shell: bash
+        env:
+          GUNTHER_DESKTOP_SIDECAR: "1"
+          GUNTHER_RUNNER_PATH: ${{ github.workspace }}/apps/desktop/src-tauri/target/release/bundle/macos/Gunther.app/Contents/Helpers/GuntherBackend.app/Contents/MacOS/gunther-runner
+        run: |
+          test -f "$GUNTHER_RUNNER_PATH"
+          test -s "$GUNTHER_RUNNER_PATH"
+          test -x "$GUNTHER_RUNNER_PATH"
+          uv run --frozen --directory apps/backend python - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          from gunther.actions_runtime import _verify_packaged_binary
+
+          sys.frozen = True
+          runner = Path(os.environ["GUNTHER_RUNNER_PATH"])
+          _verify_packaged_binary(runner)
+          uv = runner.with_name("uv" + runner.suffix)
+          manifests = runner.parent.with_name("Resources") if runner.parent.name == "MacOS" else runner.parent
+          if os.path.lexists(uv) or os.path.lexists(manifests / "uv-manifest.json"):
+              _verify_packaged_binary(uv)
+          PY
+          uv run --frozen --project apps/backend pytest -q \
+            apps/backend/tests/test_actions_runtime.py::test_selftest \
+            apps/backend/tests/test_actions_runtime.py::test_confined_python_smoke

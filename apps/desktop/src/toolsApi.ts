@@ -44,7 +44,7 @@ async function remove(path: string): Promise<void> {
 const runPath = (id: string) => `/tools/runs/${segment(id)}`;
 
 export const toolsApi = {
-  getRuntime: () => json<ToolRuntimeStatusOut>("/tools/runtime"),
+  getRuntime: (verify?: boolean) => json<ToolRuntimeStatusOut>(verify ? "/tools/runtime?verify=true" : "/tools/runtime"),
   setupRuntime: (offlineArchivePath?: string) =>
     json<ToolRuntimeStatusOut>("/tools/runtime/setup", "POST", { offlineArchive: offlineArchivePath }),
   clearRuntimeCache: () => json<ToolRuntimeStatusOut>("/tools/runtime/clear-cache", "POST"),

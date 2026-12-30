@@ -17,6 +17,22 @@ Ask shows a missing model or key when it has no usable choice. Outputs resolves 
 
 Services configures Tavily web search and capture summaries, including whether summaries may use photos. Test connection checks the current form values. Provider and service keys stay in the private settings file. The UI sees masked state. Paired phones can list allowed models and use their roles. Provider edits and diagnostics require desktop ownership.
 
+## Tools
+
+Open **Settings → Tools** and choose **Set up Python** to install a private Python 3.12 runtime and pinned starter packages with uv. To install from a local archive, choose **Import offline pack…**. Python is ready once the sandbox self-test passes and the installed starter pack passes a smoke test inside the sandbox. Gunther caches the smoke test result. Choose **Verify** to rerun both checks and see the stage and reason for any failure.
+
+Python scripts and approved commands run offline through `gunther-runner` with a clean environment, read-only inputs and a writable work folder. On macOS and Linux, each script or registered command runs in a single process with no child processes, while libraries such as NumPy and OpenBLAS can still use multiple threads.
+
+The vault stays outside the sandbox. Before each launch, a canary process checks that protected reads and writes, input changes and network connections in either direction are blocked, and that the work folder is writable. If verification fails, the tool cannot start.
+
+| Platform | Isolation and memory limits |
+| --- | --- |
+| macOS | Apple Seatbelt and a physical footprint limit |
+| Linux | Landlock ABI v3 or later and seccomp, with a resident set size (RSS) limit |
+| Windows | Less Privileged AppContainer (LPAC) and Job Objects for memory and process limits |
+
+**Only test or enable `stdio` MCP servers you trust.** Testing or using one starts an unsandboxed local process with your account’s file permissions and network access.
+
 ## Transcription
 
 Add a SenseVoice, Qwen, OpenAI or compatible transcription provider. Choose a model and language for Recording and Dictation independently. SenseVoice uses a configured local service. Qwen can use a live WebSocket task or the short-audio request supported by its selected provider. Compatible HTTP providers receive audio pieces. Desktop live dictation requests streaming for its own session.

@@ -4,6 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import os
+import re
+import subprocess
+import sys
 import sysconfig
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -18,6 +23,7 @@ from packaging.utils import canonicalize_name
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from gunther.actions_runtime import redact_host_paths
 from gunther.actions_store import canonical_digest, parse_source_origin
 from gunther.ask_transcript import TranscriptDeps
 from gunther.database import session_scope
@@ -45,6 +51,8 @@ from gunther.tools.staging import (
 )
 from gunther.tools.web_tool import load_page
 from gunther.web_capture import normalize_web_url, publish_staged_web_page
+
+logger = logging.getLogger(__name__)
 
 # Pin uv's default index so both approval stages describe the actual lookup.
 _PACKAGE_INDEX_URL = "https://pypi.org/simple"
@@ -329,6 +337,27 @@ def snapshot_inputs(ctx, run_id, *, artifact_ids: list[str] | None = None):
     return manifest, pins
 
 
+def _link_inputs(link: Path, target: Path) -> None:
+    root = link.parent.parent
+    if target.resolve(strict=True).parent != root or not target.is_dir():
+        raise ValueError("Staged inputs must be inside the temporary run directory")
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError:
+        if sys.platform != "win32":
+            raise
+        # Standard accounts can create junctions without Developer Mode. Pass only the
+        # fixed scratch names to cmd, keeping the host's temporary path out of its parser.
+        cmd = Path(os.environ["SYSTEMROOT"]) / "System32" / "cmd.exe"
+        try:
+            subprocess.run(
+                [cmd, "/d", "/c", "mklink", "/J", str(link.relative_to(root)), target.name],
+                cwd=root, check=True, capture_output=True, stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise RuntimeError("Could not link the staged inputs.") from exc
+
+
 @contextmanager
 def guest_directory(ctx, run_id, pins):
     """Only this disposable working directory is writable by a guest."""
@@ -340,8 +369,15 @@ def guest_directory(ctx, run_id, pins):
         copy_inputs(ctx.runs_dir / safe_name(run_id) / "inputs", inputs, expected=pins)
         # A scratch-only directory alias gives the code the documented relative
         # path. The files are independent copies under a read-only runner grant.
-        (work / "inputs").symlink_to(inputs, target_is_directory=True)
-        yield work, inputs
+        link = work / "inputs"
+        try:
+            _link_inputs(link, inputs)
+            yield work, inputs
+        finally:
+            if link.is_junction():
+                link.rmdir()
+            elif link.is_symlink():
+                link.unlink()
 
 
 def _read_log(work, pins):
@@ -374,7 +410,9 @@ def _load_run(ctx, run_id):
 
 def fail_run(ctx, run_id, exc):
     status = "stopped" if ctx.stop_event and ctx.stop_event.is_set() else "failed"
-    detail = str(exc)[:2000]
+    detail = redact_host_paths(
+        str(exc), ctx.work_root, getattr(ctx.runtime, "runtime_dir", None),
+    )[:2000]
     receipt = {"run_id": run_id, "status": status, "stderr_excerpt": detail}
     ctx.update_run(run_id, status=status, stderr_excerpt=detail, receipt=receipt)
     return ToolResult(receipt=receipt, error=detail or "Could not complete the run")
@@ -439,7 +477,33 @@ def result_from_run(run):
 STDOUT_EXCERPT_CHARS = 16_000
 
 
-def finish_run(ctx, run_id, work, outcome, **extra):
+def _run_error(outcome, stderr: str) -> str:
+    """Only a guest command failure has a traceback suitable for the model."""
+    if outcome.error == "memory_limit":
+        return "The script exceeded the memory limit."
+    if outcome.error == "timeout" or outcome.timed_out:
+        return "The script timed out."
+    if outcome.error == "cancelled":
+        return "The run was stopped."
+    if outcome.error == "invalid_arguments":
+        detail = getattr(outcome, "containment_detail", "") or outcome.stderr
+        logger.warning("Invalid containment request: %s", detail)
+        return "The run request was invalid."
+    if outcome.error in {"containment_unavailable", "containment_breach", "launch_failed"}:
+        stage = getattr(outcome, "failure_stage", None)
+        launch = outcome.error == "launch_failed"
+        if isinstance(stage, str) and re.fullmatch(r"[A-Za-z0-9_():]+", stage):
+            action = "launch" if launch else "check"
+            return f"Sandbox {action} failed ({stage})."
+        return "The script could not be started." if launch else "The sandbox check failed."
+    if outcome.error == "command_failed":
+        return stderr or outcome.error
+    if outcome.killed:
+        return "The run was stopped."
+    return "Execution blocked"
+
+
+def finish_run(ctx, run_id, work, outcome, *, lock_venv: Path | None = None, **extra):
     ok = (
         outcome.ok
         and outcome.canary_ok
@@ -465,10 +529,17 @@ def finish_run(ctx, run_id, work, outcome, **extra):
             "artifact_id": artifact_id, "name": card["name"], "sha256": card["sha256"],
             "bytes": card["sizeBytes"], "preview": preview,
         })
-    status = "completed" if ok else "stopped" if outcome.killed else "failed"
-    stderr = outcome.stderr[-4000:]
+    status = "completed"
+    manager = ctx.manager()
+    stderr = redact_host_paths(
+        outcome.stderr, work, getattr(manager, "runtime_dir", None), venv=lock_venv,
+    )[-4000:]
     if not ok:
-        stderr = outcome.error or stderr or outcome.containment_detail or "Execution blocked"
+        stopped = outcome.error == "cancelled" or (
+            outcome.killed and not outcome.error and not outcome.timed_out
+        )
+        status = "stopped" if stopped else "failed"
+        stderr = _run_error(outcome, stderr)
     if "input_deps" not in extra:
         run = _load_run(ctx, run_id)
         args = json.loads(run.args_json or "{}")
@@ -486,7 +557,7 @@ def finish_run(ctx, run_id, work, outcome, **extra):
         "stdout_excerpt": excerpt,
         "stdout_truncated": len(outcome.stdout) > len(excerpt) or digest != _sha(excerpt),
         "stdout_sha256": digest,
-        "tool_version": ctx.manager().tool_version_info(),
+        "tool_version": manager.tool_version_info(),
         "stderr_excerpt": stderr,
         "exit_code": outcome.exit_code,
         "containment": outcome.containment_mode,
@@ -560,6 +631,7 @@ def _execute(ctx, run, plan):
             run.id,
             work,
             outcome,
+            lock_venv=venv,
             tool_name=run.tool_name,
             inputs_read=reads, input_deps=deps,
             input_artifacts=[item for item in manifest if "artifact_id" in item],

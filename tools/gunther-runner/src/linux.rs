@@ -2,7 +2,7 @@ use crate::spec::{invalid, RunSpec};
 use std::{
     env,
     ffi::CString,
-    io,
+    fs, io,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::ffi::OsStrExt,
@@ -41,6 +41,42 @@ pub fn init() -> io::Result<()> {
     // Orphaned grandchildren are reaped by this supervisor.
     checked(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) }.into())?;
     Ok(())
+}
+
+pub fn memory_bytes(pid: libc::pid_t) -> io::Result<Option<u64>> {
+    let status = match fs::read(format!("/proc/{pid}/status")) {
+        Ok(data) => data,
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => {
+            return Ok(None)
+        }
+        Err(e) => return Err(e),
+    };
+    resident_bytes(&status)
+}
+
+fn resident_bytes(status: &[u8]) -> io::Result<Option<u64>> {
+    // The task name can contain arbitrary bytes. Only decode the RSS field.
+    let lines = || status.split(|&b| b == b'\n');
+    let Some(rss) = lines().find_map(|line| line.strip_prefix(b"VmRSS:")) else {
+        // An exiting task loses its address space before it becomes waitable.
+        if lines().any(|line| line.starts_with(b"State:"))
+            && !lines().any(|line| line.starts_with(b"Vm"))
+        {
+            return Ok(None);
+        }
+        return Err(io::Error::other("missing VmRSS in process status"));
+    };
+    let mut fields = std::str::from_utf8(rss)
+        .map_err(io::Error::other)?
+        .split_ascii_whitespace();
+    let bytes = fields
+        .next()
+        .and_then(|n| n.parse::<u64>().ok())
+        .and_then(|kb| kb.checked_mul(1024));
+    match (bytes, fields.next(), fields.next()) {
+        (Some(n), Some("kB"), None) => Ok(Some(n)),
+        _ => Err(io::Error::other("invalid VmRSS in process status")),
+    }
 }
 
 impl Sandbox {
@@ -82,6 +118,19 @@ impl Sandbox {
         ))?;
         checked(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0).into())?;
         checked(libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0).into())?;
+        if libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_CLEAR_ALL,
+            0,
+            0,
+            0,
+        ) < 0
+        {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINVAL) {
+                return Err(err);
+            }
+        }
         // Drop effective, permitted and inheritable capabilities, including in root CI.
         let header = [0x2008_0522_u32, 0]; // _LINUX_CAPABILITY_VERSION_3, current thread
         let capabilities = [0_u32; 6];
@@ -298,6 +347,8 @@ fn seccomp(network: bool) -> Vec<libc::sock_filter> {
     ];
     #[cfg(target_arch = "x86_64")]
     blocked.extend([
+        SYS_fork,
+        SYS_vfork,
         SYS_chmod,
         SYS_chown,
         SYS_lchown,
@@ -339,17 +390,26 @@ fn seccomp(network: bool) -> Vec<libc::sock_filter> {
         ret(SECCOMP_RET_ALLOW),
         deny,
     ]);
-    // libc can fall back to clone, whose namespace flags can be checked directly.
+    // Let libc retry clone3 with clone, whose flags we can inspect. Only
+    // threads in this process may share the supervised address space.
     bpf.extend([
         jump(SYS_clone3 as u32, 0, 1),
         ret(SECCOMP_RET_ERRNO | ENOSYS as u32),
-        jump(SYS_clone as u32, 0, 2),
+        jump(SYS_clone as u32, 0, 3),
         load(16),
+        sock_filter {
+            code: (BPF_JMP | BPF_JSET | BPF_K) as u16,
+            jt: 0,
+            jf: 2,
+            k: CLONE_THREAD as u32,
+        },
         sock_filter {
             code: (BPF_JMP | BPF_JSET | BPF_K) as u16,
             jt: 1,
             jf: 0,
             k: (CLONE_NEWUSER
+                | CLONE_NEWCGROUP
+                | CLONE_NEWTIME
                 | CLONE_NEWNS
                 | CLONE_NEWNET
                 | CLONE_NEWPID
@@ -361,4 +421,19 @@ fn seccomp(network: bool) -> Vec<libc::sock_filter> {
         deny,
     ]);
     bpf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rss_uses_physical_kib_and_handles_exiting_tasks() {
+        let live = b"Name:\t\xff\nVmSize:\t998877 kB\nVmRSS:\t42 kB\n";
+        assert_eq!(resident_bytes(live).unwrap(), Some(42 * 1024));
+        assert_eq!(resident_bytes(b"State:\tZ (zombie)\n").unwrap(), None);
+        assert!(resident_bytes(b"VmRSS: 50 MB\n").is_err());
+        assert!(resident_bytes(b"VmRSS: 18446744073709551615 kB\n").is_err());
+        assert!(resident_bytes(b"").is_err());
+    }
 }

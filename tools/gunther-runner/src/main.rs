@@ -1,6 +1,6 @@
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 mod macos;
 mod selftest;
 mod spec;
@@ -26,6 +26,15 @@ use std::{
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 const CAPTURE: usize = 64 * 1024;
 
+struct Failure {
+    stage: &'static str,
+    error: io::Error,
+}
+
+fn at(stage: &'static str) -> impl FnOnce(io::Error) -> Failure {
+    move |error| Failure { stage, error }
+}
+
 // The standalone runner is built offline. SHA-256 (FIPS 180-4, section 6.2)
 // needs only eight state words and the last partial block between pipe reads.
 struct Sha256 {
@@ -38,8 +47,8 @@ impl Sha256 {
     fn new() -> Self {
         Self {
             state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
             ],
             tail: [0; 64],
             bytes: 0,
@@ -74,7 +83,10 @@ impl Sha256 {
         let n = if used < 56 { 56 - used } else { 120 - used };
         self.update(&padding[..n]);
         self.update(&bits.to_be_bytes());
-        self.state.iter().map(|word| format!("{word:08x}")).collect()
+        self.state
+            .iter()
+            .map(|word| format!("{word:08x}"))
+            .collect()
     }
 
     fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
@@ -91,8 +103,8 @@ impl Sha256 {
             0xc67178f2,
         ];
         let mut w = [0u32; 64];
-        for (slot, chunk) in w.iter_mut().zip(block.chunks_exact(4)) {
-            *slot = u32::from_be_bytes(chunk.try_into().unwrap());
+        for (slot, chunk) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*chunk);
         }
         for i in 16..64 {
             let x = w[i - 15];
@@ -116,8 +128,7 @@ impl Sha256 {
             let sum0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let majority = (a & b) ^ (a & c) ^ (b & c);
             let t2 = sum0.wrapping_add(majority);
-            [a, b, c, d, e, f, g, h] =
-                [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g];
+            [a, b, c, d, e, f, g, h] = [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g];
         }
         for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
             *slot = slot.wrapping_add(value);
@@ -153,54 +164,140 @@ fn capture(mut pipe: impl Read, hash: bool) -> io::Result<(String, String)> {
     Ok((text, sha256))
 }
 
+fn stop_requested(out: &mut RunOutcome, deadline: Instant) -> bool {
+    if Instant::now() >= deadline {
+        out.timed_out = true;
+        out.fail("timeout", "timeout", "execution deadline reached");
+    } else if CANCELLED.load(Ordering::Acquire) {
+        out.fail("cancelled", "cancelled", "execution cancelled by caller");
+    } else {
+        return false;
+    }
+    out.killed = true;
+    true
+}
+
+trait MonitoredProcess: Sized {
+    fn poll(&mut self) -> io::Result<Option<i32>>;
+    fn memory_bytes(&self) -> io::Result<Option<u64>>;
+
+    fn job_memory_limit_hit(&self) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    // Unix reaps the process group in Drop. A Windows job can also finish
+    // between notification delivery and termination, so it confirms the kill.
+    fn finish(self, kill_requested: bool) -> bool {
+        drop(self);
+        kill_requested
+    }
+}
+
 fn execute(
     spec: &RunSpec,
     exe: &Path,
     args: &[String],
     deadline: Instant,
     out: &mut RunOutcome,
-) -> io::Result<()> {
-    if CANCELLED.load(Ordering::Acquire) || Instant::now() >= deadline {
-        out.killed = true;
-        out.timed_out = Instant::now() >= deadline;
+) -> Result<(), Failure> {
+    out.exit_code = -1;
+    if stop_requested(out, deadline) {
         return Ok(());
     }
-    let (stdout, stdout_write) = io::pipe()?;
-    let (stderr, stderr_write) = io::pipe()?;
-    let mut child = platform::spawn(spec, exe, args, stdout_write, stderr_write)?;
+    let (stdout, stdout_write) = io::pipe().map_err(at("prepare"))?;
+    let (stderr, stderr_write) = io::pipe().map_err(at("prepare"))?;
+    let child = platform::spawn(spec, exe, args, stdout_write, stderr_write)?;
+    supervise(
+        child,
+        stdout,
+        stderr,
+        spec.memory_limit_bytes(),
+        deadline,
+        out,
+    )
+}
+
+fn supervise(
+    mut child: impl MonitoredProcess,
+    stdout: io::PipeReader,
+    stderr: io::PipeReader,
+    limit: u64,
+    deadline: Instant,
+    out: &mut RunOutcome,
+) -> Result<(), Failure> {
     let stdout = thread::spawn(move || capture(stdout, true));
     let stderr = thread::spawn(move || capture(stderr, false));
     loop {
-        if let Some(code) = child.poll()? {
+        let status = match child.poll() {
+            Ok(status) => status,
+            Err(e) => {
+                out.killed = true;
+                out.failure_errno = e.raw_os_error();
+                out.fail("containment_unavailable", "wait", e);
+                break;
+            }
+        };
+        if let Some(code) = status {
             out.exit_code = code;
-            break;
         }
-        out.timed_out = Instant::now() >= deadline;
-        if out.timed_out || CANCELLED.load(Ordering::Acquire) {
-            out.killed = true;
-            out.exit_code = -1;
-            break;
+        // A job can reject an allocation and let the guest exit on its own.
+        // Drain its notifications even on exit, but never sample a reaped PID.
+        let exceeded = child.job_memory_limit_hit().and_then(|hit| {
+            if hit || status.is_some() {
+                return Ok(hit);
+            }
+            child
+                .memory_bytes()
+                .map(|bytes| bytes.is_some_and(|n| n > limit))
+        });
+        match exceeded {
+            Err(e) => {
+                out.killed = status.is_none();
+                out.failure_errno = e.raw_os_error();
+                out.fail("containment_unavailable", "memory_check", e);
+                break;
+            }
+            Ok(true) => {
+                out.killed = status.is_none();
+                out.fail(
+                    "memory_limit",
+                    "memory_limit",
+                    format!("exceeded {} MiB memory limit", limit / (1024 * 1024)),
+                );
+                break;
+            }
+            Ok(false) if status.is_some() || stop_requested(out, deadline) => break,
+            Ok(false) => {}
         }
         thread::sleep(Duration::from_millis(5));
     }
-    // Also terminate descendants of a command which exited normally.
-    drop(child);
-    (out.stdout, out.stdout_sha256) = stdout
+    out.killed = child.finish(out.killed);
+    // Join both readers even on monitor failure and preserve the first error.
+    let output = stdout
         .join()
-        .map_err(|_| io::Error::other("stdout capture failed"))??;
-    out.stderr = stderr
+        .unwrap_or_else(|_| Err(io::Error::other("stdout capture failed")))
+        .map(|captured| (out.stdout, out.stdout_sha256) = captured);
+    let errors = stderr
         .join()
-        .map_err(|_| io::Error::other("stderr capture failed"))??
-        .0;
+        .unwrap_or_else(|_| Err(io::Error::other("stderr capture failed")))
+        .map(|(text, _)| out.stderr = text);
+    if out.error.is_none() {
+        output.and(errors).map_err(at("capture"))?;
+    }
     Ok(())
 }
 
-fn run(args: &[String], out: &mut RunOutcome, start: Instant) -> io::Result<()> {
-    let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
-    let mut spec: RunSpec = serde_json::from_str(&line)?;
+fn parse_spec(line: &str) -> io::Result<RunSpec> {
+    let mut spec: RunSpec = serde_json::from_str(line)?;
     spec.validate()?;
-    platform::init()?;
+    Ok(spec)
+}
+
+fn run(args: &[String], out: &mut RunOutcome, start: Instant) -> Result<(), Failure> {
+    let mut line = String::new();
+    io::stdin().read_line(&mut line).map_err(at("validate"))?;
+    let spec = parse_spec(&line).map_err(at("validate"))?;
+    platform::init().map_err(at("init"))?;
     // A newline frames a live request, whose owner keeps stdin open until completion.
     if line.ends_with('\n') {
         thread::spawn(|| {
@@ -211,28 +308,24 @@ fn run(args: &[String], out: &mut RunOutcome, start: Instant) -> io::Result<()> 
     let deadline = start + Duration::from_secs(spec.timeout_seconds.into());
     execute(
         &spec,
-        &env::current_exe()?,
+        &env::current_exe().map_err(at("prepare"))?,
         &selftest::arguments(&spec),
         deadline,
         out,
     )?;
-    out.canary_ok = out.exit_code == 0 && !out.killed;
+    if out.error.is_none() {
+        selftest::verify(out);
+    }
     if out.canary_ok && args.is_empty() {
         execute(&spec, &spec.executable, &spec.args, deadline, out)?;
+        if out.error.is_none() && out.exit_code != 0 {
+            out.fail(
+                "command_failed",
+                "command",
+                format!("process exited with status {}", out.exit_code),
+            );
+        }
     }
-    out.error = if out.timed_out {
-        Some("timeout")
-    } else if out.killed {
-        Some("cancelled")
-    } else if !out.canary_ok {
-        Some("containment_breach")
-    } else if out.exit_code != 0 {
-        Some("command_failed")
-    } else {
-        None
-    }
-    .map(String::from);
-    out.ok = out.error.is_none();
     Ok(())
 }
 
@@ -248,19 +341,24 @@ fn main() {
         ..Default::default()
     };
     if !args.is_empty() && args != ["--selftest"] {
-        out.error = Some("invalid_arguments".into());
-    } else if let Err(err) = run(&args, &mut out, start) {
-        out.containment_detail = err.to_string();
-        out.error = Some(
-            if out.canary_ok {
-                "launch_failed"
-            } else {
-                "containment_unavailable"
-            }
-            .into(),
+        out.fail(
+            "invalid_arguments",
+            "validate",
+            "expected no arguments or --selftest",
         );
+    } else if let Err(Failure { stage, error }) = run(&args, &mut out, start) {
+        let kind = if stage == "validate" {
+            "invalid_arguments"
+        } else if out.canary_ok {
+            "launch_failed"
+        } else {
+            "containment_unavailable"
+        };
+        out.failure_errno = error.raw_os_error();
+        out.fail(kind, stage, error);
         out.exit_code = -1;
     }
+    out.ok = out.error.is_none() && out.canary_ok;
     out.wall_ms = start.elapsed().as_millis();
     println!("{}", serde_json::to_string(&out).unwrap());
 }
@@ -268,6 +366,155 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    enum Event {
+        WaitError,
+        MemoryError,
+        JobLimit(Option<i32>),
+    }
+
+    struct TestChild(Event, io::PipeWriter, io::PipeWriter);
+
+    impl MonitoredProcess for TestChild {
+        fn poll(&mut self) -> io::Result<Option<i32>> {
+            match self.0 {
+                Event::WaitError => Err(io::Error::from_raw_os_error(5)),
+                Event::MemoryError => Ok(None),
+                Event::JobLimit(status) => Ok(status),
+            }
+        }
+
+        fn memory_bytes(&self) -> io::Result<Option<u64>> {
+            assert!(matches!(self.0, Event::MemoryError));
+            Err(io::Error::from_raw_os_error(5))
+        }
+
+        fn job_memory_limit_hit(&self) -> io::Result<bool> {
+            Ok(matches!(self.0, Event::JobLimit(_)))
+        }
+    }
+
+    impl Drop for TestChild {
+        fn drop(&mut self) {
+            // These bytes are only observable if supervision waits for teardown.
+            self.1.write_all(b"partial output").unwrap();
+            self.2.write_all(b"diagnostic").unwrap();
+        }
+    }
+
+    fn supervised_outcome(event: Event) -> RunOutcome {
+        let (stdout, out_writer) = io::pipe().unwrap();
+        let (stderr, err_writer) = io::pipe().unwrap();
+        let mut out = RunOutcome {
+            canary_ok: true,
+            exit_code: -1,
+            ..Default::default()
+        };
+        let child = TestChild(event, out_writer, err_writer);
+        supervise(
+            child,
+            stdout,
+            stderr,
+            1024 * 1024,
+            Instant::now() + Duration::from_secs(1),
+            &mut out,
+        )
+        .unwrap_or_else(|e| panic!("{}: {}", e.stage, e.error));
+        out
+    }
+
+    #[test]
+    fn monitor_errors_reap_and_preserve_both_streams() {
+        for (event, stage) in [
+            (Event::WaitError, "wait"),
+            (Event::MemoryError, "memory_check"),
+        ] {
+            let out = supervised_outcome(event);
+            assert!(out.killed && !out.timed_out && out.canary_ok);
+            assert_eq!(out.error.as_deref(), Some("containment_unavailable"));
+            assert_eq!(out.failure_stage.as_deref(), Some(stage));
+            assert_eq!(out.failure_errno, Some(5));
+            assert_eq!(out.stdout, "partial output");
+            assert_eq!(
+                out.stdout_sha256,
+                capture(&b"partial output"[..], true).unwrap().1
+            );
+            assert_eq!(out.stderr, "diagnostic");
+        }
+    }
+
+    #[test]
+    fn job_memory_limit_is_reported_even_after_normal_exit() {
+        for status in [Some(0), Some(1), None] {
+            let out = supervised_outcome(Event::JobLimit(status));
+            assert_eq!(out.exit_code, status.unwrap_or(-1));
+            assert_eq!(out.killed, status.is_none());
+            assert_eq!(out.error.as_deref(), Some("memory_limit"));
+            assert_eq!(out.failure_stage.as_deref(), Some("memory_limit"));
+        }
+    }
+
+    #[test]
+    fn canary_requires_a_marker_and_a_clean_exit() {
+        for (code, stderr, failure) in [
+            (0, "gunther-canary:ok\n", None),
+            (0, "", Some("canary:wrapper_failed")),
+            (1, "gunther-canary:ok\n", Some("canary:wrapper_failed")),
+            (
+                1,
+                "gunther-canary:breach:read_secret\n",
+                Some("canary:read_secret"),
+            ),
+        ] {
+            let mut out = RunOutcome {
+                exit_code: code,
+                stderr: stderr.into(),
+                ..Default::default()
+            };
+            selftest::verify(&mut out);
+            assert_eq!(out.canary_ok, failure.is_none());
+            assert_eq!(out.failure_stage.as_deref(), failure);
+            let json = serde_json::to_value(&out).unwrap();
+            assert_eq!(json.get("failure_stage").is_some(), failure.is_some());
+            assert!(json.get("failure_errno").is_none());
+        }
+        let mut out = RunOutcome {
+            exit_code: 1,
+            stderr: format!("profile error {}\nend", "x".repeat(2048)),
+            ..Default::default()
+        };
+        selftest::verify(&mut out);
+        assert_eq!(out.error.as_deref(), Some("containment_unavailable"));
+        assert!(out
+            .containment_detail
+            .starts_with("canary:wrapper_failed: "));
+        assert!(out.containment_detail.contains("profile error"));
+        assert!(!out.containment_detail.ends_with("end"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decodes_only_complete_pre_exec_failures() {
+        let stages = [
+            "pre_exec:setsid",
+            "pre_exec:setrlimit(RLIMIT_NOFILE)",
+            "pre_exec:setrlimit(RLIMIT_CORE)",
+            "pre_exec:apply",
+        ];
+        for (i, expected) in stages.into_iter().enumerate() {
+            let mut record = [0u8; 8];
+            record[0] = (i + 1) as u8;
+            record[4..].copy_from_slice(&libc::EINVAL.to_le_bytes());
+            let failure = unix::pre_exec_failure(&record[..]).unwrap();
+            assert_eq!(failure.stage, expected);
+            assert_eq!(failure.error.raw_os_error(), Some(libc::EINVAL));
+            assert!(unix::pre_exec_failure(&record[..7]).is_none());
+            record[1] = 1;
+            assert!(unix::pre_exec_failure(&record[..]).is_none());
+        }
+        assert!(unix::pre_exec_failure(&[99, 0, 0, 0, 1, 0, 0, 0][..]).is_none());
+    }
 
     #[test]
     fn sha256_known_answers_across_read_boundaries() {

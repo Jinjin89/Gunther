@@ -20,8 +20,14 @@ from PIL import Image, PngImagePlugin
 from sqlalchemy import select
 from test_web_capture import FakeResolver, ScriptedFetcher, html_response, make_client
 
+from gunther import actions_runtime
 from gunther.actions_api import check_server, decide, register_server, undo
-from gunther.actions_runtime import ResolvedPackagePlan, RunnerOutcome, RuntimeManager
+from gunther.actions_runtime import (
+    ResolvedPackagePlan,
+    RunnerOutcome,
+    RuntimeManager,
+    RuntimeStatus,
+)
 from gunther.actions_store import ActionsStore, canonical_digest
 from gunther.asset_service import AssetService
 from gunther.database import Base, create_database_engine, create_session_factory, session_scope
@@ -46,6 +52,7 @@ from gunther.models import (
 from gunther.schemas import McpServerInput, ToolApprovalDecisionInput, ToolDeliverableOut
 from gunther.service import KnowledgeService
 from gunther.service_records import HOME_SCOPE
+from gunther.tools import python_tool
 from gunther.tools.commands_tool import register_command
 from gunther.tools.deliverables import FORMULA_NOTICE, inspect_deliverable
 from gunther.tools.folders_tool import stage_folder_export, validate_authorized_folder
@@ -464,6 +471,26 @@ def test_command_rejects_untyped_args_and_changed_binary(ctx, tmp_path):
     with ctx.sessions() as db:
         assert db.get(ToolApproval, card["id"]).status == "consumed"
         assert db.get(ToolRun, card["runId"]).status == "failed"
+
+
+def test_registered_command_reports_only_the_sandbox_stage(ctx, tmp_path, monkeypatch):
+    binary = tmp_path / "registered"
+    binary.write_bytes(b"trusted")
+    binary.chmod(0o700)
+    with session_scope(ctx.sessions) as db:
+        command = register_command(
+            db, ctx.store, name="measure", executable_path=str(binary), argv_template=[],
+        )
+    result = RunnerOutcome(
+        False, -1, False, False, 1, "", str(binary), False, "seatbelt",
+        containment_detail=str(binary), error="containment_unavailable", failure_stage="spawn",
+    )
+    monkeypatch.setattr(ctx.runtime, "run_confined", lambda *a, **kw: result)
+    monkeypatch.setattr(ctx.runtime, "tool_version_info", lambda: {})
+    proposal = build_tool_registry(ctx).call(ToolCall("command." + command.id, {}))
+    resumed = _resume(ctx, proposal.pending_approval)
+    assert resumed.error == resumed.receipt["stderr_excerpt"] == "Sandbox check failed (spawn)."
+    assert str(binary) not in json.dumps(resumed.receipt)
 
 
 def test_organize_batch_atomicity_and_undo(ctx):
@@ -897,6 +924,143 @@ def test_superseded_or_archived_approval_expires_without_dispatch(ctx, archived)
         assert saved["pending_approval"]["status"] == "expired"
 
 
+def test_windows_input_junction_is_removed_before_scratch_cleanup(ctx, tmp_path, monkeypatch):
+    monkeypatch.setattr(python_tool, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setenv("SYSTEMROOT", str(tmp_path / "Windows"))
+    temporary = python_tool.TemporaryDirectory
+    links = []
+
+    @contextmanager
+    def scratch(**kwargs):
+        with temporary(dir=tmp_path, **kwargs) as folder:
+            try:
+                yield folder
+            finally:
+                assert links and not links[0].exists()
+                assert (Path(folder) / "inputs").is_dir()
+
+    def denied(*args, **kwargs):
+        raise PermissionError("No symlink privilege")
+
+    def junction(argv, *, cwd, check, **kwargs):
+        assert check and Path(argv[0]).name == "cmd.exe"
+        assert argv[1:5] == ["/d", "/c", "mklink", "/J"]
+        assert cwd / argv[-1] == cwd / "inputs"
+        link = cwd / argv[-2]
+        link.mkdir()
+        links.append(link)
+
+    monkeypatch.setattr(python_tool, "TemporaryDirectory", scratch)
+    monkeypatch.setattr(Path, "symlink_to", denied)
+    monkeypatch.setattr(Path, "is_junction", lambda path: path in links)
+    monkeypatch.setattr(python_tool.subprocess, "run", junction)
+    with pytest.raises(RuntimeError, match="Guest interrupted"), python_tool.guest_directory(
+        ctx, "job", {},
+    ) as (work, inputs):
+        assert links == [work / "inputs"] and inputs == work.parent / "inputs"
+        raise RuntimeError("Guest interrupted")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    with pytest.raises(ValueError, match="temporary run directory"):
+        python_tool._link_inputs(tmp_path / "root" / "work" / "inputs", outside)
+
+
+@pytest.mark.parametrize(("error", "stage", "message"), [
+    ("command_failed", None, None),
+    ("memory_limit", "memory_limit", "The script exceeded the memory limit."),
+    ("timeout", "timeout", "The script timed out."),
+    ("cancelled", "cancelled", "The run was stopped."),
+    ("invalid_arguments", "validate", "The run request was invalid."),
+    ("launch_failed", "spawn", "Sandbox launch failed (spawn)."),
+    ("launch_failed", "/private/host/path", "The script could not be started."),
+    ("containment_unavailable", "pre_exec:setrlimit(RLIMIT_NOFILE)",
+     "Sandbox check failed (pre_exec:setrlimit(RLIMIT_NOFILE))."),
+    ("containment_breach", None, "The sandbox check failed."),
+    ("containment_unavailable", "/private/host/path", "The sandbox check failed."),
+])
+def test_run_diagnostics_keep_guest_traceback_and_redact_host_errors(
+    ctx, monkeypatch, caplog, error, stage, message,
+):
+    guest = "x" * 4000 + '\nTraceback (most recent call last):\n  File "script.py"\nNameError: x'
+    private = "/private/host/path"
+    outcome = RunnerOutcome(
+        False, 1, error == "timeout", error in {"memory_limit", "timeout", "cancelled"}, 1,
+        "", guest if error == "command_failed" else private, not error.startswith("containment"),
+        "seatbelt", containment_detail=private, error=error, failure_stage=stage,
+    )
+    monkeypatch.setattr(ctx.runtime, "run_python", lambda **kwargs: outcome)
+    monkeypatch.setattr(ctx.runtime, "tool_version_info", lambda: {})
+    result = run_python_step(ctx, "print(x)")
+    assert result.error == result.receipt["stderr_excerpt"] == (message or guest[-4000:])
+    assert private not in json.dumps(result.receipt)
+    if error == "invalid_arguments":
+        assert private in caplog.text
+    with ctx.sessions() as session:
+        row = session.get(ToolRun, result.receipt["run_id"])
+        assert row.stderr_excerpt == result.error
+        assert row.status == ("stopped" if error == "cancelled" else "failed")
+
+
+@pytest.mark.parametrize("ok", [False, True])
+def test_finish_run_scrubs_host_roots_before_saving_stderr(ctx, tmp_path, monkeypatch, ok):
+    # Only failed runs can bypass the output inspector's canonical path requirement.
+    work = tmp_path / "guest" if ok else tmp_path / "alias" / ".." / "guest"
+    (work / "outputs").mkdir(parents=True)
+    env = tmp_path / "leased environment"
+    env.mkdir()
+    configured = tmp_path / "managed Python"
+    (env / "pyvenv.cfg").write_text(f"home = {configured}\n", encoding="utf-8")
+    home = tmp_path / "user"
+    base = tmp_path / "base interpreter"
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(sys, "_base_executable", str(base / "python"))
+    monkeypatch.setattr(ctx.runtime, "tool_version_info", lambda: {})
+    roots = [work, work.resolve(), ctx.runtime.runtime_dir, env, configured, base, home]
+    stderr = "Traceback\n" + "\n".join(f'File "{path}/file.py"' for path in roots)
+    outcome = RunnerOutcome(
+        ok, int(not ok), False, False, 1, "", stderr, True, "seatbelt",
+        error=None if ok else "command_failed",
+    )
+    run_id = ctx.begin_run("run_python", "python")
+    result = python_tool.finish_run(ctx, run_id, work, outcome, lock_venv=env, input_deps={})
+    expected = "Traceback\n" + "\n".join(['File "<host>/file.py"'] * len(roots))
+    assert result.receipt["stderr_excerpt"] == expected
+    assert "lock_venv" not in result.receipt
+    if not ok:
+        assert result.error == expected
+    with ctx.sessions() as session:
+        row = session.get(ToolRun, run_id)
+        assert row.stderr_excerpt == json.loads(row.receipt_json)["stderr_excerpt"] == expected
+
+
+def test_windows_host_redaction_handles_case_and_mixed_separators(monkeypatch):
+    monkeypatch.setattr(actions_runtime, "_WINDOWS", True)
+    trace = r'File "c:/uSeRs\ALICE\\App Data/venv/module.py"'
+    root = Path(r"C:\Users\Alice\App Data\Venv")
+    assert actions_runtime.redact_host_paths(trace, root) == 'File "<host>/module.py"'
+
+
+def test_runtime_api_forwards_optional_verification(tmp_path, monkeypatch):
+    calls = []
+
+    def status(self, *, verify):
+        calls.append(verify)
+        return RuntimeStatus(
+            False, None, False, None, None, str(tmp_path), False, (), "unavailable", False,
+            "No runner",
+        )
+
+    monkeypatch.setattr(RuntimeManager, "status", status)
+    with make_client(tmp_path, ScriptedFetcher({}), processing_worker_enabled=False) as client:
+        workspace = client.app.state.device_auth.workspace()
+        client.headers["X-Gunther-Workspace-Id"] = workspace.workspace_id
+        path = "/api/tools/runtime"
+        initial = client.get(path).raise_for_status().json()
+        assert client.get(path + "?verify=true").raise_for_status().json() == initial
+        assert client.get(path + "?verify=invalid").status_code == 422
+    assert calls == [False, True]
+
+
 def test_native_python_read_telemetry_and_lock_replay(ctx):
     runner = (
         Path(__file__).resolve().parents[3] / "tools/gunther-runner/target/release/gunther-runner"
@@ -931,6 +1095,9 @@ print(value)
         )
     assert repeated.status == "reproduced"
     assert run_python_step(ctx, "print(1)").receipt["ungrounded_script"]
+    failure = run_python_step(ctx, "raise ValueError('bad input')")
+    assert "Traceback" in failure.error and "ValueError: bad input" in failure.error
+    assert "gunther-work-" not in failure.error
 
 
 def test_desktop_api_download_grouped_save_refresh_and_undo(tmp_path, monkeypatch):
