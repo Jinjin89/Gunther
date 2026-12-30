@@ -1,10 +1,9 @@
 import type {
-  AskRetryOptions, ConversationBriefInput, ConversationCitation, KnowledgeSession, SessionMessage, ToolDeliverableOut, WebCaptureInput,
+  AskRetryOptions, ConversationBriefInput, ConversationCitation, KnowledgeSession, SessionMessage, ToolDeliverableOut,
 } from "@gunther/contracts";
-import { ArrowLeft, Check, ClipboardCheck, Code2, Globe2, Inbox, Plus, RotateCcw, X } from "lucide-react";
+import { ArrowLeft, Check, ClipboardCheck, Code2, Globe2, Inbox, Plus, RotateCcw, Rss, X } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { knowledgeApi } from "../../api";
 import type { KnowledgeBase } from "../../atlas";
 import { BrandMark } from "../../design/BrandMark";
 import type { ItemRef } from "../../items/itemRef";
@@ -15,12 +14,12 @@ import { citationSummary, claimVerdict, runReceiptCitation } from "../../pages/E
 import { InterruptedNote, isInterrupted } from "../../pages/interrupted";
 import { isApproval, type LiveAnswerState } from "../../pages/liveAnswer";
 import type { ApprovalActions } from "../../pages/useAnswerRun";
-import { webFindKey } from "../../pages/useImportWebFind";
+import { captureExternalFind, externalFindKey, webFindOf, type WebFind } from "../../pages/useImportWebFind";
 import { useEscape } from "../../shortcuts/shortcuts";
 import { SpeakerButton } from "../../speech/SpeakerButton";
 import type { SourceUpdate } from "../../trash/trash";
 import { CitationDetails } from "../evidence/CitationButton";
-import { isRunCitation, isWebCitation } from "../evidence/citationKind";
+import { isExternalCitation, isFeedCitation, isRunCitation, isWebCitation } from "../evidence/citationKind";
 import { RunReceiptDetail } from "../evidence/RunReceiptDetail";
 import { ApprovalCard } from "../tools/ApprovalCard";
 import { DeliverableList } from "../tools/DeliverableCard";
@@ -130,23 +129,25 @@ function retryOptions({ context }: SessionMessage): AskRetryOptions {
   const options = { ...context.askFailure?.options };
   if (context.knowledgeBaseIds != null) options.knowledgeBaseIds = context.knowledgeBaseIds;
   delete options.web;
+  delete options.feeds;
+  delete options.feedGroupIds;
   delete options.useTools;
   delete options.attachedFolderIds;
   delete options.enabledMcpServerIds;
   return options;
 }
 
-type PageCapture = { status: "saving" | "failed"; input: WebCaptureInput }
-  | { status: "saved"; sourceId: string; clientCaptureId: string };
+type InboxCapture = { status: "saving" | "failed"; input: WebFind & { clientCaptureId: string } }
+  | { status: "saved"; sourceId: string };
 
 // The Inbox and trash can both be visited while Home is unmounted.
-let captures = new Map<string, PageCapture>();
+let captures = new Map<string, InboxCapture>();
 const subscribers = new Set<() => void>();
 function subscribe(notify: () => void) {
   subscribers.add(notify);
   return () => { subscribers.delete(notify); };
 }
-function updateCapture(key: string, entry?: PageCapture) {
+function updateCapture(key: string, entry?: InboxCapture) {
   captures = new Map(captures);
   if (entry) captures.set(key, entry);
   else captures.delete(key);
@@ -160,44 +161,43 @@ if (typeof window !== "undefined") window.addEventListener("gunther:sources-upda
   }
 });
 
-/** A page can be cited under several titles. Retry the original capture payload, including its ID. */
+/** The key identifies the feed version. A retry must also respect changes to its public link. */
 function useInboxCapture(workspaceId: string | null, onNotify: HomeAskProps["onNotify"]) {
   const pages = useSyncExternalStore(subscribe, () => captures);
-  const capture = async (key: string, url: string, sourceTitle: string) => {
+  const capture = async (key: string, find: WebFind) => {
     if (!workspaceId) return;
     const previous = captures.get(key);
     if (previous && previous.status !== "failed") return;
-    // webCaptureSchema limits titles to 160 UTF-16 units. Keep a final surrogate pair intact.
-    const text = sourceTitle.trim();
-    const title = text.slice(0, (text.codePointAt(159) ?? 0) > 0xffff ? 159 : 160);
-    const clientCaptureId = previous?.input.clientCaptureId ?? crypto.randomUUID();
-    const input = previous?.input ?? { url, ...(title ? { title } : {}), clientCaptureId };
+    const retry = previous && (!find.feedItemId || previous.input.url === find.url);
+    const input = retry ? previous.input : { ...find, clientCaptureId: crypto.randomUUID() };
     updateCapture(key, { input, status: "saving" });
     try {
-      const result = await knowledgeApi.captureWeb(input, workspaceId);
-      updateCapture(key, { status: "saved", sourceId: result.importResult.source.id, clientCaptureId });
+      const { sourceId, note } = await captureExternalFind(input, workspaceId, null, input.clientCaptureId);
+      updateCapture(key, { status: "saved", sourceId });
       window.dispatchEvent(new CustomEvent("gunther:inbox-updated"));
       window.dispatchEvent(new CustomEvent("gunther:sources-updated"));
-      onNotify(result.note || "Page captured to Inbox.");
+      onNotify(note || (input.feedItemId ? "Saved to Inbox." : "Page captured to Inbox."));
     } catch (reason) {
       updateCapture(key, { input, status: "failed" });
-      onNotify(reason instanceof Error ? reason.message : "The page could not be captured. Try again.");
+      onNotify(reason instanceof Error ? reason.message : "The item could not be saved. Try again.");
     }
   };
 
   return (citation: ConversationCitation, compact: boolean) => {
-    const { url, sourceTitle } = citation;
-    if (!isWebCitation(citation) || !url) return null;
-    const address = webFindKey(url);
+    if (!isExternalCitation(citation)) return null;
+    const find = webFindOf(citation);
+    const address = externalFindKey(find);
     if (!address) return null;
     const key = `${workspaceId ?? ""}::${address}`;
     const status = pages.get(key)?.status;
-    const label = status === "saved" ? "Captured to Inbox" : status === "saving" ? "Capturing…" : "Capture page to Inbox";
+    const label = isFeedCitation(citation)
+      ? status === "saved" ? "Saved to Inbox" : status === "saving" ? "Saving…" : "Save to Inbox"
+      : status === "saved" ? "Captured to Inbox" : status === "saving" ? "Capturing…" : "Capture page to Inbox";
     const Icon = status === "saved" ? Check : status === "failed" ? RotateCcw : Inbox;
     return <button type="button" className={compact ? "gx-home-capture" : "gx-btn gx-btn-quiet gx-btn-sm gx-home-capture"}
       title={!workspaceId ? "Waiting for the workspace" : status === "failed" ? "Retry capture to Inbox" : label}
-      aria-label={`${label}: ${sourceTitle}`}
-      disabled={!workspaceId || status === "saving" || status === "saved"} onClick={() => void capture(key, url, sourceTitle)}>
+      aria-label={`${label}: ${find.title}`}
+      disabled={!workspaceId || status === "saving" || status === "saved"} onClick={() => void capture(key, find)}>
       <Icon size={14} />{!compact && label}
     </button>;
   };
@@ -307,7 +307,9 @@ export function HomeAsk({
               <i>{index + 1}</i>
               <button type="button" onClick={() => inspect(message, index)} title={citation.quote}
                 aria-label={`Show evidence ${index + 1}: ${citation.sourceTitle}`}>
-                {isRunCitation(citation) ? <Code2 size={12} aria-hidden /> : isWebCitation(citation) && <Globe2 size={12} />}
+                {isRunCitation(citation) && <Code2 size={12} aria-hidden />}
+                {isFeedCitation(citation) && <Rss size={12} aria-hidden />}
+                {isWebCitation(citation) && <Globe2 size={12} aria-hidden />}
                 <span>{citation.sourceTitle}</span><small>{citation.locator}</small>
               </button>
               {!(expanded && page?.id === citation.id) && captureButton(citation, true)}

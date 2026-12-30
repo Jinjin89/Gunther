@@ -2362,7 +2362,7 @@ class ArtifactTurns:
             scope=scope.model_dump(),
             inputs=attempt.material.inputs,
             outline=built.outline,
-            citations=[item.model_dump() for item in built.citations],
+            citations=[item.model_dump(mode="json") for item in built.citations],
             snapshots=attempt.material.snapshots,
             checks=built.checks,
             model=OutputModelOut(ref=model.ref, label=model.display, effort=effort),

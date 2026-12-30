@@ -11,7 +11,7 @@ from threading import Lock
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import event, select
+from sqlalchemy import Connection, event, select
 from sqlalchemy.orm import ORMExecuteState, Session, sessionmaker
 
 from gunther import (
@@ -226,8 +226,8 @@ def create_app(
             settings = settings.model_copy(
                 update={"service_settings_file": PROJECT_ROOT / "data" / "service-settings.json"}
             )
-    active_settings = settings
-    engine = create_database_engine(active_settings.database_url)
+    base_settings = settings
+    engine = create_database_engine(base_settings.database_url)
     unsubscribe_settings: Callable[[], None] | None = None
     knowledge_service: KnowledgeService | None = None
     resource_lock = Lock()
@@ -250,21 +250,33 @@ def create_app(
                 engine.dispose()
 
     try:
+        service_store = service_settings or ServiceSettingsStore(
+            base_settings.service_settings_file
+        )
+
+        def effective_settings() -> Settings:
+            return service_store.apply(base_settings)
+
+        # Index backfills run on a connection before the application has any sessions.
+        @event.listens_for(engine, "engine_connect")
+        def bind_feed_settings(connection: Connection) -> None:
+            connection.info["feed_settings"] = effective_settings
+
         run_migrations(engine, Base.metadata)
         sessions = create_session_factory(engine)
         library_folders: LibraryFolders | None = None
         storage_problem: str | None = None
-        if active_settings.library_root is not None:
+        if base_settings.library_root is not None:
             try:
                 with session_scope(sessions) as session:
                     workspace_id = session.scalar(select(WorkspaceIdentity.workspace_id))
                 if not workspace_id:
                     raise LibraryRootConflict("This workspace has no identity yet")
                 library_root = prepare_library_root(
-                    active_settings.library_root,
+                    base_settings.library_root,
                     workspace_id,
-                    previous_assets_dir=active_settings.previous_assets_dir,
-                    previous_recordings_dir=active_settings.previous_recordings_dir,
+                    previous_assets_dir=base_settings.previous_assets_dir,
+                    previous_recordings_dir=base_settings.previous_recordings_dir,
                 )
                 library_folders = LibraryFolders(
                     sessions,
@@ -277,21 +289,15 @@ def create_app(
                 storage_problem = str(error)
                 logging.getLogger(__name__).error("Library folders are off: %s", error)
                 # Nothing moves and nothing mixes: originals stay where they were.
-                active_settings = active_settings.model_copy(
+                base_settings = base_settings.model_copy(
                     update={
-                        "assets_dir": active_settings.previous_assets_dir
-                        or active_settings.assets_dir,
-                        "recordings_dir": active_settings.previous_recordings_dir
-                        or active_settings.recordings_dir,
+                        "assets_dir": base_settings.previous_assets_dir or base_settings.assets_dir,
+                        "recordings_dir": base_settings.previous_recordings_dir
+                        or base_settings.recordings_dir,
                     }
                 )
         device_auth = DeviceAuthService(sessions)
-        # Settings from the environment; values saved in the app go on top of them.
-        base_settings = active_settings
-        service_store = service_settings or ServiceSettingsStore(
-            active_settings.service_settings_file
-        )
-        active_settings = service_store.apply(base_settings)
+        active_settings = effective_settings()
         # The models are connected below, once the worker exists (see _connect_models).
         answer_runs = AnswerRuns()
         knowledge_service = KnowledgeService(sessions, answer_runs=answer_runs)
@@ -553,7 +559,7 @@ def create_app(
         def publish_settings() -> None:
             with settings_lock:
                 if not disposed:
-                    application.state.settings = service_store.apply(base_settings)
+                    application.state.settings = effective_settings()
 
         def refresh_models() -> None:
             with resource_lock:

@@ -1,5 +1,6 @@
-"""Search provenance and live library matches for web evidence."""
+"""Search provenance and live library matches for web and feed evidence."""
 
+import json
 import re
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping, Sequence
@@ -12,6 +13,8 @@ from sqlalchemy.orm import Session
 
 from gunther.evidence import Evidence, EvidenceKey, KeyResultRefs, Tool
 from gunther.models import (
+    FeedItem,
+    FeedItemKey,
     KnowledgeBaseRecord,
     KnowledgeBaseSource,
     Source,
@@ -198,38 +201,86 @@ def _matches_by_key(
 
 
 def _ranked_placements(
-    keys: tuple[str, ...], matches: Mapping[str, list[_Placement]],
+    keys: tuple[str, ...], matches: Mapping[str, list[_Placement]], receipts: Mapping[str, str],
 ) -> list[_Placement]:
     """Prefer the landing URL, then source-confirmed IDs. A contradiction vetoes either."""
     requested = set(keys)
     families = {key.partition(":")[0] for key in keys if not key.startswith("url:")}
     landing = keys[0] if keys and keys[0].startswith("url:") else None
     scores = {}
-    candidates = dict.fromkeys(row for key in keys for row in matches.get(key, ()))
-    for row in candidates:
+    candidates = {row: True for key in keys for row in matches.get(key, ())}
+    # An attachment can confirm its exact capture, never another copy at that URL.
+    for source_id, key in receipts.items():
+        for row in matches.get(key, ()):
+            if row.source_id == source_id:
+                candidates.setdefault(row, False)
+    for row, direct in candidates.items():
         comparable = {key for key in row.keys if key.partition(":")[0] in families}
         if comparable <= requested:
-            scores[row] = (landing in row.keys, len(comparable))
+            scores[row] = (direct, landing in row.keys, len(comparable))
     return sorted(scores, key=scores.__getitem__, reverse=True)
 
 
+@dataclass(frozen=True)
+class FeedReference:
+    item_id: str | None
+    version: str | None
+    identifiers: tuple[str, ...] = ()
+
+
+def _feed_identities(session: Session, ids: set[str]):
+    """Project just the card identity, aliases and capture receipts in one query."""
+    if not ids:
+        return {}
+    aliases = select(func.json_group_array(FeedItemKey.key)).where(
+        FeedItemKey.item_id == FeedItem.id,
+    ).scalar_subquery()
+    extra = func.iif(func.json_valid(FeedItem.extra_json), FeedItem.extra_json, "{}")
+    identifiers = FeedItem.identifiers_json
+    rows = select(
+        FeedItem.id, FeedItem.version_digest, FeedItem.url, FeedItem.canonical_url,
+        func.iif(func.json_valid(identifiers), identifiers, "[]").label("identifiers"),
+        aliases.label("aliases"),
+        func.json_quote(func.json_extract(extra, "$._captures")).label("captures"),
+    ).where(FeedItem.id.in_(ids))
+    return {row.id: row for row in session.execute(rows)}
+
+
 def batch_library_matches(
-    session: Session, keys_by_id: Mapping[str, Sequence[str]],
+    session: Session, references: Mapping[str, FeedReference], *, base_id: str | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    keys = {
-        item_id: normalize_feed_identifiers((), values) for item_id, values in keys_by_id.items()
-    }
-    matches = _matches_by_key(session, {key for group in keys.values() for key in group})
+    """Rank live placements for each reference, keeping historical versions separate."""
+    live = _feed_identities(session, {r.item_id for r in references.values() if r.item_id})
+    keys, receipts = {}, {}
+    for ref, saved in references.items():
+        fields = list(saved.identifiers)
+        receipts[ref] = {}
+        row = live.get(saved.item_id)
+        if row and (saved.version is None or saved.version == row.version_digest):
+            fields.extend((row.url, row.canonical_url, *json.loads(row.aliases)))
+            identifiers = json.loads(row.identifiers)
+            if isinstance(identifiers, list):
+                fields.extend(value for value in identifiers if isinstance(value, str))
+            captures = json.loads(row.captures)
+            if isinstance(captures, dict):
+                receipts[ref] = {
+                    source: f"url:{url}" for source, value in captures.items()
+                    if isinstance(value, str) and (url := _canonical_url(value))
+                }
+        keys[ref] = normalize_feed_identifiers((), fields)
+    wanted = {key for group in keys.values() for key in group}
+    wanted.update(key for group in receipts.values() for key in group.values())
+    matches = _matches_by_key(session, wanted, base_id=base_id)
     result = {}
-    for item_id, group in keys.items():
-        result[item_id] = [
+    for ref, group in keys.items():
+        result[ref] = [
             {
                 "source_id": row.source_id,
                 "knowledge_base_id": row.library_id,
                 "library_title": row.title,
                 "in_inbox": row.library_id is None,
             }
-            for row in _ranked_placements(group, matches)
+            for row in _ranked_placements(group, matches, receipts[ref])
         ]
     return result
 
@@ -256,21 +307,41 @@ def annotate_library_sources(
     session: Session, base_id: str, items: Iterable[ConversationCitationOut | SearchedHitOut],
 ) -> None:
     """Enrich deserialized evidence for the API without changing its stored payload."""
-    web = []
+    web, feeds = [], []
+    references = {}
     for item in items:
-        if item.kind != "web":
+        if item.kind not in {"web", "feed"}:
+            continue
+        item.library_source_id = None
+        if base_id == HOME_SCOPE:
             continue
         fields: list[object] = []
         if isinstance(item, ConversationCitationOut):
-            fields.extend((
-                item.work_identifier, item.source_metadata.get("doi"),
-                item.source_metadata.get("arxiv_id"), item.source_metadata.get("arxivId"),
+            metadata = item.source_metadata
+            fields.append(item.work_identifier)
+            fields.extend(metadata.get(key) for key in (
+                "work_identifier", "doi", "arxiv_id", "arxivId",
             ))
-        values = (item.url, *(field for field in fields if isinstance(field, str) and field))
-        web.append((item, values))
+            version = metadata.get("feedVersion")
+        else:
+            version = item.feed_version
+        identifiers = tuple(field for field in fields if isinstance(field, str) and field)
+        if item.kind == "web":
+            web.append((item, (item.url, *identifiers)))
+        else:
+            ref = str(len(feeds))
+            references[ref] = FeedReference(
+                item.feed_item_id, version if isinstance(version, str) else None,
+                (item.url or "", *identifiers),
+            )
+            feeds.append((item, ref))
     matches = resolve_library_sources(session, base_id, (values for _, values in web))
     for item, values in web:
         item.library_source_id = matches.get(values)
+    placements = batch_library_matches(session, references, base_id=base_id)
+    for item, ref in feeds:
+        if placements[ref]:
+            item.library_source_id = placements[ref][0]["source_id"]
 
 
 @dataclass(frozen=True)
@@ -293,6 +364,8 @@ def track_search(tool: Tool, searched: list[SearchHit]) -> Tool:
 
 
 def _hit_key(item: Evidence) -> EvidenceKey:
+    if item.kind == "feed" and (item_id := getattr(item.citation, "feed_item_id", None)):
+        return ("feed", item_id, "")
     if item.kind == "web" and item.url:
         return (item.kind, _canonical_url(item.url) or item.url, "")
     source = getattr(item.citation, "source_id", None)
@@ -303,7 +376,7 @@ def _hit_key(item: Evidence) -> EvidenceKey:
 def pack_searched(
     hits: Iterable[SearchHit], cited: Iterable[Evidence], kept_keys: Collection[EvidenceKey] = (),
 ) -> list[SearchedHitOut]:
-    """Keep the first 12 uncited web hits, then fill the 20 slots from the library."""
+    """Keep external discoveries in search order, then fill remaining slots from the library."""
     from gunther.web_capture import MAX_WEB_URL_LENGTH
 
     used = {_hit_key(item) for item in cited}
@@ -317,18 +390,39 @@ def pack_searched(
         # A lookup's query and decision take precedence over a whole-source reading.
         if previous is None or (bool(hit.query), kept) > (bool(previous[0].query), previous[1]):
             distinct[key] = (hit, kept)
-    web = [pair for pair in distinct.values() if pair[0].item.kind == "web"][:MAX_SEARCHED_WEB]
-    library = [pair for pair in distinct.values() if pair[0].item.kind == "library"]
+    external, library = [], []
+    web_count = 0
+    for pair in distinct.values():
+        kind = pair[0].item.kind
+        if kind == "library":
+            library.append(pair)
+        elif kind == "feed":
+            external.append(pair)
+        elif kind == "web" and web_count < MAX_SEARCHED_WEB:
+            web_count += 1
+            external.append(pair)
     packed = []
-    for hit, kept in [*web, *library[:MAX_SEARCHED - len(web)]]:
+    for hit, kept in [*external, *library][:MAX_SEARCHED]:
         item = hit.item
         url = item.url
+        source_id = getattr(item.citation, "source_id", None) or None
+        feed_id = version = None
+        if item.kind == "feed":
+            from gunther.feed_adapters import _url
+
+            url = _url(url)
+            source_id = None
+            feed_id = getattr(item.citation, "feed_item_id", None)
+            metadata = getattr(item.citation, "source_metadata", None)
+            if isinstance(metadata, Mapping):
+                version = metadata.get("feedVersion")
         # Keep the same text bounds as web search and Studio passage locators.
         packed.append(
             SearchedHitOut(
-                kind="web" if item.kind == "web" else "library", title=item.title[:200],
+                kind=item.kind, title=item.title[:200],
                 url=url if url and len(url) <= MAX_WEB_URL_LENGTH else None,
-                source_id=getattr(item.citation, "source_id", None) or None,
+                source_id=source_id, feed_item_id=feed_id,
+                feed_version=version if isinstance(version, str) else None,
                 locator=item.locator[:240], snippet=item.text[:SNIPPET_LIMIT],
                 query=hit.query[:400], kept=kept,
             )

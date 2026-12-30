@@ -1,19 +1,20 @@
 import type { AgentStep, ContentsSource, ConversationCitation, ConversationContext, SessionMessage, SourceKind } from "@gunther/contracts";
-import { BookOpen, Check, ChevronRight, ClipboardCheck, FileOutput, FileText, Globe2, Library, ListChecks, PenLine, Terminal, type LucideIcon } from "lucide-react";
+import { Check, ChevronRight, FileOutput, FileText, Globe2, Library, Rss, Terminal } from "lucide-react";
 import type { ReactNode } from "react";
-import { isDerivedSource, isRunCitation, isWebCitation } from "../components/evidence/citationKind";
+import { citationSourceKey, isDerivedSource, isFeedCitation, isRunCitation, isWebCitation } from "../components/evidence/citationKind";
 import { withoutMarks } from "../components/evidence/citationMarks";
 import { kindIcon } from "../contents/ContentsRow";
 import { SOURCE_KIND_LABEL } from "../items/itemRef";
 import { hostOf } from "../items/sourceContent";
-import { AgentSteps } from "./AnswerBody";
+import { AgentSteps, STEP_ICONS } from "./AnswerBody";
 import { stepResult } from "./stepResult";
 import "./evidencePrimitives.css";
 
-export function sourceKindMeta(kind: SourceKind | "web" | "run" | "derived" | undefined) {
+export function sourceKindMeta(kind: SourceKind | "web" | "feed" | "run" | "derived" | undefined) {
   if (kind === "run") return { icon: Terminal, tone: "run", kindLabel: "Run receipt" } as const;
   if (kind === "derived") return { icon: FileOutput, tone: "derived", kindLabel: "Derived" } as const;
   if (kind === "web") return { icon: Globe2, tone: "link", kindLabel: "Web" } as const;
+  if (kind === "feed") return { icon: Rss, tone: "feed", kindLabel: "Feed" } as const;
   if (kind) return { icon: kindIcon[kind], tone: kind, kindLabel: SOURCE_KIND_LABEL[kind] };
   return { icon: FileText, tone: undefined, kindLabel: "Source" };
 }
@@ -28,6 +29,7 @@ export function evidenceLocator(value: string, url?: string | null) {
 
 export function citationMeta(citation: ConversationCitation, sources: readonly ContentsSource[]) {
   if (isRunCitation(citation)) return { ...sourceKindMeta("run"), locator: citation.locator };
+  if (isFeedCitation(citation)) return { ...sourceKindMeta("feed"), locator: citation.locator };
   const web = isWebCitation(citation);
   const source = web ? undefined : sources.find((item) => item.id === citation.sourceId);
   const kind = web ? "web" : source && isDerivedSource(source) ? "derived" : source?.kind;
@@ -37,6 +39,7 @@ export function citationMeta(citation: ConversationCitation, sources: readonly C
 /** Several passages or files may refer to the same source or run. */
 export function citationSummary(citations: ConversationCitation[], includeWebCount = false) {
   const sources = new Set<string>();
+  const feeds = new Set<string>();
   const web = new Set<string>();
   const runs = new Set<string>();
   for (const item of citations) {
@@ -44,12 +47,14 @@ export function citationSummary(citations: ConversationCitation[], includeWebCou
       runs.add(item.runId || item.id);
       continue;
     }
-    const key = item.sourceId || item.url || item.id;
+    const key = citationSourceKey(item);
     sources.add(key);
+    if (isFeedCitation(item)) feeds.add(key);
     if (isWebCitation(item)) web.add(key);
   }
   return [
     sources.size && `${sources.size} ${sources.size === 1 ? "source" : "sources"}`,
+    feeds.size && `${feeds.size} ${feeds.size === 1 ? "feed" : "feeds"}`,
     includeWebCount && web.size && `${web.size} web`,
     runs.size && `${runs.size} ${runs.size === 1 ? "run" : "runs"}`,
   ].filter(Boolean).join(" · ");
@@ -126,12 +131,6 @@ export function CoverageMeter({ summary, segments, claims = [] }: {
     </li>)}</ul>
   </details>;
 }
-
-const STEP_ICONS: ReadonlyMap<string, LucideIcon> = new Map([
-  ["search_library", Library],
-  ["search_web", Globe2], ["read_source", BookOpen], ["check", ClipboardCheck],
-  ["revise", PenLine], ["frame", ListChecks],
-]);
 
 export function StepTimeline({ steps }: { steps: readonly AgentStep[] }) {
   if (!steps.length) return null;

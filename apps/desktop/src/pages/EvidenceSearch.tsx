@@ -1,17 +1,18 @@
 import type { ConversationCitation, SearchedHit, UsedKeyResult } from "@gunther/contracts";
-import { isWebCitation } from "../components/evidence/citationKind";
+import { Rss } from "lucide-react";
+import { isExternalCitation } from "../components/evidence/citationKind";
 import { WebFindActions } from "../components/evidence/WebFindActions";
 import { EvidenceDisclosure, evidenceLocator } from "./EvidencePrimitives";
-import { webFindKey, webFindOf, type WebFind, type WebFindImports } from "./useImportWebFind";
+import { externalFindKey, webFindOf, type WebFind, type WebFindImports } from "./useImportWebFind";
 
 type OpenPassage = (citations: ConversationCitation[], index: number) => void;
 
 export function CitedHeader({ citations, imports }: { citations: ConversationCitation[]; imports?: WebFindImports | undefined }) {
   const pending = new Map<string, WebFind>();
   if (imports) for (const citation of citations) {
-    if (!isWebCitation(citation)) continue;
+    if (!isExternalCitation(citation)) continue;
     const find = webFindOf(citation);
-    const key = webFindKey(find.url);
+    const key = externalFindKey(find);
     if (key && imports.status(find).status !== "imported" && !pending.has(key)) pending.set(key, find);
   }
   return <header className="evidence-cited-header">
@@ -27,7 +28,10 @@ function SearchedPassage({ hit }: { hit: SearchedHit }) {
   const filtered = hit.kept === false;
   return <>
     <strong>{hit.title}</strong>
-    {locator && <small>{locator}</small>}
+    {(hit.kind === "feed" || locator) && <span className="evidence-citation-meta">
+      {hit.kind === "feed" && <span className="evidence-pill"><Rss size={11} aria-hidden />Feed</span>}
+      {locator && <small>{locator}</small>}
+    </span>}
     {hit.snippet && <span className="evidence-card-quote">{hit.snippet}</span>}
     {(query || filtered) && <span className="evidence-search-detail">
       {query && <small>Query: {query}</small>}
@@ -43,8 +47,11 @@ export function SearchEvidence({ searched = [], keyResultsUsed = [], citations, 
   imports?: WebFindImports | undefined;
   onOpen: OpenPassage;
 }) {
-  const web = searched.filter((hit) => hit.kind === "web");
+  const external = searched.filter(isExternalCitation);
+  const feeds = external.filter((hit) => hit.kind === "feed").length;
   const libraryHits = searched.filter((hit) => hit.kind === "library");
+  const summary = [`${external.length - feeds} web`, feeds && `${feeds} ${feeds === 1 ? "feed" : "feeds"}`,
+    `${libraryHits.length} library`].filter(Boolean).join(" · ");
   // Saved hits carry a source and a passage excerpt. Their order identifies each hit in this run.
   const library: ConversationCitation[] = libraryHits.map((hit, index) => ({
     id: `searched:${index}`, sourceId: hit.sourceId ?? "", kind: "library", sourceTitle: hit.title,
@@ -58,10 +65,10 @@ export function SearchEvidence({ searched = [], keyResultsUsed = [], citations, 
           key={ref} aria-label={`Open citation ${ref} for this key result`} onClick={() => onOpen(citations, ref - 1)}>[{ref}]</button>)}</div>
       </li>)}</ul>
     </EvidenceDisclosure>}
-    {searched.length > 0 && <EvidenceDisclosure title="Also searched" count={searched.length} subtitle={`${web.length} web · ${library.length} library`}>
-      {web.map((hit, index) => <article className="evidence-card evidence-source-group" key={`searched:web:${index}`}>
+    {searched.length > 0 && <EvidenceDisclosure title="Also searched" count={searched.length} subtitle={summary}>
+      {external.map((hit, index) => <article className="evidence-card evidence-source-group" key={`searched:${hit.kind}:${index}`}>
         <SearchedPassage hit={hit} />
-        <WebFindActions find={hit} imports={imports} />
+        <WebFindActions find={webFindOf(hit)} imports={imports} />
       </article>)}
       {libraryHits.map((hit, index) => <button type="button" className="evidence-card" key={index} disabled={!hit.sourceId}
         onClick={() => onOpen(library, index)}><SearchedPassage hit={hit} />

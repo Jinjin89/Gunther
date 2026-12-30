@@ -1016,14 +1016,17 @@ export interface KnowledgeBaseMetadata {
 
 export interface ConversationCitation {
   id: string;
-  /** "web": a page found online. It has a url and no source (sourceId is empty). */
-  kind?: "library" | "web" | "run";
+  /** Web and feed citations have an empty sourceId. */
+  kind?: "library" | "web" | "feed" | "run";
+  feedItemId?: string | null;
+  publishedAt?: string | null;
   runId?: string | null;
   toolName?: string | null;
   epistemicLabel?: string | null;
   url?: string | null;
   sourceId: string;
   sourceTitle: string;
+  sourceMetadata?: Record<string, unknown>;
   assertionId: string | null;
   quote: string;
   locator: string;
@@ -1044,7 +1047,9 @@ export interface ConversationCitation {
 }
 
 export interface SearchedHit {
-  kind: "library" | "web";
+  kind: "library" | "web" | "feed";
+  feedItemId?: string | null;
+  feedVersion?: string | null;
   title: string;
   url: string | null;
   sourceId: string | null;
@@ -1325,6 +1330,9 @@ export const createSessionMessageSchema = z.object({
   effort: z.enum(EFFORTS).optional(),
   /** Let the agent search the web for this question. */
   web: z.boolean().optional(),
+  /** Search all local feeds unless a group selection is provided. */
+  feeds: z.boolean().optional(),
+  feedGroupIds: z.array(z.string().trim().min(1).max(40)).min(1).max(20).nullable().optional(),
   /** Home only: read just these libraries; none means all of them. */
   knowledgeBaseIds: z.array(z.string()).max(20).optional(),
   style: z.string().max(40).optional(),
@@ -1334,6 +1342,14 @@ export const createSessionMessageSchema = z.object({
   budget: z.enum(["standard", "deep"]).optional(),
   /** Server-built untrusted feed excerpts and related links (never enters given_urls). */
   feedContext: z.string().max(16_000).nullable().optional(),
+}).superRefine(({ feeds, feedGroupIds }, ctx) => {
+  if (feedGroupIds == null) return;
+  if (feeds !== true) {
+    ctx.addIssue({ code: "custom", path: ["feedGroupIds"], message: "Enable Feeds to select feed groups." });
+  }
+  if (new Set(feedGroupIds).size !== feedGroupIds.length) {
+    ctx.addIssue({ code: "custom", path: ["feedGroupIds"], message: "Select each feed group only once." });
+  }
 });
 export type CreateSessionMessageInput = z.infer<typeof createSessionMessageSchema>;
 export type AskRetryOptions = Omit<CreateSessionMessageInput, "content" | "model" | "effort">;

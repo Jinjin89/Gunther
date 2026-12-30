@@ -204,7 +204,7 @@ class OutputCommands:
         return commit_version(self.sessions, workspace_id=workspace_id, base_id=base_id,
             client_request_id=payload.client_request_id, fingerprint=fingerprint,
             parent_id=artifact_id, title=built.title, origin="revise", content=built.content,
-            outline=built.outline, citations=[c.model_dump() for c in built.citations],
+            outline=built.outline, citations=[c.model_dump(mode="json") for c in built.citations],
             model=OutputModelOut(ref=model.ref, label=model.display, effort="medium"),
             checks=built.checks, made_by={
                 **made_by, "skill": built.skill, "use": use, "effective_preferences": preferences,

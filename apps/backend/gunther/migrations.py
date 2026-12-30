@@ -1461,6 +1461,14 @@ def _create_feed_intelligence_caches(connection: Connection, metadata: MetaData)
         _check_feed_references(connection, ("feed_briefs", "feed_signal_scores"))
 
 
+def _create_feed_search_index(connection: Connection, _metadata: MetaData) -> None:
+    from gunther.feed_search import backfill_feed_search, install_feed_search_schema
+
+    if inspect(connection).has_table("feed_items"):
+        install_feed_search_schema(connection)
+        backfill_feed_search(connection)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "baseline_current_schema", _create_current_schema),
     Migration(2, "durable_recording_lifecycle", _create_recording_lifecycle_tables),
@@ -1508,6 +1516,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(44, "feeds_v4_groups_trending_and_editing", _upgrade_feeds_v4, rebuilds_parent=True),
     Migration(45, "feeds_v4_intelligence_caches", _create_feed_intelligence_caches),
     Migration(46, "feeds_v4_intelligence_context_hashes", _create_feed_intelligence_caches),
+    Migration(47, "feed_search_index", _create_feed_search_index),
 )
 
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1].version

@@ -5,9 +5,11 @@ import { isImeEvent } from "../shortcuts/ime";
 import "../contents/contents.css";
 
 export interface MenuItem {
+  id?: string;
   label: string;
   icon?: LucideIcon;
   onSelect: () => void;
+  checked?: boolean;
   danger?: boolean;
   disabled?: boolean;
   /** A thin line above this item. */
@@ -20,6 +22,7 @@ type MenuProps = {
   trigger?: ReactNode;
   triggerLabel?: string | null;
   triggerClass?: string;
+  disabled?: boolean;
   align?: "start" | "end";
   className?: string;
 };
@@ -28,7 +31,7 @@ const VIEWPORT_INSET = 8;
 const TRIGGER_GAP = 5;
 
 /** Portaling keeps row menus clear of their scroller's clipping boundaries. */
-export function ArtifactMenu({ label, items, trigger, triggerLabel, triggerClass, align = "end", className }: MenuProps) {
+export function ArtifactMenu({ label, items, trigger, triggerLabel, triggerClass, disabled, align = "end", className }: MenuProps) {
   const [open, setOpen] = useState(false);
   const [position, setPosition] = useState<CSSProperties>();
   const menuId = useId();
@@ -40,9 +43,11 @@ export function ArtifactMenu({ label, items, trigger, triggerLabel, triggerClass
   };
 
   useLayoutEffect(() => {
+    if (!open) return;
+    if (disabled) { setOpen(false); return; }
     const popup = menu.current;
     const anchor = button.current?.getBoundingClientRect();
-    if (!open || !popup || !anchor) return;
+    if (!popup || !anchor) return;
 
     const { innerWidth, innerHeight } = window;
     const top = Math.max(VIEWPORT_INSET, anchor.bottom + TRIGGER_GAP);
@@ -60,7 +65,7 @@ export function ArtifactMenu({ label, items, trigger, triggerLabel, triggerClass
       transformOrigin: `${flip ? "bottom" : "top"} ${align === "start" ? "left" : "right"}`,
     });
     (popup.querySelector<HTMLButtonElement>("button:not(:disabled)") ?? popup).focus({ preventScroll: true });
-  }, [align, open]);
+  }, [align, open, disabled]);
 
   useEffect(() => {
     if (!open) return;
@@ -106,7 +111,7 @@ export function ArtifactMenu({ label, items, trigger, triggerLabel, triggerClass
   const name = triggerLabel === null ? undefined : triggerLabel ?? label;
   return <span className={className ? `contents-menu ${className}` : "contents-menu"} onDoubleClick={(event) => event.stopPropagation()}>
     <button ref={button} type="button" className={triggerClass ?? (trigger ? "gx-icon-button" : "contents-icon-btn")}
-      aria-label={name} title={name} aria-haspopup="menu" aria-expanded={open}
+      aria-label={name} title={name} disabled={disabled} aria-haspopup="menu" aria-expanded={open}
       aria-controls={open ? menuId : undefined} onClick={(event) => {
         event.stopPropagation();
         setOpen((value) => !value);
@@ -115,8 +120,9 @@ export function ArtifactMenu({ label, items, trigger, triggerLabel, triggerClass
     </button>
     {open && createPortal(<div ref={menu} id={menuId} className="contents-menu-list artifact-portal-menu" role="menu"
       aria-label={label} tabIndex={-1} style={position} onKeyDown={navigate} onClick={(event) => event.stopPropagation()}>
-      {items.map(({ label: text, icon: Icon, disabled, divider, danger, onSelect }) => (
-        <button key={text} type="button" role="menuitem" tabIndex={-1} disabled={disabled} data-divider={divider || undefined}
+      {items.map(({ id, label: text, icon: Icon, checked, disabled, divider, danger, onSelect }) => (
+        <button key={id ?? text} type="button" role={checked !== undefined ? "menuitemradio" : "menuitem"} aria-checked={checked}
+          tabIndex={-1} disabled={disabled} data-divider={divider || undefined}
           className={danger ? "is-danger" : undefined} onClick={() => { close(); onSelect(); }}>
           {Icon && <Icon size={14} aria-hidden="true" />}{text}
         </button>

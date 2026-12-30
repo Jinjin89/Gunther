@@ -121,11 +121,12 @@ def test_migration_44_upgrades_v43_preserving_rows_and_widening_checks(tmp_path:
             )
 
         history = run_migrations(engine, Base.metadata)
-        assert LATEST_SCHEMA_VERSION == get_schema_version(engine) == 46
+        assert get_schema_version(engine) == LATEST_SCHEMA_VERSION
         names = [m.name for m in history]
         assert "feeds_v4_groups_trending_and_editing" in names
         assert "feeds_v4_intelligence_caches" in names
-        assert names[-1] == "feeds_v4_intelligence_context_hashes"
+        assert "feeds_v4_intelligence_context_hashes" in names
+        assert (history[46].version, history[46].name) == (47, "feed_search_index")
         inspector = inspect(engine)
         assert inspector.has_table("feed_groups")
         sub_cols = {c["name"] for c in inspector.get_columns("feed_subscriptions")}
@@ -672,7 +673,7 @@ def test_retiring_polling_url_scrubs_surviving_items_and_translations(client):
         assert "SUPERSECRET123" not in row.extra_json
         extra = json.loads(row.extra_json)
         assert extra["_cache_gen"] == 2
-        assert extra["_reader"]["images"] == []
+        assert "_reader" not in extra
         keep_entry = session.scalar(select(Entry).where(
             Entry.subscription_id == s_keep["id"], Entry.item_id == item["id"],
         ))
@@ -1131,11 +1132,10 @@ def test_migration_45_creates_intelligence_caches_and_cascades(tmp_path: Path) -
 
     engine = create_database_engine(f"sqlite+pysqlite:///{tmp_path / 'v45.sqlite'}")
     try:
-        history = run_migrations(engine, Base.metadata)
-        assert LATEST_SCHEMA_VERSION == get_schema_version(engine) == 46
-        assert any(m.name == "feeds_v4_intelligence_caches" for m in history)
-        assert history[-1].name == "feeds_v4_intelligence_context_hashes"
-        assert run_migrations(engine, Base.metadata) == history
+        history = run_migrations(engine, Base.metadata, MIGRATIONS[:45])
+        assert get_schema_version(engine) == 45
+        assert history[-1].name == "feeds_v4_intelligence_caches"
+        assert run_migrations(engine, Base.metadata, MIGRATIONS[:45]) == history
         inspector = inspect(engine)
         assert inspector.has_table("feed_briefs")
         assert inspector.has_table("feed_signal_scores")

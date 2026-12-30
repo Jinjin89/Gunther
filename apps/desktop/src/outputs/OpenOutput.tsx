@@ -4,7 +4,7 @@ import { MessageSquarePlus, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiRequestError, isTurnResult, knowledgeApi } from "../api";
 import { CitationDetails } from "../components/evidence/CitationButton";
-import { isWebCitation } from "../components/evidence/citationKind";
+import { isExternalCitation } from "../components/evidence/citationKind";
 import { KeyResultsStatusView, useKeyResultsStatus } from "../keyResults/KeyResultsStatus";
 import { AnswerBody, verificationNotice } from "../pages/AnswerBody";
 import { ArtifactMenu } from "./ArtifactMenu";
@@ -500,10 +500,10 @@ export function OpenOutput({ baseId, workspaceId, target, studio, scope, sourceS
     }).catch((reason) => { if (alive) setError(message(reason)); });
     return () => { alive = false; };
   }, [baseId, shownId, target.lineageId, workspaceId, working]);
-  const hasWebEvidence = Boolean(artifact?.citations.some(isWebCitation)
-    || artifact?.provenance.searched?.some((hit) => hit.kind === "web"));
+  const hasExternalEvidence = Boolean(artifact?.citations.some(isExternalCitation)
+    || artifact?.provenance.searched?.some(isExternalCitation));
   useEffect(() => {
-    if (!shownId || !hasWebEvidence) return;
+    if (!shownId || !hasExternalEvidence) return;
     let generation = 0;
     const refresh = () => {
       const request = ++generation;
@@ -516,7 +516,7 @@ export function OpenOutput({ baseId, workspaceId, target, studio, scope, sourceS
     };
     window.addEventListener("gunther:sources-updated", refresh);
     return () => { ++generation; window.removeEventListener("gunther:sources-updated", refresh); };
-  }, [baseId, hasWebEvidence, shownId, workspaceId]);
+  }, [baseId, hasExternalEvidence, shownId, workspaceId]);
   const capabilities = controls?.capabilities;
   const unitLabel = (kind: OutputKind | null) => studio.types.find((item) => item.shape === kind)?.capabilities?.unitLabel ?? "part";
   const unit = capabilities?.unitLabel ?? "part";

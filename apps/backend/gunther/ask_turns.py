@@ -8,7 +8,7 @@ import re
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field, replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -16,7 +16,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, selectinload
 
 from gunther import brief as briefs
-from gunther import key_result_origins, key_results, trace, usage
+from gunther import feed_search, key_result_origins, key_results, trace, usage
 from gunther.actions_store import ActionsStore, canonical_digest
 from gunther.agent import (
     DEFAULT_STYLE,
@@ -24,6 +24,7 @@ from gunther.agent import (
     ActionCheckpoint,
     AskAgent,
     effective_profile_digest,
+    pre_feeds_profile_digest,
 )
 from gunther.artifact_workspace import evidence_from_citation
 from gunther.ask_research import Notes as Work
@@ -39,15 +40,17 @@ from gunther.ask_transcript import (
     seed_from_legacy_history,
 )
 from gunther.citations import citation_numbers, has_checker_marks, rewrite_citations
+from gunther.config import Settings, get_settings
 from gunther.context import STOPPED_MARKER
 from gunther.database import session_scope
-from gunther.evidence import Evidence, Toolbox, ToolFailure
+from gunther.evidence import Evidence, Tool, Toolbox, ToolFailure, evidence_provenance
 from gunther.library_lookup import annotate_library_sources
 from gunther.llm import ModelError, ModelInfo, Turn, WireItem
 from gunther.model_profiles import Effort
 from gunther.models import (
     AskTranscriptEntry,
     ContentBlock,
+    FeedGroup,
     KnowledgeBaseRecord,
     KnowledgeBaseSource,
     KnowledgeSession,
@@ -85,6 +88,7 @@ from gunther.topics import topic_block_ids, topic_source_ids
 
 # (plan, check) effort for Ask's own steps; see AskAgent. The exam may override them.
 ASK_EFFORTS: tuple[Effort, Effort] = ("low", "off")
+FEED_GROUPS_DESKTOP_ONLY = "Feed groups are available on the desktop only."
 
 
 class SessionConflict(RuntimeError):
@@ -249,6 +253,16 @@ class _Replay:
             self.high_water, numbered, _record_high_water(response.new_transcript_records),
             max((item.ref or 0 for item in response.evidence), default=0),
         )
+
+    def upgrade_profile(self, checkpoint: ActionCheckpoint, digest: str) -> ActionCheckpoint:
+        """Stage the verified prefix and continuation together, retaining the original head."""
+        self.epoch_id = _id("epoch")
+        self.copy_prefix = True
+        self.records = [
+            replace(row, epoch_id=self.epoch_id, profile_digest=digest, integrity_digest="")
+            for row in self.records
+        ]
+        return checkpoint.model_copy(update={"epoch_id": self.epoch_id, "profile_digest": digest})
 
     def publish(
         self, session: Session, session_id: str, message_id: str, response: _Answer,
@@ -514,13 +528,18 @@ def _prepare_replay(
             pinned.update(deps.revisions)
             blocks_seen.update(deps.block_ids)
         saved_feed_contexts = _saved_feed_contexts(messages)
+        external = (
+            any(row.external_seen for row in inherited)
+            or any(evidence_provenance(e.kind) == "external" for e in citations)
+            or bool(saved_feed_contexts)
+        )
         deps = TranscriptDeps(
             source_ids=frozenset(used), revisions=pinned, block_ids=frozenset(blocks_seen),
             refs=frozenset(ref for row in inherited for ref in row.refs),
-            private_seen=bool(history) or any(row.private_seen for row in inherited),
-            external_seen=any(row.external_seen for row in inherited)
-            or any(e.kind == "web" for e in citations)
-            or bool(saved_feed_contexts),
+            # Keep unclassified history private without relabelling external-only evidence.
+            private_seen=bool(used) or any(row.private_seen for row in inherited)
+            or (bool(history) and not external),
+            external_seen=external,
             uncited=any(row.uncited for row in inherited),
         )
         rebuilt_feed_context = (
@@ -759,12 +778,14 @@ def _pool_state(
 def _citation(item: Evidence) -> ConversationCitationOut:
     citation = item.citation
     if not isinstance(citation, ConversationCitationOut):
-        if item.kind not in {"run", "web"}:
+        if item.kind not in {"run", "web", "feed"}:
             raise ValueError("Missing library citation")
         citation = ConversationCitationOut(
             id=_id("cit"), kind=item.kind, source_id="", source_title=item.title,
             quote=item.text, url=item.url, locator=item.locator, status="provisional",
             confidence=0, support_text=item.context or None,
+            feed_item_id=getattr(citation, "feed_item_id", None),
+            published_at=getattr(citation, "published_at", None),
             extraction_warnings=list(item.extraction_warnings),
         )
     return citation.model_copy(update={
@@ -1460,6 +1481,7 @@ class AskTurns:
         fix_target: dict | None = None,
         is_paired_device: bool = False,
         feed_external: bool = False,
+        now: datetime | None = None,
     ) -> _Answer:
         if model is None:
             model, effort = self._ask_model(None, effort)
@@ -1483,7 +1505,7 @@ class AskTurns:
                 web_approval_denied=web_approval_denied, run_receipts=run_receipts or {},
                 fix_target=fix_target,
                 prior_provenance=(prior_private, prior_external or feed_external),
-                is_paired_device=is_paired_device,
+                is_paired_device=is_paired_device, now=now,
             )
         except (ModelError, ToolFailure) as error:
             raise AskFailure(str(error)) from error
@@ -1709,6 +1731,47 @@ class AskTurns:
 
         return run
 
+    def _feed_tool(
+        self, group_ids: Sequence[str] | None, now: datetime, is_paired_device: bool,
+        feed_settings: Callable[[], Settings] | None = None,
+    ) -> Tool:
+        def search(args: dict[str, Any]) -> tuple[dict[str, Any], list[Evidence]]:
+            with self._feed_session(feed_settings) as session, session.begin():
+                result = feed_search.search_feeds(
+                    session, group_ids=group_ids, now=now, paired_device=is_paired_device, **args,
+                )
+            hits = []
+            for hit in result.hits:
+                metadata = {
+                    "firstSeenAt": _timestamp(hit.first_seen_at.replace(tzinfo=None)),
+                    "feedVersion": hit.version_digest,
+                }
+                if hit.published_text:
+                    metadata["publishedText"] = hit.published_text
+                citation = ConversationCitationOut(
+                    id=_id("cit"), kind="feed", feed_item_id=hit.item_id,
+                    published_at=hit.published_at.replace(tzinfo=UTC) if hit.published_at else None,
+                    source_id="", source_title=hit.title, quote=hit.snippet, url=hit.url,
+                    locator=hit.locator, status="provisional", confidence=0,
+                    source_metadata=metadata,
+                )
+                hits.append(evidence_from_citation(citation))
+            data = {
+                "asOfUtc": result.as_of_utc, "windowStartUtc": result.window_start_utc,
+                "truncated": result.truncated,
+            }
+            if hits:
+                data["lastSuccessfulPollAt"] = result.last_successful_poll_at
+            else:
+                data["emptyNote"] = "No matching reports in the selected cached feeds and dates."
+            return data, hits
+
+        return Tool(
+            name="search_feeds", about="Recent reports cached from subscribed feeds.",
+            run=lambda query: search({"query": query})[1], where="your feeds",
+            evidence_kind="feed", run_call=search,
+        )
+
     def create_session_turn(
         self,
         session_id: str,
@@ -1720,7 +1783,12 @@ class AskTurns:
         library_root: Path | None = None,
         approval_id: str | None = None,
         is_paired_device: bool = False,
+        feed_settings: Callable[[], Settings] | None = None,
     ) -> ConversationTurnOut:
+        if is_paired_device and payload.feed_group_ids is not None:
+            raise PermissionError(FEED_GROUPS_DESKTOP_ONLY)
+        group_ids = None if payload.feed_group_ids is None else tuple(payload.feed_group_ids)
+        turn_now = datetime.now().astimezone()
         if payload.use_tools and (tool_context is None or is_paired_device):
             raise ValueError("Tools require an authorized desktop turn.")
         if approval_id and is_paired_device:
@@ -1729,8 +1797,6 @@ class AskTurns:
             tool_context = None
         elif payload.web and tool_context is None:
             # Service callers can grant the fetch capability without a workbench.
-            from gunther.config import get_settings
-
             root = get_settings().assets_dir.parent / "runs"
             tool_context = ToolContext(
                 work_root=root / "turns", runs_dir=root, knowledge_service=self,
@@ -1761,6 +1827,12 @@ class AskTurns:
             knowledge_session, library = self._turn_session(
                 session, session_id, payload.expected_knowledge_base_id,
             )
+            if group_ids is not None:
+                known = set(session.scalars(
+                    select(FeedGroup.id).where(FeedGroup.id.in_(group_ids))
+                ))
+                if not group_ids or len(known) != len(group_ids):
+                    raise ValueError("One or more selected feed groups no longer exist.")
             prepared_owner = knowledge_session.knowledge_base_id
             messages = knowledge_session.messages
             if approval_id:
@@ -1771,6 +1843,8 @@ class AskTurns:
                     asdict(skill) if skill else None
                 ):
                     raise SessionConflict("The paused request changed.")
+                if state.get("turn_now"):
+                    turn_now = datetime.fromisoformat(state["turn_now"])
             else:
                 self._apply_session_scope(session, knowledge_session, payload)
 
@@ -1824,14 +1898,22 @@ class AskTurns:
                 if not payload.use_tools:
                     actions = tuple(tool for tool in actions if tool.name == "web.fetch")
 
-            digest = effective_profile_digest(model, effort, Toolbox(actions))
+            profile_tools = Toolbox(actions)
+            digest = effective_profile_digest(model, effort, profile_tools)
+            binding = digest
+            if (
+                resume and resume.version == 4 and not payload.feeds
+                and resume.profile_digest and resume.profile_digest != digest
+                and resume.profile_digest == pre_feeds_profile_digest(model, effort, profile_tools)
+            ):
+                binding = resume.profile_digest
             replay = _prepare_replay(
-                session, session_id, messages, model, digest, pins, block_scope,
+                session, session_id, messages, model, binding, pins, block_scope,
                 resuming=bool(resume),
             )
             if resume and resume.profile_digest and (
                 not replay.records or resume.epoch_id != replay.epoch_id
-                or resume.profile_digest != digest
+                or resume.profile_digest != binding
                 or resume.wire_api != model.resolved_capabilities.wire_api
                 or state.get("branch_tip") != messages[-1].id
                 or len(replay.records[-1].item.calls) != 1
@@ -1839,6 +1921,8 @@ class AskTurns:
                 or replay.records[-1].item.calls[0].name != resume.pending_call_name
             ):
                 raise SessionConflict("The saved model, tools or transcript changed.")
+            if resume and binding != digest:
+                resume = replay.upgrade_profile(resume, digest)
             excluded = replay.excluded_history(messages[:-2] if resume else messages)
             prior = replay.history
             history = conversation_history(prior, latest=question)
@@ -1915,6 +1999,10 @@ class AskTurns:
                 )
             else:
                 notes.append("there is no library to search here")
+            if payload.feeds:
+                offered.append(self._feed_tool(
+                    group_ids, turn_now, is_paired_device, feed_settings,
+                ))
             if web_tool:
                 offered.append(web_tool)
             stored = prepared_scope
@@ -1958,7 +2046,10 @@ class AskTurns:
             toolbox = Toolbox(
                 tuple(offered),
                 tuple(notes),
-                reader=self._ask_reader(web_tool is not None, scope),
+                reader=self._ask_reader(
+                    web_tool is not None, scope, feed_group_ids=group_ids if payload.feeds else (),
+                    is_paired_device=is_paired_device, feed_settings=feed_settings,
+                ),
                 figure_reader=self._ask_figure_reader(scope) if scoped_source_ids else None,
                 inspector=self._ask_inspector(scope) if scoped_source_ids else None,
                 targeted_reader=self._ask_targeted_reader(scope) if scoped_source_ids else None,
@@ -2073,7 +2164,7 @@ class AskTurns:
                 web_approval_denied=denied, run_receipts=receipts, fix_target=fix,
                 search_batch=search_batch,
                 is_paired_device=is_paired_device,
-                feed_external=bool(payload.feed_context),
+                feed_external=bool(payload.feed_context), now=turn_now,
             )
         citations = [_citation(item) for item in response.evidence]
         clipped = len(response.reasoning or "") >= MAX_KEPT_REASONING
@@ -2136,6 +2227,7 @@ class AskTurns:
             # Only a validated resume may recover the unpublished evidence pool.
             stored_context["searched"] = []
             stored_context["action_resume"] = {
+                "turn_now": turn_now.isoformat(),
                 "pool": [citation.model_dump(mode="json") for citation in citations],
                 "request": payload.model_copy(update={
                     "model": response.model_ref, "effort": response.effort,
@@ -2249,7 +2341,7 @@ class AskTurns:
                 })
             assistant_message.content = response.content
             assistant_message.citations_json = json.dumps(
-                [] if response.checkpoint else [item.model_dump() for item in citations],
+                [] if response.checkpoint else [item.model_dump(mode="json") for item in citations],
                 ensure_ascii=False,
             )
             assistant_message.context_json = json.dumps(stored_context, ensure_ascii=False)

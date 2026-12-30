@@ -5,9 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import re
-import unicodedata
 from array import array
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from itertools import batched, count
@@ -25,7 +24,8 @@ from gunther.artifact_read import (
     _verified_payload,
     live_artifact_message,
 )
-from gunther.content import search_tokens
+from gunther.content import fold as fold
+from gunther.content import match_window, search_tokens
 from gunther.database import Base
 from gunther.migrations import (
     HOME_CONVERSATION,
@@ -75,18 +75,6 @@ def ensure_schema(session: Session) -> None:
     with connection.begin_nested():
         if not home_search_schema_complete(connection):
             _create_home_search_index(connection, Base.metadata)
-
-
-def fold(value: str | None) -> str:
-    """One Unicode comparison key for titles, lexical tokens and original-text excerpts."""
-    if not isinstance(value, str) or not value:
-        return ""
-    if value.isascii():
-        return value.casefold()
-    return "".join(
-        char for char in unicodedata.normalize("NFKD", value).casefold()
-        if not unicodedata.combining(char)
-    )
 
 
 def saved_answers():
@@ -375,24 +363,7 @@ def build_match_segments(
     # the window, then give the space back at either end of the original text.
     elide = len(value) > max_chars and max_chars > 2
     width = max_chars - 2 if elide else max_chars
-    start = 0
-    if spans and len(value) > width:
-        counts = Counter()
-        left = 0
-        best = (0, 0)
-        for right, (_, end, term) in enumerate(spans):
-            counts[term] += 1
-            while left < right and end - spans[left][0] > width:
-                old = spans[left][2]
-                counts[old] -= 1
-                if not counts[old]:
-                    del counts[old]
-                left += 1
-            score = (len(counts), right - left + 1)
-            if score > best:
-                best = score
-                centered = (spans[left][0] + end - width) // 2
-                start = min(len(value) - width, max(0, centered))
+    start = match_window(spans, len(value), width)
     stop = min(start + width, len(value))
     if elide and not start:
         stop += 1

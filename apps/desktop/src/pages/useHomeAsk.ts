@@ -4,6 +4,7 @@ import {
 } from "@gunther/contracts";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiRequestError, knowledgeApi } from "../api";
+import { resetAskFeedsScope, transferAskFeedsScope } from "../components/search/FeedsToggle";
 import type { SkillBudget } from "../components/search/skills";
 import { persistentStorage } from "../persistentStorage";
 import { readAloud } from "../speech/readAloud";
@@ -192,6 +193,7 @@ export function useHomeAsk(
       const created = await knowledgeApi.createSession(HOME_SCOPE, { selectedSourceIds: [] }, ...workspace);
       if (!signal.aborted) {
         if (!isHomeSession(created)) throw new Error("A Home conversation could not be started.");
+        if (workspaceId) transferAskFeedsScope(workspaceId, "home", created.id);
         select(created);
         // A follow-up may already have been typed while the session was being created.
         setDrafts((current) => {
@@ -206,21 +208,22 @@ export function useHomeAsk(
     }), payload);
   }, [deciding, draftState, key, select, send, sessionId, setDraftState, workspace, workspaceId]);
 
+  const previousWorkspace = useRef(workspaceId);
   const close = useCallback(() => {
     navigation.current += 1;
     detach();
     submitted.current = null;
     running.current = false;
+    if (previousWorkspace.current) resetAskFeedsScope(previousWorkspace.current, "home");
     select(null);
   }, [detach, select]);
 
-  const previousWorkspace = useRef(workspaceId);
   useLayoutEffect(() => {
     if (previousWorkspace.current === workspaceId) return;
-    previousWorkspace.current = workspaceId;
     filingRequest.current = null;
     setFiling(false);
     close();
+    previousWorkspace.current = workspaceId;
   }, [workspaceId, close]);
 
   const fresh = useCallback(() => {

@@ -14,6 +14,14 @@ EvidenceKey = tuple[str, str, str]
 KeyResultRefs = dict[str, tuple[str, dict[EvidenceKey, int]]]
 
 
+def evidence_provenance(kind: str | None) -> Literal["private", "external", "derived"]:
+    if kind == "library":
+        return "private"
+    if kind == "run":
+        return "derived"
+    return "external"
+
+
 @dataclass(frozen=True)
 class Evidence:
     """One numbered passage, web page or tool receipt the answer may cite."""
@@ -44,11 +52,24 @@ class Evidence:
         )
 
     @property
+    def feed_version(self) -> str | None:
+        if self.kind != "feed":
+            return None
+        metadata = getattr(self.citation, "source_metadata", None)
+        version = metadata.get("feedVersion") if isinstance(metadata, dict) else None
+        return version if isinstance(version, str) and version else None
+
+    @property
     def key(self) -> EvidenceKey:
-        if self.kind == "run":
-            digest = hashlib.sha256(self.text.encode()).hexdigest()
-            return (self.kind, self.run_id or self.title, digest)
         citation = self.citation
+        if self.kind in {"run", "feed"}:
+            identity = self.run_id if self.kind == "run" else (
+                getattr(citation, "feed_item_id", "") or self.url
+            )
+            digest = hashlib.sha256(self.text.encode()).hexdigest()
+            if version := self.feed_version:
+                digest = f"{version}:{digest}"
+            return (self.kind, identity or self.title, digest)
         source = getattr(citation, "source_id", "")
         revision = getattr(citation, "source_revision_id", "")
         block = getattr(citation, "block_id", "")
@@ -63,11 +84,13 @@ class Evidence:
     @property
     def source_key(self) -> str:
         citation = self.citation
+        work = getattr(citation, "work_identifier", "")
+        if self.kind == "feed":
+            source = getattr(citation, "feed_item_id", "") or work
+        else:
+            source = work or getattr(citation, "source_id", "")
         return str(
-            getattr(citation, "work_identifier", "")
-            or getattr(citation, "source_id", "")
-            or self.url
-            or f"unidentified:{self.ref or self.key[2]}"
+            source or self.url or f"unidentified:{self.ref or self.key[2]}"
         )
 
 
@@ -118,6 +141,8 @@ class ReadResult:
     # A targeted read may start at a different block from the original card.
     locator: str = ""
     table_rows: list[dict[str, Any]] = field(default_factory=list)
+    # Reader guidance belongs to the tool observation, outside the quotable passage.
+    guidance: dict[str, Any] = field(default_factory=dict)
 
     def pieces(self) -> list[tuple[dict[str, object], str]]:
         """Recover complete block slices from a read_snapshot, including internal blank lines."""
@@ -163,6 +188,7 @@ class Tool:
     serial: bool = False
     input_schema: dict[str, Any] | None = None
     run_call: Callable[[dict[str, Any]], Any] | None = None
+    evidence_kind: str | None = None
 
 
 @dataclass(frozen=True)

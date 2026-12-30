@@ -7,7 +7,11 @@ page/region/time anchors refer to the original media when supplied by a parser.
 from __future__ import annotations
 
 import re
+import unicodedata
+from collections import Counter
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
+from itertools import groupby
 
 from gunther.pdf_text import REFERENCE_SECTIONS, section_name
 
@@ -131,6 +135,18 @@ def _is_label(text: str) -> bool:
     return capitalised > 0.4 * len(tokens) or short > 0.5 * len(tokens)
 
 
+def fold(value: str | None) -> str:
+    """One Unicode comparison key for titles, lexical tokens and original-text excerpts."""
+    if not isinstance(value, str) or not value:
+        return ""
+    if value.isascii():
+        return value.casefold()
+    return "".join(
+        char for char in unicodedata.normalize("NFKD", value).casefold()
+        if not unicodedata.combining(char)
+    )
+
+
 def search_tokens(value: str, *, include_stopwords: bool = False) -> list[str]:
     """Versioned, identical query/index tokenization; no external dictionary needed.
 
@@ -149,6 +165,74 @@ def search_tokens(value: str, *, include_stopwords: bool = False) -> list[str]:
             if part and (include_stopwords or (part not in STOPWORDS and len(part) > 1)):
                 tokens.append(part)
     return tokens
+
+
+def match_window(spans: Sequence[tuple[int, int, str]], length: int, width: int) -> int:
+    """Center on the most distinct matching terms, then the most occurrences."""
+    if length <= width:
+        return 0
+    counts = Counter()
+    start = left = 0
+    best = (0, 0)
+    for right, (_, end, term) in enumerate(spans):
+        counts[term] += 1
+        while left < right and end - spans[left][0] > width:
+            old = spans[left][2]
+            counts[old] -= 1
+            if not counts[old]:
+                del counts[old]
+            left += 1
+        score = (len(counts), right - left + 1)
+        if score > best:
+            best = score
+            centered = (spans[left][0] + end - width) // 2
+            start = min(length - width, max(0, centered))
+    return start
+
+
+def _is_cjk(char: str) -> bool:
+    return not char.isascii() and char.isalpha() and unicodedata.name(char, "").startswith((
+        "CJK UNIFIED IDEOGRAPH", "CJK COMPATIBILITY IDEOGRAPH", "HIRAGANA", "KATAKANA", "HANGUL",
+    ))
+
+
+def _feed_key(value: str) -> str:
+    # Recompose Hangul syllables after folding, including compatibility forms.
+    return unicodedata.normalize("NFKC", fold(value))
+
+
+def _feed_spans(value: str, *, index: bool) -> Iterator[tuple[int, int, str]]:
+    offset = 0
+    for cjk, chars in groupby(_feed_key(value), _is_cjk):
+        run = "".join(chars)
+        if cjk:
+            # Also post individual characters for lookup, without widening bigram queries.
+            for size in ((2, 1) if index else (min(2, len(run)),)):
+                for i in range(len(run) - size + 1):
+                    yield offset + i, offset + i + size, run[i:i + size]
+        else:
+            # Keep dotted work numbers, their suffixes and hyphenated concepts intact.
+            for word in re.finditer(r"[^\W_]+(?:[-‐–—./_][^\W_]+)*", run):
+                term = "".join(c for c in word[0] if c.isalnum())
+                yield offset + word.start(), offset + word.end(), term
+        offset += len(run)
+
+
+def feed_search_tokens(value: str, *, index: bool = False) -> Iterator[str]:
+    for _, _, term in _feed_spans(value, index=index):
+        yield term
+
+
+def feed_excerpt(value: str, terms: set[str], width: int) -> str:
+    """Return a contiguous quote, mapping normalized matches back to the original spelling."""
+    if not terms or len(value) <= width:
+        return value[:width]
+    spans = [(a, b, t) for a, b, t in _feed_spans(value, index=True) if t in terms]
+    if spans and not value.isascii():
+        offsets = [i for i, char in enumerate(value) for _ in _feed_key(char)]
+        spans = [(offsets[a], offsets[b - 1] + 1, t) for a, b, t in spans]
+    start = match_window(sorted(spans), len(value), width)
+    return value[start:start + width]
 
 
 def includes_quote(normalized_body: str, quote: str) -> bool:

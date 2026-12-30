@@ -14,6 +14,7 @@ import { ApiRequestError, knowledgeApi } from "../api";
 import type { AtlasMode, KnowledgeBase } from "../atlas";
 import { isWebCitation } from "../components/evidence/citationKind";
 import { EvidencePanel } from "../components/evidence/EvidencePanel";
+import { resetAskFeedsScope, useAskFeeds } from "../components/search/FeedsToggle";
 import { HomeAsk } from "../components/search/HomeAsk";
 import { SearchComposer, useAskTools, type HomeComposerMode, type SearchComposerHandle } from "../components/search/SearchComposer";
 import { SearchResults } from "../components/search/SearchResults";
@@ -348,6 +349,7 @@ export function HomePage({
   const { skill, budget } = draftState;
   const composerMode = shown ? "ask" : mode;
   const asking = composerMode === "ask";
+  const feedsProps = useAskFeeds(session?.id ?? "home", workspaceId);
   const access = useAskTools("home", Boolean(workspaceId && !checking));
   const { onToolsChange } = access;
   const resetAccess = useCallback(() => {
@@ -355,7 +357,9 @@ export function HomePage({
     onToolsChange(false);
   }, [onToolsChange]);
   const hasResults = !shown && submitted !== null;
-  const queued = useRef(false);
+  const queued = useRef<{ inputs: readonly unknown[]; question: string; retry: AskRetryOptions | undefined } | null>(null);
+  // Never replay a queued draft or retry into a different conversation.
+  useLayoutEffect(() => { queued.current = null; }, [shown, session?.id]);
   const { menu } = useModelMenu();
   const [deviceChoice, setDeviceChoice] = useDeviceChoice();
   const choice = usableChoice(menu, deviceChoice);
@@ -404,7 +408,7 @@ export function HomePage({
     inspection.current?.abort();
     setEvidence([]);
     setMatch(null);
-    queued.current = false;
+    queued.current = null;
     setFeedSelection(null);
     setPendingFeedContext(null);
     inFlightFeedContext.current = null;
@@ -514,7 +518,7 @@ export function HomePage({
 
   const returnToSearch = () => {
     homeAsk.close();
-    queued.current = false;
+    queued.current = null;
     setMatch(null);
     setPendingFeedContext(null);
     inFlightFeedContext.current = null;
@@ -525,6 +529,12 @@ export function HomePage({
   const focusSearch = useEffectEvent(returnToSearch);
   useEffect(() => { if (focusRequest > 0) focusSearch(); }, [focusRequest]);
   useEffect(() => { if (!shown && !feedDraft) composer.current?.focus(); }, [shown, mode, feedDraft]);
+
+  const resetDraftAccess = () => {
+    queued.current = null;
+    if (!shown && workspaceId) resetAskFeedsScope(workspaceId, "home");
+    resetAccess();
+  };
 
   const changeMode = (next: HomeComposerMode, query = searchDraft) => {
     if (shown || mode === next) return;
@@ -537,13 +547,13 @@ export function HomePage({
         setSearchDraft(homeAsk.draft);
         if (!submitted && !searchIds.length) setSearchIds(mentionIds);
       }
-      resetAccess();
+      resetDraftAccess();
     }
     setMode(next);
   };
 
   const clear = () => {
-    resetAccess();
+    resetDraftAccess();
     if (asking) {
       setFeedSelection([]);
       setPendingFeedContext(null);
@@ -569,7 +579,8 @@ export function HomePage({
       ...(skill ? { skill } : {}),
       ...(budgeted ? { budget } : {}),
     };
-    // Retries use only this turn's Web and Tools choices.
+    // Off and All feeds both omit the group filter, even on a previously scoped retry.
+    delete options.feedGroupIds;
     if (web && webAvailable) options.web = true;
     else delete options.web;
     // A fast reply can be saved before React paints the pending state.
@@ -583,6 +594,7 @@ export function HomePage({
     }
     void homeAsk.ask(text, {
       ...options,
+      ...feedsProps.requestScope,
       ...(feedContextToSend ? { feedContext: feedContextToSend } : {}),
       useTools: access.tools,
       attachedFolderIds: access.attachedFolderIds,
@@ -592,32 +604,37 @@ export function HomePage({
     resetAccess();
   };
 
-  const submit = () => {
+  // Binding the draft to its first workspace replaces the draft object. Compare
+  // its fields so an edit while waiting for feed metadata still cancels Enter.
+  const submissionInputs = [
+    mode, searchDraft, searchIds, draftState.text, draftState.mentionIds, skill, budget, web,
+    access.tools, access.attachedFolderIds, access.enabledMcpIds, deviceChoice, feedSelection, pendingFeedContext,
+  ];
+  const submit = (question = homeAsk.draft, retry?: AskRetryOptions) => {
     if (checking) return;
-    if (!workspaceId) {
-      queued.current = true;
-      if (error) refresh();
+    if (!workspaceId || (asking && !feedsProps.ready)) {
+      queued.current = { inputs: submissionInputs, question, retry };
+      if (!workspaceId && error) refresh();
       return;
     }
-    if (asking) askNow(homeAsk.draft);
+    queued.current = null;
+    if (asking) askNow(question, retry);
     else runSearch(searchDraft, searchIds, searchKind);
   };
-  // An edit or failed bootstrap cancels the pending submission. Enter only
-  // authorized the original draft, scope and Web choice.
   useEffect(() => {
-    if (!workspaceId) queued.current = false;
-  }, [workspaceId, error, mode, searchDraft, searchIds, draftState, web, access.tools, access.attachedFolderIds, access.enabledMcpIds, deviceChoice]);
+    if (!workspaceId) queued.current = null;
+  }, [workspaceId, error]);
   const resumeSubmit = useEffectEvent(() => {
-    if (!queued.current || shown) return;
-    queued.current = false;
-    submit();
+    const saved = queued.current;
+    queued.current = null;
+    if (saved && saved.inputs.every((value, index) => value === submissionInputs[index])) submit(saved.question, saved.retry);
   });
   useEffect(() => {
-    if (!workspaceId || !queued.current) return;
+    if (!workspaceId || !queued.current || (asking && !feedsProps.ready)) return;
     let active = true;
     queueMicrotask(() => { if (active) resumeSubmit(); });
     return () => { active = false; };
-  }, [workspaceId]);
+  }, [workspaceId, asking, feedsProps.ready]);
 
   const openChat = (libraryId: string, sessionId: string, answerId?: string | null) => {
     persistentStorage.setItem(`gunther:active-session:${libraryId}`, sessionId);
@@ -744,6 +761,7 @@ export function HomePage({
         setDraftState({ mentionIds: ids });
       }}
       {...access}
+      feedsProps={feedsProps}
       activeModel={menu?.models.find((model) => model.ref === choice.model)}
       web={web}
       webAvailable={webAvailable}
@@ -795,7 +813,7 @@ export function HomePage({
       filing={filing}
       scopeReady={Boolean(workspaceId && !checking && scopeReady)}
       focusMessageId={match && match.sessionId === session?.id ? match.messageId : null}
-      onAsk={askNow}
+      onAsk={submit}
       onBackToSearch={returnToSearch}
       onNew={() => {
         setFeedSelection(null);

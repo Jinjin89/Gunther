@@ -1,10 +1,11 @@
 import type { ConversationCitation, ContentBlock, SourceDetail } from "@gunther/contracts";
-import { ArrowLeft, ArrowUpLeft, ArrowUpRight, ChevronLeft, ChevronRight, Globe2 } from "lucide-react";
+import { ArrowLeft, ArrowUpLeft, ArrowUpRight, ChevronLeft, ChevronRight, Globe2, Rss } from "lucide-react";
 import { createContext, lazy, Suspense, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { knowledgeApi, sourceAssetUrl } from "../../api";
+import { hostOf } from "../../items/sourceContent";
 import { evidenceLocator, sourceKindMeta, SourceKindMark } from "../../pages/EvidencePrimitives";
 import { webFindOf, type WebFindImports } from "../../pages/useImportWebFind";
-import { isDerivedSource, isRunCitation, isWebCitation } from "./citationKind";
+import { citationKind, isDerivedSource, isExternalCitation, isFeedCitation, isWebCitation } from "./citationKind";
 import { RunReceiptDetail } from "./RunReceiptDetail";
 import { WebFindActions } from "./WebFindActions";
 import "../../design/evidence.css";
@@ -87,17 +88,21 @@ const isPdf = (source: SourceDetail) => source.asset?.mediaType === "application
 const isImage = (source: SourceDetail) => Boolean(source.asset?.mediaType.startsWith("image/"));
 
 function WebEvidence({ citation, locator, imports }: { citation: ConversationCitation; locator: string; imports: WebFindImports | undefined }) {
+  const feed = isFeedCitation(citation);
+  const Icon = feed ? Rss : Globe2;
+  const page = feed ? hostOf(citation.url) : locator;
   return <>
     <div className="gx-evidence-body">
-      <section aria-label="Passage from the page">
-        <h3>What the page says</h3>
+      <section aria-label={feed ? "Passage from the feed item" : "Passage from the page"}>
+        <h3>{feed ? "What the feed item says" : "What the page says"}</h3>
         <SavedPassage key={citation.id} citation={citation} />
-        <p className="gx-evidence-note">The part of this page the search matched to your question. Open the page for the rest.</p>
+        <p className="gx-evidence-note">{feed ? "Matched from your local feed cache."
+          : "The part of this page the search matched to your question. Open the page for the rest."}</p>
       </section>
     </div>
     <footer className="gx-evidence-foot">
-      <WebFindActions find={webFindOf(citation)} imports={imports} outsideLabel={`Open ${locator || "the page"}`} />
-      {!imports && <small><Globe2 size={11} />Outside your library</small>}
+      <WebFindActions find={webFindOf(citation)} imports={imports} outsideLabel={`Open ${page || "the page"}`} />
+      {!imports && <small><Icon size={11} aria-hidden />Outside your library</small>}
     </footer>
   </>;
 }
@@ -215,9 +220,9 @@ export function EvidenceDetail({ citation, index, passages, onPassage, onOpenSou
   webImports?: WebFindImports | undefined;
   onNotify?: ((message: string) => void) | undefined;
 }) {
-  const run = isRunCitation(citation);
-  const web = isWebCitation(citation);
-  const sourceId = web || run ? null : citation.sourceId;
+  const kind = citationKind(citation);
+  const run = kind === "run";
+  const sourceId = kind === "library" ? citation.sourceId : null;
   const [read, setRead] = useState<{ id: string; source: SourceDetail | null }>();
   useEffect(() => {
     if (sourceId === null) return;
@@ -230,12 +235,12 @@ export function EvidenceDetail({ citation, index, passages, onPassage, onOpenSou
   }, [sourceId]);
   const loaded = read?.id === sourceId ? read : undefined;
   const source = loaded?.source ?? null;
-  const mark = sourceKindMeta(run ? "run" : web ? "web" : source && isDerivedSource(source) ? "derived" : source?.kind);
+  const mark = sourceKindMeta(kind !== "library" ? kind : source && isDerivedSource(source) ? "derived" : source?.kind);
   const locator = locatorOf(citation);
-  const kind = citation.sourceOrigin === "web_supplement" ? "Web supplement" : mark.kindLabel;
+  const label = kind === "web" && citation.sourceOrigin === "web_supplement" ? "Web supplement" : mark.kindLabel;
   const scope = citation.sourceOrigin === "selected" ? "Selected material"
     : citation.sourceOrigin === "library_supplement" ? "Library supplement" : null;
-  const metadata = (run ? [mark.kindLabel, citation.toolName] : [kind, locator, scope]).filter(Boolean).join(" · ");
+  const metadata = (run ? [mark.kindLabel, citation.toolName] : [label, locator, scope]).filter(Boolean).join(" · ");
   return <div className="gx-evidence-detail">
     {onBack && <nav className="gx-evidence-navigation" aria-label="Evidence navigation">
       <button type="button" onClick={onBack}><ArrowLeft size={14} />All {total ?? 0} {total === 1 ? "source" : "sources"}</button>
@@ -255,7 +260,7 @@ export function EvidenceDetail({ citation, index, passages, onPassage, onOpenSou
     </header>
     {passages && passages.length > 1 && onPassage && <PassagePicker passages={passages} selectedId={citation.id} onPassage={onPassage} />}
     {run ? <RunReceiptDetail key={citation.runId ?? citation.id} citation={citation} onNotify={onNotify} />
-      : web ? <WebEvidence citation={citation} locator={locator} imports={webImports} />
+      : isExternalCitation(citation) ? <WebEvidence citation={citation} locator={locator} imports={webImports} />
       : <LibraryEvidence citation={citation} locator={locator} source={source} failed={loaded?.source === null}
         onOpenSource={onOpenSource} />}
   </div>;

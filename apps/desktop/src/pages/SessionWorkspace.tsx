@@ -28,6 +28,7 @@ import {
   X,
 } from "lucide-react";
 import { useAutosize } from "../services/useAutosize";
+import { FeedsToggle, useAskFeeds, type FeedsProps } from "../components/search/FeedsToggle";
 import { AnswerTools, hasPendingApproval } from "../components/search/HomeAsk";
 import { ToolsToggle, selectSkillTools, toolsDisclosure, useAskTools } from "../components/search/SearchComposer";
 import { SkillChip, useAskSkills, useSkillMenu, type SkillBudget } from "../components/search/skills";
@@ -65,6 +66,7 @@ export interface LibraryChatActions {
 
 interface SessionWorkspaceProps {
   base: KnowledgeBase;
+  workspaceId?: string | null;
   chats: UseLibraryChats;
   sourceIds?: string[];
   sourceScopeEmpty?: boolean;
@@ -172,6 +174,7 @@ export function ConversationMessage({ message, libraryId, visible, actions, onNo
 export function Composer({
   picker,
   activeModel,
+  feedsProps,
   web,
   access,
   deciding = false,
@@ -207,6 +210,7 @@ export function Composer({
   picker?: ReactNode;
   activeModel?: ModelChoice | undefined;
   access?: ReturnType<typeof useAskTools>;
+  feedsProps?: FeedsProps;
   deciding?: boolean;
   /** The Web switch: whether web search is set up, and whether it is on for questions. */
   web?: { available: boolean; enabled: boolean; onChange: (next: boolean) => void };
@@ -270,7 +274,14 @@ export function Composer({
         <div className="composer-toolbar">
           <div className="composer-options">{onSources && <div className="scope-chip-group"><button type="button" className="scope-chip" onClick={onSources} aria-describedby={sourceScopeEmpty ? "empty-source-scope" : undefined}>
             <FolderOpen size={13} /><span>{sourceScopeSelected ? `${sourceCount} selected` : "All sources"}</span>
-          </button>{sourceScopeSelected && onClearSources && <button type="button" className="scope-clear" aria-label="Clear source selection" onClick={onClearSources}>Clear</button>}</div>}{picker}{web && <button type="button" className={`web-toggle ${web.enabled ? "is-on" : ""}`} disabled={!web.available} aria-pressed={web.enabled} onClick={() => web.onChange(!web.enabled)} title={web.available ? (web.enabled ? "Ask may search the web. Click to keep it to your library." : "Ask is limited to your library. Click to let it search the web.") : WEB_SEARCH_HINT}><Globe2 size={13} /><span>Web</span></button>}
+          </button>{sourceScopeSelected && onClearSources && <button type="button" className="scope-clear" aria-label="Clear source selection" onClick={onClearSources}>Clear</button>}</div>}
+            {picker}
+            {feedsProps && <FeedsToggle {...feedsProps} disabled={readOnly} />}
+            {web && <button type="button" className={`web-toggle ${web.enabled ? "is-on" : ""}`} disabled={!web.available}
+              aria-pressed={web.enabled} onClick={() => web.onChange(!web.enabled)}
+              title={web.available ? (web.enabled ? "Ask may search the web. Click to turn off." : "Web search is off. Click to turn on.") : WEB_SEARCH_HINT}>
+              <Globe2 size={13} /><span>Web</span>
+            </button>}
             {access && <ToolsToggle {...access} />}
           </div>
           <div className="composer-actions"><button type="button" className={`mic-button ${dictation.dictating ? "is-on" : ""} is-${dictation.state}`} disabled={!canSend || sending} onClick={dictation.toggle} aria-pressed={dictation.listening} aria-label={dictation.state === "finishing" ? "Finishing voice input" : dictation.listening ? "Stop voice input" : "Voice input"} title={dictation.error ?? withShortcut(dictation.state === "finishing" ? "Finishing voice input" : dictation.listening ? "Stop voice input" : "Speak instead of typing", "dictate")}><MicGlyph state={dictation.state} /></button><button type="button" className={`gx-send send-button ${sending ? "is-stop" : ""} ${sending && stopLabel !== "Stop" ? "has-label" : ""}`} disabled={!sending && (!canSend || !value.trim() || dictation.dictating)} onClick={sending ? onStop : submit} aria-label={sending ? (stopLabel === "Stop" ? "Stop waiting for response" : stopLabel) : "Send message"}>{sending ? <><Square size={12} fill="currentColor" />{stopLabel !== "Stop" && <span>{stopLabel}</span>}</> : <ArrowUp size={16} />}</button></div>
@@ -301,7 +312,11 @@ interface ScopedFeedContext {
   feedContext: string;
 }
 
-function readScopedFeedContext(key: string): ScopedFeedContext | null {
+function chatWorkspaceId(workspaceId?: string | null) {
+  return workspaceId === undefined ? persistentStorage.getItem("gunther:workspace-id") : workspaceId;
+}
+
+function readScopedFeedContext(key: string, workspaceId: string | null): ScopedFeedContext | null {
   const raw = persistentStorage.getItem(key);
   if (!raw) return null;
   persistentStorage.removeItem(key);
@@ -315,8 +330,7 @@ function readScopedFeedContext(key: string): ScopedFeedContext | null {
     ) {
       return null;
     }
-    const storedWorkspace = persistentStorage.getItem("gunther:workspace-id");
-    if (storedWorkspace && parsed.workspaceId !== storedWorkspace) return null;
+    if (workspaceId && parsed.workspaceId !== workspaceId) return null;
     return {
       workspaceId: parsed.workspaceId,
       sessionId: parsed.sessionId,
@@ -327,7 +341,7 @@ function readScopedFeedContext(key: string): ScopedFeedContext | null {
   }
 }
 
-export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty = false, sourceScopeSelected = false, visible = true, onFocusSources, onClearSources, chatActions, onNotify, onInspectSources, onInspectCitation, onOpenTrace, traceEnabled = false, onOnlineStatus, onWebStatus }: SessionWorkspaceProps) {
+export function SessionWorkspace({ base, workspaceId, chats, sourceIds = [], sourceScopeEmpty = false, sourceScopeSelected = false, visible = true, onFocusSources, onClearSources, chatActions, onNotify, onInspectSources, onInspectCitation, onOpenTrace, traceEnabled = false, onOnlineStatus, onWebStatus }: SessionWorkspaceProps) {
   const { activeId, activeSession, selectedMessageId, setSelectedMessageId } = chats;
   const [draft, setDraft] = useState("");
   const draftRef = useRef(draft);
@@ -349,8 +363,10 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
   const readReady = (read: StartupRead) => reads[read]?.pending === false && !reads[read]?.error;
   const loading = chats.loading;
   const online = chats.online && !sendReads.some((read) => reads[read]?.error instanceof ServiceUnavailableError);
+  const resolvedWorkspaceId = chatWorkspaceId(workspaceId);
+  const feedsProps = useAskFeeds(activeId ?? "", resolvedWorkspaceId);
   const ready = activeSession !== null && activeSession.id === activeId
-    && !chats.loading && !chats.readError && sendReads.every(readReady);
+    && !chats.loading && !chats.readError && sendReads.every(readReady) && (!resolvedWorkspaceId || feedsProps.ready);
   const access = useAskTools(activeId ?? "", !!activeId && online && visible && !activeSession?.archived);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => { onOnlineStatus?.(online); }, [online, onOnlineStatus]);
@@ -451,7 +467,7 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
     const askDraftKey = `gunther:ask-draft:${base.id}`;
     const feedContextKey = `gunther:ask-feed-context:${base.id}`;
     const handedOff = persistentStorage.getItem(askDraftKey);
-    const scopedContext = readScopedFeedContext(feedContextKey);
+    const scopedContext = readScopedFeedContext(feedContextKey, resolvedWorkspaceId);
     if (handedOff) {
       persistentStorage.removeItem(askDraftKey);
       setDraft(handedOff);
@@ -471,7 +487,7 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
       mounted.current = false;
       window.removeEventListener(MODELS_CHANGED_EVENT, loadSettings);
     };
-  }, [base.id, loadWorkspace]);
+  }, [base.id, loadWorkspace, resolvedWorkspaceId]);
 
   // Scroll only the conversation pane (scrollIntoView would move every ancestor too), and only
   // while the reader is at the bottom, so reading earlier messages is never yanked away.
@@ -529,7 +545,7 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
       ? pendingFeedContext
       : null;
     if (matchingContext) {
-      const currentWorkspace = persistentStorage.getItem("gunther:workspace-id");
+      const currentWorkspace = chatWorkspaceId(workspaceId);
       if (currentWorkspace && matchingContext.workspaceId !== currentWorkspace) {
         setPendingFeedContext(null);
         inFlightFeedContext.current = null;
@@ -547,7 +563,7 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
     setError(null);
     const session = activeSession;
     const chosen = askChoice.model && modelMenu?.models.length ? { model: askChoice.model, effort: askChoice.effort } : {};
-    const options = retry && !retry.fixMessageId ? retry : {
+    const options: AskRetryOptions = retry && !retry.fixMessageId ? { ...retry } : {
       style: readAnswerStyle(),
       ...(webSearch.enabled ? { web: true } : {}),
       ...(skillUsed ? { skill: skillUsed } : {}),
@@ -555,14 +571,15 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
       ...(retry?.fixMessageId ? { fixMessageId: retry.fixMessageId } : {}),
     };
     // Retries inherit this chat's current grants, including any revocations since the interruption.
+    delete options.feedGroupIds;
     await sendAnswer(
       session.id,
       {
-        content: question, ...chosen, ...options, selectedSourceIds: sourceIds, focusChapterId: null,
+        content: question, ...chosen, ...options, ...feedsProps.requestScope, selectedSourceIds: sourceIds, focusChapterId: null,
         ...(matchingContext ? { feedContext: matchingContext.feedContext } : {}),
         useTools: access.tools, attachedFolderIds: access.attachedFolderIds, enabledMcpServerIds: access.enabledMcpIds,
       },
-      matchingContext?.workspaceId,
+      matchingContext?.workspaceId ?? (feedsProps.feeds ? resolvedWorkspaceId ?? undefined : undefined),
     );
   };
 
@@ -736,7 +753,7 @@ export function SessionWorkspace({ base, chats, sourceIds = [], sourceScopeEmpty
             </button>
           </div>
         )}
-        <Composer access={access} deciding={deciding}
+        <Composer access={access} feedsProps={feedsProps} deciding={deciding}
           activeModel={modelMenu?.models.find((model) => model.ref === askChoice.model)}
           picker={<ModelPicker menu={modelMenu} choice={askChoice} onChange={chooseModel} disabled={sending || Boolean(activeSession?.archived)} />} web={{ available: webSearch.available, enabled: webSearch.enabled, onChange: webSearch.setEnabled }} value={draft} sending={sending} sourceCount={sourceIds.length} sourceScopeEmpty={sourceScopeEmpty} sourceScopeSelected={sourceScopeSelected} readOnly={Boolean(activeSession?.archived)} ready={ready} allowDraft={activeSession !== null} offline={!online} skill={skill} onSkillChange={setSkill} budget={budget} onBudgetChange={setBudget} stopLabel={stopLabel} onChange={(value) => { setDraft(value); if (!value.trim()) setPendingFeedContext(null); }} onSend={() => void send()} onStop={stopResponse} onSources={onFocusSources} onClearSources={onClearSources} />
       </section>

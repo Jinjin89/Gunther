@@ -3,7 +3,7 @@ import type {
 } from "@gunther/contracts";
 import {
   BookOpen, ChevronRight, CircleAlert, ClipboardCheck, Code2, Cpu, FilePenLine, FolderOutput,
-  FolderPlus, Globe2, Library, ListChecks, LoaderCircle, PenLine, Plug,
+  FolderPlus, Globe2, Library, ListChecks, LoaderCircle, PenLine, Plug, Rss, type LucideIcon,
 } from "lucide-react";
 import type { Root } from "mdast";
 import { useMemo, useRef, type ReactNode } from "react";
@@ -171,8 +171,9 @@ function runningLabel(label: string): string {
 // Saved step dictionaries keep their wire keys. Live steps use the desktop names.
 type AnswerStep = LiveStep & { wall_ms?: number };
 
-const methodIcons = new Map([
-  ["search_web", Globe2], ["read_source", BookOpen], ["check", ClipboardCheck],
+export const STEP_ICONS: ReadonlyMap<string, LucideIcon> = new Map([
+  ["search_library", Library], ["search_web", Globe2], ["search_feeds", Rss],
+  ["read_source", BookOpen], ["check", ClipboardCheck],
   ["revise", PenLine], ["frame", ListChecks],
 ]);
 
@@ -214,7 +215,7 @@ export function AgentSteps({ steps }: { steps: AnswerStep[] }) {
   return <ol className="message-steps" aria-label="How this was answered">
     {steps.map((step, index) => {
       const action = actionIcons.get(step.tool) ?? actionIcons.get(step.tool.split(".", 1)[0] ?? "");
-      const Icon = action ?? methodIcons.get(step.tool) ?? Library;
+      const Icon = action ?? STEP_ICONS.get(step.tool) ?? Library;
       const running = step.running ?? step.status === "running";
       const error = running ? null : step.error || (step.status === "failed" ? "Failed" : null);
       const elapsed = step.wallMs ?? step.wall_ms;

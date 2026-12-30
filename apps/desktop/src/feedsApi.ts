@@ -53,7 +53,15 @@ async function responseFor(workspaceId: string, path: string, method = "GET", bo
 
 async function json<T>(workspaceId: string, path: string, method = "GET", body?: unknown): Promise<T> {
   const response = await responseFor(workspaceId, path, method, body);
+  if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
+}
+
+// A source edit can finish after the Feeds page unmounts, without changing unread counts.
+async function writeSources<T = void>(workspaceId: string, path: string, method: "POST" | "PATCH" | "DELETE", body?: unknown) {
+  const result = await json<T>(workspaceId, path, method, body);
+  window.dispatchEvent(new CustomEvent("gunther:feed-sources-updated", { detail: { workspaceId } }));
+  return result;
 }
 
 function readHeaderCount(response: Response, name: string): number {
@@ -170,12 +178,11 @@ export const feedsApi = {
   listSubscriptions: (workspaceId: string) => json<FeedSubscriptionOut[]>(workspaceId, "/feeds"),
   listGroups: (workspaceId: string) => json<FeedGroupOut[]>(workspaceId, "/feeds/groups"),
   createGroup: (workspaceId: string, input: FeedGroupCreateInput) =>
-    json<FeedGroupOut>(workspaceId, "/feeds/groups", "POST", input),
+    writeSources<FeedGroupOut>(workspaceId, "/feeds/groups", "POST", input),
   updateGroup: (workspaceId: string, id: string, input: FeedGroupUpdateInput) =>
-    json<FeedGroupOut>(workspaceId, `/feeds/groups/${segment(id)}`, "PATCH", input),
-  async deleteGroup(workspaceId: string, id: string): Promise<void> {
-    await responseFor(workspaceId, `/feeds/groups/${segment(id)}`, "DELETE");
-  },
+    writeSources<FeedGroupOut>(workspaceId, `/feeds/groups/${segment(id)}`, "PATCH", input),
+  deleteGroup: (workspaceId: string, id: string) =>
+    writeSources(workspaceId, `/feeds/groups/${segment(id)}`, "DELETE"),
   getGroupBrief: (workspaceId: string, groupId: string, language: FeedTargetLanguage) =>
     json<FeedGroupBriefOut | null>(
       workspaceId,
@@ -190,12 +197,11 @@ export const feedsApi = {
   preview: (workspaceId: string, input: FeedPreviewInput) =>
     json<FeedPreviewOut>(workspaceId, "/feeds/preview", "POST", input),
   subscribe: (workspaceId: string, input: FeedSubscriptionInput) =>
-    json<FeedSubscriptionOut>(workspaceId, "/feeds", "POST", input),
+    writeSources<FeedSubscriptionOut>(workspaceId, "/feeds", "POST", input),
   updateSubscription: (workspaceId: string, id: string, input: FeedSubscriptionUpdateInput) =>
-    json<FeedSubscriptionOut>(workspaceId, `/feeds/${segment(id)}`, "PATCH", input),
-  async deleteSubscription(workspaceId: string, id: string): Promise<void> {
-    await responseFor(workspaceId, `/feeds/${segment(id)}`, "DELETE");
-  },
+    writeSources<FeedSubscriptionOut>(workspaceId, `/feeds/${segment(id)}`, "PATCH", input),
+  deleteSubscription: (workspaceId: string, id: string) =>
+    writeSources(workspaceId, `/feeds/${segment(id)}`, "DELETE"),
   refresh,
   listItems: (workspaceId: string, params: FeedItemsParams = {}) =>
     json<FeedItemsPageOut>(workspaceId, `/feeds/items${query(params)}`),
@@ -216,11 +222,11 @@ export const feedsApi = {
   prepareAsk: (workspaceId: string, input: FeedItemsAskInput) =>
     json<FeedItemsAskOut>(workspaceId, "/feeds/items/ask", "POST", input),
   importOpml: (workspaceId: string, input: FeedOpmlImportInput) =>
-    json<FeedOpmlImportOut>(workspaceId, "/feeds/opml/import", "POST", input),
+    writeSources<FeedOpmlImportOut>(workspaceId, "/feeds/opml/import", "POST", input),
   previewPackImport: (workspaceId: string, input: FeedImportPreviewInput) =>
     json<FeedImportPreviewOut>(workspaceId, "/feeds/import/preview", "POST", input),
   importPack: (workspaceId: string, input: FeedImportCommitInput) =>
-    json<FeedImportCommitOut>(workspaceId, "/feeds/import", "POST", input),
+    writeSources<FeedImportCommitOut>(workspaceId, "/feeds/import", "POST", input),
   async exportPack(workspaceId: string, groupId?: string): Promise<FeedExportOut> {
     const suffix = groupId ? `?groupId=${encodeURIComponent(groupId)}` : "";
     return readExport(await responseFor(workspaceId, `/feeds/pack/export${suffix}`));

@@ -1,7 +1,7 @@
 import type { Artifact, ContentsSource, ConversationBriefInput, ConversationCitation, KnowledgeSession, SessionMessage } from "@gunther/contracts";
 import { useMemo, useRef, useState } from "react";
 import { EvidenceDetail, ShowInAnswerButton } from "../components/evidence/EvidenceDetail";
-import { isRunCitation, isWebCitation, runCitationLabel } from "../components/evidence/citationKind";
+import { citationKind, isExternalCitation, isRunCitation, runCitationLabel } from "../components/evidence/citationKind";
 import { WebFindActions } from "../components/evidence/WebFindActions";
 import { kindCounts } from "../contents/contentsTree";
 import { AnswerTrace } from "../developer/AnswerTrace";
@@ -22,7 +22,10 @@ export interface EvidenceTarget {
 }
 export interface TraceTarget { kind: "trace"; contextKey: string; sessionId: string; messageId: string }
 
-const identity = (citation: ConversationCitation) => citation.ref != null ? `ref:${citation.ref}` : `id:${citation.id}`;
+function identity(citation: ConversationCitation) {
+  const passage = citation.ref != null ? `ref:${citation.ref}` : `id:${citation.id}`;
+  return `${citationKind(citation)}:${citation.feedItemId ?? ""}:${passage}`;
+}
 
 /** The audit can mark computed support even when the receipt is outside the visible citations. */
 export function answerCheckClaims(message: SessionMessage) {
@@ -141,10 +144,9 @@ export function EvidencePane({ session, selected, chatVisible, sources, selected
   };
   const savedCitations = useMemo(() => output?.citations ?? session?.messages.flatMap((message) => message.citations) ?? [], [output, session]);
   const finds = useMemo(() => [
-    ...savedCitations.filter(isWebCitation).map(webFindOf),
-    ...(output ? output.provenance.searched ?? [] : session?.messages.flatMap((message) => message.context.searched ?? []) ?? [])
-      .filter((hit) => hit.kind === "web"),
-  ], [output, savedCitations, session]);
+    ...savedCitations,
+    ...(output ? output.provenance.searched ?? [] : session?.messages.flatMap((message) => message.context.searched ?? []) ?? []),
+  ].filter(isExternalCitation).map(webFindOf), [output, savedCitations, session]);
   const imports = useImportWebFind({ baseId, workspaceId, finds, onNotify, onOpenSource: onOpenLibrarySource });
   const earlier = useMemo(() => {
     if (!session || !selected) return [];
@@ -167,7 +169,8 @@ export function EvidencePane({ session, selected, chatVisible, sources, selected
       .then(() => onNotify?.(`${label} copied.`), () => onNotify?.(`${label} could not be copied.`))} />
   </div>;
   const saved = detail?.citations[detail.index];
-  const citation = saved && isWebCitation(saved) ? savedCitations.find((item) => item.id === saved.id) ?? saved : saved;
+  const citation = saved && isExternalCitation(saved)
+    ? savedCitations.find((item) => item.id === saved.id && identity(item) === identity(saved)) ?? saved : saved;
   if (detail && citation) return <EvidenceDetail citation={citation} index={sourceId && citation.ref != null ? citation.ref - 1 : detail.index}
     passages={detail.passageSelector ? detail.citations : undefined} onPassage={detail.passageSelector ? onStep : undefined}
     onBack={onBack} position={detail.index} total={detail.citations.length}
@@ -206,7 +209,7 @@ export function EvidencePane({ session, selected, chatVisible, sources, selected
   }
   const context = selected.context;
   const steps = context.steps ?? [];
-  const searches = steps.filter((step) => step.tool === "search_library" || step.tool === "search_web").length;
+  const searches = steps.filter((step) => ["search_library", "search_web", "search_feeds"].includes(step.tool)).length;
   const process = steps.length > 0 || savedResearchPlan(context) !== null;
   const processSummary = [searches > 0 && `${searches} ${searches === 1 ? "search" : "searches"}`,
     steps.length > 0 && `${steps.length} ${steps.length === 1 ? "step" : "steps"}`].filter(Boolean).join(" · ");
@@ -238,7 +241,7 @@ export function EvidencePane({ session, selected, chatVisible, sources, selected
     return <article className="evidence-card evidence-source-group" key={key}>
       <button type="button" className="evidence-card-open evidence-citation" onClick={() => onOpen(list, index)}>{content}</button>
       {numbered && <ShowInAnswerButton index={index} />}
-      {!run && isWebCitation(item) && <WebFindActions find={webFindOf(item)} imports={imports} />}
+      {isExternalCitation(item) && <WebFindActions find={webFindOf(item)} imports={imports} />}
     </article>;
   };
   return <div className="evidence-overview evidence-bands" aria-label="Evidence overview">

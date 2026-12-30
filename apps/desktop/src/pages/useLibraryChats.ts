@@ -1,7 +1,7 @@
 import type { ConversationBrief, ConversationBriefInput, ConversationTurn, KnowledgeSession, KnowledgeSessionSummary, SessionMessage } from "@gunther/contracts";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ServiceUnavailableError, knowledgeApi } from "../api";
-import { isWebCitation } from "../components/evidence/citationKind";
+import { isExternalCitation } from "../components/evidence/citationKind";
 import { persistentStorage } from "../persistentStorage";
 
 export interface UseLibraryChats {
@@ -286,10 +286,10 @@ export function useLibraryChats(
     return () => { mounted.current = false; };
   }, [load]);
 
-  const hasWebEvidence = activeSession?.id === activeId && activeSession.messages.some((message) =>
-    message.citations.some(isWebCitation) || message.context.searched?.some((hit) => hit.kind === "web"));
+  const hasExternalEvidence = activeSession?.id === activeId && activeSession.messages.some((message) =>
+    message.citations.some(isExternalCitation) || message.context.searched?.some(isExternalCitation));
   useEffect(() => {
-    if (!activeId || !hasWebEvidence) return;
+    if (!activeId || !hasExternalEvidence) return;
     let generation = 0;
     const refresh = () => {
       const request = ++generation;
@@ -309,7 +309,7 @@ export function useLibraryChats(
     };
     window.addEventListener("gunther:sources-updated", refresh);
     return () => { ++generation; window.removeEventListener("gunther:sources-updated", refresh); };
-  }, [activeId, hasWebEvidence, reportReadError]);
+  }, [activeId, hasExternalEvidence, reportReadError]);
 
   useEffect(() => {
     const heard = (event: Event) => {

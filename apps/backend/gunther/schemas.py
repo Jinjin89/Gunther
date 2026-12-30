@@ -635,7 +635,9 @@ class UpdateKnowledgeSessionInput(ApiModel):
 class ConversationCitationOut(ApiModel):
     id: str
     # "web": a page found online (no source; ``source_id`` is empty and ``url`` is set).
-    kind: Literal["library", "web", "run"] = "library"
+    kind: Literal["library", "web", "feed", "run"] = "library"
+    feed_item_id: str | None = None
+    published_at: datetime | None = None
     run_id: str | None = None
     tool_name: str | None = None
     epistemic_label: str | None = None
@@ -665,10 +667,12 @@ class ConversationCitationOut(ApiModel):
 
 
 class SearchedHitOut(ApiModel):
-    kind: Literal["library", "web"]
+    kind: Literal["library", "web", "feed"]
     title: str
     url: str | None
     source_id: str | None
+    feed_item_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    feed_version: str | None = Field(default=None, exclude_if=lambda value: value is None)
     locator: str
     snippet: str
     query: str
@@ -895,6 +899,8 @@ class CreateSessionMessageInput(ApiModel):
     focus_chapter_id: str | None = Field(default=None, max_length=160)
     # Let the agent search the web for this question (needs a Tavily key).
     web: bool = False
+    feeds: StrictBool = False
+    feed_group_ids: list[str] | None = Field(default=None, max_length=20)
     # How the answer is worded: a preset name; the default when left out or unknown.
     style: str | None = Field(default=None, max_length=40)
     # Home only: read just these libraries (the ones picked with @); none means all.
@@ -905,6 +911,20 @@ class CreateSessionMessageInput(ApiModel):
     budget: Literal["standard", "deep"] | None = None
     # Server-built untrusted feed excerpts and related links (never enters given_urls).
     feed_context: str | None = Field(default=None, max_length=16_000)
+
+    @model_validator(mode="after")
+    def validate_feed_scope(self) -> "CreateSessionMessageInput":
+        if self.feed_group_ids is None:
+            return self
+        if not self.feeds:
+            raise ValueError("feedGroupIds requires feeds=true")
+        ids = [value.strip() for value in self.feed_group_ids]
+        if not ids or any(not value or len(value) > 40 for value in ids):
+            raise ValueError("Select nonblank feed group IDs of at most 40 characters")
+        if len(set(ids)) != len(ids):
+            raise ValueError("Feed group IDs must be distinct")
+        self.feed_group_ids = ids
+        return self
 
 
 class AskSkillOut(ApiModel):

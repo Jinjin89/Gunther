@@ -14,6 +14,8 @@ from sqlalchemy import event, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from test_asset_capture import pdf_bytes, png_bytes
 from test_device_pairing import create_pairing, exchange_pairing
+from test_outputs import library as library_with_notes
+from test_search_and_build import saved_web_snapshot, web_hit
 from test_search_meaning import SIDECAR, library, make_client
 from test_web_capture import PUBLIC_IP, FakeResolver, html_response
 
@@ -21,6 +23,7 @@ from gunther import feed_adapters, feeds, home_service
 from gunther.feed_adapters import ACCEPT, FeedHttp
 from gunther.feed_pack import parse_opml
 from gunther.feeds import FeedService
+from gunther.library_lookup import annotate_library_sources
 from gunther.models import (
     Asset,
     FeedEntry,
@@ -29,11 +32,13 @@ from gunther.models import (
     FeedSubscription,
     NotebookNote,
     Source,
+    SourceIndexHead,
+    SourcePaper,
     WebSnapshot,
     utc_now,
 )
 from gunther.online_search import DisabledOnlineSearch
-from gunther.schemas import FeedItemImportInput, WebSearchOut, WebSearchSourceOut
+from gunther.schemas import FeedItemImportInput, SearchedHitOut, WebSearchOut, WebSearchSourceOut
 from gunther.web_capture import (
     PDF_FALLBACK_NOTE,
     PublicWebUrlPolicy,
@@ -1743,6 +1748,75 @@ def test_shared_pdf_link_does_not_merge_different_articles(client):
     subscribe(client)
     subscribe(client, request(FEED + "-b"))
     assert {item["title"] for item in page(client)["items"]} == {"One", "Two"}
+
+
+def test_reopen_uses_saved_identity_for_old_versions_and_only_current_capture_receipts(client):
+    base, sources = library_with_notes(client, notes={
+        "Replacement": "New report", "PDF": "Captured attachment", "Old": "Original paper",
+    })
+    other = library(client, "Other")
+    replacement, attachment, old = sources["Replacement"], sources["PDF"], sources["Old"]
+    new_url, pdf = PAPER + "/new", PAPER + "/file.pdf"
+    with sessions(client).begin() as db:
+        saved_web_snapshot(db, replacement, new_url, new_url)
+        saved_web_snapshot(db, attachment, pdf, pdf)
+        db.add(SourcePaper(
+            source_id=old, revision_id=db.get(SourceIndexHead, old).revision_id,
+            title="Original", doi="10.1234/original",
+        ))
+        db.add(FeedItem(
+            id="reused", url=new_url, canonical_url=new_url, title="Replacement",
+            version_digest="new",
+        ))
+        db.add(FeedItem(
+            id="receipt", url=PAPER, canonical_url=PAPER, title="Article", version_digest="new",
+            extra_json=json.dumps({"_captures": {attachment: pdf, replacement: pdf}}),
+        ))
+    citation = web_hit("Original", PAPER).citation.model_copy(update={
+        "kind": "feed", "feed_item_id": "reused", "source_metadata": {"feedVersion": "old"},
+    })
+    saved_paper = citation.model_copy(update={"work_identifier": "doi:10.1234/original"})
+    hit = SearchedHitOut(
+        kind="feed", title="Report", url=None, source_id=None, locator="", snippet="Report",
+        query="report", kept=True, feed_item_id="reused", feed_version="old",
+    )
+    live = hit.model_copy(update={"feed_version": "new"})
+    prior = hit.model_copy(update={"feed_item_id": "receipt"})
+    receipt = prior.model_copy(update={"feed_version": "new"})
+    legacy = prior.model_copy(update={"feed_version": None})
+    items = [citation, saved_paper, hit, live, prior, receipt, legacy]
+    with sessions(client)() as db:
+        annotate_library_sources(db, base, iter(items))
+        assert [item.library_source_id for item in items] == [
+            None, old, None, replacement, None, attachment, attachment,
+        ]
+        assert receipt.url is None and pdf not in receipt.model_dump_json()
+        annotate_library_sources(db, other, items)
+        assert all(item.library_source_id is None for item in items)
+
+
+def test_ask_and_feeds_veto_a_landing_url_with_conflicting_paper_metadata(client):
+    base, sources = library_with_notes(client, notes={"Captured": "A different paper"})
+    source = sources["Captured"]
+    with sessions(client).begin() as db:
+        saved_web_snapshot(db, source, PAPER, PAPER)
+        db.add(SourcePaper(
+            source_id=source, revision_id=db.get(SourceIndexHead, source).revision_id,
+            title="Captured", doi="10.1234/other",
+        ))
+        item = FeedItem(
+            id="original", title="Report", url=PAPER, canonical_url=PAPER, version_digest="v1",
+        )
+        db.add(item)
+        db.flush()
+        db.add(FeedItemKey(item_id=item.id, key="doi:10.1234/original"))
+    citation = web_hit("Report", PAPER).citation.model_copy(update={
+        "kind": "feed", "feed_item_id": "original", "source_metadata": {"feedVersion": "v1"},
+    })
+    with sessions(client)() as db:
+        assert feeds._matches(db, [db.get(FeedItem, "original")]) == {"original": []}
+        annotate_library_sources(db, base, [citation])
+        assert citation.library_source_id is None
 
 
 def test_title_refresh_during_pdf_import_keeps_receipt_and_leaves_revision_unread(

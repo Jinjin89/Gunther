@@ -1340,81 +1340,206 @@ def _xml_attachments(item, base):
         }
 
 
-def _url_pair_exposes(target: str, endpoint: str) -> bool:
-    if not target or not endpoint:
-        return False
-    t_parts = urlsplit(target)
-    e_parts = urlsplit(endpoint)
-    if not e_parts.scheme or not e_parts.netloc:
-        return False
-    t_origin = (t_parts.scheme.lower(), t_parts.netloc.lower())
-    e_origin = (e_parts.scheme.lower(), e_parts.netloc.lower())
-    # (a) Exact match ignoring fragment.
-    if t_origin == e_origin and t_parts.path == e_parts.path and t_parts.query == e_parts.query:
-        return True
-    # (b) Credential/query-bearing endpoint extension on the same origin and path.
-    if (
-        e_parts.query
-        and t_origin == e_origin
-        and t_parts.path == e_parts.path
-        and (
-            t_parts.query.startswith(e_parts.query + "&")
-            or f"&{e_parts.query}&" in f"&{t_parts.query}&"
-        )
-    ):
-        return True
-    # (c) Endpoint embedded inside the target's query or fragment (raw or percent-decoded).
-    e_base = endpoint.partition("#")[0]
-    for part in (t_parts.query, t_parts.fragment):
-        if not part:
-            continue
-        if e_base in part:
-            return True
-        if "%" in part or "+" in part:
-            decoded = unquote_plus(part)
-            if e_base in decoded:
-                return True
-            if "%" in decoded and e_base in unquote(decoded):
-                return True
-    return False
+# A field may spend at most one complete reader document on URL candidates,
+# including overlaps from nested links and decoded forms. Each individual URL
+# also has to fit the web capture limit.
+_URL_SCAN_BUDGET = MAX_READER_CONTENT
+_URL_START = re.compile(r"https?://", re.IGNORECASE)
+_URL_STOP = re.compile(r"""[\s<>"',;)\]}。，；：、！？）】》」』]""")
+_URL_SEGMENT = re.compile(r"""[^/?#\s<>"',;)\]}]+""")
 
 
-def url_exposes_endpoint(value: str | None, endpoints: Iterable[str]) -> bool:
-    """URL-aware match: exact, query-bearing extension, or embedded in query/fragment.
+def _url_candidates(value: str) -> Iterator[str | None]:
+    """Stream bounded spans. None means a field cannot be safely projected."""
+    from gunther.feed_pack import _string_variants
 
-    Allows ordinary child paths of public listing pages (e.g. /archive/ -> /archive/dispatch).
-    """
-    if not value or not endpoints:
-        return False
-    raw_value = value.partition("#")[0]
-    norm_value = None
+    if len(value) > _URL_SCAN_BUDGET:
+        yield None
+        return
+    remaining = _URL_SCAN_BUDGET
+    def variants():
+        # Decode a path component before the surrounding path. Otherwise a
+        # following slash becomes part of the embedded request's query value.
+        if "%" in value and "/" in value:
+            for part in _URL_SEGMENT.finditer(value):
+                if value.find("%", part.start(), part.end()) >= 0:
+                    if part.end() - part.start() > min(remaining, MAX_WEB_URL_LENGTH):
+                        yield None
+                        return
+                    yield from _string_variants(part.group())
+        yield from _string_variants(value)
+
+    for variant in variants():
+        if variant is None:
+            yield None
+            return
+        # A complete URL (including a decoded path segment) can itself contain
+        # prose delimiters. Still bound that candidate before parsing it.
+        if (
+            len(variant) <= MAX_WEB_URL_LENGTH
+            and _URL_START.match(variant) and _URL_STOP.search(variant)
+        ):
+            remaining -= len(variant)
+            if remaining < 0:
+                yield None
+                return
+            yield variant
+        for match in _URL_START.finditer(variant):
+            start = match.start()
+            bound = start + min(remaining, MAX_WEB_URL_LENGTH)
+            # Keep the closing bracket of an IPv6 authority.
+            begin = match.end()
+            if variant.startswith("[", begin):
+                close = variant.find("]", begin, bound + 1)
+                if close >= 0:
+                    begin = close + 1
+            stop = _URL_STOP.search(variant, begin, bound + 1)
+            end = stop.start() if stop else len(variant)
+            if end > bound:
+                yield None
+                return
+            # Charge every span, including alternative endings, before slicing.
+            trimmed = end
+            while trimmed > start and variant[trimmed - 1] in ".:!?":
+                trimmed -= 1
+            amp = variant.find("&", start, trimmed)
+            for finish in dict.fromkeys((end, trimmed, amp)):
+                if finish < 0:
+                    continue
+                remaining -= finish - start
+                if remaining < 0:
+                    yield None
+                    return
+                yield variant[start:finish]
+
+
+def _endpoint_identity(value: str) -> tuple[str, str] | None:
+    """Fingerprint the request and its ordered query components, ignoring fragments."""
     with suppress(WebCaptureValidationError, ValueError):
-        norm_value = normalize_web_url(raw_value).url
-    targets = (value, norm_value) if norm_value and norm_value != value else (value,)
-    for ep in endpoints:
-        if not ep:
-            continue
-        ep_base = ep.partition("#")[0]
-        ep_norm = None
-        with suppress(WebCaptureValidationError, ValueError):
-            ep_norm = normalize_web_url(ep_base).url
-        ep_variants = (ep_base, ep_norm) if ep_norm and ep_norm != ep_base else (ep_base,)
-        for target in targets:
-            for variant in ep_variants:
-                if _url_pair_exposes(target, variant):
-                    return True
-    return False
+        value = normalize_web_url(value).url
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return None
+    if parts.scheme not in {"http", "https"} or not parts.netloc:
+        return None
+    location = f"{parts.scheme}://{parts.netloc.lower()}{parts.path or '/'}"
+    key = sha256(location.encode()).hexdigest()
+    # Keep component boundaries so an extended query still matches after retirement.
+    query = "&".join(
+        sha256(f"{key}?{part}".encode()).hexdigest() for part in parts.query.split("&")
+    ) if parts.query else ""
+    return key, query
 
 
-def redact_endpoint_text(text: str | None, endpoints: Iterable[str]) -> str:
-    """Mask every occurrence of any polling endpoint string in plain decoded text."""
-    if not text or not endpoints:
+def _mount_hashes(endpoint) -> Iterator[str]:
+    """Hash the origin and each complete ancestor of a canonical bridge path."""
+    scheme, host, port, path = endpoint
+    digest = sha256(f"{scheme}://{host}:{port}".encode())
+    yield digest.hexdigest()
+    for segment in path.split("/")[1:]:
+        digest.update(b"/" + segment.encode())
+        yield digest.hexdigest()
+
+
+class EndpointMatcher:
+    """Compile endpoint identities once for a projected or retired set of URLs."""
+
+    def __init__(self, endpoints=(), *, bridges=(), suppressed=()):
+        from gunther.feed_pack import _canonical_endpoint
+
+        urls = sorted({url for url in endpoints if url}, key=len, reverse=True)
+        self.literal = re.compile("|".join(map(re.escape, urls))) if urls else None
+        self.requests: dict[str, set[str]] = {}
+        self.mounts: set[str] = set()
+        for url in urls:
+            if identity := _endpoint_identity(url):
+                self.requests.setdefault(identity[0], set()).add(identity[1])
+        for bridge in bridges:
+            if bridge and (endpoint := _canonical_endpoint(bridge)):
+                scheme, host, port, path = endpoint
+                self.mounts.add(sha256(f"{scheme}://{host}:{port}{path}".encode()).hexdigest())
+        for fingerprint in suppressed:
+            if isinstance(fingerprint, str):
+                key, sep, query = fingerprint.partition(":")
+                if sep:
+                    self.requests.setdefault(key, set()).add(query)
+                else:
+                    self.mounts.add(key)
+
+    def __bool__(self):
+        return bool(self.requests or self.mounts or self.literal)
+
+    def fingerprints(self) -> set[str]:
+        return self.mounts | {
+            f"{key}:{query}" for key, queries in self.requests.items() for query in queries
+        }
+
+    def _matches(self, url: str) -> bool:
+        if self.mounts:
+            from gunther.feed_pack import _canonical_endpoint
+
+            endpoint = _canonical_endpoint(url)
+            if endpoint and not self.mounts.isdisjoint(_mount_hashes(endpoint)):
+                return True
+        if self.requests and (identity := _endpoint_identity(url)):
+            key, query = identity
+            return any(
+                query == blocked or (blocked and f"&{blocked}&" in f"&{query}&")
+                for blocked in self.requests.get(key, ())
+            )
+        return False
+
+    def exposes(self, value: str, *, public_only=False) -> bool:
+        if not _may_contain_url(value):
+            return False
+        for url in _url_candidates(value):
+            if url is None or self._matches(url) or (public_only and not _url(url)):
+                return True
+        return False
+
+    def redact(self, value: str, *, public_only=False) -> str:
+        if not _may_contain_url(value):
+            return value
+        if len(value) > _URL_SCAN_BUDGET:
+            return ""
+        if self.literal:
+            # An encoded credential could survive masking a shorter literal prefix.
+            if "%" in value and self.exposes(value):
+                return ""
+            value = self.literal.sub(lambda match: "█" * len(match[0]), value)
+        return "" if self.exposes(value, public_only=public_only) else value
+
+
+def _may_contain_url(value) -> bool:
+    return isinstance(value, str) and ("://" in value or "%" in value or "&" in value)
+
+
+def url_exposes_endpoint(value: str | None, endpoints: Iterable[str] | EndpointMatcher) -> bool:
+    """Match complete requests and nested URLs without blocking ordinary child paths."""
+    if not endpoints or not _may_contain_url(value):
+        return False
+    matcher = endpoints if isinstance(endpoints, EndpointMatcher) else EndpointMatcher(endpoints)
+    return matcher.exposes(value)
+
+
+def redact_endpoint_text(text: str | None, endpoints: Iterable[str] | EndpointMatcher) -> str:
+    if not endpoints or not _may_contain_url(text):
         return text or ""
-    valid = sorted({ep for ep in endpoints if ep}, key=len, reverse=True)
-    if not valid:
-        return text
-    pattern = re.compile("|".join(map(re.escape, valid)))
-    return pattern.sub(lambda match: "█" * len(match[0]), text)
+    matcher = endpoints if isinstance(endpoints, EndpointMatcher) else EndpointMatcher(endpoints)
+    return matcher.redact(text)
+
+
+def clear_withheld_runs(block: dict) -> dict:
+    """Inline offsets are valid only while their corresponding text survives."""
+    if block.get("runs") and not block.get("text"):
+        block.pop("runs")
+    for key in ("item_runs", "itemRuns"):
+        if block.get(key) and isinstance(block.get("items"), list):
+            block[key] = [
+                runs if text else [] for text, runs in zip(block["items"], block[key], strict=False)
+            ]
+    return block
 
 
 def _redact_block_text(block: dict, endpoints: Sequence[str]) -> dict:
@@ -1448,7 +1573,7 @@ def _redact_block_text(block: dict, endpoints: Sequence[str]) -> dict:
             if isinstance(lnk, dict) and isinstance(lnk.get("text"), str) else lnk
             for lnk in out["links"]
         ]
-    return out
+    return clear_withheld_runs(out)
 
 
 def _endpoint_variants(*urls: str | None) -> tuple[str, ...]:
@@ -1918,7 +2043,7 @@ def _resolved(result, adapter, config, method, *, category=None):
     # Both the original endpoint and a transient redirect can carry private tokens.
     # Use URL-aware matching so child paths of public listings (e.g. /archive/ ->
     # /archive/dispatch) stay intact while exact, query-extended, or embedded URLs are dropped.
-    endpoints = set(_endpoint_variants(config.get("url"), result.final_url))
+    endpoints = EndpointMatcher(_endpoint_variants(config.get("url"), result.final_url))
     if endpoints:
         def keep(resource):
             return not url_exposes_endpoint(resource.get("url"), endpoints)

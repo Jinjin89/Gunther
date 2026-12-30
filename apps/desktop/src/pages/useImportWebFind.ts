@@ -1,12 +1,16 @@
-import type { ConversationCitation } from "@gunther/contracts";
+import type { ConversationCitation, SearchedHit } from "@gunther/contracts";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { knowledgeApi } from "../api";
+import { ApiRequestError, knowledgeApi } from "../api";
+import { safeExternalUrl } from "../components/feeds/feedLinks";
+import { feedsApi } from "../feedsApi";
 import type { SourceUpdate } from "../trash/trash";
 
 export interface WebFind {
   title: string;
   url?: string | null | undefined;
   librarySourceId?: string | null | undefined;
+  feedItemId?: string | null | undefined;
+  feedVersion?: string | null | undefined;
 }
 
 type ImportState = { status: "idle" | "importing" }
@@ -22,20 +26,50 @@ export interface WebFindImports {
   busy: boolean;
 }
 
-export function webFindOf(citation: ConversationCitation): WebFind {
-  return { title: citation.sourceTitle, url: citation.url, librarySourceId: citation.librarySourceId };
+export function webFindOf(item: ConversationCitation | SearchedHit): WebFind {
+  const cited = "sourceTitle" in item;
+  const find = { title: cited ? item.sourceTitle : item.title, url: item.url, librarySourceId: item.librarySourceId };
+  if (item.kind !== "feed") return find;
+  const version = cited ? item.sourceMetadata?.feedVersion : item.feedVersion;
+  return { ...find, feedItemId: item.feedItemId, feedVersion: typeof version === "string" ? version : undefined };
 }
 
 export function webFindKey(url: WebFind["url"]): string | null {
-  if (!url) return null;
-  try {
-    const link = new URL(url);
-    if (link.protocol !== "https:" && link.protocol !== "http:") return null;
-    link.hash = "";
-    return link.href;
-  } catch {
-    return null;
+  const link = safeExternalUrl(url);
+  if (!link) return null;
+  link.hash = "";
+  return link.href;
+}
+
+export function externalFindKey(find: WebFind): string | null {
+  if (!find.feedItemId) return webFindKey(find.url);
+  const item = `feed:${find.feedItemId}`;
+  return find.feedVersion ? `${item}:${find.feedVersion}` : item;
+}
+
+/** Library and Inbox saves use the cited item first. Only a pruned item can fall back to its public page. */
+export async function captureExternalFind(
+  find: WebFind, workspaceId: string | null | undefined, knowledgeBaseId: string | null, clientCaptureId?: string,
+) {
+  if (find.feedItemId) {
+    if (!workspaceId) throw new Error("Connect to a workspace before saving a feed item.");
+    try {
+      return await feedsApi.importItem(workspaceId, find.feedItemId, {
+        knowledgeBaseId, ...(find.feedVersion ? { expectedVersion: find.feedVersion } : {}),
+      });
+    } catch (reason) {
+      if (!(reason instanceof ApiRequestError) || reason.status !== 404) throw reason;
+    }
   }
+  if (!find.url || !webFindKey(find.url)) throw new Error("This item is no longer available.");
+  // webCaptureSchema limits titles to 160 UTF-16 units. Keep a final surrogate pair intact.
+  const text = find.title.trim();
+  const title = text.slice(0, (text.codePointAt(159) ?? 0) > 0xffff ? 159 : 160);
+  const result = await knowledgeApi.captureWeb({
+    url: find.url, ...(title ? { title } : {}), ...(knowledgeBaseId ? { knowledgeBaseId } : {}),
+    clientCaptureId: clientCaptureId ?? crypto.randomUUID(),
+  }, workspaceId ?? undefined);
+  return { sourceId: result.importResult.source.id, note: result.note };
 }
 
 export function useImportWebFind({ baseId, workspaceId, finds, onNotify, onOpenSource }: {
@@ -54,7 +88,7 @@ export function useImportWebFind({ baseId, workspaceId, finds, onNotify, onOpenS
   const liveMatches = useMemo(() => {
     const matches = new Map<string, string>();
     for (const find of finds) {
-      const key = webFindKey(find.url);
+      const key = externalFindKey(find);
       if (key && find.librarySourceId) matches.set(key, find.librarySourceId);
     }
     return matches;
@@ -79,7 +113,7 @@ export function useImportWebFind({ baseId, workspaceId, finds, onNotify, onOpenS
   if (!baseId || !onOpenSource) return undefined;
 
   const statusOf = (find: WebFind, saved: ReadonlyMap<string, ImportState>): ImportState => {
-    const key = webFindKey(find.url);
+    const key = externalFindKey(find);
     const entry = key ? saved.get(key) : undefined;
     const sourceId = find.librarySourceId ?? (key ? liveMatches.get(key) : undefined);
     return sourceId ? { status: "imported", sourceId } : entry ?? { status: "idle" };
@@ -89,25 +123,19 @@ export function useImportWebFind({ baseId, workspaceId, finds, onNotify, onOpenS
     setEntries(current.current);
   };
   const capture = async (find: WebFind) => {
-    const key = webFindKey(find.url);
+    const key = externalFindKey(find);
     const prior = statusOf(find, current.current);
-    if (!key || !find.url || prior.status === "importing" || prior.status === "imported") return;
+    if (!key || prior.status === "importing" || prior.status === "imported") return;
     const startedAt = sourceChanges.current;
-    const title = find.title.trim();
-    const clipped = title.slice(0, (title.codePointAt(159) ?? 0) > 0xffff ? 159 : 160);
     update(key, { status: "importing" });
     try {
-      const result = await knowledgeApi.captureWeb({
-        url: find.url, ...(clipped ? { title: clipped } : {}), knowledgeBaseId: baseId,
-        clientCaptureId: crypto.randomUUID(),
-      }, workspaceId ?? undefined);
-      const sourceId = result.importResult.source.id;
+      const { sourceId, note } = await captureExternalFind(find, workspaceId, baseId);
       update(key, (trashedAt.current.get(sourceId) ?? 0) > startedAt
         ? { status: "idle" } : { status: "imported", sourceId });
       window.dispatchEvent(new CustomEvent("gunther:sources-updated"));
-      if (result.note) onNotify?.(result.note);
+      if (note) onNotify?.(note);
     } catch (reason) {
-      update(key, { status: "error", message: reason instanceof Error ? reason.message : "The page could not be added." });
+      update(key, { status: "error", message: reason instanceof Error ? reason.message : "The item could not be added." });
     }
   };
   const loading = (saved: ReadonlyMap<string, ImportState>) => [...saved.values()].some((entry) => entry.status === "importing");

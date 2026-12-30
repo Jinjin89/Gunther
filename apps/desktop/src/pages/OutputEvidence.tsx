@@ -1,6 +1,6 @@
 import type { Artifact, ContentsSource, ConversationCitation } from "@gunther/contracts";
 import { useMemo, useState } from "react";
-import { isWebCitation } from "../components/evidence/citationKind";
+import { citationSourceKey, isExternalCitation } from "../components/evidence/citationKind";
 import { proseCitationNumbers } from "../components/evidence/citationMarks";
 import { WebFindActions } from "../components/evidence/WebFindActions";
 import { scopeLabel } from "../outputs/artifactConversations";
@@ -28,7 +28,7 @@ export function OutputEvidence({ artifact, sources, partInView, imports, onOpen 
   const groups = new Map<string, { citation: ConversationCitation; indices: number[] }>();
   artifact.citations.forEach((citation, index) => {
     if (inPart && !inPart.has(index + 1)) return;
-    const key = isWebCitation(citation) ? `url:${citation.url || citation.id}` : `source:${citation.sourceId || citation.id}`;
+    const key = citationSourceKey(citation);
     const group = groups.get(key);
     if (group) group.indices.push(index);
     else groups.set(key, { citation, indices: [index] });
@@ -75,7 +75,7 @@ export function OutputEvidence({ artifact, sources, partInView, imports, onOpen 
               {shown.length < indices.length && <button type="button" onClick={() => setExpanded((current) => new Set(current).add(key))}>+{indices.length - shown.length} more</button>}
             </div>
             {(citation.quote || citation.supportText) && <span className="evidence-card-quote">{citation.quote || citation.supportText}</span>}
-            {isWebCitation(citation) && <WebFindActions find={webFindOf(citation)} imports={imports} />}
+            {isExternalCitation(citation) && <WebFindActions find={webFindOf(citation)} imports={imports} />}
           </div>
         </article>;
       })}

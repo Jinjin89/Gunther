@@ -10,7 +10,12 @@ from fastapi.responses import Response, StreamingResponse
 from gunther.actions_api import _context as action_context
 from gunther.answer_runs import AnswerRun, Stopped, check_stop, stopping_on
 from gunther.api_common import _answer_runs, _service, _sse, _sse_events
-from gunther.ask_turns import AskFailure, SessionConflict, check_session_owner
+from gunther.ask_turns import (
+    FEED_GROUPS_DESKTOP_ONLY,
+    AskFailure,
+    SessionConflict,
+    check_session_owner,
+)
 from gunther.brief import BriefEditInput
 from gunther.schemas import (
     AskSkillOut,
@@ -39,7 +44,7 @@ def _device_step(step: dict[str, object], published: bool) -> dict[str, object]:
     if not published:
         # Labels and extension tool names can contain model input or local filenames.
         tool = step.get("tool")
-        if tool in ("search_web", "search_library"):
+        if tool in ("search_web", "search_library", "search_feeds"):
             public["label"] = "Search"
         else:
             public.update(tool="tool", label="Tool")
@@ -246,6 +251,8 @@ async def stream_session_message(
     ``POST .../answer/stop`` ends it early, keeping the question marked stopped.
     """
 
+    if _principal(request).kind == "device" and payload.feed_group_ids is not None:
+        raise HTTPException(403, FEED_GROUPS_DESKTOP_ONLY)
     if payload.use_tools or payload.feed_context:
         require_sidecar_principal(request)
     return _stream_turn(session_id, payload, request)
@@ -418,6 +425,8 @@ def _stream_turn(
                 if paired:
                     options["is_paired_device"] = True
                 state = request.app.state
+                if payload.feeds:
+                    options["feed_settings"] = lambda: state.settings
                 if researching:
                     options["stopping"] = stopping
                 if payload.skill and payload.skill not in ask_skills():

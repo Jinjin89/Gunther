@@ -158,8 +158,8 @@ def engine(tmp_path: Path) -> Iterator[Engine]:
 
 def test_new_feed_schema_and_translation_identity_and_cascade(engine: Engine) -> None:
     history = run_migrations(engine, Base.metadata)
-    assert LATEST_SCHEMA_VERSION == get_schema_version(engine) == 46
-    assert history[-1].name == "feeds_v4_intelligence_context_hashes"
+    assert get_schema_version(engine) == LATEST_SCHEMA_VERSION
+    assert (history[46].version, history[46].name) == (47, "feed_search_index")
     assert run_migrations(engine, Base.metadata) == history
     inspector = inspect(engine)
     assert inspector.get_pk_constraint("feed_item_translations")["constrained_columns"] == [
@@ -283,7 +283,7 @@ def _legacy_feeds(engine: Engine, version: int) -> None:
 def test_upgrades_preserve_feed_content_and_backfill_language(engine: Engine, version: int) -> None:
     _legacy_feeds(engine, version)
     run_migrations(engine, Base.metadata)
-    assert get_schema_version(engine) == 46
+    assert get_schema_version(engine) == LATEST_SCHEMA_VERSION
     with engine.begin() as db:
         assert db.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
         assert db.exec_driver_sql("PRAGMA legacy_alter_table").scalar_one() == 0
@@ -617,11 +617,9 @@ def test_migration_44_parses_string_timestamps_and_rejects_duplicate_name_keys(
 
 
 def test_migration_46_upgrades_v45_intelligence_caches_with_context_hashes(tmp_path: Path) -> None:
-    from gunther.migrations import MIGRATION_TABLE
-
     engine = create_database_engine(f"sqlite+pysqlite:///{tmp_path / 'v45_to_v46.sqlite'}")
     try:
-        run_migrations(engine, Base.metadata)
+        run_migrations(engine, Base.metadata, MIGRATIONS[:45])
         with engine.begin() as db:
             db.exec_driver_sql("PRAGMA foreign_keys = OFF")
             db.exec_driver_sql("DROP TABLE feed_briefs")
@@ -639,9 +637,8 @@ def test_migration_46_upgrades_v45_intelligence_caches_with_context_hashes(tmp_p
                 "score_key VARCHAR(64) NOT NULL UNIQUE, signal VARCHAR(16) NOT NULL, "
                 "reason TEXT NOT NULL, model_label TEXT NOT NULL, created_at DATETIME NOT NULL)"
             )
-            db.exec_driver_sql(f"DELETE FROM {MIGRATION_TABLE} WHERE version >= 46")
-        history = run_migrations(engine, Base.metadata)
-        assert LATEST_SCHEMA_VERSION == get_schema_version(engine) == 46
+        history = run_migrations(engine, Base.metadata, MIGRATIONS[:46])
+        assert get_schema_version(engine) == 46
         assert history[-1].name == "feeds_v4_intelligence_context_hashes"
         inspector = inspect(engine)
         assert "context_hash" in {c["name"] for c in inspector.get_columns("feed_briefs")}

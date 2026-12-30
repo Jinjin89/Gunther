@@ -552,7 +552,7 @@ export function KnowledgeBaseWorkspace({ base, workspaceId, onAdd, onNotify, onO
     </LibraryColumn>
     <section className="library-middle" aria-label="Library workspace">
       <div className="library-chat" hidden={!chatVisible}>
-        <SessionWorkspace base={contents ? { ...base, sourceCount: sources.length } : base} visible={chatVisible}
+        <SessionWorkspace base={contents ? { ...base, sourceCount: sources.length } : base} workspaceId={workspaceId} visible={chatVisible}
           chats={chats}
           sourceIds={scope.sourceIds} sourceScopeEmpty={scopeEmpty} sourceScopeSelected={selection.mode === "selected"} onFocusSources={focusSources} onClearSources={() => setSelection(allSources)}
           chatActions={chatActions} onNotify={onNotify} onInspectSources={inspectSources} onInspectCitation={inspectCitation}

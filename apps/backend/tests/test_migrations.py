@@ -115,6 +115,7 @@ def test_empty_database_is_created_and_versioned(tmp_path: Path) -> None:
             (44, "feeds_v4_groups_trending_and_editing"),
             (45, "feeds_v4_intelligence_caches"),
             (46, "feeds_v4_intelligence_context_hashes"),
+            (47, "feed_search_index"),
         ]
         assert get_schema_version(engine) == LATEST_SCHEMA_VERSION
     finally:

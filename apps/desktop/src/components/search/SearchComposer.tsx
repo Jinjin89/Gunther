@@ -11,6 +11,7 @@ import { LibraryGlyph } from "../../design/LibraryGlyph";
 import { DictationStatus, MicGlyph } from "../Dictation";
 import { useDictatedField } from "../../services/useDictatedField";
 import { formatCombo, useEscape, withShortcut } from "../../shortcuts/shortcuts";
+import { FeedsToggle, type FeedsProps } from "./FeedsToggle";
 import { SkillChip, useAskSkills, useSkillMenu, type SkillBudget } from "./skills";
 import { MatchedTitle, TriggerMenu, useTriggerMenu, withoutTrigger } from "./TriggerMenu";
 import { isImeEvent } from "../../shortcuts/ime";
@@ -43,6 +44,7 @@ export interface SearchComposerProps extends ToolsProps {
   bases: KnowledgeBase[];
   value: string;
   mentionIds: string[];
+  feedsProps?: FeedsProps;
   web: boolean;
   webAvailable?: boolean;
   busy: boolean;
@@ -216,7 +218,7 @@ export function ToolsToggle({
     } });
   }
   return <>
-    <button type="button" className={`gx-tool ${tools ? "is-on" : ""}`} onClick={() => onToolsChange?.(!tools)}
+    <button type="button" data-disclosure="" className={`gx-tool ${tools ? "is-on" : ""}`} onClick={() => onToolsChange?.(!tools)}
       aria-label="Tools" aria-pressed={tools} disabled={!toolsAvailable} title={title}>
       <Wrench size={15} /><span>Tools</span>
     </button>
@@ -229,7 +231,7 @@ function SearchWebToggle({ web, webAvailable, onWebChange }: Pick<SearchComposer
   const title = !webAvailable ? "Set up web search in Settings → Search."
     : web ? "Web is on for this question. Search queries and claims may leave your workspace."
       : "Allow web search for this question. Search queries and claims may leave your workspace.";
-  return <button type="button" className={`gx-tool ${web ? "is-on" : ""}`} onClick={() => onWebChange(!web)}
+  return <button type="button" data-disclosure="" className={`gx-tool ${web ? "is-on" : ""}`} onClick={() => onWebChange(!web)}
     aria-label="Web" aria-pressed={web} disabled={!webAvailable} title={title}>
     <Globe2 size={15} />
     <span>Web</span>
@@ -243,6 +245,7 @@ export const SearchComposer = forwardRef<SearchComposerHandle, SearchComposerPro
   bases,
   value,
   mentionIds,
+  feedsProps,
   web,
   webAvailable = true,
   busy,
@@ -486,6 +489,7 @@ export const SearchComposer = forwardRef<SearchComposerHandle, SearchComposerPro
             <AtSign size={15} />
             <span>Library <ChevronDown size={12} className="gx-choice-chevron" aria-hidden="true" /></span>
           </button>
+          {asking && feedsProps && <FeedsToggle {...feedsProps} disabled={disabled || filing} />}
           {asking && <SearchWebToggle web={web} webAvailable={webAvailable} onWebChange={onWebChange} />}
           {asking && <ToolsToggle {...toolsProps} />}
           {asking && picker}

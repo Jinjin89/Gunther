@@ -12,12 +12,21 @@ from urllib.parse import urlsplit
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from gunther import key_results
+from gunther import feed_search, key_results
 from gunther.answer_runs import Stopped, check_stop
 from gunther.ask_transcript import TranscriptDeps
+from gunther.config import Settings
 from gunther.content import includes_quote
 from gunther.document_structure import evidence_eligible
-from gunther.evidence import Evidence, KeyResultMatch, ReadResult, Tool, ToolFailure
+from gunther.evidence import (
+    CONTEXT_CHARS,
+    EVIDENCE_CHARS,
+    Evidence,
+    KeyResultMatch,
+    ReadResult,
+    Tool,
+    ToolFailure,
+)
 from gunther.evidence_reader import (
     OutlineResult,
     ResolvedFigure,
@@ -648,12 +657,42 @@ class EvidenceService:
 
         return look
 
+    def _feed_session(self, settings: Callable[[], Settings] | None) -> Session:
+        # The shared privacy projection needs live workspace settings, including saved keys.
+        return self.sessions(info={"feed_settings": settings}) if settings else self.sessions()
+
     def _ask_reader(
         self, web_on: bool, scope: _LibraryScope | None = None,
+        *, feed_group_ids: Sequence[str] | None = None, is_paired_device: bool = False,
+        feed_settings: Callable[[], Settings] | None = None,
     ) -> Callable[[Evidence], str | ReadResult]:
-        """Direct reads are limited to library passages and URLs supplied by the user."""
+        """An empty feed scope disables reads of prior cards. None permits all eligible feeds."""
 
         def read(item: Evidence) -> str | ReadResult:
+            if item.kind == "feed":
+                if feed_group_ids is not None and not feed_group_ids:
+                    raise ToolFailure("Feeds are off for this message.")
+                item_id = getattr(item.citation, "feed_item_id", None)
+                if not item_id:
+                    raise ToolFailure("The feed item is unavailable.")
+                try:
+                    with self._feed_session(feed_settings) as session:
+                        result = feed_search.read_feed_item(
+                            session, item_id, group_ids=feed_group_ids,
+                            paired_device=is_paired_device, max_chars=CONTEXT_CHARS,
+                            expected_version=item.feed_version,
+                        )
+                except (LookupError, ValueError, PermissionError) as exc:
+                    raise ToolFailure(str(exc)) from exc
+                guidance = {
+                    "contentDepth": result.content_depth,
+                    "truncated": result.truncated or len(result.text) > CONTEXT_CHARS,
+                }
+                if result.translation_note:
+                    guidance["translationNote"] = result.translation_note[:EVIDENCE_CHARS]
+                return ReadResult(
+                    text=result.text[:CONTEXT_CHARS], locator=result.locator, guidance=guidance,
+                )
             if item.kind == "library":
                 with self.sessions() as session:
                     sources, blocks = scope.read_scope(session) if scope else (None, None)

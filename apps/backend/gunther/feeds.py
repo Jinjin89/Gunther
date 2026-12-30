@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import re
 from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -36,8 +34,9 @@ from sqlalchemy import (
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, aliased, load_only
 
-from gunther import feed_adapters, feed_pack
+from gunther import feed_adapters, feed_pack, feed_search
 from gunther.asset_service import _decode_text
+from gunther.config import get_settings
 from gunther.database import session_scope
 from gunther.feed_adapters import (
     ADAPTERS,
@@ -45,6 +44,7 @@ from gunther.feed_adapters import (
     MAX_READER_CONTENT,
     MAX_SUMMARY,
     MAX_TITLE,
+    EndpointMatcher,
     FeedBridgeConfig,
     FeedEntry,
     FeedHttp,
@@ -82,6 +82,7 @@ from gunther.feed_translate import (
 )
 from gunther.library_lookup import (
     ARXIV_NUMBER,
+    FeedReference,
     arxiv_resolver_number,
     batch_library_matches,
     normalize_feed_identifiers,
@@ -104,6 +105,7 @@ from gunther.schemas import (
     FeedCardTranslationBatchOut,
     FeedCatalogOut,
     FeedCategory,
+    FeedContentBlockOut,
     FeedDiscoveredLinkOut,
     FeedDomain,
     FeedGroupCreateInput,
@@ -269,8 +271,26 @@ def feeds_home_counts(session: Session) -> tuple[int, int]:
     return unread, subscribed
 
 
-def _subscription_config(row):
-    config = json.loads(row.config_json)
+def _stored_config(raw: str) -> tuple[dict, bool]:
+    """Keep recoverable settings for repair, tracking whether all endpoints are known."""
+    try:
+        config = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return {}, False
+    if not isinstance(config, dict):
+        return {}, False
+    complete = True
+    for key in ("url", "_previous_final_url", "bridgeOrigin"):
+        if key in config and not isinstance(config[key], str):
+            del config[key]
+            complete = False
+    return config, complete
+
+
+def _subscription_config(row, *, for_repair=False):
+    config, complete = _stored_config(row.config_json)
+    if not complete and not for_repair:
+        raise ValueError("Repair the invalid feed configuration before using this subscription.")
     config.pop("_previous_final_url", None)
     return config
 
@@ -314,7 +334,7 @@ def _subscriptions(session, subscription_id=None):
             group_id=row.group_id, group_name=group_name,
             language=languages.get(row.id),
             reader_policy=row.reader_policy,
-            config=_subscription_config(row), retry_after=_utc(row.retry_after),
+            config=_subscription_config(row, for_repair=True), retry_after=_utc(row.retry_after),
             retry_kind=row.retry_kind, edit_version=row.edit_version,
             site_url=row.site_url, final_url=row.final_url, knowledge_base_id=row.knowledge_base_id,
             library_title=title, refresh_interval_minutes=row.refresh_interval_minutes,
@@ -498,17 +518,7 @@ class _ImportPlan:
 def _export_selection(
     session: Session, group_id: str | None,
 ) -> tuple[list[SimpleNamespace], list[SimpleNamespace], list[str]]:
-    # Collect every historical bridgeOrigin across the workspace before projection.
-    historical_origins: list[str] = []
-    for raw_json in session.scalars(
-        select(FeedSubscription.config_json).where(FeedSubscription.adapter == "rsshub")
-    ):
-        with suppress(ValueError, TypeError):
-            parsed = json.loads(raw_json)
-            origin = parsed.get("bridgeOrigin") if isinstance(parsed, dict) else None
-            if isinstance(origin, str) and origin.strip():
-                historical_origins.append(origin.strip())
-
+    _, historical_origins, _ = _workspace_endpoints(session)
     if group_id is not None:
         group = session.get(FeedGroup, group_id)
         if group is None:
@@ -686,21 +696,106 @@ def _parse_trending_json(raw: str | None, polling_urls: set[str]) -> FeedTrendin
 
 
 def _polling_urls(*urls: str | None) -> set[str]:
-    endpoints = {base for url in urls if url and (base := url.partition("#")[0])}
+    endpoints = {base for url in urls if isinstance(url, str) and (base := url.partition("#")[0])}
     for url in tuple(endpoints):
         with suppress(WebCaptureValidationError):
             endpoints.add(normalize_web_url(url).url)
     return endpoints
 
 
-def _workspace_polling_urls(session) -> set[str]:
+def _workspace_endpoints(session) -> tuple[set[str], list[str], bool]:
+    """Read every subscription, including disabled ones, without SQL JSON extraction."""
     endpoints = set()
-    for requested, final, previous in session.execute(select(
-        func.json_extract(FeedSubscription.config_json, "$.url"), FeedSubscription.final_url,
-        func.json_extract(FeedSubscription.config_json, "$._previous_final_url"),
+    origins = []
+    complete = True
+    for raw, final, adapter in session.execute(select(
+        FeedSubscription.config_json, FeedSubscription.final_url, FeedSubscription.adapter,
     )):
-        endpoints.update(_polling_urls(requested, final, previous))
+        config, valid = _stored_config(raw)
+        complete &= valid
+        endpoints.update(_polling_urls(config.get("url"), final, config.get("_previous_final_url")))
+        if adapter == "rsshub" and (origin := config.get("bridgeOrigin", "").strip()):
+            origins.append(origin)
+    return endpoints, origins, complete
+
+
+def _workspace_polling_urls(session) -> set[str]:
+    endpoints, _, complete = _workspace_endpoints(session)
+    if not complete:
+        raise FeedConflict("Repair the invalid feed configuration before using feed content.")
     return endpoints
+
+
+def _retiring_bridges(session, row, config, replacement=None) -> tuple[str, ...]:
+    """Retire a mount only when the last subscription using it lets go."""
+    origin = config.get("bridgeOrigin")
+    if row.adapter != "rsshub" or not origin:
+        return ()
+    mount = feed_pack._canonical_endpoint(origin)
+    if not mount or (
+        replacement and feed_pack._canonical_endpoint(replacement.get("bridgeOrigin", "")) == mount
+    ):
+        return ()
+    others = select(FeedSubscription.config_json).where(
+        FeedSubscription.adapter == "rsshub", FeedSubscription.id != row.id,
+    )
+    for raw in session.scalars(others):
+        other, _ = _stored_config(raw)
+        if feed_pack._canonical_endpoint(other.get("bridgeOrigin", "")) == mount:
+            return ()
+    return (origin,)
+
+
+@dataclass(frozen=True, repr=False)
+class _FeedPrivacy:
+    polling: set[str]
+    keys: tuple[str, ...]
+    endpoints: EndpointMatcher
+    complete: bool
+
+    def blocked(self, value) -> bool:
+        return not self.complete or feed_pack.contains_blocked_secret(value, blocked_keys=self.keys)
+
+    def text(self, value) -> str:
+        if not isinstance(value, str) or not value or self.blocked(value):
+            return ""
+        return self.endpoints.redact(value, public_only=True).strip()
+
+    def url(self, value) -> str | None:
+        public = feed_adapters._url(value)
+        if not public or self.blocked(value) or self.endpoints.exposes(value):
+            return None
+        return public
+
+    def source(self, item):
+        if not self.complete:
+            return None
+        urls = [self.url(u) for u in dict.fromkeys((item.canonical_url, item.url)) if u]
+        if None in urls:
+            return None
+        url = next(iter(urls), None)
+        publisher = self.text(item.venue) or (urlsplit(url).hostname if url else "")
+        date = (item.published_at or item.first_seen_at).date().isoformat()
+        if not item.published_at:
+            date = f"Seen {date}"
+        return url, publisher, f"{publisher} · {date}" if publisher else date
+
+
+def _workspace_endpoint_urls(session) -> _FeedPrivacy:
+    """Include disabled and out-of-scope streams when checking reflected credentials."""
+    polling, origins, complete = _workspace_endpoints(session)
+    if provider := session.info.get("feed_search_secrets"):
+        keys, bridges = provider(origins)
+    else:
+        settings = session.info.get("feed_settings", get_settings)()
+        keys = (
+            settings.feed_bridge_access_key, settings.tavily_api_key,
+            feed_adapters.effective_ncbi_api_key(),
+        )
+        bridges = (*origins, settings.feed_bridge_url)
+    return _FeedPrivacy(
+        polling, tuple(filter(None, keys)), EndpointMatcher(polling, bridges=bridges), complete,
+    )
 
 
 _TYPED_URL_KEYS = frozenset({
@@ -710,19 +805,20 @@ _TYPED_URL_KEYS = frozenset({
 
 
 def _redact_endpoints(data, endpoints):
-    """Mask exact endpoint strings in free-text fields, never corrupting typed URL fields."""
+    """Scrub free text while leaving typed URLs to the resource filters."""
     if not endpoints:
         return data
-    pattern = re.compile("|".join(map(re.escape, sorted(endpoints, key=len, reverse=True))))
+    matcher = endpoints if isinstance(endpoints, EndpointMatcher) else EndpointMatcher(endpoints)
 
-    def scrub(value):
+    def scrub(value, key=None):
         if isinstance(value, str):
-            return pattern.sub(lambda match: "█" * len(match[0]), value)
+            if key in _TYPED_URL_KEYS:
+                return "" if matcher.exposes(value) else value
+            return matcher.redact(value)
         if isinstance(value, dict):
-            return {
-                key: (field if key in _TYPED_URL_KEYS else scrub(field))
-                for key, field in value.items()
-            }
+            return feed_adapters.clear_withheld_runs({
+                name: scrub(field, name) for name, field in value.items()
+            })
         if isinstance(value, (list, tuple)):
             return [scrub(field) for field in value]
         return value
@@ -730,7 +826,7 @@ def _redact_endpoints(data, endpoints):
     return scrub(data)
 
 
-def _strip_polling_urls(extra: dict, polling_urls: set[str]) -> None:
+def _strip_polling_urls(extra: dict, polling_urls: set[str] | EndpointMatcher) -> None:
     """Filter stored resource targets with url_exposes_endpoint, preserving visible labels."""
     if not polling_urls:
         return
@@ -766,23 +862,14 @@ def _url_hash(url: str | None) -> str | None:
     return _digest(base)
 
 
-def _suppressed_url_hashes(item: FeedItem) -> set[str]:
-    try:
-        extra = json.loads(item.extra_json or "{}")
-    except (TypeError, ValueError):
-        return set()
-    if not isinstance(extra, dict):
-        return set()
-    raw = extra.get("_redacted_url_hashes")
-    if not isinstance(raw, list):
-        return set()
-    return {h for h in raw if isinstance(h, str) and h}
+def _suppressed_endpoints(extra: dict) -> EndpointMatcher:
+    return EndpointMatcher(suppressed=extra.get("_suppressed_endpoint_hashes", ()))
 
 
-_LOCAL_EXTRA_KEYS = frozenset({
-    "_reader", "_captures", "_cache_gen", "_url_owner", "_compacted",
-    "_redacted_url", "_redacted_url_hashes",
+_PERSISTENT_EXTRA_KEYS = frozenset({
+    "_captures", "_cache_gen", "_url_owner", "_redacted_url_hashes", "_suppressed_endpoint_hashes",
 })
+_LOCAL_EXTRA_KEYS = _PERSISTENT_EXTRA_KEYS | {"_reader", "_compacted", "_redacted_url"}
 
 
 def _publisher_version_digest(fields: dict) -> str:
@@ -821,16 +908,29 @@ def _scrub_json_list(raw_json: str | None, endpoints: set[str]) -> str:
         values = json.loads(raw)
     except (TypeError, ValueError):
         return _redact_endpoints(raw, endpoints)
-    return _dump(_redact_endpoints(values, endpoints))
+    scrubbed = _redact_endpoints(values, endpoints)
+    return raw if scrubbed == values else _dump(scrubbed)
 
 
-def _scrub_retired_endpoints(session, _item_ids, endpoints: set[str]) -> None:
+def _scrub_retired_endpoints(session, _item_ids, endpoints: set[str], *, bridges=()) -> None:
     """Scrub retired polling URLs across ALL surviving workspace items, trending rows & caches."""
+    endpoints = EndpointMatcher(endpoints, bridges=bridges)
     if not endpoints:
         return
+    fingerprints = endpoints.fingerprints()
+    # A translation can independently reflect an endpoint even if its source
+    # card does not. Invalidate in-flight writes with the same cache generation.
+    cached = select(FeedItemTranslation.item_id, FeedItemTranslation.body_json).union_all(
+        select(FeedSignalScore.item_id, FeedSignalScore.reason),
+        select(Entry.item_id, Entry.trending_json).where(Entry.trending_json.is_not(None)),
+    )
+    affected = {
+        item_id for item_id, body in session.execute(cached)
+        if url_exposes_endpoint(body, endpoints)
+    }
     changed_item_ids: list[str] = []
     for item in session.scalars(select(FeedItem)):
-        dirty = False
+        dirty = item.id in affected
         url_redacted = False
         try:
             extra = json.loads(item.extra_json or "{}")
@@ -848,7 +948,7 @@ def _scrub_retired_endpoints(session, _item_ids, endpoints: set[str]) -> None:
             if current_url and url_exposes_endpoint(current_url, endpoints):
                 if h := _url_hash(current_url):
                     redacted_hashes.add(h)
-                setattr(item, url_attr, _redact_endpoints(current_url, endpoints))
+                setattr(item, url_attr, "")
                 dirty = True
                 url_redacted = True
         for attr in ("title", "summary", "venue", "published_text"):
@@ -870,13 +970,12 @@ def _scrub_retired_endpoints(session, _item_ids, endpoints: set[str]) -> None:
             if scrubbed_json != current_json:
                 setattr(item, attr, scrubbed_json)
                 dirty = True
-        preserved = {
-            key: extra[key]
-            for key in (
-                "_captures", "_cache_gen", "_url_owner", "_redacted_url", "_redacted_url_hashes",
-            )
-            if key in extra
-        }
+        if isinstance(captures := extra.get("_captures"), dict):
+            extra["_captures"] = {
+                key: url for key, url in captures.items()
+                if isinstance(url, str) and not url_exposes_endpoint(url, endpoints)
+            }
+        preserved = {key: extra[key] for key in _PERSISTENT_EXTRA_KEYS if key in extra}
         _strip_polling_urls(extra, endpoints)
         extra = _redact_endpoints(extra, endpoints)
         extra.update(preserved)
@@ -887,6 +986,11 @@ def _scrub_retired_endpoints(session, _item_ids, endpoints: set[str]) -> None:
         if _dump(extra) != before_extra:
             dirty = True
         if dirty:
+            # A modified document cannot retain a digest-bound reader cache.
+            extra.pop("_reader", None)
+            extra["_suppressed_endpoint_hashes"] = sorted(
+                fingerprints.union(extra.get("_suppressed_endpoint_hashes", ()))
+            )
             extra["_cache_gen"] = int(extra.get("_cache_gen", 0)) + 1
             item.extra_json = _dump(extra)
             if url_redacted:
@@ -894,9 +998,7 @@ def _scrub_retired_endpoints(session, _item_ids, endpoints: set[str]) -> None:
                     FeedItemKey.item_id == item.id,
                 )):
                     raw_key = key_row.key.removeprefix("url:")
-                    if url_exposes_endpoint(raw_key, endpoints) or any(
-                        ep in key_row.key for ep in endpoints
-                    ):
+                    if url_exposes_endpoint(raw_key, endpoints):
                         session.delete(key_row)
             item.version_digest = _publisher_version_digest({
                 "url": item.url,
@@ -930,12 +1032,13 @@ def _scrub_retired_endpoints(session, _item_ids, endpoints: set[str]) -> None:
         session.execute(delete(FeedSignalScore).where(
             FeedSignalScore.item_id.in_(changed_values),
         ).execution_options(synchronize_session=False))
+        feed_search.replace_cards(session, changed_item_ids)
     # Remove cached briefs referencing modified items or containing any retired endpoint.
     changed_set = set(changed_item_ids)
     briefs_to_delete: list[str] = []
     for brief in session.scalars(select(FeedBrief)):
         payload = brief.payload_json or ""
-        if any(ep in payload for ep in endpoints):
+        if url_exposes_endpoint(payload, endpoints):
             briefs_to_delete.append(brief.id)
             continue
         if changed_set:
@@ -955,40 +1058,41 @@ def _scrub_retired_endpoints(session, _item_ids, endpoints: set[str]) -> None:
         ).execution_options(synchronize_session=False))
 
 
-def _apply_fields(entry: FeedEntry, item: FeedItem, identifiers, polling_urls, subscription_id):
-    previous = json.loads(item.extra_json or "{}")
-    suppressed = {
-        h for h in (previous.get("_redacted_url_hashes") or ())
-        if isinstance(h, str) and h
-    }
-    incoming_hash = _url_hash(entry.url)
-    if incoming_hash and incoming_hash in suppressed:
-        # Keep retired secret URLs permanently suppressed across re-observations.
-        return
+def _apply_fields(
+    entry: FeedEntry, item: FeedItem, identifiers, polling_urls, subscription_id, previous, retired,
+):
     extra = _publisher_extra(entry.extra or previous)
     for name in ("blocks", "images", "media", "reading_minutes"):
         if value := getattr(entry, name):
             extra["_" + name] = value
     _strip_polling_urls(extra, polling_urls)
+    if retired:
+        _strip_polling_urls(extra, retired)
+        extra = _redact_endpoints(extra, retired)
     pdf_url = entry.pdf_url
     if pdf_url and (
-        _url_hash(pdf_url) in suppressed or url_exposes_endpoint(pdf_url, polling_urls)
+        _url_hash(pdf_url) in previous.get("_redacted_url_hashes", ())
+        or url_exposes_endpoint(pdf_url, polling_urls) or url_exposes_endpoint(pdf_url, retired)
     ):
         pdf_url = None
-    summary = entry.summary or item.summary or ""
+    title = _redact_endpoints(entry.title, retired)
+    summary = _redact_endpoints(entry.summary or item.summary or "", retired)
     language, explicit = detect_language_with_origin(
-        entry.title, summary, entry.blocks, explicit=entry.language,
+        title, summary, extra.get("_blocks", ()), explicit=entry.language,
     )
     extra["_language_explicit"] = explicit
     fields = {
-        "url": entry.url, "canonical_url": entry.url, "title": entry.title,
+        "url": entry.url, "canonical_url": entry.url, "title": title,
         "language": language,
         "depth": entry.depth or "unknown",
         "pdf_url": pdf_url, "summary": summary,
-        "venue": entry.venue or item.venue,
-        "authors_json": _dump(entry.authors) if entry.authors else item.authors_json or "[]",
-        "identifiers_json": _dump(identifiers),
-        "published_text": entry.published_text or item.published_text,
+        "venue": _redact_endpoints(entry.venue or item.venue, retired),
+        "authors_json": (
+            _dump(_redact_endpoints(entry.authors, retired))
+            if entry.authors else item.authors_json or "[]"
+        ),
+        "identifiers_json": _dump(_redact_endpoints(identifiers, retired)),
+        "published_text": _redact_endpoints(entry.published_text or item.published_text, retired),
         "published_at": entry.published_at or item.published_at,
         "extra_json": _dump(extra),
     }
@@ -996,8 +1100,8 @@ def _apply_fields(entry: FeedEntry, item: FeedItem, identifiers, polling_urls, s
     # Compaction removes publisher content without changing its version. Restore
     # it on the next eligible observation, retaining local capture receipts.
     if fields["version_digest"] == item.version_digest and not previous.get("_compacted"):
-        return
-    for key in ("_captures", "_cache_gen", "_url_owner", "_redacted_url_hashes"):
+        return False
+    for key in _PERSISTENT_EXTRA_KEYS:
         if key in previous:
             extra[key] = previous[key]
     if not item.version_digest or item.url != entry.url:
@@ -1005,6 +1109,7 @@ def _apply_fields(entry: FeedEntry, item: FeedItem, identifiers, polling_urls, s
     fields["extra_json"] = _dump(extra)
     for name, value in fields.items():
         setattr(item, name, value)
+    return True
 
 
 def _json_values(values):
@@ -1020,20 +1125,22 @@ def _invalidate_cache(extra):
 
 def _drop_orphans(session, candidates, *, clear_reader=False):
     ids = _json_values(candidates)
-    session.execute(delete(FeedItem).where(
+    removed = session.scalars(delete(FeedItem).where(
         FeedItem.id.in_(ids), ~FeedItem.bookmarked,
         ~select(Entry.item_id).where(Entry.item_id == FeedItem.id).exists(),
-    ).execution_options(synchronize_session=False))
+    ).returning(FeedItem.id).execution_options(synchronize_session=False))
+    feed_search.delete_cards(session, removed)
     if clear_reader:
         session.execute(delete(FeedItemTranslation).where(
             FeedItemTranslation.item_id.in_(ids), FeedItemTranslation.scope == "article",
         ).execution_options(synchronize_session=False))
         # A retained article may still be linked from another subscription.
-        session.execute(update(FeedItem).where(
+        retained = session.scalars(update(FeedItem).where(
             FeedItem.id.in_(ids),
         ).values(
             extra_json=_invalidate_cache(func.json_remove(FeedItem.extra_json, "$._reader")),
-        ).execution_options(synchronize_session=False))
+        ).returning(FeedItem.id).execution_options(synchronize_session=False))
+        feed_search.replace_cards(session, retained)
 
 
 def _compact_dismissed(session, subscription_id, now):
@@ -1045,7 +1152,7 @@ def _compact_dismissed(session, subscription_id, now):
     session.execute(delete(FeedItemTranslation).where(
         FeedItemTranslation.item_id.in_(select(FeedItem.id).where(*eligible)),
     ).execution_options(synchronize_session=False))
-    session.execute(update(FeedItem).where(
+    compacted = session.scalars(update(FeedItem).where(
         *eligible,
         func.json_type(FeedItem.extra_json, "$._compacted").is_(None),
     ).values(
@@ -1053,7 +1160,8 @@ def _compact_dismissed(session, subscription_id, now):
             func.json_remove(FeedItem.extra_json, *_RICH_CONTENT_PATHS),
             "$._compacted", func.json("true"),
         )),
-    ).execution_options(synchronize_session=False))
+    ).returning(FeedItem.id).execution_options(synchronize_session=False))
+    feed_search.delete_cards(session, compacted)
 
 
 def _needs_rehydration(session, subscription_id):
@@ -1195,10 +1303,7 @@ def _ingest(
     for entry in entries:
         unique.setdefault(entry.guid, entry)
     observations = [(entry, _identity(entry)) for entry in unique.values()]
-    trending_by_guid = {
-        entry.guid: _trending_json(entry.extra or {}, polling_urls)
-        for entry, _ in observations
-    }
+    trending_by_guid = {}
     items, publishers, indexed, keys, links = _load_candidates(
         session, subscription_id, observations,
     )
@@ -1207,6 +1312,7 @@ def _ingest(
     identifiers = {
         key: json.loads(item.identifiers_json)[:MAX_ALIASES - 1] for key, item in items.items()
     }
+    changed_ids = set()
     for index, (entry, identity) in enumerate(observations):
         # Prefer the local GUID, then a work identifier, then the landing link.
         # A new claim spanning multiple existing works never fuses their states.
@@ -1227,23 +1333,35 @@ def _ingest(
             publishers[item_id] = subscription_id
             identifiers[item_id] = []
         item = items[item_id]
-        suppressed_hashes = _suppressed_url_hashes(item)
+        previous = json.loads(item.extra_json or "{}")
+        retired = _suppressed_endpoints(previous)
+        suppressed = previous.get("_redacted_url_hashes", ())
+        trending = _trending_json(entry.extra or {}, polling_urls)
+        if trending and retired:
+            parsed = _parse_trending_json(trending, retired)
+            trending = _dump(_redact_endpoints(parsed.model_dump(), retired)) if parsed else None
+        trending_by_guid[entry.guid] = trending
+        # A re-observation must not restore a retired target or its identity key.
+        blocked = _url_hash(entry.url) in suppressed or url_exposes_endpoint(entry.url, retired)
         for key in identity:
             if len(indexed[item_id]) >= MAX_ALIASES:
                 break
-            if key.startswith("url:") and _url_hash(key[4:]) in suppressed_hashes:
+            if blocked and key.startswith("url:"):
                 continue
             if key not in keys:
                 keys[key] = item_id
                 indexed[item_id].add(key)
-        if publishers[item_id] == subscription_id and not (
+        if not blocked and publishers[item_id] == subscription_id and not (
             item.state == "dismissed" and not item.bookmarked
             and (not item.summary or item.first_seen_at <= now - TOMBSTONE_AGE)
         ):
             identifiers[item_id] = list(dict.fromkeys(
                 [*identity[1:], *identifiers[item_id]]
             ))[:MAX_ALIASES - 1]
-            _apply_fields(entry, item, identifiers[item_id], polling_urls, subscription_id)
+            if _apply_fields(
+                entry, item, identifiers[item_id], polling_urls, subscription_id, previous, retired,
+            ):
+                changed_ids.add(item_id)
         item.last_seen_at = now
         links[entry.guid] = item_id
 
@@ -1253,6 +1371,8 @@ def _ingest(
     _prune_translations(session, {
         key: items[key] for key, version in versions.items() if items[key].version_digest != version
     })
+    if changed_ids:
+        feed_search.replace_cards(session, changed_ids)
     if additions := [
         {"key": key, "item_id": item_id} for key, item_id in keys.items() if key not in known_keys
     ]:
@@ -1311,10 +1431,12 @@ def _publish(session, row, result: FetchResult, *, extra_polling_urls: set[str] 
     row.last_fetched_at, row.last_status, row.last_error = now, "ok", None
     row.retry_after = None
     row.retry_kind = None
-    config = json.loads(row.config_json)
+    config, complete = _stored_config(row.config_json)
+    if not complete:
+        raise FeedConflict("Repair the invalid feed configuration before refreshing.")
     rotated_urls: set[str] = set()
     if row.final_url and row.final_url != result.final_url:
-        rotated_urls = _polling_urls(row.final_url)
+        rotated_urls = _polling_urls(config.get("_previous_final_url"), row.final_url)
         config["_previous_final_url"] = row.final_url
         row.config_json = _dump(config)
     polling_urls = _polling_urls(
@@ -1485,7 +1607,7 @@ def _enrich(
                 trending_by_item[item_id] = parsed
                 break
     extras = {item.id: json.loads(item.extra_json) for item in items}
-    matches = _matches(session, items, extras)
+    matches = _matches(session, items)
     translations = {}
     if target_language:
         translations = _cached_translations(
@@ -1537,30 +1659,10 @@ def _enrich(
     return results
 
 
-def _matches(session, items, extras=None):
-    # PDF captures and redirected reuse may have no URL in common with the
-    # landing page. Match their receipts separately, by the exact source ID,
-    # so an attachment never becomes an alias for cross-feed deduplication.
-    keys = {item.id: ["url:" + item.url] for item in items}
-    receipts = defaultdict(list)
-    for item_id, key in session.execute(select(FeedItemKey.item_id, FeedItemKey.key).where(
-        FeedItemKey.item_id.in_(list(keys))
-    )):
-        if key != keys[item_id][0]:
-            keys[item_id].append(key)
-    for item in items:
-        extra = extras[item.id] if extras is not None else json.loads(item.extra_json)
-        for source_id, url in extra.get("_captures", {}).items():
-            keys["source:" + source_id] = ["url:" + url]
-            receipts[source_id].append(item.id)
-    matches = batch_library_matches(session, keys)
-    for source_id, item_ids in receipts.items():
-        for placement in matches.pop("source:" + source_id, []):
-            if placement["source_id"] == source_id:
-                for item_id in item_ids:
-                    if placement not in matches[item_id]:
-                        matches[item_id].append(placement)
-    return matches
+def _matches(session, items):
+    return batch_library_matches(session, {
+        item.id: FeedReference(item.id, item.version_digest) for item in items
+    })
 
 
 def _reader_digest(title, blocks):
@@ -1821,15 +1923,51 @@ def _fetch_reader(http: FeedHttp, item: FeedItem) -> tuple[FeedReaderOut, bool]:
         blocks=list(blocks), images=list(images), word_count=len(text.split()),
         reading_minutes=minutes or 1, truncated=truncated,
     )
-    fields = reader.model_dump(mode="json", exclude_defaults=True, include={"title", "blocks"})
-    reader.content_digest = _reader_digest(title, fields.get("blocks", []))
     return reader, explicit
 
 
-def _cached_reader(data):
+def _reader_output(item, data, *, cached):
     fields = {key: value for key, value in data.items() if not key.startswith("_")}
-    fields["content_digest"] = _reader_digest(data.get("title"), data.get("blocks", []))
-    return FeedReaderOut.model_validate({**fields, "cached": True})
+    retired = _suppressed_endpoints(json.loads(item.extra_json))
+    if retired:
+        if any(retired.exposes(fields.get(key)) for key in ("url", "final_url")):
+            raise FeedConflict("The reader address is private.")
+        _strip_polling_urls({"_reader": fields}, retired)
+        fields = _redact_endpoints(fields, retired)
+        fields["title"] = fields.get("title") or item.title
+    reader = FeedReaderOut.model_validate({**fields, "cached": cached})
+    # Redaction can turn text into a default field that the stored payload omits.
+    stored = reader.model_dump(mode="json", exclude_defaults=True, include={"blocks"})
+    reader.content_digest = _reader_digest(reader.title, stored.get("blocks", []))
+    return reader
+
+
+def _cached_article_blocks(item, extra, privacy: _FeedPrivacy):
+    """Check cache ownership and integrity before using either local representation."""
+    reader = extra.get("_reader")
+    if not isinstance(reader, dict):
+        reader = {}
+    for data, blocks in ((reader, reader.get("blocks")), (extra, extra.get("_blocks"))):
+        if not isinstance(blocks, list):
+            continue
+        if data is reader:
+            if reader.get("item_id") != item.id or any(
+                reader.get(k) and not privacy.url(reader[k]) for k in ("url", "final_url")
+            ):
+                continue
+            digest = _reader_digest(reader.get("title") or item.title, blocks)
+            if reader.get("content_digest") != digest:
+                continue
+        valid = []
+        for block in blocks:
+            with suppress(ValueError):
+                valid.append(FeedContentBlockOut.model_validate(block).model_dump())
+        if valid:
+            if data is extra:
+                digest = article_source_digest(valid, title=item.title)
+            # The native block format also represents abstracts and descriptions.
+            full_text = data is reader or item.depth == "body"
+            yield valid, full_text, bool(data.get("truncated")), digest
 
 
 @contextmanager
@@ -1882,6 +2020,7 @@ class FeedService:
         # Serialize the key lookup with publication, including concurrent polls
         # of different subscriptions that discovered the same paper.
         with session_scope(self.sessions) as session:
+            session.info["feed_search_secrets"] = self._export_secrets
             if session.get_bind().dialect.name == "sqlite":
                 session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             yield session
@@ -2146,13 +2285,13 @@ class FeedService:
             before_edit_version = before.edit_version
             before_generation = before.config_generation
             before_retry_after = before.retry_after
-            old_config = json.loads(before.config_json)
+            old_config, complete = _stored_config(before.config_json)
             old_final_url = before.final_url
             before_bridge, before_bridge_rev = self._snapshot_bridge()
             config, fingerprint = _config_for_adapter(adapter, payload.config, before_bridge)
             _check_duplicate(session, fingerprint, config, exclude_id=subscription_id)
 
-        if fingerprint == before_fingerprint:
+        if complete and fingerprint == before_fingerprint:
             with self._write() as session:
                 row = session.get(FeedSubscription, subscription_id)
                 if not row:
@@ -2223,7 +2362,8 @@ class FeedService:
             if adapter == "rsshub":
                 _bridge_origin(before_bridge, config)
             _check_duplicate(session, fingerprint, config, exclude_id=subscription_id)
-            row_old_config = json.loads(row.config_json)
+            row_old_config, _ = _stored_config(row.config_json)
+            bridges = _retiring_bridges(session, row, row_old_config, config)
             old_polling_urls = old_polling_urls | _polling_urls(
                 row_old_config.get("url"), row_old_config.get("_previous_final_url"),
                 row.final_url,
@@ -2257,7 +2397,7 @@ class FeedService:
             _publish(session, row, result, extra_polling_urls=old_polling_urls)
             if detached_ids:
                 _drop_orphans(session, detached_ids)
-            _scrub_retired_endpoints(session, detached_ids, old_polling_urls)
+            _scrub_retired_endpoints(session, detached_ids, old_polling_urls, bridges=bridges)
             return _subscriptions(session, subscription_id)[0]
 
     def delete_subscription(self, subscription_id: str):
@@ -2265,7 +2405,8 @@ class FeedService:
             row = session.get(FeedSubscription, subscription_id)
             if not row:
                 raise LookupError("Feed not found.")
-            old_config = json.loads(row.config_json)
+            old_config, _ = _stored_config(row.config_json)
+            bridges = _retiring_bridges(session, row, old_config)
             retired_urls = _polling_urls(
                 old_config.get("url"), old_config.get("_previous_final_url"), row.final_url,
             )
@@ -2275,7 +2416,7 @@ class FeedService:
             session.delete(row)
             if removed:
                 _drop_orphans(session, removed)
-            _scrub_retired_endpoints(session, removed, retired_urls)
+            _scrub_retired_endpoints(session, removed, retired_urls, bridges=bridges)
 
     def _schedule_poll(
         self, pool: ThreadPoolExecutor, before: FeedSubscription, eligible,
@@ -2514,10 +2655,11 @@ class FeedService:
                     and item.first_seen_at <= utc_now() - TOMBSTONE_AGE
                 ):
                     raise FeedConflict("This entry changed. Review it again before translating.")
+                body = _redact_endpoints(bodies[item.id], _suppressed_endpoints(extra))
                 rows.append(FeedItemTranslation(
                     item_id=item.id, scope=scope, source_digest=original.digest,
                     target_language=target_language, source_language=original.language,
-                    body_json=_dump(bodies[item.id]), model=model, truncated=original.truncated,
+                    body_json=_dump(body), model=model, truncated=original.truncated,
                     created_at=utc_now(),
                 ))
             _prune_translations(session, items)
@@ -2527,6 +2669,10 @@ class FeedService:
                 if row.item_id not in saved:
                     session.add(row)
                     saved[row.item_id] = _translation_output(row, cached=False)
+            if scope == "card":
+                feed_search.replace_cards(session, (
+                    r.item_id for r in saved.values() if not r.cached
+                ))
         return saved
 
     def _translate(self, sources, scope, target_language, *, source="feed"):
@@ -2716,6 +2862,9 @@ class FeedService:
 
         def fetch_and_store(item, generation):
             reader, explicit = _fetch_reader(self.http, item)
+            reader = _reader_output(
+                item, reader.model_dump(mode="json", exclude_defaults=True), cached=False,
+            )
             with self._write() as session:
                 current = session.get(FeedItem, item_id)
                 if not current:
@@ -2727,7 +2876,7 @@ class FeedService:
                 ):
                     raise FeedConflict(conflict)
                 if cached := extra.get("_reader"):
-                    return _cached_reader(cached)
+                    return _reader_output(current, cached, cached=True)
                 if (
                     current.state == "dismissed" and not current.bookmarked
                     and current.first_seen_at <= utc_now() - TOMBSTONE_AGE
@@ -2742,9 +2891,9 @@ class FeedService:
             return reader
 
         def load():
-            _, cached, key = read_item()
+            item, cached, key = read_item()
             if cached:
-                return _cached_reader(cached)
+                return _reader_output(item, cached, cached=True)
             with _claim_reader(key) as (pending, owned):
                 if not owned:
                     return pending.result()
@@ -2752,7 +2901,10 @@ class FeedService:
                 current, cached, revision = read_item()
                 if key != revision:
                     raise FeedConflict(conflict)
-                result = _cached_reader(cached) if cached else fetch_and_store(current, key[-1])
+                result = (
+                    _reader_output(current, cached, cached=True) if cached
+                    else fetch_and_store(current, key[-1])
+                )
                 pending.set_result(result)
                 return result
 
@@ -2829,7 +2981,7 @@ class FeedService:
             with self._write() as session:
                 if captured and captured.idempotent_replay:
                     placements = batch_library_matches(session, {
-                        item_id: ["url:" + captured.snapshot.original_url],
+                        item_id: FeedReference(None, None, (captured.snapshot.original_url,)),
                     }).get(item_id, [])
                     if not any(
                         m["source_id"] == source_id and m["knowledge_base_id"] == target
@@ -3105,12 +3257,7 @@ class FeedService:
                 keys.append(bridge.access_key)
             if bridge.url:
                 bridge_urls.append(bridge.url)
-        ncbi_resolver = getattr(feed_adapters, "effective_ncbi_api_key", None)
-        ncbi_key = (
-            ncbi_resolver(self.http)
-            if ncbi_resolver is not None
-            else (self.http.ncbi_api_key or os.environ.get("NCBI_API_KEY", "")).strip()
-        )
+        ncbi_key = feed_adapters.effective_ncbi_api_key(self.http)
         if ncbi_key:
             keys.append(ncbi_key)
         search_key = getattr(self.http.search, "api_key", None)
