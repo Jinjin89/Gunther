@@ -3,7 +3,7 @@ use std::{
     env,
     ffi::{c_void, OsStr},
     fmt::Write as _,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, PipeWriter, Read, Seek},
     os::windows::{
         ffi::OsStrExt,
@@ -19,12 +19,13 @@ use windows_sys::Win32::{
     Security::{
         Authorization::*, DeriveCapabilitySidsFromName, FreeSid, GetLengthSid, GetTokenInformation,
         Isolation::*, TokenUser, DACL_SECURITY_INFORMATION, PSID, SECURITY_CAPABILITIES,
-        SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_QUERY,
-        TOKEN_USER,
+        SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        SUB_CONTAINERS_ONLY_INHERIT, TOKEN_QUERY, TOKEN_USER,
     },
     Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_GENERIC_EXECUTE,
-        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
     },
     System::{
         JobObjects::*,
@@ -140,6 +141,19 @@ fn file_id(file: &File) -> io::Result<(u32, u32, u32)> {
     ))
 }
 
+pub(super) fn same_directory(left: &Path, right: &Path) -> io::Result<bool> {
+    // Normalizing a path can require access to ancestors outside the LPAC grants.
+    // Hold both handles open while comparing their volume and file indices.
+    let mut options = OpenOptions::new();
+    options
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    let left = options.open(left)?;
+    let right = options.open(right)?;
+    Ok(file_id(&left)? == file_id(&right)?)
+}
+
 fn image_digest(mut image: &File) -> io::Result<String> {
     let mut hash = Sha256::new();
     let mut buf = [0; 8192];
@@ -189,6 +203,16 @@ impl SidArray {
         }
         // The API supplies count entries owned by this array until drop.
         unsafe { std::slice::from_raw_parts(self.ptr, self.count as usize) }
+    }
+
+    fn enabled(&self) -> Vec<SID_AND_ATTRIBUTES> {
+        self.as_slice()
+            .iter()
+            .map(|&sid| SID_AND_ATTRIBUTES {
+                Sid: sid,
+                Attributes: SE_GROUP_ENABLED as u32,
+            })
+            .collect()
     }
 }
 
@@ -336,6 +360,7 @@ impl Profile {
         let mut old = null_mut();
         let mut new = null_mut();
         let mut descriptor = null_mut();
+        let directory = path.is_dir();
         let entry = EXPLICIT_ACCESS_W {
             grfAccessPermissions: mask,
             grfAccessMode: if mask == 0 {
@@ -343,7 +368,7 @@ impl Profile {
             } else {
                 GRANT_ACCESS
             },
-            grfInheritance: if path.is_dir() {
+            grfInheritance: if directory {
                 SUB_CONTAINERS_AND_OBJECTS_INHERIT
             } else {
                 0
@@ -355,6 +380,16 @@ impl Profile {
                 ..Default::default()
             },
         };
+        let mut entries = vec![entry];
+        // FILE_TRAVERSE is FILE_EXECUTE on files. Only directories may inherit
+        // this extra right in the input and work trees. Runtime grants already include it.
+        if directory && mask != 0 && mask & FILE_TRAVERSE == 0 {
+            entries.push(EXPLICIT_ACCESS_W {
+                grfAccessPermissions: FILE_TRAVERSE,
+                grfInheritance: SUB_CONTAINERS_ONLY_INHERIT,
+                ..entry
+            });
+        }
         let _guard = AclGuard::lock(&self.mutex)?;
         unsafe {
             code(GetNamedSecurityInfoW(
@@ -367,7 +402,12 @@ impl Profile {
                 null_mut(),
                 &mut descriptor,
             ))?;
-            let result = code(SetEntriesInAclW(1, &entry, old, &mut new));
+            let result = code(SetEntriesInAclW(
+                entries.len() as u32,
+                entries.as_ptr(),
+                old,
+                &mut new,
+            ));
             LocalFree(descriptor);
             result?;
             let result = code(SetNamedSecurityInfoW(
@@ -386,6 +426,7 @@ impl Profile {
 }
 impl Drop for Profile {
     fn drop(&mut self) {
+        // A single REVOKE_ACCESS removes every explicit grant for this profile SID.
         for path in self.grants.iter().rev() {
             let _ = self.acl(path, 0);
         }
@@ -512,14 +553,7 @@ pub fn spawn(
 ) -> Result<Process, Failure> {
     // Both the profile and the launch attributes borrow these SIDs until launch returns.
     let sids = SidArray::registry_read().map_err(at("prepare:DeriveCapabilitySidsFromName"))?;
-    let mut caps: Vec<_> = sids
-        .as_slice()
-        .iter()
-        .map(|&sid| SID_AND_ATTRIBUTES {
-            Sid: sid,
-            Attributes: SE_GROUP_ENABLED as u32,
-        })
-        .collect();
+    let mut caps = sids.enabled();
     let profile = Profile::new(spec, exe, &caps).map_err(at("prepare"))?;
     launch(spec, exe, args, stdout, stderr, profile, &mut caps)
 }
@@ -660,5 +694,95 @@ fn launch(
             port,
             _profile: profile,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::{
+        Security::{CopySid, EqualSid},
+        Storage::FileSystem::{FILE_EXECUTE, FILE_READ_DATA, FILE_WRITE_DATA},
+    };
+
+    // Inspect the actual inherited ACL, including entries on newly created files.
+    fn grants(path: &Path, sid: PSID) -> io::Result<u32> {
+        let mut acl = null_mut();
+        let mut descriptor = null_mut();
+        let mut count = 0;
+        let mut entries = null_mut();
+        unsafe {
+            code(GetNamedSecurityInfoW(
+                wide(path).as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut acl,
+                null_mut(),
+                &mut descriptor,
+            ))?;
+            let status = GetExplicitEntriesFromAclW(acl, &mut count, &mut entries);
+            let mut mask = 0;
+            if status == ERROR_SUCCESS {
+                for i in 0..count as usize {
+                    let entry = &*entries.add(i);
+                    if entry.Trustee.TrusteeForm == TRUSTEE_IS_SID
+                        && EqualSid(entry.Trustee.ptstrName.cast(), sid) != 0
+                    {
+                        mask |= entry.grfAccessPermissions;
+                    }
+                }
+                LocalFree(entries.cast());
+            }
+            LocalFree(descriptor);
+            code(status)?;
+            Ok(mask)
+        }
+    }
+
+    #[test]
+    fn data_tree_traversal_only_reaches_directories_and_is_revoked() -> io::Result<()> {
+        let root = env::temp_dir().join(format!("gunther-acl-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let inputs = root.join("inputs");
+        let work = root.join("work");
+        let outputs = work.join("outputs");
+        let input = inputs.join("data.csv");
+        let output = outputs.join("result.txt");
+        let target = root.join("target.exe");
+        fs::create_dir(&inputs)?;
+        fs::create_dir_all(&outputs)?;
+        fs::write(&input, b"data")?;
+        fs::write(&target, b"")?;
+        let spec = serde_json::from_value(serde_json::json!({
+            "executable": target, "work_dir": work, "input_dirs": [inputs]
+        }))?;
+        let capabilities = SidArray::registry_read()?;
+        let profile = Profile::new(&spec, &target, &capabilities.enabled())?;
+        fs::write(&output, b"result")?;
+
+        // The profile frees its SID on drop, so retain an independent, aligned copy.
+        let mut copy = [0u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<u32>())];
+        let sid = copy.as_mut_ptr().cast();
+        unsafe { check(CopySid(SECURITY_MAX_SID_SIZE, sid, profile.sid))? };
+        for dir in [&inputs, &work, &outputs] {
+            assert_ne!(
+                grants(dir, sid)? & FILE_TRAVERSE,
+                0,
+                "no traversal on {dir:?}"
+            );
+        }
+        let rights = FILE_READ_DATA | FILE_WRITE_DATA | FILE_EXECUTE;
+        assert_eq!(grants(&input, sid)? & rights, FILE_READ_DATA);
+        assert_eq!(
+            grants(&output, sid)? & rights,
+            FILE_READ_DATA | FILE_WRITE_DATA
+        );
+        drop(profile);
+        for path in [&inputs, &input, &work, &outputs, &output, &target] {
+            assert_eq!(grants(path, sid)?, 0, "grant remained on {path:?}");
+        }
+        fs::remove_dir_all(root)
     }
 }

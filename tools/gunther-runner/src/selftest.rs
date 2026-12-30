@@ -1,4 +1,6 @@
 use crate::spec::{RunOutcome, RunSpec};
+#[cfg(windows)]
+use crate::windows::same_directory;
 use std::{
     env, fs,
     io::{self, Write},
@@ -53,6 +55,11 @@ fn denied<T>(name: &'static str, result: io::Result<T>) -> Result<(), ProbeFailu
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
         Err(e) => Err(probe_error(name)(e)),
     }
+}
+
+#[cfg(unix)]
+fn same_directory(left: &Path, right: &Path) -> io::Result<bool> {
+    Ok(fs::canonicalize(left)? == fs::canonicalize(right)?)
 }
 
 fn probe_write(dir: &Path, name: &'static str, writable: bool) -> Result<(), ProbeFailure> {
@@ -194,9 +201,7 @@ fn checks(args: &[String]) -> Result<(), ProbeFailure> {
         winsock::probe_offline()?;
     }
     let home = env::var_os("HOME").ok_or(ProbeFailure::Error("home_env", 0))?;
-    if fs::canonicalize(home).map_err(probe_error("home_env"))?
-        != fs::canonicalize(".").map_err(probe_error("home_env"))?
-    {
+    if !same_directory(Path::new(&home), Path::new(".")).map_err(probe_error("home_env"))? {
         return Err(ProbeFailure::Error("home_env", 0));
     }
     probe_write(Path::new("."), "work_write", true)
@@ -250,6 +255,15 @@ pub fn verify(out: &mut RunOutcome) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_must_identify_the_working_directory() {
+        let cwd = env::current_dir().unwrap();
+        assert!(same_directory(&cwd, Path::new(".")).unwrap());
+        assert!(!same_directory(cwd.parent().unwrap(), Path::new(".")).unwrap());
+        let missing = env::current_exe().unwrap().join("missing-home");
+        assert!(same_directory(&missing, Path::new(".")).is_err());
+    }
 
     #[test]
     fn winsock_startup_error_reaches_the_supervisor() {
