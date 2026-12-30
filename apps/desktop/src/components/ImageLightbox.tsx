@@ -8,11 +8,13 @@ interface ImageLightboxProps {
   url: string;
   title: string;
   onClose: () => void;
+  onDownload?: () => void;
+  downloading?: boolean;
   filename?: string;
   imageClassName?: string;
 }
 
-export function ImageLightbox({ url, title, onClose, filename, imageClassName }: ImageLightboxProps) {
+export function ImageLightbox({ url, title, onClose, onDownload, downloading, filename, imageClassName }: ImageLightboxProps) {
   const [actualSize, setActualSize] = useState(false);
   const dialog = useRef<HTMLDivElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
@@ -29,7 +31,11 @@ export function ImageLightbox({ url, title, onClose, filename, imageClassName }:
         <button type="button" onClick={toggleSize} aria-label={zoomLabel} title={zoomLabel}>
           {actualSize ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
         </button>
-        <a href={url} download={filename ?? true} aria-label="Download original" title="Download original"><Download size={15} /></a>
+        {onDownload
+          ? <button type="button" onClick={onDownload} disabled={downloading} aria-label="Download original" title="Download original">
+            <Download size={15} />
+          </button>
+          : <a href={url} download={filename ?? true} aria-label="Download original" title="Download original"><Download size={15} /></a>}
         <button ref={closeButton} type="button" onClick={onClose} aria-label="Close" title="Close  Esc"><X size={16} /></button>
       </div>
       <div className={`gx-lightbox-stage ${actualSize ? "is-actual" : ""}`} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>

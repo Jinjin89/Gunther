@@ -212,19 +212,60 @@ button.gx-md-task:active { transform: scale(0.88); }
 .gx-md-picture-switch button:not(:disabled):hover { background: var(--gx-hover); color: var(--gx-ink); }
 .gx-md-picture-switch button:disabled { color: var(--gx-faint); }
 .gx-md-picture:hover .gx-md-picture-actions button:disabled { opacity: 0.4; }
-.gx-md-picture-canvas { padding: 14px; display: flex; justify-content: center; align-items: center; background: var(--gx-media-paper); }
+.gx-md-picture-canvas, .gx-md-picture-loading {
+  padding: 20px 24px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  background: var(--gx-canvas);
+}
+.gx-md-picture-loading {
+  min-height: 120px;
+  color: var(--gx-muted);
+  font: var(--gx-text-sm)/1.5 var(--gx-font-sans);
+}
 .gx-md-picture-canvas img {
   display: block;
   min-width: 0;
   max-width: min(100%, var(--gx-picture-width, 100%));
-  max-height: min(520px, var(--gx-picture-height, 520px));
+  height: auto;
+  max-height: min(620px, 72vh);
   object-fit: contain;
+  cursor: zoom-in;
+}
+/* Scroll from the top of a tall diagram without shrinking its labels to fit the viewport. */
+.gx-md-picture-canvas[data-diagram-tall="true"] {
+  display: block;
+  max-height: min(580px, 68vh);
+  overflow: auto;
+}
+.gx-md-picture-canvas[data-diagram-tall="true"]:focus-visible { outline-offset: -2px; }
+.gx-md-picture-canvas[data-diagram-tall="true"] img {
+  width: var(--gx-picture-width, auto);
+  max-width: none;
+  max-height: none;
+  margin: 0 auto;
+}
+.gx-lightbox-stage img.gx-lightbox-picture {
+  padding: 20px;
+  border-radius: var(--gx-radius-md);
+  background: var(--gx-canvas);
+}
+.gx-md-picture-canvas[data-diagram-surface="paper"], .gx-lightbox-stage img.gx-lightbox-picture.is-paper {
+  background: var(--gx-media-paper);
 }
 .gx-md-picture-status { padding: 8px 14px 0; color: var(--gx-muted); font: var(--gx-text-xs)/1.5 var(--gx-font-sans); }
 .gx-md-picture > .gx-md-code { margin: 0; border: 0; border-radius: 0; }
 .gx-md-image { max-width: 100%; height: auto; border-radius: var(--gx-radius-md); border: 1px solid var(--gx-line); }
 @media screen {
-  :root[data-theme="dark"] .gx-md-picture-canvas { margin: 6px; border-radius: var(--gx-radius-sm); box-shadow: 0 0 0 1px var(--gx-line-2); }
+  :root[data-theme="dark"] .gx-md-picture-canvas[data-diagram-surface="themed"],
+  :root[data-theme="dark"] .gx-md-picture-loading,
+  :root[data-theme="dark"] .gx-lightbox-stage .gx-lightbox-picture:not(.is-paper) { background: var(--gx-sidebar); }
+  :root[data-theme="dark"] .gx-md-picture-canvas[data-diagram-surface="paper"] {
+    margin: 6px;
+    border-radius: var(--gx-radius-sm);
+    box-shadow: 0 0 0 1px var(--gx-line-2);
+  }
   :root[data-theme="dark"] .gx-md-image { border-color: var(--gx-line-3); }
 }
 .gx-md-image-link {

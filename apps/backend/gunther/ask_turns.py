@@ -23,8 +23,8 @@ from gunther.agent import (
     STYLES,
     ActionCheckpoint,
     AskAgent,
+    compatible_profile_digests,
     effective_profile_digest,
-    pre_feeds_profile_digest,
 )
 from gunther.artifact_workspace import evidence_from_citation
 from gunther.ask_research import Notes as Work
@@ -1902,9 +1902,11 @@ class AskTurns:
             digest = effective_profile_digest(model, effort, profile_tools)
             binding = digest
             if (
-                resume and resume.version == 4 and not payload.feeds
+                resume and resume.version == 4
                 and resume.profile_digest and resume.profile_digest != digest
-                and resume.profile_digest == pre_feeds_profile_digest(model, effort, profile_tools)
+                and resume.profile_digest in compatible_profile_digests(
+                    model, effort, profile_tools, feeds_enabled=payload.feeds,
+                )
             ):
                 binding = resume.profile_digest
             replay = _prepare_replay(

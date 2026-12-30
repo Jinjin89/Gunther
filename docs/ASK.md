@@ -34,17 +34,21 @@ Small scopes are preloaded once into the opening user turn when they fit within 
 
 Gunther saves answers as Markdown. Answers and notes share the rendering rules below.
 
+Ask is guided to include at most one diagram when you request one or when it makes a process, system or branching decision easier to follow. The guidance favours prose for simple facts, definitions and short lists, and Markdown tables for exact comparisons. Ask should explain the takeaway nearby and draw only what the surrounding text supports. Check the diagram against the cited prose before relying on it.
+
 | For | Write | Gunther shows |
 | --- | --- | --- |
 | Code | A fenced block with a language, such as `` ```python `` or `` ~~~python `` | Code with a language label and Copy. Supported languages get syntax colours. Long blocks can be expanded. |
-| Picture | An `` ```svg `` block with one self-contained, unprefixed `<svg>` root. Gunther asks the writer to include a `viewBox`. Drawings sized with `width` and `height` alone also render. | A picture card with Picture, Code, Copy, Save and Expand. |
-| Diagram | A `` ```mermaid `` block | A picture card drawn by Mermaid. |
+| Diagram | A `` ```mermaid `` block | Ask's default for flows, relationships, protocols and states. The picture card offers Picture, Code, Copy, Save and Expand. |
+| Spatial drawing | A `` ```svg `` block with one self-contained, unprefixed `<svg>` root and a `viewBox`. Explicit `width` and `height` also work. | Ask uses SVG when the layout carries meaning Mermaid cannot express, such as a layered schematic or a two-by-two map. |
 | Math | `$$…$$` inline, opening and closing `$$` on separate lines for a display formula, or a `` ```math `` block for display | KaTeX typesets the formula. Wide display formulas scroll sideways. |
 | Other fence | A fenced block with any other language label or with the label left blank | A code block that preserves the source. |
 
 A single `$` stays a dollar sign, so `$5 and $10` display as prices. Place citations and Checker marks such as `[?]` in the prose before or after a block. Citation handling and claim checks skip code, math and pictures.
 
-Picture cards keep the original size as a maximum. Both themes use a white canvas and the same neutral Mermaid palette. Mermaid runs in strict mode. Gunther sanitizes SVG drawings, removes external references, and displays the cleaned result as a local blob image. **Save** uses that cleaned SVG. KaTeX disables commands that can load resources or add HTML.
+Mermaid diagrams and SVG drawings that use Margin colours such as `var(--d-ink)` adapt to light and dark themes. **Save** exports a standalone SVG with concrete colours. Themed exports use the light palette, and Mermaid diagrams include an opaque background.
+
+Mermaid runs in strict mode. Gunther sanitizes SVG drawings, removes external references and displays each result as a local blob image. KaTeX disables commands that can load resources or add HTML.
 
 Use fenced SVG for new drawings. An older standalone HTML block containing one valid, unprefixed `<svg>` can also become a picture. Other HTML displays as text. Read-aloud uses the answer structure to describe diagrams in words.
 

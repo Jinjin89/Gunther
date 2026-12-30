@@ -627,12 +627,12 @@ def test_pre_feeds_approval_upgrades_only_the_exact_paused_profile(
     sid, _ = session(client, READING)
     # Pause through the normal API with the previous policy and schema. This produces a
     # complete, internally consistent transcript chain even for the unrelated profile.
-    old_policy = agent.CORE_SYSTEM.replace(agent._FEED_POLICY, "", 1)
+    old_policy = agent._policy(agent._INTRO + agent._INSTRUCTIONS, fmt=agent._PREVIOUS_FORMAT)
     if change == "different policy":
         old_policy += "\nA different model contract."
     with monkeypatch.context() as old:
         old.delitem(agent._CORE, "search_feeds")
-        old.setattr(agent, "CORE_SYSTEM", old_policy)
+        old.setattr(agent, "_policy", lambda: old_policy)
         card = pause_for_search(client, sid, fake, service)
     prefix = records(service, sid)
     reviewed = QUERIES[:2]

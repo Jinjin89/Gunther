@@ -118,7 +118,8 @@ Print uses a dedicated `#print-root`. A4 output prepares at 178mm with static nu
 - Source pages give the original and its reading a single home. Use the matching reader for notes, recordings, captured web pages, documents, photos and tables. Display reading status, evidence and filing options beside the content where available.
 - Markdown uses React Markdown and GFM. Render text and trusted local evidence through their readers, and use links for remote images. CodeMirror provides the Markdown editing commands. The saved content is portable Markdown.
 - Code blocks use a mono font, a language label and a Copy action. Syntax colours follow the app theme. Closed blocks over 25 lines show the first 20 with a **Show all** control. Print shows every line with the light palette.
-- Picture cards, evidence figures and PDF pages use a paper canvas with subtle framing on dark screens so light figures never clash harshly against dark surfaces, and preserve drawing intrinsic size as a maximum. Mermaid uses the neutral palette in both themes. Keep Picture and Code visible, and reveal Copy, Save and Expand on hover or keyboard focus.
+- Mermaid diagrams and SVG drawings that use Margin `--d-*` colours adapt to the light and dark theme surfaces. **Save** exports a standalone SVG using the light palette for themed diagrams. Unthemed SVGs, including legacy drawings, keep a paper canvas with subtle framing in dark mode. Evidence figures and PDF pages use the same paper treatment.
+- Limit picture cards to the drawing's intrinsic size. Keep Picture and Code visible, and reveal Copy, Save and Expand on hover or keyboard focus.
 - Moving to Trash offers Undo. Restore is available from Trash. Delete forever and Empty Trash require inline confirmation. [Library and Trash](LIBRARY.md#trash)
 
 ## Keyboard
