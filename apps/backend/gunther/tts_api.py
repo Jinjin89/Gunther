@@ -5,14 +5,19 @@ removed on their own, and each job picks a model and its voice. Keys never
 leave the backend.
 """
 
-import hashlib
+from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
 
 from gunther import tts_providers
-from gunther.provider_settings import edit_provider, find_provider, unique_provider_name
+from gunther.provider_settings import (
+    edit_provider,
+    find_provider,
+    provider_fingerprint,
+    unique_provider_name,
+)
 from gunther.schemas import ApiModel
 from gunther.service_settings import secret_hint
 from gunther.settings_api_common import require_desktop_owner, service_settings
@@ -25,8 +30,8 @@ from gunther.tts_service import (
     TtsService,
     clean_config,
     clean_provider,
-    clean_role,
     find_model,
+    key_details,
     key_for,
     model_ref,
     problem_with,
@@ -61,6 +66,7 @@ class SampleIn(ApiModel):
     base_url: str | None = None
     api_key: str | None = None
     model: str | None = None
+    models: list[Any] | None = None
     options: dict[str, str] | None = None
 
 
@@ -73,16 +79,12 @@ def _registries(request: Request) -> tuple[Any, Any]:
     return state.model_registry, state.speech_registry
 
 
-def _config(request: Request) -> dict[str, Any]:
+def _config(saved: dict[str, Any] | None) -> dict[str, Any]:
     try:
-        return clean_config(service_settings(request).tts())
+        return clean_config(saved)
     except TtsConfigError:
         # Hand-edited settings Gunther cannot read: start over rather than break Settings.
         return clean_config(None)
-
-
-def _providers(request: Request) -> list[dict[str, Any]]:
-    return [dict(p) for p in providers_in_use(_config(request), *_registries(request))]
 
 
 def _clip_out(clip: Clip) -> dict[str, Any]:
@@ -99,20 +101,25 @@ def _clip_out(clip: Clip) -> dict[str, Any]:
 
 
 def _fingerprint(provider: dict[str, Any], registries: tuple[Any, Any]) -> str:
-    """Address and key a check was made with: changing either makes the result stale."""
-
-    key = key_for(provider, *registries)[0] or ""
-    return hashlib.sha256(f"{provider['baseUrl']}\n{key}".encode()).hexdigest()
+    return provider_fingerprint(provider, key_for(provider, *registries)[0])
 
 
-def _record(request: Request, provider: dict[str, Any], error: TtsError | None) -> None:
-    """Remember that a provider spoke (or why it did not), so Settings can say Connected."""
+def _record(
+    request: Request, provider_id: str, tested: str, error: TtsError | None
+) -> None:
+    """A sample is evidence only for the exact saved voice connection that produced it."""
+
+    store = service_settings(request)
+
+    def current() -> str | None:
+        registries = _registries(request)
+        providers = providers_in_use(_config(store.tts()), *registries)
+        saved = next((item for item in providers if item["id"] == provider_id), None)
+        return _fingerprint(saved, registries) if saved else None
 
     entry = {"ok": error is None, "message": str(error) if error else "It spoke.", "warning": None}
-    service_settings(request).record_provider_check(
-        "tts",
-        provider["id"],
-        {**entry, "fingerprint": _fingerprint(provider, _registries(request))},
+    store.record_provider_check(
+        "tts", provider_id, {**entry, "fingerprint": tested}, current=current,
     )
 
 
@@ -120,7 +127,7 @@ def _provider_out(
     provider: dict[str, Any], registries: tuple[Any, Any], check: dict[str, Any] | None
 ) -> dict[str, Any]:
     supplier = PROVIDERS[provider["kind"]]
-    key, shared = key_for(provider, *registries)
+    _, source, shared = key_details(provider, *registries)
     problem = problem_with(provider, *registries)
     count = len(provider["models"])
     if problem:
@@ -139,7 +146,9 @@ def _provider_out(
         "baseUrl": provider["baseUrl"],
         "keySet": bool(own_key),
         "keyHint": secret_hint(own_key),
-        "keyShared": shared and bool(key),
+        "keySource": source,
+        "sharedFrom": shared,
+        "keyShared": shared is not None,
         "keyOptional": supplier.key_optional,
         "readsStructure": supplier.reads_structure,
         "note": supplier.note,
@@ -155,7 +164,7 @@ def _provider_out(
 
 
 def overview(request: Request) -> dict[str, Any]:
-    config = _config(request)
+    config = _config(service_settings(request).tts())
     registries = _registries(request)
     providers = providers_in_use(config, *registries)
     roles = []
@@ -197,45 +206,49 @@ def overview(request: Request) -> dict[str, Any]:
     }
 
 
-def _save(
-    request: Request, providers: list[dict[str, Any]], roles: dict[str, Any] | None = None
-) -> None:
-    config = _config(request)
+def _mutate_providers(
+    request: Request,
+    mutate: Callable[[list[dict[str, Any]]], None] | None = None,
+    *,
+    role_changes: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    registries = _registries(request)
+
+    def apply(saved: dict[str, Any] | None) -> dict[str, Any]:
+        config = _config(saved)
+        previous = providers_in_use(config, *registries)
+        providers = list(previous)
+        roles = config["roles"]
+        changes = dict(role_changes or {})
+        if mutate:
+            mutate(providers)
+            # A removed model moves to the first remaining voice, or turns off.
+            first = next((model_ref(p, m) for p in providers for m in p["models"]), None)
+            for role_id, choice in roles.items():
+                if choice.get("model") and not find_model(providers, choice["model"]):
+                    changes[role_id] = {"model": first}
+
+        for role_id, change in changes.items():
+            current = roles.get(role_id) or {}
+            merged = {**current, **change}
+            if "model" in change and change["model"] != current.get("model"):
+                before = find_model(previous, current.get("model"))
+                after = find_model(providers, change["model"])
+                if "options" not in change and not (
+                    before and after and before[0]["kind"] == after[0]["kind"]
+                ):
+                    # Voice settings belong to the supplier that defines them.
+                    merged["options"] = {}
+            roles[role_id] = merged
+        return clean_config({"providers": providers, "roles": roles})
+
     try:
-        cleaned = clean_config(
-            {"providers": providers, "roles": config["roles"] if roles is None else roles}
-        )
+        service_settings(request).mutate_tts_providers(apply)
     except TtsConfigError as error:
         raise HTTPException(422, str(error)) from error
-    try:
-        service_settings(request).save_tts(cleaned)
     except OSError as error:
         raise HTTPException(503, "The settings could not be saved to disk") from error
-
-
-def _roles_after(request: Request, providers: list[dict[str, Any]]) -> dict[str, Any]:
-    """A job whose model went away moves to the first model left, or is turned off.
-
-    Its voice is kept when the new model comes from the same supplier.
-    """
-
-    roles = {}
-    for role_id, choice in _config(request)["roles"].items():
-        before = find_model(_providers(request), choice.get("model"))
-        if choice.get("model") and find_model(providers, choice["model"]) is None:
-            refs = [(p, model_ref(p, m)) for p in providers for m in p["models"]]
-            if refs:
-                provider, ref = refs[0]
-                same_supplier = before is not None and before[0]["kind"] == provider["kind"]
-                choice = {
-                    **choice,
-                    "model": ref,
-                    "options": choice.get("options") if same_supplier else {},
-                }
-            else:
-                choice = {**choice, "model": None, "options": {}}
-        roles[role_id] = choice
-    return roles
+    return overview(request)
 
 
 # Routes ------------------------------------------------------------------------
@@ -253,8 +266,8 @@ def create_provider(payload: ProviderIn, request: Request) -> dict[str, Any]:
     supplier = PROVIDERS.get(payload.kind or "")
     if supplier is None:
         raise HTTPException(422, "Choose a kind of provider.")
-    providers = _providers(request)
-    try:
+
+    def add(providers: list[dict[str, Any]]) -> None:
         provider = clean_provider(
             {
                 "kind": payload.kind,
@@ -265,60 +278,38 @@ def create_provider(payload: ProviderIn, request: Request) -> dict[str, Any]:
             },
             {provider["id"] for provider in providers},
         )
-    except TtsConfigError as error:
-        raise HTTPException(422, str(error)) from error
-    providers.append(provider)
-    _save(request, providers, _roles_after(request, providers))
-    return overview(request)
+        providers.append(provider)
+
+    return _mutate_providers(request, add)
 
 
 @router.put("/settings/tts/providers/{provider_id}")
 def update_provider(provider_id: str, payload: ProviderIn, request: Request) -> dict[str, Any]:
     require_desktop_owner(request, OWNER_REQUIRED)
-    providers, index = find_provider(_providers(request), provider_id)
     changes = payload.model_dump(exclude_unset=True)
-    draft = edit_provider(providers[index], changes)
-    try:
-        providers[index] = clean_provider(draft)
-    except TtsConfigError as error:
-        raise HTTPException(422, str(error)) from error
-    _save(request, providers, _roles_after(request, providers))
-    return overview(request)
+
+    def update(providers: list[dict[str, Any]]) -> None:
+        _, index = find_provider(providers, provider_id)
+        providers[index] = clean_provider(edit_provider(providers[index], changes))
+
+    return _mutate_providers(request, update)
 
 
 @router.delete("/settings/tts/providers/{provider_id}")
 def delete_provider(provider_id: str, request: Request) -> dict[str, Any]:
     require_desktop_owner(request, OWNER_REQUIRED)
-    providers, index = find_provider(_providers(request), provider_id)
-    del providers[index]
-    _save(request, providers, _roles_after(request, providers))
-    return overview(request)
+
+    def remove(providers: list[dict[str, Any]]) -> None:
+        _, index = find_provider(providers, provider_id)
+        del providers[index]
+
+    return _mutate_providers(request, remove)
 
 
 @router.put("/settings/tts/roles")
 def save_roles(payload: RolesIn, request: Request) -> dict[str, Any]:
     require_desktop_owner(request, OWNER_REQUIRED)
-    config = _config(request)
-    providers = _providers(request)
-    roles = dict(config["roles"])
-    for role_id, change in payload.roles.items():
-        current = roles.get(role_id) or {}
-        merged = {**current, **change}
-        if "model" in change and change["model"] != current.get("model"):
-            before = find_model(providers, current.get("model"))
-            after = find_model(providers, change["model"])
-            if "options" not in change and not (
-                before and after and before[0]["kind"] == after[0]["kind"]
-            ):
-                # Another supplier has other voices: start from its defaults.
-                merged["options"] = {}
-        try:
-            roles[role_id] = clean_role(role_id, merged, providers)
-        except TtsConfigError as error:
-            raise HTTPException(422, str(error)) from error
-    # Saving a job also keeps the providers it was chosen from.
-    _save(request, providers, roles)
-    return overview(request)
+    return _mutate_providers(request, role_changes=payload.roles)
 
 
 @router.post("/settings/tts/sample")
@@ -327,7 +318,7 @@ async def sample(payload: SampleIn, request: Request) -> Response:
 
     require_desktop_owner(request, OWNER_REQUIRED)
     registries = _registries(request)
-    config = _config(request)
+    config = _config(service_settings(request).tts())
     providers = providers_in_use(config, *registries)
     answers = config["roles"].get("answers") or {}
     chosen = find_model(providers, answers.get("model"))
@@ -335,11 +326,8 @@ async def sample(payload: SampleIn, request: Request) -> Response:
         provider = next((p for p in providers if p["id"] == payload.provider_id), None)
         if provider is None:
             raise HTTPException(404, "There is no such provider")
-        draft = {**provider}
-        if payload.base_url:
-            draft["baseUrl"] = payload.base_url
-        if payload.api_key:
-            draft["apiKey"] = payload.api_key
+        changes = payload.model_dump(exclude_unset=True, include={"base_url", "api_key", "models"})
+        draft = edit_provider(provider, changes)
         try:
             provider = clean_provider(draft)
         except TtsConfigError as error:
@@ -352,7 +340,7 @@ async def sample(payload: SampleIn, request: Request) -> Response:
         model = payload.model or found["id"]
         options = {**(answers.get("options") or {}), **(payload.options or {})}
     else:
-        raise HTTPException(422, "Choose a voice in Settings → Read aloud.")
+        raise HTTPException(422, "Choose a voice in Settings → Models & Voice.")
     if not model:
         raise HTTPException(422, f"{provider['name']} has no model yet. Add one first.")
     try:
@@ -361,12 +349,18 @@ async def sample(payload: SampleIn, request: Request) -> Response:
         raise HTTPException(422, str(error)) from error
     if resolved is None:
         raise HTTPException(422, problem)
+    # Freeze both the clip's real credential and its model directory before the network call.
+    # A model typed for this preview alone has no saved connection to credit.
+    tested = provider_fingerprint(provider, resolved.config.api_key)
+    configured = any(item["id"] == model for item in provider["models"])
     try:
         audio = await _service(request).sample(resolved)
     except TtsError as error:
-        _record(request, provider, error)
+        if configured:
+            _record(request, provider["id"], tested, error)
         raise HTTPException(502, str(error)) from error
-    _record(request, provider, None)
+    if configured:
+        _record(request, provider["id"], tested, None)
     return Response(audio, media_type="audio/wav")
 
 
@@ -384,7 +378,7 @@ async def begin_speech(
     """Find the kept clip or start a reading whose parts play as they arrive."""
 
     require_desktop_owner(request, OWNER_REQUIRED)
-    resolved, problem = resolve(_config(request), *_registries(request))
+    resolved, problem = resolve(_config(service_settings(request).tts()), *_registries(request))
     if resolved is None:
         raise HTTPException(409, problem)
     try:

@@ -2,9 +2,11 @@ import type {
   FeedBridgeSettingsInput, FeedBridgeSettingsOut, FeedDisplayMode, FeedPreferencesOut, FeedTargetLanguage,
 } from "@gunther/contracts";
 import { BookOpen, Copy, ExternalLink, Rss } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { feedsApi } from "../feedsApi";
+import { registerSettingsDirtyGuard } from "../models/askModel";
 import { persistentStorage } from "../persistentStorage";
+import { awaitSettingsWrites, settingsWriteRevision, subscribeSettingsWrites, trackSettingsWrite } from "./SettingsLayout";
 
 interface Props {
   onNotify: (message: string) => void;
@@ -56,26 +58,83 @@ function bridgeAddress(raw: string): { destination: string; error?: never } | { 
   return { destination: parsed.protocol + "//" + host + suffix + parsed.pathname.replace(/\/+$/, "") };
 }
 
+type BridgeDraft = FeedBridgeSettingsInput & { keyDestination?: string | undefined };
+
+// The visible address can come from either a local edit or a refreshed baseline.
+// Keep key replacement and removal bound to the destination where they were requested.
+function draftForDestination(draft: BridgeDraft, savedUrl: string): BridgeDraft {
+  if (draft.keyDestination === bridgeAddress(draft.url ?? savedUrl).destination) return draft;
+  const { accessKey, keyDestination, clearAccessKey, ...remaining } = draft;
+  return remaining;
+}
+
 function BridgeEditor({ workspaceId, onNotify }: Props) {
   const id = useId();
+  const scope = `feeds-bridge:${workspaceId}`;
+  const submitting = useRef(false);
   const revision = useRef(0);
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
   const [reload, setReload] = useState(0);
   const [saved, setSaved] = useState<FeedBridgeSettingsOut | null>(null);
-  const [draft, setDraft] = useState<FeedBridgeSettingsInput>({});
+  const [draft, setDraft] = useState<BridgeDraft>({});
   const [pending, setPending] = useState<"test" | "save" | "disconnect" | null>(null);
   const [connected, setConnected] = useState("");
   const [error, setError] = useState("");
 
+  const dirty = Object.keys(draft).length > 0;
+  const saving = pending === "save" || pending === "disconnect";
+  useEffect(() => {
+    if (!dirty && !saving) return;
+    return registerSettingsDirtyGuard(() => saving
+      ? { message: "RSSHub bridge settings are still saving.", saving: true }
+      : "Discard unsaved changes to the RSSHub bridge?");
+  }, [dirty, saving]);
+
+  const acceptRefresh = useEffectEvent((settings: FeedBridgeSettingsOut) => {
+    if (saved && bridgeAddress(saved.url).destination !== bridgeAddress(settings.url).destination) {
+      // A settled connection or an outstanding probe belongs to the old bridge.
+      revision.current++;
+      setConnected("");
+      setError("");
+      setPending(null);
+    }
+    setSaved(settings);
+    setDraft((local) => draftForDestination(local, settings.url));
+  });
+
   useEffect(() => {
     if (workspaceId === null) return;
-    const current = ++revision.current;
-    void feedsApi.getBridgeSettings(workspaceId).then((settings) => {
-      if (current === revision.current) setSaved(settings);
-    }).catch(() => {
-      if (current === revision.current) setError("Couldn’t load the RSSHub bridge settings.");
+    let active = true;
+    const load = async () => {
+      // Settlement starts a fresh read, including when a write overlaps this GET.
+      const version = settingsWriteRevision(scope);
+      const current = () => active && version === settingsWriteRevision(scope);
+      await awaitSettingsWrites(scope);
+      if (!current()) return;
+      try {
+        const settings = await feedsApi.getBridgeSettings(workspaceId);
+        if (!current()) return;
+        acceptRefresh(settings);
+      } catch {
+        if (current()) setError("Couldn’t load the RSSHub bridge settings.");
+      }
+    };
+    const unsubscribe = subscribeSettingsWrites(scope, () => {
+      // The submitting editor applies its own response and clears only its draft.
+      if (!submitting.current) void load();
     });
-    return () => { revision.current++; };
-  }, [workspaceId, reload]);
+    void load();
+    return () => {
+      active = false;
+      revision.current++;
+      unsubscribe();
+    };
+  }, [workspaceId, scope, reload]);
 
   if (!saved) return <div className="setting-row" style={wrap}>
     {workspaceId === null ? <small>Connect to a workspace to manage the bridge.</small>
@@ -88,16 +147,18 @@ function BridgeEditor({ workspaceId, onNotify }: Props) {
   const url = draft.url ?? saved.url;
   const radarEnabled = draft.radarEnabled ?? saved.radarEnabled;
   const address = bridgeAddress(url);
+  const keyMatches = draft.keyDestination === address.destination;
+  const typedKey = keyMatches ? draft.accessKey ?? "" : "";
   const addressChanged = address.destination !== bridgeAddress(saved.url).destination;
   const urlError = !!address.error && error === address.error;
-  // A blank field can reuse a key only when one is saved for this address.
-  const clearAccessKey = addressChanged || !saved.hasAccessKey || !!draft.clearAccessKey;
+  // A blank key at the same destination leaves the stored credential alone.
+  const clearAccessKey = addressChanged || (keyMatches && Boolean(draft.clearAccessKey));
   const keyHint = saved.accessKeyHint ? `Saved key ending in ${saved.accessKeyHint}.` : "Access key saved.";
   const busy = pending !== null;
   const status = error ? "Bridge error" : connected || (saved.url ? "Configured" : "Not configured");
 
-  function edit(changes: FeedBridgeSettingsInput) {
-    setDraft((previous) => ({ ...previous, ...changes }));
+  function edit(changes: BridgeDraft) {
+    setDraft((previous) => draftForDestination({ ...previous, ...changes }, url));
     setConnected("");
     setError("");
   }
@@ -110,7 +171,7 @@ function BridgeEditor({ workspaceId, onNotify }: Props) {
       return;
     }
     const current = ++revision.current;
-    const key = draft.accessKey?.trim();
+    const key = typedKey.trim();
     const input: FeedBridgeSettingsInput = disconnect
       ? { url: "", clearAccessKey: true, radarEnabled: false }
       : {
@@ -127,7 +188,8 @@ function BridgeEditor({ workspaceId, onNotify }: Props) {
         if (result.ok) setConnected(result.radarAvailable ? "Connected · Radar ready" : "Connected");
         else setError(result.message || connectionError);
       } else {
-        const result = await feedsApi.saveBridgeSettings(input, workspaceId);
+        submitting.current = true;
+        const result = await trackSettingsWrite(scope, () => feedsApi.saveBridgeSettings(input, workspaceId));
         if (current !== revision.current) return;
         setSaved(result);
         setDraft({});
@@ -135,15 +197,21 @@ function BridgeEditor({ workspaceId, onNotify }: Props) {
         onNotify(disconnect ? "RSSHub bridge disconnected." : "RSSHub bridge settings saved.");
       }
     } catch {
-      if (current !== revision.current) return;
-      setError(action === "test" ? connectionError
-        : disconnect ? "Couldn’t disconnect the RSSHub bridge." : "Couldn’t save the bridge. Check the URL and access key.");
+      const problem = action === "test" ? connectionError
+        : disconnect ? "Couldn’t disconnect the RSSHub bridge." : "Couldn’t save the bridge. Check the URL and access key.";
+      if (current === revision.current) setError(problem);
+      else if (!mountedRef.current && action !== "test") onNotify(problem);
     } finally {
-      if (current === revision.current) setPending(null);
+      if (current === revision.current) {
+        submitting.current = false;
+        setPending(null);
+      }
     }
   }
 
-  return <form className="service-editor" style={{ paddingInlineStart: 17 }} aria-label="RSSHub bridge settings"
+  return <details className="settings-disclosure" open={Boolean(saved.url) || dirty}>
+    <summary>{saved.url ? "Edit bridge connection" : "Set up bridge connection"}</summary>
+    <form className="service-editor" style={{ paddingInlineStart: 17 }} aria-label="RSSHub bridge settings"
     autoComplete="off" noValidate onSubmit={(event) => { event.preventDefault(); void apply("save"); }}>
     <fieldset className="service-fields" disabled={busy} style={{ minWidth: 0, padding: 0, margin: 0, border: 0 }}>
       <div className={urlError ? "service-field has-problem" : "service-field"}>
@@ -152,7 +220,7 @@ function BridgeEditor({ workspaceId, onNotify }: Props) {
           <input id={`${id}-url`} type="url" required value={url} className="is-mono"
             spellCheck={false} autoCapitalize="none" placeholder="http://127.0.0.1:1200"
             aria-invalid={urlError} aria-describedby={urlError ? `${id}-error` : `${id}-url-help`}
-            onChange={(event) => edit({ url: event.target.value, clearAccessKey: false })} />
+            onChange={(event) => edit({ url: event.target.value })} />
           <small id={`${id}-url-help`} aria-live="polite">
             Use a local address or HTTPS, such as https://rsshub.yourdomain.com.
             {saved.url && address.destination && addressChanged && <span style={{ display: "block" }}>
@@ -164,9 +232,9 @@ function BridgeEditor({ workspaceId, onNotify }: Props) {
       <div className="service-field">
         <label htmlFor={`${id}-key`}>Access key (optional)</label>
         <div className="service-control">
-          <input id={`${id}-key`} type="password" autoComplete="new-password" value={draft.accessKey ?? ""}
+          <input id={`${id}-key`} type="password" autoComplete="new-password" value={typedKey}
             aria-describedby={`${id}-key-help`}
-            onChange={(event) => edit({ accessKey: event.target.value, clearAccessKey: false })} />
+            onChange={(event) => edit({ accessKey: event.target.value, keyDestination: address.destination, clearAccessKey: false })} />
           <small id={`${id}-key-help`}>
             {!saved.hasAccessKey ? "Enter a key only if your instance requires one."
               : addressChanged ? "The saved key won’t be used at a different address."
@@ -174,7 +242,7 @@ function BridgeEditor({ workspaceId, onNotify }: Props) {
           </small>
           {saved.hasAccessKey && !addressChanged && <label>
             <input type="checkbox" checked={!!draft.clearAccessKey}
-              onChange={(event) => edit({ clearAccessKey: event.target.checked, accessKey: "" })} /> Clear key
+              onChange={(event) => edit({ clearAccessKey: event.target.checked, accessKey: "", keyDestination: address.destination })} /> Clear key
           </label>}
         </div>
       </div>
@@ -205,7 +273,8 @@ function BridgeEditor({ workspaceId, onNotify }: Props) {
       </div>
       {error && <p id={`${id}-error`} className="service-outcome is-error" role="alert">{error}</p>}
     </footer>
-  </form>;
+    </form>
+  </details>;
 }
 
 export const READING_MODES: Record<FeedDisplayMode, { short: string; label: string }> = {
@@ -232,15 +301,16 @@ function ReadingPreferences({ workspaceId, onNotify }: Props) {
     return () => { revision.current++; };
   }, [workspaceId, reload]);
 
-  async function save() {
-    if (!prefs || saving || workspaceId === null) return;
+  async function save(nextPrefs: FeedPreferencesOut) {
+    if (saving || workspaceId === null) return;
     const request = ++revision.current;
     setError("");
+    setPrefs(nextPrefs);
     setSaving(true);
     try {
       const next = await feedsApi.savePreferences({
-        displayMode: prefs.displayMode,
-        readingLanguage: prefs.readingLanguage ?? "zh",
+        displayMode: nextPrefs.displayMode,
+        readingLanguage: nextPrefs.readingLanguage ?? "zh",
       }, workspaceId);
       if (request !== revision.current) return;
       setPrefs(next);
@@ -253,7 +323,9 @@ function ReadingPreferences({ workspaceId, onNotify }: Props) {
       }
       onNotify("Reading preferences saved.");
     } catch {
-      if (request === revision.current) setError("Couldn’t save reading preferences. Try again.");
+      if (request !== revision.current) return;
+      setPrefs(prefs);
+      setError("Couldn’t save reading preferences. Try again.");
     } finally {
       if (request === revision.current) setSaving(false);
     }
@@ -264,13 +336,12 @@ function ReadingPreferences({ workspaceId, onNotify }: Props) {
       <strong>Reading language &amp; bilingual mode</strong>
       <small>In Bilingual and Translated modes your Analysis model receives visible headlines, summaries and the article you open.</small>
     </span></div>
-    {prefs ? <form className="service-editor" style={{ paddingInlineStart: 17 }}
-      onSubmit={(event) => { event.preventDefault(); void save(); }}>
+    {prefs ? <div className="service-editor" style={{ paddingInlineStart: 17 }}>
       <div className="service-fields">
         <div className="service-field">
           <label htmlFor={`${id}-mode`}>Default mode</label>
           <div className="service-control"><select id={`${id}-mode`} disabled={saving} value={prefs.displayMode}
-            onChange={(event) => setPrefs({ ...prefs, displayMode: event.target.value as FeedDisplayMode })}>
+            onChange={(event) => void save({ ...prefs, displayMode: event.target.value as FeedDisplayMode })}>
             {Object.entries(READING_MODES).map(([mode, option]) =>
               <option key={mode} value={mode}>{option.label}</option>)}
           </select></div>
@@ -278,16 +349,14 @@ function ReadingPreferences({ workspaceId, onNotify }: Props) {
         <div className="service-field">
           <label htmlFor={`${id}-language`}>Target language</label>
           <div className="service-control"><select id={`${id}-language`} disabled={saving} value={prefs.readingLanguage ?? "zh"}
-            onChange={(event) => setPrefs({ ...prefs, readingLanguage: event.target.value as FeedTargetLanguage })}>
+            onChange={(event) => void save({ ...prefs, readingLanguage: event.target.value as FeedTargetLanguage })}>
             <option value="zh" lang="zh">中文</option><option value="en">English</option>
           </select></div>
         </div>
       </div>
-      <footer className="service-editor-footer">
-        {error && <small role="alert">{error}</small>}
-        <button className={primary} disabled={saving}>{saving ? "Saving…" : "Save reading preferences"}</button>
-      </footer>
-    </form> : <div className="setting-row">
+      {saving && <small role="status">Saving…</small>}
+      {error && <small role="alert">{error}</small>}
+    </div> : <div className="setting-row">
       {workspaceId === null ? <small>Connect to a workspace to set reading preferences.</small>
         : error ? <><small role="alert">{error}</small>
           <button className={quiet} type="button" onClick={() => { setError(""); setReload(reload + 1); }}>Retry</button></>

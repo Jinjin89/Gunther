@@ -21,7 +21,6 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
-from hashlib import sha256
 from pathlib import Path
 from typing import Literal
 
@@ -34,15 +33,21 @@ from gunther.mobile_gateway_pki import (
     ensure_mobile_gateway_pki,
     leaf_needs_renewal,
 )
-from gunther.mobile_gateway_runtime import MobileGatewayRuntime, MobileGatewaySnapshot
+from gunther.mobile_gateway_runtime import (
+    GatewayTarget,
+    MobileGatewayRuntime,
+    MobileGatewaySnapshot,
+    RelayTarget,
+)
 from gunther.pairing_exchange_guard import PairingExchangeGuard
 from gunther.relay_tunnel import (
     ChiselTunnel,
     ChiselTunnelError,
     RelayEndpoint,
     derive_relay_endpoint,
+    describe_proxy_route,
 )
-from gunther.service_settings import DEFAULT_RELAY_REMOTE_PORT, ServiceSettingsStore
+from gunther.service_settings import ServiceSettingsStore
 
 TOKEN_FILE_NAME = "backend-auth-token"
 READY_TOKEN_DIR_NAME = "backend-ready"
@@ -62,9 +67,10 @@ MOBILE_GATEWAY_PKI_DIR_NAME = "mobile-gateway-pki"
 # Older mobile clients pool idle sockets for 30s. Allow WAN slack for the
 # response to reach the phone before its own idle timer starts.
 MOBILE_GATEWAY_KEEP_ALIVE_SECONDS = 65
-# Allow for application and TLS setup, the 8-second relay handshake, and failure cleanup.
-MOBILE_GATEWAY_START_SECONDS = 15.0
-MOBILE_GATEWAY_RETRY_DELAYS = (5.0, 10.0, 30.0, 60.0)
+# Allow for application and TLS setup, the 12-second relay handshake, and failure cleanup.
+MOBILE_GATEWAY_START_SECONDS = 20.0
+# Retry promptly after a drop, then limit full gateway rebuilds to once every five minutes.
+MOBILE_GATEWAY_RETRY_DELAYS = (5.0, 10.0, 30.0, 60.0, 300.0)
 MOBILE_GATEWAY_RENEWAL_INTERVAL = 3600.0
 _LAUNCH_NONCE = re.compile(r"^[a-f0-9]{64}$")
 _AUTH_TOKEN = re.compile(r"^[A-Za-z0-9_-]{43}$")
@@ -122,9 +128,10 @@ class _GatewayBinding:
     host: str
     port: int
     public_address: str
-    fingerprint: tuple[str, ...]
+    fingerprint: GatewayTarget
     relay: RelayEndpoint | None = None
     token: str | None = field(default=None, repr=False)
+    proxy_route: str = "direct"
 
     @property
     def mode(self) -> Literal["lan", "relay"]:
@@ -140,17 +147,17 @@ class MobileGatewayHandle:
         self._server: uvicorn.Server | None = None
         self._thread: threading.Thread | None = None
         self._tunnel: ChiselTunnel | None = None
-        self._fingerprint: tuple[str, ...] | None = None
+        self._fingerprint: GatewayTarget | None = None
         self._server_not_after: datetime | None = None
         self._connection_error: str | None = None
         self._terminal_error: str | None = None
         self._started = False
-        self._stopping = False
+        self._stopping = threading.Event()
         self._runtime = runtime
 
     def prepare(self, binding: _GatewayBinding, tls: MobileGatewayTlsMaterial) -> bool:
         with self._lock:
-            if self._stopping:
+            if self._stopping.is_set():
                 return False
             self._fingerprint = binding.fingerprint
             self._server_not_after = tls.server_not_after
@@ -159,13 +166,15 @@ class MobileGatewayHandle:
                 ca_fingerprint=tls.ca_sha256_fingerprint,
                 ca_certificate_pem=tls.ca_certificate_pem,
                 mode=binding.mode,
+                target_key=binding.fingerprint,
+                proxy_route=binding.proxy_route,
             )
             return True
 
-    def is_current(self, fingerprint: tuple[str, ...]) -> bool:
+    def is_current(self, fingerprint: GatewayTarget) -> bool:
         with self._lock:
             return (
-                not self._stopping
+                not self._stopping.is_set()
                 and self._started
                 and self._fingerprint == fingerprint
                 and self._thread is not None
@@ -181,60 +190,66 @@ class MobileGatewayHandle:
     def attach_server(self, server: uvicorn.Server) -> None:
         with self._lock:
             self._server = server
-            if self._stopping:
+            if self._stopping.is_set():
                 server.should_exit = True
 
     def attach_tunnel(self, tunnel: ChiselTunnel) -> bool:
         with self._lock:
-            if self._stopping:
+            if self._stopping.is_set():
                 return False
             self._tunnel = tunnel
             return True
 
     def tunnel_disconnected(self, reason: str) -> None:
         with self._lock:
-            if self._stopping:
+            if self._stopping.is_set():
                 return
             self._terminal_error = reason
             if self._server is not None:
                 self._server.should_exit = True
-            self._runtime.stopped(reason)
+            self._runtime.stopped(reason, terminal=True)
 
     def tunnel_state_changed(self, connected: bool, reason: str | None) -> None:
         with self._lock:
-            if self._stopping or self._terminal_error is not None:
+            if self._stopping.is_set() or self._terminal_error is not None:
                 return
             self._connection_error = reason
             if self._started:
                 if connected:
                     self._runtime.started()
                 else:
-                    self._runtime.stopped(reason)
+                    self._runtime.stopped(reason, retrying=True)
 
     def is_stopping(self) -> bool:
-        with self._lock:
-            return self._stopping
+        return self._stopping.is_set()
+
+    def wait_for_relay_probe(self, relay: RelayEndpoint) -> None:
+        self._runtime.wait_for_relay_probe(relay, self._stopping)
 
     def is_alive(self) -> bool:
         with self._lock:
             thread = self._thread
         return thread is not None and thread.is_alive()
 
-    def mark_started(self) -> bool:
+    def mark_started(self) -> None:
         with self._lock:
-            if self._stopping or self._terminal_error is not None:
-                return False
+            if self._stopping.is_set() or self._terminal_error is not None:
+                return
             self._started = True
             if self._tunnel is None or self._tunnel.is_running():
                 self._runtime.started()
             else:
-                self._runtime.stopped(self._connection_error or "The relay is disconnected.")
+                self._runtime.stopped(
+                    self._connection_error or "The relay is disconnected.", retrying=True
+                )
             self._settled.set()
-            return True
 
     def mark_finished(self, error: str | None) -> None:
         with self._lock:
-            self._runtime.stopped(None if self._stopping else self._terminal_error or error)
+            if not self._stopping.is_set():
+                self._runtime.stopped(self._terminal_error or error)
+            elif self._runtime.snapshot().running:
+                self._runtime.stopped()
             self._settled.set()
 
     def wait_settled(self, timeout: float = MOBILE_GATEWAY_START_SECONDS) -> bool:
@@ -243,10 +258,13 @@ class MobileGatewayHandle:
     def stop(self, timeout: float = 5.0) -> None:
         deadline = time.monotonic() + timeout
         with self._lock:
-            self._stopping = True
-            server = self._server
             thread = self._thread
+            if self._settled.is_set() and (thread is None or not thread.is_alive()):
+                return
+            self._stopping.set()
+            server = self._server
             tunnel = self._tunnel
+        self._runtime.wake_probe_waiters()
         if server is not None:
             server.should_exit = True
         if tunnel is not None:
@@ -256,7 +274,7 @@ class MobileGatewayHandle:
         with self._lock:
             if thread is not None and thread.is_alive():
                 self._runtime.stopped("HTTPS mobile gateway shutdown timed out")
-            else:
+            elif not self._settled.is_set():
                 self._runtime.stopped()
             self._settled.set()
 
@@ -287,15 +305,18 @@ class MobileGatewayController:
         self._handle_lock = threading.Lock()
         self._handle: MobileGatewayHandle | None = None
         self._stop_requested = threading.Event()
+        # Runtime transitions can happen between polls, including during extended backoff.
+        self._wake = threading.Event()
         self._maintenance: threading.Thread | None = None
         self._retry_delays = retry_delays
         self._renewal_interval = renewal_interval
-        self._runtime.set_refresher(self.refresh)
+        self._runtime.set_refresher(self.refresh, wake=self._wake)
 
     def start(self) -> None:
         with self._lock:
             if self._stop_requested.is_set() or not self._runtime.snapshot().enabled:
                 return
+            self._runtime.set_maintenance(True)
             if self._handle is None:
                 self._start_locked()
             with self._handle_lock:
@@ -325,13 +346,23 @@ class MobileGatewayController:
         renew_at = time.monotonic() + self._renewal_interval
         while not self._stop_requested.is_set():
             running = self._runtime.snapshot().running
-            delay = self._retry_delays[attempt]
             if running:
                 attempt = 0
                 # Observe an unexpected stop promptly without checking the leaf each time.
                 delay = min(self._retry_delays[0], max(0, renew_at - time.monotonic()))
-            if self._stop_requested.wait(delay):
+            else:
+                delay = self._retry_delays[min(attempt, len(self._retry_delays) - 1)]
+                self._runtime.schedule_retry(attempt + 1, delay)
+            reset = self._wake.wait(delay)
+            if not running:
+                self._runtime.clear_retry()
+            if self._stop_requested.is_set():
                 return
+            if reset:
+                self._wake.clear()
+                attempt = 0
+                renew_at = time.monotonic() + self._renewal_interval
+                continue
             if self._runtime.snapshot().running and time.monotonic() < renew_at:
                 continue
             try:
@@ -340,14 +371,12 @@ class MobileGatewayController:
                 if self._stop_requested.is_set():
                     return
                 failure = _gateway_error_message(error, self._port)
-                logger.warning("HTTPS mobile gateway refresh failed: %s", failure)
-                self._runtime.stopped(failure)
+                self._runtime.stopped(
+                    failure, log_template="HTTPS mobile gateway refresh failed: %s"
+                )
                 running = False
-            if running:
-                attempt = 0
-                renew_at = time.monotonic() + self._renewal_interval
-            else:
-                attempt = min(attempt + 1, len(self._retry_delays) - 1)
+            if not running:
+                attempt += 1
 
     def refresh(self) -> MobileGatewaySnapshot:
         with self._lock:
@@ -363,22 +392,18 @@ class MobileGatewayController:
                 )
             except (MobileGatewayNetworkUnavailableError, ChiselTunnelError) as error:
                 if self._stop_current_locked() and not self._stop_requested.is_set():
-                    self._runtime.restarting(
-                        mode="relay" if isinstance(error, ChiselTunnelError) else "lan"
-                    )
+                    _restart_after_selection_error(self._runtime, error)
                     self._runtime.stopped(str(error))
                 return self._runtime.snapshot()
 
             if self._handle is not None and self._handle.is_current(binding.fingerprint):
                 # A failed refresh can withdraw readiness while the listener remains healthy.
                 self._handle.mark_started()
-                return self._runtime.snapshot()
+            elif self._stop_current_locked():
+                handle = self._start_locked(binding)
+                if handle is not None:
+                    handle.wait_settled()
 
-            if not self._stop_current_locked():
-                return self._runtime.snapshot()
-            handle = self._start_locked(binding)
-            if handle is not None:
-                handle.wait_settled()
             return self._runtime.snapshot()
 
     def stop(self, timeout: float = 5.0) -> None:
@@ -389,6 +414,8 @@ class MobileGatewayController:
             handle.stop(timeout=timeout)
         if maintenance is not None and maintenance is not threading.current_thread():
             maintenance.join(timeout=max(0, deadline - time.monotonic()))
+        if handle is None or not handle.is_alive():
+            self._runtime.stopped()
 
     def force_stop(self) -> None:
         handle, _ = self._request_stop()
@@ -398,6 +425,8 @@ class MobileGatewayController:
     def _request_stop(self) -> tuple[MobileGatewayHandle | None, threading.Thread | None]:
         with self._handle_lock:
             self._stop_requested.set()
+            self._runtime.set_maintenance(False)
+            self._wake.set()
             return self._handle, self._maintenance
 
     def _stop_current_locked(self, timeout: float = 5.0) -> bool:
@@ -840,6 +869,15 @@ def _gateway_error_message(error: BaseException, port: int) -> str:
     return f"HTTPS mobile gateway could not start: {type(error).__name__}"
 
 
+def _restart_after_selection_error(runtime: MobileGatewayRuntime, error: BaseException) -> None:
+    # LAN always connects directly. A rejected relay binding has no resolved route.
+    relay = isinstance(error, ChiselTunnelError)
+    runtime.restarting(
+        mode="relay" if relay else "lan",
+        proxy_route="unknown" if relay else "direct",
+    )
+
+
 def _select_gateway_binding(
     settings: Settings,
     lan_port: int,
@@ -854,31 +892,27 @@ def _select_gateway_binding(
     if relay is None:
         interface = _discover_mobile_gateway_interface()
         host = interface.ipv4_address
+        public_address = _gateway_public_address(host, lan_port, settings.api_prefix)
         return _GatewayBinding(
             host=host,
             port=lan_port,
-            public_address=_gateway_public_address(host, lan_port, settings.api_prefix),
-            fingerprint=("lan", host),
+            public_address=public_address,
+            fingerprint=("lan", public_address),
         )
 
     url, token = relay["url"], relay["token"]
     if not url or not token:
         raise ChiselTunnelError("Enter a relay server address and token in Settings.")
-    endpoint = derive_relay_endpoint(
-        url, relay["publicUrl"], settings.api_prefix, DEFAULT_RELAY_REMOTE_PORT
-    )
+    endpoint = derive_relay_endpoint(url, relay["publicUrl"], settings.api_prefix)
+    proxy_route = describe_proxy_route(endpoint.control_url)
     return _GatewayBinding(
         host="127.0.0.1",
         port=MOBILE_GATEWAY_PORT,
         public_address=endpoint.public_address,
-        fingerprint=(
-            "relay",
-            endpoint.control_url,
-            endpoint.public_address,
-            sha256(token.encode("utf-8")).hexdigest(),
-        ),
+        fingerprint=RelayTarget(endpoint, endpoint.token_fingerprint(token), proxy_route),
         relay=endpoint,
         token=token,
+        proxy_route=proxy_route,
     )
 
 
@@ -919,7 +953,15 @@ def _run_mobile_gateway(
         port = binding.port
         if handle.is_stopping():
             return
-        runtime.restarting(mode=binding.mode)
+        runtime.restarting(
+            mode=binding.mode, target_key=binding.fingerprint, proxy_route=binding.proxy_route
+        )
+        if relay is not None:
+            # Publishing "starting" first closes admission to new probes on
+            # this binding. Startup, Save and maintenance all enter here.
+            handle.wait_for_relay_probe(relay)
+            if handle.is_stopping():
+                return
         listener = (
             _bind_loopback_socket(port) if relay else _bind_gateway_socket(binding.host, port)
         )
@@ -975,8 +1017,7 @@ def _run_mobile_gateway(
                     on_disconnect=handle.tunnel_disconnected,
                     on_state_change=handle.tunnel_state_changed,
                 )
-            if handle.mark_started():
-                logger.info("HTTPS mobile gateway listening in %s mode", binding.mode)
+            handle.mark_started()
 
         server = _GatewayUvicornServer(config, on_started)
         handle.attach_server(server)
@@ -986,10 +1027,8 @@ def _run_mobile_gateway(
         failure = "HTTPS mobile gateway stopped unexpectedly"
     except BaseException as error:
         failure = _gateway_error_message(error, port)
-        if not handle.is_stopping():
-            if binding is None and isinstance(error, ChiselTunnelError):
-                runtime.restarting(mode="relay")
-            logger.warning("HTTPS mobile gateway stopped: %s", failure)
+        if binding is None and not handle.is_stopping():
+            _restart_after_selection_error(runtime, error)
     finally:
         try:
             if tunnel is not None:

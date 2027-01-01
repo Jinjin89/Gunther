@@ -969,7 +969,7 @@ it("keeps the script readable and opens Read aloud settings when audio needs set
   expect(reader.getByText("When was the trial?")).toBeVisible();
   expect(reader.queryByLabelText("Audio overview recording")).toBeNull();
   await user.click(reader.getByRole("button", { name: "Open Read aloud settings" }));
-  expect(settings).toHaveBeenCalledWith(expect.objectContaining({ detail: { pane: "voice" } }));
+  expect(settings).toHaveBeenCalledWith(expect.objectContaining({ detail: { pane: "voice", section: "tts-settings-heading" } }));
 });
 
 it("retries and changes voices on the same version while the recording stage stays visible", async () => {

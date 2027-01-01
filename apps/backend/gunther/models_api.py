@@ -5,7 +5,7 @@ are ready, to pick one in Ask. Keys never leave the backend.
 """
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
@@ -190,11 +190,42 @@ def models_overview(request: Request) -> dict[str, Any]:
     }
 
 
-def _save(request: Request, providers: list[dict[str, Any]] | None = None, roles=None) -> None:
+def _mutate_providers(
+    request: Request,
+    mutate: Callable[[list[dict[str, Any]]], None] | None = None,
+    *,
+    role_changes: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Resolve provider IDs and job selections against one locked settings draft."""
+
+    def apply(providers: list[dict[str, Any]], roles: dict[str, dict[str, Any]]) -> None:
+        if mutate:
+            mutate(providers)
+        refs = {f"{p['id']}/{m['id']}" for p in providers for m in p["models"]}
+        if role_changes is not None:
+            for role_id, choice in role_changes.items():
+                if choice["model"] is not None and choice["model"] not in refs:
+                    label = model_registry.ROLE_BY_ID[role_id].label
+                    raise RegistryError(f"{label}: that model is not set up.")
+            roles.update(role_changes)
+            return
+
+        # Keep the existing first-model fallback, including the vision requirement.
+        defaults = model_registry.default_roles(providers)
+        for role_id, choice in roles.items():
+            if choice.get("model") not in refs:
+                roles[role_id] = {**defaults[role_id], "effort": choice["effort"]}
+
+    registry = _registry(request)
     try:
-        service_settings(request).save_models(providers=providers, roles=roles)
+        service_settings(request).mutate_model_providers(
+            apply, fallback_providers=registry.providers, fallback_roles=registry.roles
+        )
+    except RegistryError as error:
+        raise HTTPException(422, str(error)) from error
     except OSError as error:
         raise HTTPException(503, "The settings could not be saved to disk") from error
+    return models_overview(request)
 
 
 # Routes ------------------------------------------------------------------------
@@ -232,57 +263,23 @@ def get_models(request: Request) -> dict[str, Any]:
 @router.post("/settings/providers", status_code=201)
 def create_provider(payload: ProviderIn, request: Request) -> dict[str, Any]:
     require_desktop_owner(request, OWNER_REQUIRED)
-    providers = [dict(provider) for provider in _registry(request).providers]
     preset = PRESETS.get(payload.kind or "")
     if preset is None:
         raise HTTPException(422, "Choose a kind of provider.")
-    raw = {
-        "kind": payload.kind,
-        "name": payload.name or unique_provider_name(preset.name, providers),
-        "baseUrl": payload.base_url or preset.base_url,
-        "api": payload.api,
-        "apiKey": payload.api_key,
-        "models": payload.models if payload.models is not None else list(preset.models),
-    }
-    try:
+
+    def add(providers: list[dict[str, Any]]) -> None:
+        raw = {
+            "kind": payload.kind,
+            "name": payload.name or unique_provider_name(preset.name, providers),
+            "baseUrl": payload.base_url or preset.base_url,
+            "api": payload.api,
+            "apiKey": payload.api_key,
+            "models": payload.models if payload.models is not None else list(preset.models),
+        }
         provider = model_registry.clean_provider(raw, {p["id"] for p in providers})
-    except RegistryError as error:
-        raise HTTPException(422, str(error)) from error
-    providers.append(provider)
-    _save(request, providers=providers, roles=_roles_after(request, providers))
-    return models_overview(request)
+        providers.append(provider)
 
-
-def _still_following(request: Request, roles: dict[str, Any], chosen: Iterable[str] = ()) -> dict:
-    """The jobs to save. One that follows another (Outputs follows Ask) and was never
-    given a model of its own is left out, so it keeps following."""
-
-    saved = service_settings(request).models()[1] or {}
-    return {
-        role_id: choice
-        for role_id, choice in roles.items()
-        if not model_registry.ROLE_BY_ID[role_id].follows or role_id in saved or role_id in chosen
-    }
-
-
-def _roles_after(request: Request, providers: list[dict[str, Any]]) -> dict[str, Any]:
-    """Keep every job's choice; a job without a usable model takes the first one."""
-
-    current = _registry(request).roles
-    fallback = model_registry.default_roles(providers)
-    refs = {f"{p['id']}/{m['id']}" for p in providers for m in p["models"]}
-    return _still_following(
-        request,
-        {
-            role.id: current.get(role.id)
-            if (current.get(role.id) or {}).get("model") in refs
-            else {
-                **fallback[role.id],
-                "effort": (current.get(role.id) or fallback[role.id])["effort"],
-            }
-            for role in ROLES
-        },
-    )
+    return _mutate_providers(request, add)
 
 
 def _edited_provider(current: dict[str, Any], payload: ProviderIn) -> dict[str, Any]:
@@ -302,19 +299,23 @@ def _edited_provider(current: dict[str, Any], payload: ProviderIn) -> dict[str, 
 @router.put("/settings/providers/{provider_id}")
 def update_provider(provider_id: str, payload: ProviderIn, request: Request) -> dict[str, Any]:
     require_desktop_owner(request, OWNER_REQUIRED)
-    providers, index = find_provider(_registry(request).providers, provider_id)
-    providers[index] = _edited_provider(providers[index], payload)
-    _save(request, providers=providers, roles=_roles_after(request, providers))
-    return models_overview(request)
+
+    def update(providers: list[dict[str, Any]]) -> None:
+        _, index = find_provider(providers, provider_id)
+        providers[index] = _edited_provider(providers[index], payload)
+
+    return _mutate_providers(request, update)
 
 
 @router.delete("/settings/providers/{provider_id}")
 def delete_provider(provider_id: str, request: Request) -> dict[str, Any]:
     require_desktop_owner(request, OWNER_REQUIRED)
-    providers, index = find_provider(_registry(request).providers, provider_id)
-    del providers[index]
-    _save(request, providers=providers, roles=_roles_after(request, providers))
-    return models_overview(request)
+
+    def remove(providers: list[dict[str, Any]]) -> None:
+        _, index = find_provider(providers, provider_id)
+        del providers[index]
+
+    return _mutate_providers(request, remove)
 
 
 @router.put("/settings/model-roles")
@@ -324,17 +325,7 @@ def save_roles(payload: RolesIn, request: Request) -> dict[str, Any]:
         changes = model_registry.clean_roles(payload.roles)
     except RegistryError as error:
         raise HTTPException(422, str(error)) from error
-    registry = _registry(request)
-    refs = {f"{p['id']}/{m['id']}" for p in registry.providers for m in p["models"]}
-    for role_id, choice in changes.items():
-        if choice["model"] is not None and choice["model"] not in refs:
-            raise HTTPException(
-                422, f"{model_registry.ROLE_BY_ID[role_id].label}: that model is not set up."
-            )
-    roles = _still_following(request, {**registry.roles, **changes}, changes)
-    # Saving jobs keeps the providers in use, even ones that came from the environment.
-    _save(request, providers=[dict(p) for p in registry.providers], roles=roles)
-    return models_overview(request)
+    return _mutate_providers(request, role_changes=changes)
 
 
 async def _test(
@@ -437,6 +428,16 @@ async def test_provider(provider_id: str, payload: ProviderIn, request: Request)
     providers, index = find_provider(_registry(request).providers, provider_id)
     draft = _edited_provider(providers[index], payload)
     outcome = await _test(request, draft, payload)
-    service_settings(request).record_provider_check("provider", provider_id, _check_entry(outcome))
+    store = service_settings(request)
+
+    def current() -> str | None:
+        saved, _ = store.models()
+        providers = _registry(request).providers if saved is None else saved
+        active = next((item for item in providers if item["id"] == provider_id), None)
+        return provider_fingerprint(active, active.get("apiKey")) if active else None
+
+    store.record_provider_check(
+        "provider", provider_id, _check_entry(outcome), current=current,
+    )
     outcome.pop("fingerprint")
     return {**outcome, "overview": models_overview(request)}

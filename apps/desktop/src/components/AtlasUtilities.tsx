@@ -4,7 +4,6 @@ import { createKnowledgeBaseSchema, type CreateKnowledgeBaseInput, type Recordin
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
 import {
-  ArrowRight,
   Bookmark,
   FileUp,
   Globe,
@@ -18,9 +17,7 @@ import {
   Check,
   ChevronRight,
   CircleAlert,
-  Copy,
   FileText,
-  Laptop,
   Maximize2,
   Mic2,
   Minimize2,
@@ -28,33 +25,15 @@ import {
   Play,
   Settings2,
   ShieldCheck,
-  Smartphone,
   Square,
   Table2,
-  RefreshCw,
   X,
 } from "lucide-react";
 import type { KnowledgeBase } from "../atlas";
-import { ApiRequestError, knowledgeApi } from "../api";
+import { knowledgeApi } from "../api";
 import { LibraryGlyph } from "../design/LibraryGlyph";
 import type { ThemePreference } from "../design/theme";
 import { appendStoredCapture } from "../localCaptureQueue";
-import {
-  DEFAULT_DEVICE_SCOPES,
-  buildPairingCopyText,
-  findDevicePairedForSession,
-  formatAbsoluteTime,
-  formatDeviceLastUsed,
-  formatPairingExpiry,
-  isPairingExpired,
-  mobileConnectionFromGateway,
-  normalizeRelayOrigin,
-  sortPairedDevices,
-  type DevicePairingSession,
-  type MobileGatewayStatus,
-  type MobileRelaySettings,
-  type PairedDevice,
-} from "../devicePairing";
 import { LectureRecorder, type LectureRecorderHandle, type RecorderSnapshot } from "./LectureRecorder";
 import { BrandMark } from "../design/BrandMark";
 import { LibraryPicker } from "../items/LibraryPicker";
@@ -65,7 +44,6 @@ import {
   removeRecordingDraft,
   type RecordingDraft,
 } from "../services/recordingDrafts";
-import { runOnce } from "../services/singleFlight";
 import { comboKeys, formatCombo, useEscape, useShortcut, withShortcut } from "../shortcuts/shortcuts";
 import { useModalFocusTrap } from "../shortcuts/useModalFocusTrap";
 import { LibraryFolderSettings } from "./LibraryFolderSettings";
@@ -73,7 +51,7 @@ import { SemanticSearchSetting } from "./SemanticSearchSetting";
 import { ServiceSettings } from "./ServiceSettings";
 import { FeedsSettings } from "./FeedsSettings";
 import { ToolsSettings } from "./ToolsSettings";
-import { SETTINGS_PANES, SettingsNav, useSettingsAttention, useSettingsPane } from "./SettingsLayout";
+import { SETTINGS_PANES, SettingsNav, ModelTabs, useSettingsAttention, useSettingsPane, writeClipboard } from "./SettingsLayout";
 import { DeveloperSettings } from "../developer/DeveloperSettings";
 import { TypographySettings } from "./TypographySettings";
 import { ModelSettings } from "../models/ModelSettings";
@@ -83,6 +61,9 @@ import { SpeechSettings } from "../models/SpeechSettings";
 import { TtsSettings } from "../speech/TtsSettings";
 import { CAPTURE_CONTROL_DOM_EVENT, CAPTURE_SWITCH_DOM_EVENT, recorderOwnsCapture, type CaptureControl, type CaptureKind, type CaptureLaunchRequest, type RecordingContext } from "../capture/captureTypes";
 import { getMenuBarMode, isTauriRuntime, setMenuBarMode, type MenuBarMode } from "../capture/captureBridge";
+import { confirmDiscardSettingsDrafts, useApprovalMode } from "../models/askModel";
+import { MicrophoneSettings } from "../speech/MicrophoneSettings";
+import { DevicesSettings } from "./DevicesSettings";
 
 export type { CaptureKind, RecordingContext } from "../capture/captureTypes";
 
@@ -921,32 +902,6 @@ function LibraryForm({ base, onClose, onSave, onTrash }: LibraryFormProps) {
   );
 }
 
-async function writeClipboard(value: string): Promise<void> {
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(value);
-      return;
-    } catch {
-      // Fall back to execCommand when WebKit rejects the async clipboard API.
-    }
-  }
-
-  const field = document.createElement("textarea");
-  field.value = value;
-  field.setAttribute("readonly", "");
-  field.style.position = "fixed";
-  field.style.opacity = "0";
-  document.body.append(field);
-  field.select();
-  const copied = document.execCommand("copy");
-  field.remove();
-  if (!copied) throw new Error("Clipboard is unavailable");
-}
-
-function relayForm(settings: MobileRelaySettings | null) {
-  return { settings, url: settings?.url ?? "", token: "", tokenOrigin: null as string | null, publicUrl: settings?.publicUrl ?? "" };
-}
-
 export function SettingsPageV2({ theme, onTheme, onNotify, workspaceId }: {
   theme: ThemePreference;
   onTheme: (theme: ThemePreference) => void;
@@ -954,25 +909,17 @@ export function SettingsPageV2({ theme, onTheme, onNotify, workspaceId }: {
   workspaceId?: string | null;
 }) {
   const [online, setOnline] = useState<boolean | null>(null);
-  const [devices, setDevices] = useState<PairedDevice[]>([]);
-  const [devicesLoading, setDevicesLoading] = useState(true);
-  const [devicesError, setDevicesError] = useState<string | null>(null);
-  const [gatewayStatus, setGatewayStatus] = useState<MobileGatewayStatus | null>(null);
-  const [gatewayLoading, setGatewayLoading] = useState(true);
-  const [gatewayError, setGatewayError] = useState<string | null>(null);
-  const [relay, setRelay] = useState(() => relayForm(null));
-  const [relayError, setRelayError] = useState<string | null>(null);
-  const [relayAction, setRelayAction] = useState<"loading" | "saving" | "disconnecting" | null>(null);
-  const relayRequest = useRef<Promise<void> | null>(null);
-  const relayId = useId();
-  const [pairing, setPairing] = useState<DevicePairingSession | null>(null);
-  const [pairingWorking, setPairingWorking] = useState(false);
-  const [revokingDeviceId, setRevokingDeviceId] = useState<string | null>(null);
-  const [nowMilliseconds, setNowMilliseconds] = useState(() => Date.now());
   const [menuBarMode, setMenuBarModeState] = useState<MenuBarMode | null>(null);
   const [savingMenuBarMode, setSavingMenuBarMode] = useState(false);
-  const [pane, setPane] = useSettingsPane();
+  const [approval, setApproval] = useApprovalMode();
+  const [pane, setPane, tab, setTab] = useSettingsPane();
   const attention = useSettingsAttention(pane);
+  const chooseModelTab = (next: typeof tab) => {
+    if (next === tab) return true;
+    if (!confirmDiscardSettingsDrafts()) return false;
+    setTab(next);
+    return true;
+  };
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let active = true;
@@ -995,201 +942,9 @@ export function SettingsPageV2({ theme, onTheme, onNotify, workspaceId }: {
       setSavingMenuBarMode(false);
     }
   };
-  const connection = useMemo(() => {
-    const current = mobileConnectionFromGateway(gatewayStatus);
-    return gatewayError ? { ...current, explanation: gatewayError } : current;
-  }, [gatewayError, gatewayStatus]);
-
-  const loadDevices = useCallback(async (announce = false) => {
-    setDevicesLoading(true);
-    setDevicesError(null);
-    try {
-      const nextDevices = sortPairedDevices(await knowledgeApi.pairedDevices());
-      setDevices(nextDevices);
-      if (announce) onNotify(`Device access refreshed · ${nextDevices.filter((device) => !device.revokedAt).length} active.`);
-    } catch (error) {
-      setDevicesError(error instanceof Error ? error.message : "Device access could not be loaded.");
-      if (announce) onNotify("Device access could not be refreshed.");
-    } finally {
-      setDevicesLoading(false);
-    }
-  }, [onNotify]);
-
-  const loadGateway = useCallback(async ({ announce = false, refresh = false } = {}) => {
-    setGatewayLoading(true);
-    setGatewayError(null);
-    try {
-      const status = refresh
-        ? await knowledgeApi.refreshMobileGateway()
-        : await knowledgeApi.mobileGatewayStatus();
-      setGatewayStatus(status ?? null);
-      if (announce) onNotify(status?.running ? "Secure mobile gateway is ready." : "Secure mobile gateway is not available yet.");
-    } catch (error) {
-      setGatewayStatus(null);
-      setGatewayError(error instanceof Error ? error.message : "Secure mobile gateway status could not be loaded.");
-      if (announce) onNotify("Secure mobile gateway status could not be refreshed.");
-    } finally {
-      setGatewayLoading(false);
-    }
-  }, [onNotify]);
-
   useEffect(() => {
     void knowledgeApi.health().then(() => setOnline(true)).catch(() => setOnline(false));
   }, []);
-
-  const loadRelay = useCallback(async (keepDraft = false) => {
-    try {
-      const settings = await knowledgeApi.mobileRelaySettings() ?? null;
-      setRelay((current) => {
-        const editing = current.token || current.url !== (current.settings?.url ?? "") || current.publicUrl !== (current.settings?.publicUrl ?? "");
-        return keepDraft && editing ? { ...current, settings } : relayForm(settings);
-      });
-    } catch {
-      setRelayError("Remote relay settings could not be loaded. Refresh to try again.");
-    }
-  }, []);
-  const refreshDevices = useCallback((announce = false) => runOnce(relayRequest, async () => {
-    setRelayAction("loading");
-    setRelayError(null);
-    await Promise.all([
-      loadDevices(announce),
-      loadGateway({ announce, refresh: true }),
-      loadRelay(announce).finally(() => setRelayAction(null)),
-    ]);
-  }), [loadDevices, loadGateway, loadRelay]);
-
-  useEffect(() => {
-    if (pane === "devices") void refreshDevices();
-    else setRelay((current) => current.token ? { ...current, token: "", tokenOrigin: null } : current);
-  }, [pane, refreshDevices]);
-
-  const relayChanging = relayAction === "saving" || relayAction === "disconnecting";
-  const relayActionsDisabled = relayAction !== null || gatewayLoading || devicesLoading || pairingWorking;
-  const relayUrl = relay.url.trim();
-  const relayOrigin = normalizeRelayOrigin(relayUrl);
-  const keepsRelayToken = Boolean(relay.settings?.tokenSet && relay.settings.url && relayOrigin === relay.settings.url);
-  const relayFeedback = [relay.settings?.error, relayError].filter(Boolean).join(" ");
-  const editRelay = (field: "url" | "token" | "publicUrl", value: string) => {
-    setRelay((current) => {
-      if (field === "token") {
-        const tokenOrigin = value ? normalizeRelayOrigin(current.url) ?? current.url.trim() : null;
-        return { ...current, token: value, tokenOrigin };
-      }
-      if (field === "url" && current.token && current.tokenOrigin !== (normalizeRelayOrigin(value) ?? value.trim())) {
-        return { ...current, url: value, token: "", tokenOrigin: null };
-      }
-      return { ...current, [field]: value };
-    });
-    setRelayError(null);
-  };
-  const changeRelay = (disconnect: boolean) => {
-    if (relayActionsDisabled || (!disconnect && !relayUrl)) return;
-    void runOnce(relayRequest, async () => {
-      const token = relayOrigin && relay.tokenOrigin === relayOrigin ? relay.token : "";
-      const url = relayOrigin ?? (relayUrl || null);
-      const publicOrigin = normalizeRelayOrigin(relay.publicUrl);
-      const publicUrl = publicOrigin ?? (relay.publicUrl.trim() || null);
-      setRelayAction(disconnect ? "disconnecting" : "saving");
-      setRelayError(null);
-      try {
-        const saved = disconnect
-          ? await knowledgeApi.clearMobileRelaySettings()
-          : await knowledgeApi.saveMobileRelaySettings({
-            url,
-            ...(token ? { token } : {}),
-            publicUrl,
-          });
-        if (!saved) throw new Error("Remote relay settings are unavailable.");
-        setRelay(relayForm(saved));
-        setPairing(null);
-        await loadGateway({ refresh: false });
-        onNotify(saved.enabled ? "Remote relay settings saved." : "Remote relay disconnected. Local Wi-Fi is selected.");
-      } catch (error) {
-        if (!(error instanceof ApiRequestError) || error.status >= 500) {
-          // The settings may have persisted before the gateway restart or response failed.
-          setPairing(null);
-          setRelay((current) => ({ ...current, token: "", tokenOrigin: null }));
-          await Promise.all([loadRelay(), loadGateway({ refresh: false })]);
-          setRelayError("Could not confirm the relay change. Check the saved settings and gateway status.");
-        } else if (!disconnect && error.status === 422) {
-          if (relayOrigin && relayOrigin === publicOrigin) {
-            setRelayError("Public phone URL must differ from the relay URL.");
-          } else if (relayOrigin && !token && !keepsRelayToken) {
-            setRelayError("Enter the relay token for this server address.");
-          } else {
-            setRelayError("Use valid HTTPS origins for the URLs and a relay token of 16 to 512 characters without whitespace.");
-          }
-        } else {
-          setRelayError(disconnect ? "The remote relay could not be disconnected. Try again." : "Remote relay settings could not be saved. Try again.");
-        }
-      } finally {
-        setRelayAction(null);
-      }
-    });
-  };
-
-  useEffect(() => {
-    if (!pairing) return;
-    setNowMilliseconds(Date.now());
-    const timer = window.setInterval(() => setNowMilliseconds(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
-  }, [pairing]);
-
-  const pairingExpired = pairing ? isPairingExpired(pairing.expiresAt, nowMilliseconds) : false;
-
-  useEffect(() => {
-    if (!pairing || pairingExpired) return;
-    let stopped = false;
-    let requestInFlight = false;
-    const checkForPairedDevice = async () => {
-      if (requestInFlight) return;
-      requestInFlight = true;
-      try {
-        const nextDevices = sortPairedDevices(await knowledgeApi.pairedDevices());
-        if (stopped) return;
-        setDevices(nextDevices);
-        const pairedDevice = findDevicePairedForSession(pairing, nextDevices);
-        if (!pairedDevice) return;
-        setPairing(null);
-        onNotify(`${pairedDevice.name} is securely connected. You can pair another device now.`);
-      } catch {
-        // Pairing remains usable until expiry; transient polling failures stay quiet.
-      } finally {
-        requestInFlight = false;
-      }
-    };
-    const timer = window.setInterval(() => void checkForPairedDevice(), 3_000);
-    return () => {
-      stopped = true;
-      window.clearInterval(timer);
-    };
-  }, [onNotify, pairing, pairingExpired]);
-
-  const activeDeviceCount = devices.filter((device) => !device.revokedAt).length;
-
-  const createPairing = async () => {
-    if (relayChanging) return;
-    if (connection.kind !== "secure") {
-      onNotify("Start the secure mobile gateway before creating a pairing code.");
-      return;
-    }
-    setPairingWorking(true);
-    setDevicesError(null);
-    try {
-      const created = await knowledgeApi.createDevicePairing({
-        scopes: [...DEFAULT_DEVICE_SCOPES],
-        expiresInSeconds: 120,
-      });
-      setPairing(created);
-      setNowMilliseconds(Date.now());
-      onNotify("A one-time pairing code was created. It expires in two minutes.");
-    } catch (error) {
-      setDevicesError(error instanceof Error ? error.message : "A pairing code could not be created.");
-      onNotify("A pairing code could not be created.");
-    } finally {
-      setPairingWorking(false);
-    }
-  };
 
   const copyValue = async (label: string, value: string) => {
     try {
@@ -1197,30 +952,6 @@ export function SettingsPageV2({ theme, onTheme, onNotify, workspaceId }: {
       onNotify(`${label} copied.`);
     } catch {
       onNotify("Copy is unavailable. Select the value and copy it manually.");
-    }
-  };
-
-  const copyPairingBundle = (currentPairing: DevicePairingSession) => {
-    try {
-      void copyValue("Pairing details", buildPairingCopyText(currentPairing, connection));
-    } catch {
-      onNotify("Secure gateway details are incomplete. Refresh before pairing.");
-    }
-  };
-
-  const revokeDevice = async (device: PairedDevice) => {
-    if (!window.confirm(`Revoke access for “${device.name}”? This device will need to pair again.`)) return;
-    setRevokingDeviceId(device.id);
-    setDevicesError(null);
-    try {
-      const revoked = await knowledgeApi.revokePairedDevice(device.id);
-      setDevices((current) => sortPairedDevices(current.map((item) => item.id === revoked.id ? revoked : item)));
-      onNotify(`${device.name} can no longer access this workspace.`);
-    } catch (error) {
-      setDevicesError(error instanceof Error ? error.message : "Device access could not be revoked.");
-      onNotify("Device access could not be revoked.");
-    } finally {
-      setRevokingDeviceId(null);
     }
   };
 
@@ -1241,6 +972,13 @@ export function SettingsPageV2({ theme, onTheme, onNotify, workspaceId }: {
       <section>
         <div className="setting-heading"><span><strong>Preferences</strong><small>How Ask answers, and how you reach Gunther.</small></span></div>
         <AnswerStyleSetting />
+        <label className="setting-row">
+          <span><strong>Tool approval in Ask</strong><small>In Ask mode, you review tool actions before they run. Ask may still read eligible links you supply directly. In Auto mode, eligible searches, reads and Python can also run without a prompt. Actions with side effects, such as MCP writes, still need approval.</small></span>
+          <select value={approval} aria-label="Tool approval in Ask" onChange={(event) => setApproval(event.target.value === "auto" ? "auto" : "ask")}>
+            <option value="ask">Ask</option>
+            <option value="auto">Auto</option>
+          </select>
+        </label>
         {isTauriRuntime() && <label className="setting-row">
           <span><strong>Menu bar</strong><small>Gunther’s mark stays in the menu bar for quick capture. Recordings always show there, with their timer, while they run.</small></span>
           <select
@@ -1257,27 +995,26 @@ export function SettingsPageV2({ theme, onTheme, onNotify, workspaceId }: {
       </section>
     </>}
 
-    {pane === "models" && <>
-      <ModelSettings onNotify={onNotify} />
-      <ServiceSettings onNotify={onNotify} only={["summaries"]} heading={{ title: "Summaries", description: "A short summary written for each source after it is read, by the Analysis model above." }} />
-    </>}
-
-    {pane === "usage" && <UsageSettings />}
-
-    {pane === "voice" && <>
-      <SpeechSettings onNotify={onNotify} />
-      <TtsSettings onNotify={onNotify} />
-    </>}
+    {pane === "models" && <ModelTabs tab={tab} onChange={chooseModelTab}>
+      {tab === "language" && <>
+        <ModelSettings onNotify={onNotify} />
+        <ServiceSettings onNotify={onNotify} only={["summaries"]} heading={{ title: "Summaries", description: "A short summary written for each source after it is read, by the Analysis model above." }} />
+      </>}
+      {tab === "transcription" && <SpeechSettings onNotify={onNotify} />}
+      {tab === "read-aloud" && <TtsSettings onNotify={onNotify} />}
+      {tab === "microphone" && <MicrophoneSettings onNotify={onNotify} />}
+      {tab === "usage" && <UsageSettings />}
+    </ModelTabs>}
 
     {pane === "search" && <>
       <section>
-        <div className="setting-heading"><ShieldCheck size={16} /><span><strong>In your libraries</strong><small>Searched on this computer; nothing is sent anywhere.</small></span></div>
+        <div className="setting-heading"><ShieldCheck size={16} /><span><strong>Local semantic search</strong><small>Searched on this computer; nothing is sent anywhere.</small></span></div>
         <SemanticSearchSetting />
       </section>
-      <ServiceSettings onNotify={onNotify} only={["web_search"]} heading={{ title: "On the web", description: "Used by Ask only when you turn Web on in the composer. The key stays on this computer." }} />
+      <ServiceSettings onNotify={onNotify} only={["web_search"]} heading={{ title: "Web search", description: "Used by Ask only when you turn Web on in the composer. The key stays on this computer." }} />
+      <h3 className="settings-group-title" id="feeds-settings">Feeds</h3>
+      <FeedsSettings onNotify={onNotify} workspaceId={workspaceId} copyText={writeClipboard} />
     </>}
-
-    {pane === "feeds" && <FeedsSettings onNotify={onNotify} workspaceId={workspaceId} copyText={writeClipboard} />}
 
     {pane === "tools" && <ToolsSettings onNotify={onNotify} />}
 
@@ -1290,100 +1027,7 @@ export function SettingsPageV2({ theme, onTheme, onNotify, workspaceId }: {
 
     {pane === "developer" && <DeveloperSettings onNotify={onNotify} />}
 
-    {pane === "devices" && <>
-    <section aria-labelledby={`${relayId}-title`}>
-      <div className="setting-heading"><Globe size={16} /><span><strong id={`${relayId}-title`}>Remote relay</strong><small>Connect through your own VPS relay so your phone works from any network without a VPN.</small></span></div>
-      <form className="service-editor mobile-relay-form" noValidate onSubmit={(event) => { event.preventDefault(); changeRelay(false); }}>
-        <fieldset className="service-fields" disabled={relayAction !== null}>
-          <div className="service-field">
-            <label htmlFor={`${relayId}-url`}>Relay URL</label>
-            <div className="service-control"><input id={`${relayId}-url`} type="url" placeholder="https://relay.yourdomain.com" value={relay.url}
-              autoComplete="off" spellCheck={false} onChange={(event) => editRelay("url", event.target.value)} /></div>
-          </div>
-          <div className="service-field">
-            <label htmlFor={`${relayId}-token`}>Relay token</label>
-            <div className="service-control"><input id={`${relayId}-token`} type="password" placeholder={keepsRelayToken ? "Saved · leave blank to keep" : "Enter relay token"}
-              value={relay.token} autoComplete="off" spellCheck={false} onChange={(event) => editRelay("token", event.target.value)} /></div>
-          </div>
-          <details>
-            <summary>Advanced: custom phone URL (optional)</summary>
-            <div className="service-field">
-              <label htmlFor={`${relayId}-public-url`}>Custom phone URL</label>
-              <div className="service-control">
-                <input id={`${relayId}-public-url`} type="url" placeholder="https://phone.relay.yourdomain.com" value={relay.publicUrl}
-                  autoComplete="off" spellCheck={false} aria-describedby={`${relayId}-public-url-help`} onChange={(event) => editRelay("publicUrl", event.target.value)} />
-                <small id={`${relayId}-public-url-help`}>Optional — leave blank to use port 6100 on your relay host; set only if sharing port 443 via SNI.</small>
-              </div>
-            </div>
-          </details>
-        </fieldset>
-        <footer className="service-editor-footer">
-          <div className="service-outcome-slot">
-            {relayFeedback ? <p className="service-outcome is-error" role="alert"><CircleAlert size={14} />{relayFeedback}</p>
-              : relayAction === "loading" && <p className="service-outcome" role="status">Loading relay settings…</p>}
-          </div>
-          <div className="service-actions">
-            {(relay.settings?.enabled || relay.settings?.error) && <button type="button" className="gx-btn gx-btn-quiet gx-btn-sm" disabled={relayActionsDisabled}
-              onClick={() => changeRelay(true)}>{relayAction === "disconnecting" ? "Disconnecting…" : "Use local Wi-Fi"}</button>}
-            <button type="submit" className="gx-btn gx-btn-primary gx-btn-sm" disabled={relayActionsDisabled || !relayUrl}>{relayAction === "saving" ? "Saving…" : "Save & connect"}</button>
-          </div>
-        </footer>
-      </form>
-    </section>
-    <section className="mobile-connection-settings">
-      <div className="setting-heading"><Smartphone size={16} /><span><strong>Mobile connection</strong><small>Pair a phone without exposing your desktop token</small></span></div>
-      <div className="mobile-connection-overview">
-        <div className={`mobile-address-boundary is-${connection.kind}`}>
-          <span><Laptop size={17} /></span>
-          <div><small>Phone connection address</small><strong>{gatewayLoading ? "Checking secure gateway…" : connection.displayValue}</strong>{connection.explanation !== relay.settings?.error && <p>{connection.explanation}</p>}{connection.caFingerprint && <code className="gateway-ca-fingerprint">CA SHA-256 · {connection.caFingerprint}</code>}</div>
-        </div>
-        {!gatewayLoading && connection.kind !== "secure"
-          ? <span className="mobile-gateway-status">Gateway not running</span>
-          : <button className="primary-button" type="button" disabled={gatewayLoading || connection.kind !== "secure" || pairingWorking || relayChanging || Boolean(pairing && !pairingExpired)} onClick={() => void createPairing()}>
-          {gatewayLoading ? "Checking gateway…" : connection.kind !== "secure" ? "Gateway unavailable" : pairingWorking ? "Creating…" : pairing && !pairingExpired ? "Pairing code active" : pairing ? "Generate a new code" : "Generate 2-minute code"}
-          <ArrowRight size={13} />
-        </button>}
-      </div>
-
-      {devicesError && devicesError !== connection.explanation && <p className="mobile-connection-error"><CircleAlert size={14} />{devicesError}</p>}
-
-      {pairing && !relayChanging && <article className={`pairing-details ${pairingExpired ? "is-expired" : ""}`}>
-        <header>
-          <span><small>One-time pairing</small><strong>{pairing.workspaceName}</strong></span>
-          <em>{formatPairingExpiry(pairing.expiresAt, nowMilliseconds)}</em>
-        </header>
-        <div className="pairing-field-grid">
-          <div className="pairing-field is-wide"><small>Connection address</small><span><code>{connection.displayValue}</code>{connection.connectionAddress && <button type="button" title="Copy connection address" aria-label="Copy connection address" onClick={() => void copyValue("Connection address", connection.connectionAddress ?? "")}><Copy size={13} /></button>}</span></div>
-          <div className="pairing-field"><small>Pairing ID</small><span><code title={pairing.pairingId}>{pairing.pairingId}</code><button type="button" title="Copy pairing ID" aria-label="Copy pairing ID" disabled={pairingExpired} onClick={() => void copyValue("Pairing ID", pairing.pairingId)}><Copy size={13} /></button></span></div>
-          <div className="pairing-field is-code"><small>Pairing code</small><span><code title={pairing.pairingCode}>{pairing.pairingCode}</code><button type="button" title="Copy pairing code" aria-label="Copy pairing code" disabled={pairingExpired} onClick={() => void copyValue("Pairing code", pairing.pairingCode)}><Copy size={13} /></button></span></div>
-          <div className="pairing-field"><small>CA SHA-256</small><span><code title={connection.caFingerprint ?? "Unavailable"}>{connection.caFingerprint ?? "Unavailable"}</code>{connection.caFingerprint && <button type="button" title="Copy CA fingerprint" aria-label="Copy CA fingerprint" disabled={pairingExpired} onClick={() => void copyValue("CA fingerprint", connection.caFingerprint ?? "")}><Copy size={13} /></button>}</span></div>
-          <div className="pairing-field"><small>Workspace ID</small><span><code title={pairing.workspaceId}>{pairing.workspaceId}</code><button type="button" title="Copy workspace ID" aria-label="Copy workspace ID" disabled={pairingExpired} onClick={() => void copyValue("Workspace ID", pairing.workspaceId)}><Copy size={13} /></button></span></div>
-          <div className="pairing-field"><small>Protocol and expiry</small><span><code>v{connection.protocolVersion ?? pairing.protocolVersion} · {formatAbsoluteTime(pairing.expiresAt)}</code></span></div>
-        </div>
-        {connection.caCertificatePem && <details className="pairing-ca-certificate"><summary>CA certificate <span>Public trust anchor</span></summary><pre>{connection.caCertificatePem}</pre><button className="quiet-button" type="button" disabled={pairingExpired} onClick={() => void copyValue("CA certificate", connection.caCertificatePem ?? "")}><Copy size={13} />Copy certificate</button></details>}
-        <footer>
-          <span>{pairingExpired ? "This code can no longer be exchanged. Generate a new one." : "The code is shown once. Share it only with the phone you are pairing."}</span>
-          <button className="quiet-button" type="button" disabled={pairingExpired || connection.kind !== "secure"} onClick={() => copyPairingBundle(pairing)}><Copy size={13} />Copy all details</button>
-        </footer>
-      </article>}
-
-      <div className="paired-devices-heading">
-        <span><strong>Paired devices</strong><small>{devicesLoading ? "Loading access…" : `${activeDeviceCount} active · ${devices.length - activeDeviceCount} revoked`}</small></span>
-        <button className="quiet-button" type="button" disabled={devicesLoading || gatewayLoading || relayAction !== null} onClick={() => void refreshDevices(true)}><RefreshCw size={13} />Refresh</button>
-      </div>
-      {devicesLoading ? <div className="paired-devices-empty"><span className="gx-spinner" aria-hidden="true" /><p>Checking device access…</p></div> : devices.length === 0 ? <div className="paired-devices-empty"><Smartphone size={20} /><strong>No paired devices</strong><p>Generate a one-time code when your secure mobile gateway is ready.</p></div> : <div className="paired-device-list">
-        {devices.map((device) => <article key={device.id} className={device.revokedAt ? "is-revoked" : ""}>
-          <span className="paired-device-icon"><Smartphone size={16} /></span>
-          <div>
-            <span className="paired-device-name"><strong>{device.name}</strong><em>{device.revokedAt ? "Revoked" : "Active"}</em></span>
-            <small>{device.platform} · {formatDeviceLastUsed(device.lastUsedAt, nowMilliseconds)} · paired {formatAbsoluteTime(device.createdAt)}</small>
-            <p>{device.scopes.includes("transcription:stream") ? "Knowledge access and live transcription" : "Knowledge access"}</p>
-          </div>
-          {device.revokedAt ? <span className="revoked-at">{formatAbsoluteTime(device.revokedAt)}</span> : <button className="quiet-button is-danger" type="button" disabled={revokingDeviceId === device.id} onClick={() => void revokeDevice(device)}>{revokingDeviceId === device.id ? "Revoking…" : "Revoke"}</button>}
-        </article>)}
-      </div>}
-    </section>
-    </>}
+    {pane === "devices" && <DevicesSettings onNotify={onNotify} />}
     </div>
     </div>
   </div>;

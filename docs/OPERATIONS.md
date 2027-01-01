@@ -27,6 +27,10 @@ The standard backup holds application data. Keep `.env`, `service-settings.json`
 
 ## Recovery
 
+If a phone cannot connect through the relay, check **Settings → Devices** for authentication, TLS, `PHONE_PORT`, proxy, DNS or reachability errors. Retries for the same address keep the last error visible. Saving a different address clears the old error. **Settings → Developer → Logs** records one warning per failure until the cause changes or the gateway recovers.
+
+Background retries slow to one attempt every five minutes. A successful manual refresh or a change to the network or relay binding restores the short retry interval. For a proxy, set `HTTPS_PROXY` or `ALL_PROXY` to an HTTP or SOCKS5 URL without credentials. The relay accepts `http://`, `socks://`, `socks5://` and `socks5h://`. Use `NO_PROXY` for hosts that connect directly.
+
 When an existing workspace database is missing, startup checks `.gunther/backups/` newest first and restores the newest valid snapshot that matches the workspace. These snapshots hold the database and depend on the originals still being present. Use a full backup to recover a lost workspace or disk. If startup cannot recover a matching database, it reports a recovery error and leaves the files in place. [Workspace recovery](../apps/backend/gunther/workspace_storage.py)
 
 | Symptom | Check and action |

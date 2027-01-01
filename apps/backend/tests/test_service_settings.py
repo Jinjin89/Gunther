@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import sqlite3
@@ -5,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Event, local
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -12,11 +14,12 @@ from fastapi.testclient import TestClient
 from sqlalchemy import event
 from sqlalchemy.exc import OperationalError
 
-from gunther import service_settings, web_capture
+from gunther import model_registry, service_settings, speech_registry, tts_service, web_capture
 from gunther.config import Settings
 from gunther.main import create_app
 from gunther.mobile_gateway_runtime import MobileGatewayRuntime
 from gunther.pairing_exchange_guard import PairingExchangeGuard
+from gunther.provider_settings import provider_fingerprint
 from gunther.service_settings import ServiceField, ServiceSettingsError, ServiceSettingsStore
 
 SIDECAR_TOKEN = "sidecar-token-with-at-least-256-bits-000000000000000000000000"
@@ -29,7 +32,8 @@ RELAY_DISABLED = {
 }
 INVALID_RELAY = "Saved relay settings are invalid. Re-enter or clear them in Settings → Devices."
 UNREADABLE_SETTINGS = (
-    "Saved settings could not be read. Re-enter or clear relay settings in Settings → Devices."
+    "Saved relay settings could not be read. "
+    "Re-enter or clear relay settings in Settings → Devices."
 )
 
 
@@ -279,9 +283,22 @@ def test_failed_provider_save_keeps_effective_settings(tmp_path, monkeypatch, ki
     path.write_text(json.dumps({"values": original}))
     store = ServiceSettingsStore(path)
     read = getattr(store, kind)
-    save = getattr(store, f"save_{kind}")
     changes = {"providers": [], "roles": {}}
-    arguments = {"config": changes} if kind == "tts" else changes
+
+    def save():
+        if kind == "speech":
+            store.mutate_speech_providers(
+                lambda providers: providers.clear(),
+                fallback_providers=[{"id": "local", "models": []}], fallback_roles={},
+            )
+        elif kind == "models":
+            store.mutate_model_providers(
+                lambda providers, roles: roles.clear(),
+                fallback_providers=[], fallback_roles=model_registry.default_roles([]),
+            )
+        else:
+            store.mutate_tts_providers(lambda _: changes)
+
     before = read()
     notifications = []
     store.subscribe(lambda: notifications.append(read()))
@@ -292,17 +309,103 @@ def test_failed_provider_save_keeps_effective_settings(tmp_path, monkeypatch, ki
     with monkeypatch.context() as patch:
         patch.setattr(store, "_write", fail_write)
         with pytest.raises(OSError, match="disk full"):
-            save(**arguments)
+            save()
 
     assert read() == before
     assert store.values() == original
     assert json.loads(path.read_text()) == {"values": original}
     assert notifications == []
 
-    save(**arguments)
+    save()
     expected = changes if kind == "tts" else ([], {})
     assert notifications == [expected]
     assert getattr(ServiceSettingsStore(path), kind)() == expected
+
+
+def test_failed_provider_check_preserves_the_saved_probe_and_the_matching_draft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "service-settings.json"
+    store = ServiceSettingsStore(path)
+    provider = model_registry.clean_provider({
+        "kind": "compatible", "baseUrl": "https://models.example.net", "apiKey": KEY,
+        "models": ["reader"],
+    })
+    store.save_models([provider])
+    provider_id = provider["id"]
+    saved_id = provider_fingerprint(provider, KEY)
+    saved = {
+        "ok": True, "message": "Saved", "warning": None, "fingerprint": saved_id,
+        "toolProbe": {"ok": True, "modelId": "reader", "wireApi": "chat"},
+    }
+    store.record_provider_check("provider", provider_id, saved)
+    previous = store.provider_check("provider", provider_id, saved_id)
+    assert previous and previous["toolProbe"] == saved["toolProbe"]
+
+    edited = {**provider, "apiKey": "edited-key"}
+    draft_id = provider_fingerprint(edited, edited["apiKey"])
+    draft = {**saved, "fingerprint": draft_id, "message": "Draft"}
+    store.record_provider_check("provider", provider_id, draft, current=lambda: saved_id)
+    before = path.read_bytes()
+    notifications = []
+    store.subscribe(
+        lambda: notifications.append("settings"),
+        reconnect_models=lambda: notifications.append("models"),
+    )
+
+    def fail_publish(_path, content):
+        candidate = json.loads(content)["checks"][f"provider:{provider_id}"]
+        assert candidate["toolProbe"]["ok"] is False
+        raise OSError("Disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service_settings, "_publish_settings_file", fail_publish)
+        store.record_provider_check(
+            "provider", provider_id, {**draft, "ok": False, "toolProbe": {"ok": False}},
+            current=lambda: draft_id,
+        )
+
+    assert notifications == []
+    assert path.read_bytes() == before
+    assert store.provider_check("provider", provider_id, saved_id) == previous
+    assert store.provider_check("provider", provider_id, draft_id) is None
+    store.save_developer(traces=True)
+    assert json.loads(path.read_bytes())["checks"] == json.loads(before)["checks"]
+    # The next matching edit can still promote the original draft.
+    store.save_models([edited])
+    promoted = store.provider_check("provider", provider_id, draft_id)
+    assert promoted and promoted["message"] == "Draft"
+    assert promoted["toolProbe"] == draft["toolProbe"]
+
+
+def test_failed_service_check_only_returns_the_transient_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "service-settings.json"
+    store = ServiceSettingsStore(path)
+    base = settings_for(tmp_path, tavily_api_key=KEY)
+    service = service_settings.SERVICE_BY_ID["web_search"]
+    saved = store.record_check(service, base, service_settings.CheckResult(True, "Connected"))
+    before = path.read_bytes()
+    notifications = []
+    store.subscribe(
+        lambda: notifications.append("settings"),
+        reconnect_models=lambda: notifications.append("models"),
+    )
+
+    def fail_write(_changes=None):
+        raise OSError("Disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_write", fail_write)
+        failed = store.record_check(service, base, service_settings.CheckResult(False, "Offline"))
+
+    assert failed["ok"] is False and failed["checkedAt"]
+    assert notifications == []
+    assert path.read_bytes() == before
+    assert store.last_check(service, base) == saved
+    store.save_developer(traces=True)
+    assert ServiceSettingsStore(path).last_check(service, base) == saved
 
 
 def test_saved_developer_settings_load_with_retired_output_preferences(tmp_path: Path) -> None:
@@ -944,6 +1047,67 @@ def test_a_connection_test_uses_the_values_on_screen(tmp_path: Path, fake_api) -
         assert services(client)["web_search"]["status"]["state"] == "configured"
 
 
+def test_testing_an_unsaved_web_search_key_preserves_the_saved_check(
+    tmp_path: Path, fake_api, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, answer = fake_api
+    route = "/api/settings/services/web_search"
+    with TestClient(create_app(settings_for(tmp_path))) as client:
+        client.put(
+            route, headers=SIDECAR, json={"values": {"tavily_api_key": KEY}},
+        ).raise_for_status()
+        saved = client.post(f"{route}/test", headers=SIDECAR, json={"values": {}}).json()
+        assert saved["ok"] is True
+        status = saved["service"]["status"]
+        assert status["check"]["ok"] is True
+
+        answer["status"] = 401
+        write = Mock()
+        monkeypatch.setattr(client.app.state.service_settings, "_write", write)
+        draft = client.post(
+            f"{route}/test", headers=SIDECAR, json={"values": {"tavily_api_key": "draft-key"}},
+        ).json()
+        assert draft["ok"] is False and draft["checkedAt"]
+        write.assert_not_called()
+        assert draft["service"]["status"] == status
+        assert services(client)["web_search"]["status"] == status
+
+
+def test_slow_draft_check_finishing_after_a_new_key_is_saved_and_tested(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started, resume = Event(), Event()
+
+    async def check_key(key):
+        if key == "draft-key":
+            started.set()
+            assert await asyncio.to_thread(resume.wait, 10)
+            return False, "Draft failed."
+        return True, "Connected."
+
+    monkeypatch.setattr(service_settings, "check_tavily_key", check_key)
+    route = "/api/settings/services/web_search"
+    with TestClient(create_app(settings_for(tmp_path, tavily_api_key=KEY))) as client:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(
+                client.post, f"{route}/test", headers=SIDECAR,
+                json={"values": {"tavily_api_key": "draft-key"}},
+            )
+            try:
+                assert started.wait(10)
+                client.put(
+                    route, headers=SIDECAR, json={"values": {"tavily_api_key": "new-key"}},
+                ).raise_for_status()
+                saved = client.post(f"{route}/test", headers=SIDECAR, json={"values": {}}).json()
+                assert saved["ok"] is True
+            finally:
+                resume.set()
+            late = pending.result().json()
+        assert late["ok"] is False and late["checkedAt"]
+        assert late["service"]["status"] == saved["service"]["status"]
+        assert services(client)["web_search"]["status"] == saved["service"]["status"]
+
+
 def test_a_service_that_cannot_be_tested_says_so(tmp_path: Path) -> None:
     with TestClient(create_app(settings_for(tmp_path))) as client:
         assert (
@@ -1008,7 +1172,7 @@ def test_a_paired_phone_cannot_read_or_change_service_settings(tmp_path: Path) -
     ],
     ids=["truncated", "non-object", "read-error", "numeric-values", "array-checks"],
 )
-def test_unreadable_settings_stay_protected_until_explicit_relay_repair(
+def test_unreadable_settings_are_preserved_once_while_unrelated_saves_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog, problem: str, repair_url: str | None,
 ) -> None:
     path = tmp_path / "service-settings.json"
@@ -1033,6 +1197,8 @@ def test_unreadable_settings_stay_protected_until_explicit_relay_repair(
         if problem == "read-error":
             patch.setattr(Path, "read_text", fail_read)
         store = ServiceSettingsStore(path)
+        # Another reader encounters the same failure before any unrelated save.
+        second = ServiceSettingsStore(path)
 
     assert store.relay() is None
     assert store.values() == {}
@@ -1041,16 +1207,239 @@ def test_unreadable_settings_stay_protected_until_explicit_relay_repair(
     assert RELAY_TOKEN not in caplog.text
     assert path.read_bytes() == before
 
-    with pytest.raises(OSError, match="Saved settings could not be read"):
-        store.save_developer(traces=True)
-    assert store.developer() == {"traces": False}
+    backups = list(tmp_path.glob("service-settings.corrupt-*.json"))
+    assert len(backups) == 1
+    backup = backups[0]
+    assert backup.read_bytes() == before
+    if os.name != "nt":
+        assert backup.stat().st_mode & 0o777 == 0o600
+    assert second.relay_error() == UNREADABLE_SETTINGS
+    assert list(tmp_path.glob("service-settings.corrupt-*.json")) == backups
+
+    store.save_models(providers=[], roles={})
+    store.mutate_speech_providers(
+        lambda providers: providers.clear(), fallback_providers=[], fallback_roles={}
+    )
+    store.save_developer(traces=True)
+    store = ServiceSettingsStore(path)
+    assert store.models() == ([], {})
+    assert store.speech() == ([], {})
+    assert store.developer() == {"traces": True}
     assert store.relay_error() == UNREADABLE_SETTINGS
-    assert path.read_bytes() == before
+    assert store.relay() is None
+    assert store.relay_public() == {**RELAY_DISABLED, "error": UNREADABLE_SETTINGS}
+    assert before == backup.read_bytes()
+    assert RELAY_TOKEN not in path.read_text()
+    assert RELAY_TOKEN not in caplog.text
 
     repaired = store.save_relay(url=repair_url, token=RELAY_TOKEN)
     assert store.relay_error() is None
     assert repaired["enabled"] == (repair_url is not None)
     assert ServiceSettingsStore(path).relay_public() == repaired
+
+
+@pytest.mark.parametrize(
+    ("registry", "error"),
+    [
+        (model_registry, model_registry.RegistryError),
+        (speech_registry, speech_registry.SpeechError),
+        (tts_service, tts_service.TtsConfigError),
+    ],
+)
+def test_provider_addresses_are_checked_and_normalized(registry, error) -> None:
+    provider = {"kind": "qwen"}
+    for address in ("https://[", "https://:443", "https://host:0", "https://host:99999"):
+        with pytest.raises(error) as refused:
+            registry.clean_provider({**provider, "baseUrl": address})
+        assert "http:// or https://" in str(refused.value)
+        assert address not in str(refused.value)
+    clean = registry.clean_provider({**provider, "baseUrl": "  https://[::1]:8443/api/  "})
+    assert clean["baseUrl"] == "https://[::1]:8443/api"
+
+
+@pytest.mark.parametrize(
+    ("registry", "error"),
+    [
+        (model_registry, model_registry.RegistryError),
+        (speech_registry, speech_registry.SpeechError),
+        (tts_service, tts_service.TtsConfigError),
+    ],
+)
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"name": {"apiKey": KEY}},
+        {"id": []},
+        {"apiKey": False},
+        {"baseUrl": {}},
+        {"models": "reader"},
+        {"models": ("reader",)},
+        {"models": {"apiKey": KEY}},
+        {"models": [{"id": [KEY]}]},
+        {"models": [{"id": "reader", "label": {"apiKey": KEY}}]},
+    ],
+)
+def test_provider_metadata_requires_text_and_a_list_of_models(registry, error, fields) -> None:
+    with pytest.raises(error) as refused:
+        registry.clean_provider({"kind": "qwen", **fields})
+    assert KEY not in str(refused.value)
+
+
+@pytest.mark.parametrize("idless_first", [True, False])
+@pytest.mark.parametrize("missing_id", [{}, {"id": "  "}, {"id": None}])
+def test_explicit_provider_ids_keep_their_job_targets_in_either_order(
+    tmp_path: Path, idless_first: bool, missing_id: dict,
+) -> None:
+    path = tmp_path / "service-settings.json"
+    kind = "qwen"
+    common = {"kind": kind, "models": ["reader"]}
+    implicit = {**common, **missing_id, "baseUrl": "https://unassigned.example/v1"}
+    explicit = {**common, "id": kind, "baseUrl": "https://selected.example/v1"}
+    entries = [implicit, explicit] if idless_first else [explicit, implicit]
+    job = {"model": f"{kind}/reader"}
+    path.write_text(json.dumps({
+        "providers": entries,
+        "roles": {"ask": job},
+        "speechProviders": entries,
+        "speechRoles": {"recording": job},
+        "tts": {"providers": entries, "roles": {"answers": job}},
+    }))
+    original = path.read_bytes()
+    store = ServiceSettingsStore(path)
+    voice = store.tts()
+    for providers, roles, role in (
+        (*store.models(), "ask"),
+        (*store.speech(), "recording"),
+        (voice["providers"], voice["roles"], "answers"),
+    ):
+        assert [p["baseUrl"] for p in providers] == [item["baseUrl"] for item in entries]
+        by_id = {p["id"]: p for p in providers}
+        assert len(by_id) == 2
+        assert roles[role]["model"] == job["model"]
+        provider_id, model_id = roles[role]["model"].split("/", 1)
+        assert by_id[provider_id]["baseUrl"] == explicit["baseUrl"]
+        assert by_id[provider_id]["models"][0]["id"] == model_id
+
+    assert path.read_bytes() == original
+    store.save_developer(traces=True)
+    reopened = ServiceSettingsStore(path)
+    assert reopened.models() == store.models()
+    assert reopened.speech() == store.speech()
+    assert reopened.tts() == voice
+
+
+@pytest.mark.parametrize("job_ref", [
+    "qwen/group/reader", " qwen/group/reader ", "\tqwen  /group/reader ",
+])
+def test_saved_job_id_reservations_are_local_to_each_provider_list(
+    tmp_path: Path, job_ref: str,
+) -> None:
+    kind = "qwen"
+    connection = {"kind": kind, "models": ["reader"]}
+    path = tmp_path / "service-settings.json"
+    path.write_text(json.dumps({
+        "providers": [connection],
+        "roles": {"ask": {"model": job_ref}, "analysis": None},
+        "speechProviders": [connection],
+        "speechRoles": {"recording": {"model": None}, "dictation": {"model": [kind]}},
+        "tts": {"providers": [connection], "roles": {"answers": {"model": kind}}},
+    }))
+
+    store = ServiceSettingsStore(path)
+    [language], jobs = store.models()
+    assert language["id"] != kind and jobs["ask"]["model"] is None
+    # A missing, malformed or unqualified choice in another area makes no claim.
+    [speech], _ = store.speech()
+    [voice] = store.tts()["providers"]
+    assert speech["id"] == voice["id"] == kind
+
+
+def test_empty_saved_directories_clear_jobs_but_absent_directories_keep_environment_refs(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "service-settings.json"
+    choice = {"model": "compatible/reader"}
+    raw = {"roles": {"ask": choice}, "speechRoles": {"recording": choice}}
+    path.write_text(json.dumps(raw))
+    store = ServiceSettingsStore(path)
+    for providers, roles, role in (
+        (*store.models(), "ask"), (*store.speech(), "recording"),
+    ):
+        assert providers is None
+        assert roles[role]["model"] == choice["model"]
+
+    path.write_text(json.dumps({**raw, "providers": [], "speechProviders": []}))
+    empty = ServiceSettingsStore(path)
+    for providers, roles, role in (
+        (*empty.models(), "ask"), (*empty.speech(), "recording"),
+    ):
+        assert providers == []
+        assert roles[role]["model"] is None
+
+
+def test_saved_provider_lists_skip_corrupt_entries_and_keep_valid_jobs(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    path = tmp_path / "service-settings.json"
+    marker = "nested-private-value"
+    good = {"id": "kept", "kind": "qwen", "models": ["reader"]}
+    providers = [
+        {**good, "id": "bad-name", "name": {"apiKey": marker}},
+        good,
+        {**good, "id": "bad-model", "models": [{"id": [marker]}]},
+    ]
+    valid = {"model": "kept/reader"}
+    malformed = {"model": [marker]}
+    path.write_text(json.dumps({
+        "providers": providers,
+        "roles": {"ask": valid, "analysis": malformed},
+        "speechProviders": providers,
+        "speechRoles": {"recording": valid, "dictation": malformed},
+        "tts": {"providers": providers, "roles": {"answers": valid}},
+    }))
+
+    store = ServiceSettingsStore(path)
+    for saved, jobs, role in (
+        (*store.models(), "ask"),
+        (*store.speech(), "recording"),
+        (store.tts()["providers"], store.tts()["roles"], "answers"),
+    ):
+        assert [provider["id"] for provider in saved] == ["kept"]
+        assert jobs[role]["model"] == "kept/reader"
+        assert marker not in json.dumps([saved, jobs])
+    assert caplog.records and marker not in caplog.text
+    store.save_developer(traces=True)
+    assert marker not in path.read_text()
+
+
+def test_startup_and_export_keep_valid_connections_after_bad_saved_addresses(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    settings = settings_for(tmp_path)
+    good = {"id": "kept", "kind": "qwen", "models": ["reader"]}
+    providers = [{**good, "id": "broken", "baseUrl": "https://["}, good]
+    raw = {
+        "providers": providers,
+        "speechProviders": providers,
+        "tts": {"providers": providers, "roles": {"answers": {"model": "broken/reader"}}},
+    }
+    path = tmp_path / "service-settings.json"
+    path.write_text(json.dumps(raw))
+    before = path.read_bytes()
+    with TestClient(create_app(settings, background_tasks=False)) as client:
+        for area in ("models", "speech", "tts"):
+            overview = client.get(f"/api/settings/{area}", headers=SIDECAR)
+            overview.raise_for_status()
+            [provider] = overview.json()["providers"]
+            assert provider["id"] == "kept"
+        exported = client.get("/api/storage/settings-export", headers=SIDECAR)
+        exported.raise_for_status()
+        public = exported.json()["settings"]
+        for group in (public["providers"], public["speechProviders"], public["tts"]["providers"]):
+            assert [provider["id"] for provider in group] == ["kept"]
+        assert "broken/reader" not in exported.text
+    assert path.read_bytes() == before
+    assert caplog.records and "https://[" not in caplog.text
 
 
 def test_an_outdated_file_loads_its_supported_settings(tmp_path: Path) -> None:
@@ -1100,3 +1489,58 @@ def test_closing_gateway_app_unsubscribes_its_settings_listener(tmp_path: Path) 
     assert store._model_listeners == []
     store.save_relay(url="https://relay.example.net", token=RELAY_TOKEN)
     assert hits == []
+
+
+def test_backup_failure_retains_the_only_copy_and_retries_on_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog,
+) -> None:
+    path = tmp_path / "service-settings.json"
+    original = f'{{"relay": {{"token": "{RELAY_TOKEN}"'.encode()
+    path.write_bytes(original)
+
+    def fail_backup(*args, **kwargs):
+        raise OSError(f"synthetic backup failure containing {RELAY_TOKEN}")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service_settings.os, "link", fail_backup)
+        store = ServiceSettingsStore(path)
+        with pytest.raises(OSError, match="backed up"):
+            store.save_developer(traces=True)
+        assert path.read_bytes() == original
+        assert store.developer() == {"traces": False}
+        assert list(tmp_path.glob(".service-settings.*")) == []
+
+    store.save_developer(traces=True)
+    [backup] = tmp_path.glob("service-settings.corrupt-*.json")
+    assert backup.read_bytes() == original
+    assert ServiceSettingsStore(path).relay_error() == UNREADABLE_SETTINGS
+    assert RELAY_TOKEN not in caplog.text
+
+
+@pytest.mark.parametrize("url", [RELAY_ORIGIN, None], ids=["replace", "clear"])
+def test_relay_repair_retries_pending_backup_before_replacing_original(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, url: str | None,
+) -> None:
+    path = tmp_path / "service-settings.json"
+    original = f'{{"relay": {{"token": "{RELAY_TOKEN}"'.encode()
+    path.write_bytes(original)
+
+    def fail_backup(*args, **kwargs):
+        raise OSError("backup unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service_settings.os, "link", fail_backup)
+        store = ServiceSettingsStore(path)
+        before = store.relay_public()
+        with pytest.raises(OSError, match="backed up"):
+            store.save_relay(url=url, token=RELAY_TOKEN)
+        assert path.read_bytes() == original
+        assert store.relay_public() == before
+        assert list(tmp_path.glob(".service-settings.*")) == []
+
+    repaired = store.save_relay(url=url, token=RELAY_TOKEN)
+    [backup] = tmp_path.glob("service-settings.corrupt-*.json")
+    assert backup.read_bytes() == original
+    assert repaired["enabled"] is (url is not None)
+    assert repaired["error"] is None
+    assert ServiceSettingsStore(path).relay_public() == repaired

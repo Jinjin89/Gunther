@@ -30,6 +30,7 @@ import {
   readLiveTranscriptionEvent,
 } from "../services/liveTranscriptionTransport";
 import { runOnce } from "../services/singleFlight";
+import { buildAudioConstraints, requestMicrophoneStream, stopMediaStream } from "../services/microphone";
 import { encodePcm16, pcm16Length } from "../services/pcm";
 import {
   applyGrouping,
@@ -93,14 +94,13 @@ export interface LectureRecorderHandle {
 
 const IMPORT_CHUNK_SIZE_BYTES = 8 * 1024 * 1024;
 const IMPORT_MAX_SIZE_BYTES = 2 * 1024 * 1024 * 1024;
-export const MICROPHONE_PERMISSION_TIMEOUT_MS = 15_000;
 
-export class MicrophonePermissionTimeoutError extends Error {
-  constructor() {
-    super("The microphone permission request timed out.");
-    this.name = "MicrophonePermissionTimeoutError";
-  }
-}
+// Preserve the recorder's public permission-request API for existing callers.
+export {
+  MICROPHONE_PERMISSION_TIMEOUT_MS,
+  MicrophonePermissionTimeoutError,
+  requestMicrophoneStream,
+} from "../services/microphone";
 
 /** What the header shows for the transcription service that answered: its name and model. */
 export function transcriptionLabelFor(ready: Record<string, unknown>): string {
@@ -110,68 +110,6 @@ export function transcriptionLabelFor(ready: Record<string, unknown>): string {
   const names: Record<string, string> = { qwen: "Qwen", compatible: "Transcription server" };
   const name = names[provider] ?? (provider || "Transcription");
   return model ? `${name} · ${model}` : name;
-}
-
-function stopMediaStream(stream: MediaStream) {
-  stream.getTracks().forEach((track) => track.stop());
-}
-
-/**
- * `getUserMedia` has no portable cancellation primitive. Once Gunther stops
- * waiting, a late permission grant still resolves the browser promise, so the
- * returned tracks must be stopped explicitly instead of leaking a live mic.
- */
-export function requestMicrophoneStream(
-  mediaDevices: Pick<MediaDevices, "getUserMedia">,
-  constraints: MediaStreamConstraints,
-  options: { signal?: AbortSignal; timeoutMs?: number } = {},
-): Promise<MediaStream> {
-  const { signal, timeoutMs = MICROPHONE_PERMISSION_TIMEOUT_MS } = options;
-  return new Promise<MediaStream>((resolve, reject) => {
-    let finished = false;
-    let timeoutId: number | null = null;
-
-    const cleanup = () => {
-      if (timeoutId !== null) window.clearTimeout(timeoutId);
-      timeoutId = null;
-      signal?.removeEventListener("abort", onAbort);
-    };
-    const rejectOnce = (reason: unknown) => {
-      if (finished) return;
-      finished = true;
-      cleanup();
-      reject(reason);
-    };
-    const onAbort = () => {
-      rejectOnce(new DOMException("The microphone request was cancelled.", "AbortError"));
-    };
-
-    if (signal?.aborted) {
-      onAbort();
-      return;
-    }
-    signal?.addEventListener("abort", onAbort, { once: true });
-    timeoutId = window.setTimeout(() => {
-      rejectOnce(new MicrophonePermissionTimeoutError());
-    }, timeoutMs);
-
-    try {
-      void mediaDevices.getUserMedia(constraints).then(
-        (stream) => {
-          if (finished || signal?.aborted) {
-            stopMediaStream(stream);
-            return;
-          }
-          finished = true;
-          cleanup();
-          resolve(stream);
-        },
-        (reason: unknown) => rejectOnce(reason),
-      );
-    } catch (reason) {
-      rejectOnce(reason);
-    }
-  });
 }
 
 type MicrophoneIssue = "timeout" | "denied" | "unavailable" | "failed";
@@ -1289,7 +1227,7 @@ export const LectureRecorder = forwardRef<LectureRecorderHandle, LectureRecorder
       try {
         stream = await requestMicrophoneStream(
           navigator.mediaDevices,
-          { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } },
+          buildAudioConstraints({ echoCancellation: true, noiseSuppression: true, autoGainControl: true }),
           { signal: microphoneRequest.signal },
         );
       } finally {

@@ -1,6 +1,13 @@
 //! Independent short voice input with a visible finish and a native pasteboard write.
 
-use std::sync::{Mutex, MutexGuard};
+use std::{
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
+    time::Duration,
+};
 use tauri::async_runtime::{channel, Sender};
 #[cfg(target_os = "macos")]
 use tauri::Emitter;
@@ -391,12 +398,62 @@ pub(crate) mod native_window {
     }
 }
 
-#[derive(Default)]
-pub struct DictationShell(Mutex<Requests>);
+// Leave time for a busy pasteboard and still settle before the renderer's
+// eight-second completion deadline. The OS write itself cannot be cancelled.
+const CLIPBOARD_WRITE_TIMEOUT: Duration = Duration::from_secs(4);
+
+pub struct DictationShell {
+    requests: Mutex<Requests>,
+    clipboard_active: Arc<AtomicBool>,
+    clipboard_timeout: Duration,
+}
+
+impl Default for DictationShell {
+    fn default() -> Self {
+        Self {
+            requests: Mutex::default(),
+            clipboard_active: Arc::default(),
+            clipboard_timeout: CLIPBOARD_WRITE_TIMEOUT,
+        }
+    }
+}
 
 impl DictationShell {
     fn lock(&self) -> Result<MutexGuard<'_, Requests>, String> {
-        self.0.lock().map_err(|error| error.to_string())
+        self.requests.lock().map_err(|error| error.to_string())
+    }
+
+    fn write_clipboard(
+        &self,
+        text: String,
+        write: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
+    ) -> Result<(), String> {
+        // The worker owns the physical clipboard until the plugin actually
+        // returns. A timed-out write cannot race a newer write or settle its take.
+        if self.clipboard_active.swap(true, Ordering::AcqRel) {
+            return Err("Clipboard write timed out.".into());
+        }
+        let active = self.clipboard_active.clone();
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let deadline = std::time::Instant::now() + self.clipboard_timeout;
+        let worker = std::thread::Builder::new().spawn(move || {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                if std::time::Instant::now() >= deadline {
+                    return Err("Clipboard write timed out.".into());
+                }
+                write(&text)
+            }))
+            .unwrap_or_else(|_| Err("Clipboard write failed.".into()));
+            active.store(false, Ordering::Release);
+            let _ = send.send(result);
+        });
+        if worker.is_err() {
+            self.clipboard_active.store(false, Ordering::Release);
+            return Err("Clipboard write failed.".into());
+        }
+        receive
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .map_err(|_| "Clipboard write timed out.".to_string())?
     }
 }
 
@@ -419,6 +476,20 @@ pub struct DictationRequest {
     pub take_id: u64,
     #[serde(flatten)]
     pub action: DictationAction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopStatus {
+    Applied,
+    Stale,
+    Busy,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct StopResult {
+    pub status: StopStatus,
+    pub request: DictationRequest,
 }
 
 #[derive(Clone, Copy, serde::Serialize)]
@@ -457,10 +528,19 @@ impl DictationRequest {
 #[derive(serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DictationOutcome {
-    Completed { text: String },
+    Completed {
+        text: String,
+        #[serde(default)]
+        warning: Option<String>,
+    },
     NoSpeech,
     Cancelled,
-    Error { text: String, message: String },
+    Error {
+        text: String,
+        message: String,
+        #[serde(default)]
+        warning: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -468,6 +548,7 @@ pub enum DictationOutcome {
 enum VisibleOutcomeKind {
     Error,
     CopyFailed,
+    PartialCopied,
     CopiedPresentationFailed,
     InvalidText,
 }
@@ -480,6 +561,10 @@ pub struct VisibleOutcome {
     text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
+    // A failed write can be retried after a renderer reload. Native state owns
+    // the original loss notice along with the retained bytes.
+    #[serde(skip)]
+    retry_warning: Option<String>,
 }
 
 impl VisibleOutcome {
@@ -489,6 +574,7 @@ impl VisibleOutcome {
             copied: kind == VisibleOutcomeKind::CopiedPresentationFailed,
             text,
             message: Some(message),
+            retry_warning: None,
         }
     }
 
@@ -574,12 +660,15 @@ impl StagedCompletion {
 
 enum CompletionPresentation {
     Hide { revision: u64, copied: bool },
+    Settled(CompleteResult),
 }
 
 enum CompletionStep {
-    Write(String),
+    Write {
+        text: String,
+        warning: Option<String>,
+    },
     Present(CompletionPresentation),
-    Settled(CompleteResult),
 }
 
 struct CompletionWork {
@@ -782,7 +871,7 @@ impl Requests {
     }
 
     #[cfg(any(target_os = "macos", test))]
-    fn stop_for(&mut self, take_id: u64, revision: u64) -> Option<Transition> {
+    fn stop_for(&mut self, take_id: u64, revision: u64) -> Result<Transition, StopStatus> {
         let displayed = match &self.phase {
             Phase::Opening {
                 take_id, revision, ..
@@ -794,13 +883,12 @@ impl Requests {
                 (*take_id, self.published.revision)
             }
             Phase::Outcome(visible) => (visible.take_id, visible.revision),
-            Phase::Idle | Phase::Closing { .. } => return None,
+            Phase::Idle | Phase::Closing { .. } => return Err(StopStatus::Stale),
         };
-        if displayed == (take_id, revision) {
-            self.stop()
-        } else {
-            None
+        if displayed != (take_id, revision) {
+            return Err(StopStatus::Stale);
         }
+        self.stop().ok_or(StopStatus::Busy)
     }
 
     #[cfg(any(target_os = "macos", test))]
@@ -838,8 +926,9 @@ impl Requests {
 
     #[cfg(any(target_os = "macos", test))]
     fn abort_start(&mut self, revision: u64) -> Option<DictationRequest> {
-        let request = self.pending_start(revision)?;
+        self.pending_start(revision)?;
         let Phase::Opening {
+            delivering,
             staged_completion,
             previous_outcome,
             ..
@@ -850,10 +939,11 @@ impl Requests {
 
         if let Some(previous) = previous_outcome {
             self.show_outcome(previous.take_id, previous.outcome);
-        } else if staged_completion.is_some() {
-            // A renderer that already saw Start needs a later revision to discard it.
+        } else if delivering {
+            // Start can reach the renderer before the emitter reports failure.
+            // Supersede that revision even if capture has yet to send a reply.
             let revision = self.next_revision();
-            self.publish_idle(request.take_id, revision);
+            self.publish_idle(0, revision);
         }
         if let Some(completion) = staged_completion {
             completion.ignore(false);
@@ -960,6 +1050,7 @@ impl Requests {
         take_id: u64,
         completion: StagedCompletion,
     ) -> Option<CompletionWork> {
+        let mut retry_warning = None;
         match &mut self.phase {
             Phase::Opening {
                 take_id: active,
@@ -988,11 +1079,14 @@ impl Requests {
                     )
                     && matches!(
                         &completion.outcome,
-                        DictationOutcome::Completed { text }
+                        DictationOutcome::Completed { text, .. }
                             if visible.outcome.text.as_ref() == Some(text)
                                 && (visible.outcome.kind == VisibleOutcomeKind::CopyFailed
                                     || !text.trim().is_empty())
-                    ) => {}
+                    ) =>
+            {
+                retry_warning = visible.outcome.retry_warning.take();
+            }
             Phase::Outcome(visible) => {
                 completion.ignore(visible.take_id == take_id && visible.outcome.copied);
                 return None;
@@ -1012,8 +1106,24 @@ impl Requests {
         }
 
         let StagedCompletion { outcome, reply } = completion;
+        // Stop may have committed while the renderer was reporting a failure.
+        // Only a committed Stop authorizes automatic copy of an error preview.
+        let outcome = match outcome {
+            DictationOutcome::Error { text, warning, .. }
+                if matches!(
+                    self.phase,
+                    Phase::Finishing {
+                        writing_clipboard: false,
+                        ..
+                    }
+                ) && !text.trim().is_empty() =>
+            {
+                DictationOutcome::Completed { text, warning }
+            }
+            other => other,
+        };
         let step = match outcome {
-            DictationOutcome::Completed { text } => {
+            DictationOutcome::Completed { text, warning } => {
                 let invalid = if text.len() > MAX_CLIPBOARD_BYTES {
                     Some(format!("Text exceeds {MAX_CLIPBOARD_BYTES} bytes and could not be copied."))
                 } else if text.trim().is_empty() {
@@ -1027,7 +1137,7 @@ impl Requests {
                         Some(text),
                         message,
                     );
-                    CompletionStep::Settled(self.outcome_result(
+                    CompletionStep::Present(self.outcome_result(
                         take_id,
                         CompleteStatus::InvalidText,
                         outcome,
@@ -1045,13 +1155,21 @@ impl Requests {
                         take_id,
                         writing_clipboard: true,
                     };
-                    CompletionStep::Write(text)
+                    CompletionStep::Write {
+                        text,
+                        warning: retry_warning.or(warning),
+                    }
                 }
             }
-            DictationOutcome::Error { text, message } => {
-                let outcome =
+            DictationOutcome::Error {
+                text,
+                message,
+                warning,
+            } => {
+                let mut outcome =
                     VisibleOutcome::failure(VisibleOutcomeKind::Error, Some(text), message);
-                CompletionStep::Settled(self.outcome_result(
+                outcome.retry_warning = warning;
+                CompletionStep::Present(self.outcome_result(
                     take_id,
                     CompleteStatus::Applied,
                     outcome,
@@ -1073,17 +1191,19 @@ impl Requests {
         take_id: u64,
         status: CompleteStatus,
         outcome: VisibleOutcome,
-    ) -> CompleteResult {
-        CompleteResult::new(status, outcome.copied)
-            .with_request(Some(self.show_outcome(take_id, outcome)))
+    ) -> CompletionPresentation {
+        let result = CompleteResult::new(status, outcome.copied)
+            .with_request(Some(self.show_outcome(take_id, outcome)));
+        CompletionPresentation::Settled(result)
     }
 
     fn finish_copy(
         &mut self,
         take_id: u64,
         text: String,
+        warning: Option<String>,
         result: Result<(), String>,
-    ) -> Result<CompletionPresentation, CompleteResult> {
+    ) -> CompletionPresentation {
         let Phase::Finishing {
             writing_clipboard: true,
             ..
@@ -1092,17 +1212,37 @@ impl Requests {
             unreachable!("a clipboard reservation keeps its take in Finishing");
         };
         match result {
-            Ok(()) => Ok(self.finish_take(take_id, true)),
+            Ok(()) => match warning {
+                Some(notice) => {
+                    let visible = VisibleOutcome {
+                        kind: VisibleOutcomeKind::PartialCopied,
+                        copied: true,
+                        text: Some(text),
+                        message: Some(format!("Copied partial text. {notice}")),
+                        retry_warning: None,
+                    };
+                    self.outcome_result(take_id, CompleteStatus::Applied, visible)
+                }
+                None => self.finish_take(take_id, true),
+            },
             Err(_) => {
-                let outcome = VisibleOutcome::failure(
+                let mut outcome = VisibleOutcome::failure(
                     VisibleOutcomeKind::CopyFailed,
                     Some(text),
-                    "Could not copy to clipboard; text was kept.".into(),
+                    "Could not confirm the clipboard write. Your text has been kept.".into(),
                 );
-                Err(self.outcome_result(take_id, CompleteStatus::CopyFailed, outcome))
+                outcome.retry_warning = warning;
+                self.outcome_result(take_id, CompleteStatus::CopyFailed, outcome)
             }
         }
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn update_panel(work: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    // Return through the same rollback path as a failed open or notification.
+    catch_unwind(AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err("Voice input could not update the panel.".into()))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -1115,7 +1255,7 @@ fn run_start(
     let Some(request) = shell.lock()?.pending_start(revision) else {
         return Ok(None);
     };
-    open()?;
+    update_panel(open)?;
     {
         let mut requests = shell.lock()?;
         match &mut requests.phase {
@@ -1129,7 +1269,7 @@ fn run_start(
             _ => return Ok(None),
         }
     }
-    emit(request.clone())?;
+    update_panel(|| emit(request.clone()))?;
     let mut requests = shell.lock()?;
     if requests.pending_start(revision).is_none() {
         return Ok(None);
@@ -1153,7 +1293,7 @@ fn run_stop(
     emit: impl FnOnce(DictationRequest) -> Result<(), String>,
     hide_unstarted: impl FnOnce(),
 ) -> Result<Option<CompletionWork>, String> {
-    let delivered = emit(request.clone());
+    let delivered = update_panel(|| emit(request.clone()));
     let mut requests = shell.lock()?;
     let Phase::Stopping {
         take_id,
@@ -1216,7 +1356,7 @@ fn report_close_failure(
 fn run_completion(
     shell: &DictationShell,
     work: CompletionWork,
-    write_clipboard: impl FnOnce(&str) -> Result<(), String>,
+    write_clipboard: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
     schedule_hide: impl FnOnce(u64) -> Result<(), String>,
     publish: impl FnOnce(&DictationRequest),
 ) {
@@ -1227,18 +1367,20 @@ fn run_completion(
     } = work;
     let result = (|| {
         let presentation = match step {
-            CompletionStep::Write(text) => {
-                let result = write_clipboard(&text);
-                match shell.lock()?.finish_copy(take_id, text, result) {
-                    Ok(presentation) => presentation,
-                    Err(result) => return Ok(result),
-                }
+            CompletionStep::Write { text, warning } => {
+                let result = shell.write_clipboard(text.clone(), write_clipboard);
+                shell.lock()?.finish_copy(take_id, text, warning, result)
             }
             CompletionStep::Present(presentation) => presentation,
-            CompletionStep::Settled(result) => return Ok(result),
         };
-        let CompletionPresentation::Hide { revision, copied } = presentation;
-        if schedule_hide(revision).is_ok() {
+        let (revision, copied) = match presentation {
+            CompletionPresentation::Settled(result) => return Ok(result),
+            CompletionPresentation::Hide { revision, copied } => (revision, copied),
+        };
+        if matches!(
+            catch_unwind(AssertUnwindSafe(|| schedule_hide(revision))),
+            Ok(Ok(()))
+        ) {
             return Ok(CompleteResult::new(CompleteStatus::Applied, copied));
         }
 
@@ -1260,18 +1402,24 @@ fn voice_panel(app: &tauri::AppHandle) -> Result<WebviewWindow, String> {
         .ok_or_else(|| "Voice input is unavailable.".into())
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn guarded_panel_work<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err("The voice-input window encountered an internal error.".into()))
+}
+
 #[cfg(target_os = "macos")]
-fn on_main(
+fn on_main<T: Send + 'static>(
     app: &tauri::AppHandle,
-    work: impl FnOnce(&tauri::AppHandle) -> Result<(), String> + Send + 'static,
-) -> Result<(), String> {
+    work: impl FnOnce(&tauri::AppHandle) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
     if objc2::MainThreadMarker::new().is_some() {
-        return work(app);
+        return guarded_panel_work(|| work(app));
     }
     let (send, receive) = std::sync::mpsc::sync_channel(1);
     let handle = app.clone();
     app.run_on_main_thread(move || {
-        let _ = send.send(work(&handle));
+        let _ = send.send(guarded_panel_work(|| work(&handle)));
     })
     .map_err(|error| error.to_string())?;
     receive.recv().map_err(|error| error.to_string())?
@@ -1337,13 +1485,15 @@ fn schedule_close(app: &tauri::AppHandle, revision: u64) -> Result<(), String> {
 }
 
 fn present_completion(app: &tauri::AppHandle, work: CompletionWork) {
+    let handle = app.clone();
     run_completion(
         &app.state::<DictationShell>(),
         work,
-        |text| {
-            app.clipboard()
+        move |text| {
+            handle
+                .clipboard()
                 .write_text(text)
-                .map_err(|error| error.to_string())
+                .map_err(|_| "Clipboard write failed.".to_string())
         },
         |revision| {
             #[cfg(target_os = "macos")]
@@ -1472,27 +1622,43 @@ fn voice_window(window: &WebviewWindow) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn stop_on_main(app: &tauri::AppHandle, target: Option<(u64, u64)>) -> Result<(), String> {
-    on_main(app, move |app| {
-        let shell = app.state::<DictationShell>();
-        let transition = {
-            let mut requests = shell.lock()?;
-            match target {
-                Some((take_id, revision)) => requests.stop_for(take_id, revision),
-                None => requests.stop(),
-            }
-        };
-        if let Some(transition) = transition {
-            present_transition(app, transition)?;
+#[cfg(any(target_os = "macos", test))]
+fn run_stop_command(
+    shell: &DictationShell,
+    target: Option<(u64, u64)>,
+    present: impl FnOnce(Transition) -> Result<(), String>,
+) -> Result<StopResult, String> {
+    let transition = {
+        let mut requests = shell.lock()?;
+        match target {
+            Some((take_id, revision)) => requests.stop_for(take_id, revision),
+            None => requests.stop().ok_or(StopStatus::Busy),
         }
-        Ok(())
+    };
+    let status = match transition {
+        Ok(transition) => {
+            present(transition)?;
+            StopStatus::Applied
+        }
+        Err(status) => status,
+    };
+    // Presentation commits the transition and may also settle a staged completion.
+    let request = shell.lock()?.current();
+    Ok(StopResult { status, request })
+}
+
+#[cfg(target_os = "macos")]
+fn stop_on_main(app: &tauri::AppHandle, target: Option<(u64, u64)>) -> Result<StopResult, String> {
+    on_main(app, move |app| {
+        run_stop_command(&app.state::<DictationShell>(), target, |transition| {
+            present_transition(app, transition)
+        })
     })
 }
 
 #[cfg(target_os = "macos")]
 pub fn stop(app: &tauri::AppHandle) -> Result<(), String> {
-    stop_on_main(app, None)
+    stop_on_main(app, None).map(|_| ())
 }
 
 #[tauri::command]
@@ -1501,14 +1667,18 @@ pub fn stop_dictation_window(
     window: WebviewWindow,
     take_id: u64,
     revision: u64,
-) -> Result<(), String> {
+) -> Result<StopResult, String> {
     voice_window(&window)?;
     #[cfg(target_os = "macos")]
     return stop_on_main(&app, Some((take_id, revision)));
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (app, take_id, revision);
-        Ok(())
+        let _ = (take_id, revision);
+        let request = app.state::<DictationShell>().lock()?.current();
+        Ok(StopResult {
+            status: StopStatus::Stale,
+            request,
+        })
     }
 }
 
@@ -1543,7 +1713,7 @@ pub(crate) async fn settle_take(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::Cell, sync::mpsc};
+    use std::sync::{atomic::AtomicUsize, mpsc};
     use tauri::async_runtime::Receiver;
 
     fn current(shell: &DictationShell) -> DictationRequest {
@@ -1616,7 +1786,7 @@ mod tests {
         shell: &DictationShell,
         take_id: u64,
         outcome: DictationOutcome,
-        write: impl FnOnce(&str) -> Result<(), String>,
+        write: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
         hide: impl FnOnce(u64) -> Result<(), String>,
     ) -> CompleteResult {
         let (work, mut result) = submit(shell, take_id, outcome);
@@ -1635,13 +1805,17 @@ mod tests {
     }
 
     fn completed(text: &str) -> DictationOutcome {
-        DictationOutcome::Completed { text: text.into() }
+        DictationOutcome::Completed {
+            text: text.into(),
+            warning: None,
+        }
     }
 
-    fn asr_error() -> DictationOutcome {
+    fn asr_error(warning: Option<&str>) -> DictationOutcome {
         DictationOutcome::Error {
             text: "partial text".into(),
             message: "Provider disconnected".into(),
+            warning: warning.map(String::from),
         }
     }
 
@@ -1781,7 +1955,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_open_and_failed_start_delivery_leave_the_snapshot_idle() {
+    fn a_failed_start_advances_idle_only_if_delivery_began() {
         let shell = DictationShell::default();
         for open_succeeds in [false, true] {
             let revision = start_revision(&shell);
@@ -1804,12 +1978,43 @@ mod tests {
                 },
             );
             assert!(result.is_err());
-            assert_eq!(
-                shell.lock().unwrap().abort_start(revision),
-                Some(DictationRequest::default())
-            );
+            let restored = shell.lock().unwrap().abort_start(revision).unwrap();
+            assert_eq!(restored.action, DictationAction::Idle);
+            assert_eq!(restored.take_id, 0);
+            if open_succeeds {
+                assert!(restored.revision > revision);
+            } else {
+                assert_eq!(restored, DictationRequest::default());
+            }
+            assert_eq!(current(&shell), restored);
         }
-        assert!(start(&shell).revision > 2);
+        let idle_revision = current(&shell).revision;
+        assert!(start(&shell).revision > idle_revision);
+    }
+
+    #[test]
+    fn a_start_delivered_before_a_panic_is_superseded_even_without_a_completion() {
+        let shell = DictationShell::default();
+        let revision = start_revision(&shell);
+        let mut delivered = None;
+        let result = run_start(
+            &shell,
+            revision,
+            || Ok(()),
+            |request| {
+                delivered = Some(request);
+                panic!("failed after sending Start");
+            },
+        );
+        assert!(result.is_err());
+        let seen = delivered.unwrap();
+        assert_eq!(seen.action, DictationAction::Start);
+        let rollback = shell.lock().unwrap().abort_start(revision).unwrap();
+        assert_eq!(rollback.action, DictationAction::Idle);
+        assert_eq!(rollback.take_id, 0);
+        assert!(rollback.revision > seen.revision);
+        assert_eq!(current(&shell), rollback);
+        assert!(start(&shell).revision > rollback.revision);
     }
 
     #[test]
@@ -1824,7 +2029,7 @@ mod tests {
                 || Ok(()),
                 |request| {
                     assert_eq!(current(&shell), DictationRequest::default());
-                    let (work, mut pending) = submit(&shell, request.take_id, asr_error());
+                    let (work, mut pending) = submit(&shell, request.take_id, asr_error(None));
                     assert!(work.is_none());
                     assert!(pending.try_recv().is_err());
                     reply = Some(pending);
@@ -1876,7 +2081,7 @@ mod tests {
                     false,
                 );
                 assert_result(
-                    &complete_without_effects(&shell, revision, asr_error()),
+                    &complete_without_effects(&shell, revision, asr_error(None)),
                     CompleteStatus::Ignored,
                     false,
                 );
@@ -1914,8 +2119,8 @@ mod tests {
     }
 
     #[test]
-    fn a_completion_during_stop_publication_waits_to_write_until_stop_commits() {
-        let shell = DictationShell::default();
+    fn an_error_during_stop_publication_copies_once_after_stop_commits() {
+        let shell = Arc::new(DictationShell::default());
         let first = start(&shell);
         let request = stop_request(&shell, true);
         let mut result = None;
@@ -1924,7 +2129,8 @@ mod tests {
             request.clone(),
             |_| {
                 assert_eq!(current(&shell), first);
-                let (work, mut reply) = submit(&shell, first.take_id, completed("final text"));
+                let (work, mut reply) =
+                    submit(&shell, first.take_id, asr_error(Some("Audio gap.")));
                 assert!(work.is_none());
                 assert!(reply.try_recv().is_err());
                 result = Some(reply);
@@ -1936,21 +2142,29 @@ mod tests {
         .unwrap();
         let mut result = result.unwrap();
         assert!(result.try_recv().is_err());
+        let worker_shell = shell.clone();
         run_completion(
             &shell,
             work,
-            |text| {
-                assert_eq!(text, "final text");
-                assert_eq!(current(&shell), request);
+            move |text| {
+                assert_eq!(text, "partial text");
+                assert_eq!(current(&worker_shell), request);
                 Ok(())
             },
-            |_| Ok(()),
+            no_presentation,
             |_| {},
         );
         assert_result(
             &result.blocking_recv().unwrap().unwrap(),
             CompleteStatus::Applied,
             true,
+        );
+        let snapshot = current(&shell);
+        let partial = visible(&snapshot, VisibleOutcomeKind::PartialCopied);
+        assert_eq!(partial.text.as_deref(), Some("partial text"));
+        assert_eq!(
+            partial.message.as_deref(),
+            Some("Copied partial text. Audio gap.")
         );
     }
 
@@ -1964,7 +2178,7 @@ mod tests {
             &shell,
             request,
             |_| {
-                let (work, reply) = submit(&shell, first.take_id, asr_error());
+                let (work, reply) = submit(&shell, first.take_id, asr_error(None));
                 assert!(work.is_none());
                 result = Some(reply);
                 Err("webview unavailable".into())
@@ -1977,10 +2191,21 @@ mod tests {
         assert_eq!(current(&shell), first);
         assert_eq!(stop(&shell, false).take_id, first.take_id);
 
-        let settled = complete_without_effects(&shell, first.take_id, asr_error());
-        assert_result(&settled, CompleteStatus::Applied, false);
-        assert_eq!(settled.request, Some(current(&shell)));
-        visible(&current(&shell), VisibleOutcomeKind::Error);
+        let settled = complete(
+            &shell,
+            first.take_id,
+            asr_error(None),
+            |text| {
+                assert_eq!(text, "partial text");
+                Ok(())
+            },
+            |revision| {
+                assert!(shell.lock().unwrap().finish_close(revision).is_some());
+                Ok(())
+            },
+        );
+        assert_result(&settled, CompleteStatus::Applied, true);
+        assert_eq!(current(&shell).action, DictationAction::Idle);
         assert!(start(&shell).take_id > first.take_id);
     }
 
@@ -2000,7 +2225,7 @@ mod tests {
                         shell,
                         first.take_id,
                         completed("final text"),
-                        |text| {
+                        move |text| {
                             assert_eq!(text, "final text");
                             writing.send(()).unwrap();
                             written.recv().unwrap();
@@ -2058,11 +2283,19 @@ mod tests {
     }
 
     #[test]
-    fn errors_publish_visible_snapshots_until_dismissed() {
+    fn empty_errors_after_stop_publish_visible_snapshots_until_dismissed() {
         let shell = DictationShell::default();
         let first = start(&shell);
         let stopped = stop(&shell, false);
-        let result = complete_without_effects(&shell, first.take_id, asr_error());
+        let result = complete_without_effects(
+            &shell,
+            first.take_id,
+            DictationOutcome::Error {
+                text: "  ".into(),
+                message: "No usable transcript.".into(),
+                warning: None,
+            },
+        );
         assert_result(&result, CompleteStatus::Applied, false);
         let request = current(&shell);
         assert_eq!(result.request, Some(request.clone()));
@@ -2078,7 +2311,7 @@ mod tests {
     fn outcome_notification_carries_only_identity_while_snapshot_keeps_details() {
         let shell = DictationShell::default();
         let take = start(&shell);
-        let result = complete_without_effects(&shell, take.take_id, asr_error());
+        let result = complete_without_effects(&shell, take.take_id, asr_error(None));
         let snapshot = current(&shell);
 
         assert_eq!(
@@ -2102,17 +2335,47 @@ mod tests {
     }
 
     #[test]
+    fn stop_replies_include_the_committed_request_even_when_the_event_is_missed() {
+        let shell = DictationShell::default();
+        let first = start(&shell);
+        let target = Some((first.take_id, first.revision));
+        let applied = run_stop_command(&shell, target, |transition| {
+            let Transition::Stop(request) = transition else {
+                panic!("expected Stop");
+            };
+            run_stop(&shell, request, |_| Ok(()), || panic!("unexpected hide"))?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(applied.status, StopStatus::Applied);
+        assert_eq!(applied.request, current(&shell));
+        assert_eq!(applied.request.action, DictationAction::Stop);
+        assert_eq!(serde_json::to_value(&applied).unwrap()["status"], "applied");
+
+        let stale = run_stop_command(&shell, target, |_| panic!("retargeted Stop")).unwrap();
+        assert_eq!(stale.status, StopStatus::Stale);
+        assert_eq!(stale.request, applied.request);
+
+        let (work, _reply) = submit(&shell, first.take_id, completed("retained text"));
+        let stopping = Some((first.take_id, applied.request.revision));
+        let busy = run_stop_command(&shell, stopping, |_| panic!("dismissed writer")).unwrap();
+        assert_eq!(busy.status, StopStatus::Busy);
+        assert_eq!(busy.request, applied.request);
+        run_completion(&shell, work.unwrap(), |_| Ok(()), |_| Ok(()), |_| {});
+    }
+
+    #[test]
     fn stale_panel_stop_leaves_the_new_take_and_its_queued_restart_untouched() {
         let shell = DictationShell::default();
         let first = start(&shell);
-        complete_without_effects(&shell, first.take_id, asr_error());
+        complete_without_effects(&shell, first.take_id, asr_error(None));
         let outcome = current(&shell);
         let revision = start_revision(&shell);
         assert!(shell
             .lock()
             .unwrap()
             .stop_for(outcome.take_id, outcome.revision)
-            .is_none());
+            .is_err());
         assert!(run_start(&shell, revision, || Ok(()), |_| Ok(()))
             .unwrap()
             .is_none());
@@ -2121,10 +2384,10 @@ mod tests {
             .lock()
             .unwrap()
             .stop_for(outcome.take_id, outcome.revision)
-            .is_none());
+            .is_err());
         assert_eq!(current(&shell), second);
 
-        let Some(Transition::Stop(stopped)) = shell
+        let Ok(Transition::Stop(stopped)) = shell
             .lock()
             .unwrap()
             .stop_for(second.take_id, second.revision)
@@ -2142,8 +2405,8 @@ mod tests {
         let mut requests = shell.lock().unwrap();
         assert!(requests
             .stop_for(outcome.take_id, outcome.revision)
-            .is_none());
-        assert!(requests.stop_for(second.take_id, second.revision).is_none());
+            .is_err());
+        assert!(requests.stop_for(second.take_id, second.revision).is_err());
         assert!(matches!(
             requests.phase,
             Phase::Finishing {
@@ -2151,7 +2414,7 @@ mod tests {
                 ..
             }
         ));
-        let Some(Transition::Dismiss {
+        let Ok(Transition::Dismiss {
             revision: close_revision,
             outcome: restored,
         }) = requests.stop_for(stopped.take_id, stopped.revision)
@@ -2170,7 +2433,7 @@ mod tests {
     fn error_outcome_allows_copying_its_retained_text_only() {
         let shell = DictationShell::default();
         let take = start(&shell);
-        complete_without_effects(&shell, take.take_id, asr_error());
+        complete_without_effects(&shell, take.take_id, asr_error(None));
         let mismatch = complete_without_effects(&shell, take.take_id, completed("other"));
         assert_result(&mismatch, CompleteStatus::Ignored, false);
 
@@ -2197,10 +2460,289 @@ mod tests {
             DictationOutcome::Error {
                 text: "   ".into(),
                 message: "No audio".into(),
+                warning: None,
             },
         );
         let blank = complete_without_effects(&shell, empty.take_id, completed("   "));
         assert_result(&blank, CompleteStatus::Ignored, false);
+    }
+
+    #[test]
+    fn a_panicking_open_or_start_notification_can_roll_back_and_restart() {
+        for panic_in_open in [true, false] {
+            let shell = DictationShell::default();
+            let revision = start_revision(&shell);
+            let mut staged = None;
+            let result = run_start(
+                &shell,
+                revision,
+                || {
+                    if panic_in_open {
+                        panic!("open failed");
+                    }
+                    Ok(())
+                },
+                |request| {
+                    staged = Some(submit(&shell, request.take_id, asr_error(None)).1);
+                    panic!("start delivery failed");
+                },
+            );
+            assert_eq!(
+                result.err().as_deref(),
+                Some("Voice input could not update the panel.")
+            );
+            // The transition presenter owns abort_start on every Start failure.
+            let restored = shell.lock().unwrap().abort_start(revision).unwrap();
+            assert_eq!(restored.action, DictationAction::Idle);
+            assert_eq!(current(&shell), restored);
+            if let Some(mut reply) = staged {
+                assert_result(
+                    &reply.blocking_recv().unwrap().unwrap(),
+                    CompleteStatus::Ignored,
+                    false,
+                );
+            }
+            let next = start(&shell);
+            assert_eq!(stop(&shell, false).take_id, next.take_id);
+        }
+    }
+
+    #[test]
+    fn a_panicking_stop_notification_discards_staged_work_and_restores_listening() {
+        let shell = DictationShell::default();
+        let first = start(&shell);
+        let request = stop_request(&shell, true);
+        let mut staged = None;
+        let result = run_stop(
+            &shell,
+            request,
+            |_| {
+                staged = Some(submit(&shell, first.take_id, asr_error(None)).1);
+                panic!("stop delivery failed");
+            },
+            || panic!("an active take must remain visible"),
+        );
+        assert_eq!(
+            result.err().as_deref(),
+            Some("Voice input could not update the panel.")
+        );
+        assert_result(
+            &staged.unwrap().blocking_recv().unwrap().unwrap(),
+            CompleteStatus::Ignored,
+            false,
+        );
+        assert_eq!(current(&shell), first);
+        assert_eq!(stop(&shell, false).take_id, first.take_id);
+    }
+
+    #[test]
+    fn a_panic_on_the_main_thread_becomes_a_safe_command_error() {
+        let result: Result<(), String> = guarded_panel_work(|| panic!("panel worker panicked"));
+        assert_eq!(
+            result,
+            Err("The voice-input window encountered an internal error.".into())
+        );
+    }
+
+    #[test]
+    fn a_timed_out_write_releases_the_panel_and_excludes_overlapping_clipboard_workers() {
+        let shell = DictationShell {
+            clipboard_timeout: Duration::from_millis(250),
+            ..DictationShell::default()
+        };
+        let take = start(&shell);
+        stop(&shell, false);
+        let original = "  exact bytes\nkept  ";
+        let (release, blocked) = mpsc::channel();
+        let (entered, started) = mpsc::channel();
+        let result = complete(
+            &shell,
+            take.take_id,
+            completed(original),
+            move |text| {
+                entered.send(text.to_owned()).unwrap();
+                blocked.recv().unwrap();
+                Ok(())
+            },
+            no_presentation,
+        );
+        assert_eq!(started.recv().unwrap(), original);
+        assert_result(&result, CompleteStatus::CopyFailed, false);
+        let snapshot = current(&shell);
+        assert_eq!(result.request.as_ref(), Some(&snapshot));
+        assert_eq!(
+            visible(&snapshot, VisibleOutcomeKind::CopyFailed)
+                .text
+                .as_deref(),
+            Some(original)
+        );
+        dismiss(&shell);
+        let next = start(&shell);
+        stop(&shell, true);
+        let busy = complete_without_effects(&shell, next.take_id, completed("new take"));
+        assert_result(&busy, CompleteStatus::CopyFailed, false);
+        let retained = current(&shell);
+        release.send(()).unwrap();
+        let until = std::time::Instant::now() + CLIPBOARD_WRITE_TIMEOUT;
+        while shell.clipboard_active.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < until);
+            std::thread::yield_now();
+        }
+        assert_eq!(current(&shell), retained);
+        let retry = complete(
+            &shell,
+            next.take_id,
+            completed("new take"),
+            |text| {
+                assert_eq!(text, "new take");
+                Ok(())
+            },
+            |_| Ok(()),
+        );
+        assert_result(&retry, CompleteStatus::Applied, true);
+    }
+
+    #[test]
+    fn an_error_with_a_gap_keeps_its_warning_on_automatic_and_manual_copy() {
+        for stopped in [true, false] {
+            let shell = DictationShell::default();
+            let take = start(&shell);
+            let error = asr_error(Some("A segment failed."));
+            if stopped {
+                stop(&shell, false);
+                let failed = complete(
+                    &shell,
+                    take.take_id,
+                    error,
+                    |_| Err("write failed".into()),
+                    no_presentation,
+                );
+                assert_result(&failed, CompleteStatus::CopyFailed, false);
+                visible(&current(&shell), VisibleOutcomeKind::CopyFailed);
+            } else {
+                let manual = complete_without_effects(&shell, take.take_id, error);
+                assert_result(&manual, CompleteStatus::Applied, false);
+                visible(&current(&shell), VisibleOutcomeKind::Error);
+            }
+            // The renderer only resubmits the exact text. Rust owns the original warning.
+            let copied = complete(
+                &shell,
+                take.take_id,
+                completed("partial text"),
+                |text| {
+                    assert_eq!(text, "partial text");
+                    Ok(())
+                },
+                no_presentation,
+            );
+            assert_result(&copied, CompleteStatus::Applied, true);
+            let snapshot = current(&shell);
+            let partial = visible(&snapshot, VisibleOutcomeKind::PartialCopied);
+            assert_eq!(
+                partial.message.as_deref(),
+                Some("Copied partial text. A segment failed.")
+            );
+        }
+    }
+
+    #[test]
+    fn partial_copy_retains_its_notice_and_bytes_across_a_failed_write_and_retry() {
+        for retry in [false, true] {
+            let shell = DictationShell::default();
+            let take = start(&shell);
+            stop(&shell, false);
+            let text = "  retained words\n";
+            let notice = "Part of the audio was lost.";
+            let completion = DictationOutcome::Completed {
+                text: text.into(),
+                warning: Some(notice.into()),
+            };
+            let writes = Arc::new(AtomicUsize::new(0));
+            let result = if retry {
+                let failed = complete(
+                    &shell,
+                    take.take_id,
+                    completion,
+                    |_| Err("clipboard unavailable".into()),
+                    no_presentation,
+                );
+                assert_result(&failed, CompleteStatus::CopyFailed, false);
+                completed(text)
+            } else {
+                completion
+            };
+            let recorded = writes.clone();
+            let copied = complete(
+                &shell,
+                take.take_id,
+                result,
+                move |actual| {
+                    assert_eq!(actual, text);
+                    recorded.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+                no_presentation,
+            );
+            assert_result(&copied, CompleteStatus::Applied, true);
+            let snapshot = current(&shell);
+            assert_eq!(copied.request.as_ref(), Some(&snapshot));
+            let partial = visible(&snapshot, VisibleOutcomeKind::PartialCopied);
+            assert!(partial.copied);
+            assert_eq!(partial.text.as_deref(), Some(text));
+            assert_eq!(
+                partial.message.as_deref(),
+                Some("Copied partial text. Part of the audio was lost.")
+            );
+            let duplicate = complete_without_effects(&shell, take.take_id, completed(text));
+            assert_result(&duplicate, CompleteStatus::Ignored, true);
+            assert_eq!(writes.load(Ordering::Relaxed), 1);
+            dismiss(&shell);
+        }
+    }
+
+    #[test]
+    fn clipboard_panic_publishes_the_retained_text_and_releases_the_take() {
+        let shell = DictationShell::default();
+        let take = start(&shell);
+        stop(&shell, false);
+        let text = "  retained\ntext  ";
+        let (work, mut reply) = submit(&shell, take.take_id, completed(text));
+        let mut published = None;
+        run_completion(
+            &shell,
+            work.unwrap(),
+            |_| panic!("clipboard worker failed"),
+            no_presentation,
+            |request| published = Some(request.clone()),
+        );
+        let result = reply.blocking_recv().unwrap().unwrap();
+        assert_result(&result, CompleteStatus::CopyFailed, false);
+        let request = current(&shell);
+        assert_eq!(published.as_ref(), Some(&request));
+        assert_eq!(result.request.as_ref(), Some(&request));
+        let outcome = visible(&request, VisibleOutcomeKind::CopyFailed);
+        assert_eq!(outcome.text.as_deref(), Some(text));
+        dismiss(&shell);
+        assert!(start(&shell).take_id > take.take_id);
+    }
+
+    #[test]
+    fn hide_panic_after_a_write_restores_a_dismissible_copied_outcome() {
+        let shell = DictationShell::default();
+        let take = start(&shell);
+        stop(&shell, false);
+        let result = complete(
+            &shell,
+            take.take_id,
+            completed("written once"),
+            |_| Ok(()),
+            |_| panic!("window worker failed"),
+        );
+        assert_result(&result, CompleteStatus::PresentationFailed, true);
+        let snapshot = current(&shell);
+        assert_eq!(result.request.as_ref(), Some(&snapshot));
+        assert!(visible(&snapshot, VisibleOutcomeKind::CopiedPresentationFailed).copied);
+        dismiss(&shell);
     }
 
     #[test]
@@ -2277,18 +2819,19 @@ mod tests {
             assert_eq!(current(&shell), restored);
         }
 
-        let wrote = Cell::new(false);
+        let wrote = Arc::new(AtomicBool::new(false));
+        let recorded = wrote.clone();
         let retry = complete(
             &shell,
             first.take_id,
             completed(text),
-            |actual| {
+            move |actual| {
                 assert_eq!(actual, text);
-                wrote.set(true);
+                recorded.store(true, Ordering::Release);
                 Ok(())
             },
             |revision| {
-                assert!(wrote.get());
+                assert!(wrote.load(Ordering::Acquire));
                 assert!(shell.lock().unwrap().finish_close(revision).is_some());
                 Ok(())
             },
@@ -2302,13 +2845,14 @@ mod tests {
         let shell = DictationShell::default();
         let first = start(&shell);
         stop(&shell, false);
-        let writes = Cell::new(0);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let worker_writes = writes.clone();
         let result = complete(
             &shell,
             first.take_id,
             completed("single copy"),
-            |_| {
-                writes.set(writes.get() + 1);
+            move |_| {
+                worker_writes.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             },
             |_| Err("hide failed".into()),
@@ -2324,7 +2868,7 @@ mod tests {
         let duplicate = complete_without_effects(&shell, first.take_id, completed("single copy"));
         assert_result(&duplicate, CompleteStatus::Ignored, true);
         dismiss(&shell);
-        assert_eq!(writes.get(), 1);
+        assert_eq!(writes.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -2334,13 +2878,14 @@ mod tests {
             let first = start(&shell);
             stop(&shell, true);
             let mut close_revision = None;
-            let writes = Cell::new(0);
+            let writes = Arc::new(AtomicUsize::new(0));
+            let worker_writes = writes.clone();
             let result = complete(
                 &shell,
                 first.take_id,
                 completed("single copy"),
-                |_| {
-                    writes.set(writes.get() + 1);
+                move |_| {
+                    worker_writes.fetch_add(1, Ordering::Relaxed);
                     Ok(())
                 },
                 |revision| {
@@ -2372,7 +2917,7 @@ mod tests {
                 CompleteStatus::Ignored,
                 false,
             );
-            assert_eq!(writes.get(), 1);
+            assert_eq!(writes.load(Ordering::Relaxed), 1);
         }
     }
 

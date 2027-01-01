@@ -9,7 +9,9 @@ import asyncio
 import logging
 import struct
 import threading
+import time
 import wave
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -130,7 +132,8 @@ def test_v2_finals_are_cut_at_pauses_on_the_recording_clock(
     with TestClient(create_app(settings_for(tmp_path))) as client:
         use(client, "compatible")
         with client.websocket_connect(url(10_000), headers=SIDECAR) as socket:
-            assert socket.receive_json()["type"] == "service.ready"
+            ready = socket.receive_json()
+            assert ready["type"] == "service.ready" and ready["live"] == "segments"
             end = talk(
                 socket,
                 silence(1000),
@@ -550,6 +553,320 @@ def test_qwen_upload_gets_vocabulary_and_title_and_ignores_recent() -> None:
     assert texts == ["Gunther, DashScope", "A title"]
     assert all("prior machine transcript" not in t for t in texts)
     assert seen[0]["parameters"]["sample_rate"] == "16000"
+
+
+@pytest.mark.parametrize("purpose", ["recording", "dictation"])
+def test_quiet_speech_survives_vad_trimming_but_silence_and_clear_do_not_upload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pauses: None, purpose: str
+) -> None:
+    provider = Provider(monkeypatch)
+    with TestClient(create_app(settings_for(tmp_path))) as client:
+        use(client, "compatible")
+        with client.websocket_connect(
+            url(extra=f"&purpose={purpose}&stream=true"), headers=SIDECAR
+        ) as socket:
+            assert socket.receive_json()["live"] == "segments"
+            # Long enough for the detector to discard its silence lookbehind.
+            end = talk(socket, tone(800, 100), silence(1900))
+            socket.send_json({"type": "input_audio_buffer.commit"})
+            piece, flushed = until(socket, "transcript.flushed")
+            assert (piece["start_ms"], piece["end_ms"]) == (0, end)
+            assert flushed["until_ms"] == end
+
+            end = talk(socket, tone(500, 100), start_ms=end)
+            socket.send_json({"type": "input_audio_buffer.clear"})
+            end = talk(socket, silence(800), start_ms=end)
+            socket.send_json({"type": "input_audio_buffer.commit"})
+            assert socket.receive_json() == {"type": "transcript.flushed", "until_ms": end}
+    (request,) = provider.uploads()
+    assert tone(800, 100) in request.read()
+
+
+@pytest.mark.parametrize("purpose", ["recording", "dictation"])
+@pytest.mark.parametrize("quiet_ms", [0, 100, 900])
+def test_commit_checks_only_the_pcm_after_an_emitted_piece(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pauses: None, purpose: str, quiet_ms: int
+) -> None:
+    provider = Provider(monkeypatch)
+    with TestClient(create_app(settings_for(tmp_path))) as client:
+        use(client, "compatible")
+        with client.websocket_connect(
+            url(extra=f"&purpose={purpose}&stream=true"), headers=SIDECAR
+        ) as socket:
+            assert socket.receive_json()["live"] == "segments"
+            end = talk(socket, tone(1200), silence(900))
+            first = socket.receive_json()
+            assert first["final"] and 0 < first["end_ms"] < end
+            if quiet_ms:
+                end = talk(socket, tone(quiet_ms, 100), start_ms=end)
+            socket.send_json({"type": "input_audio_buffer.commit"})
+            events = until(socket, "transcript.flushed")
+    assert events[-1] == {"type": "transcript.flushed", "until_ms": end}
+    assert len(provider.uploads()) == 1 + bool(quiet_ms)
+    if quiet_ms:
+        tail, _ = events
+        assert (tail["start_ms"], tail["end_ms"]) == (first["end_ms"], end)
+        assert tone(quiet_ms, 100) in provider.uploads()[1].read()
+    else:
+        assert len(events) == 1
+
+
+def test_commit_extends_a_just_closed_phrase_through_its_quiet_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pauses: None
+) -> None:
+    provider = Provider(monkeypatch)
+    with TestClient(create_app(settings_for(tmp_path))) as client:
+        use(client, "compatible")
+        with client.websocket_connect(url(), headers=SIDECAR) as socket:
+            socket.receive_json()
+            end = talk(socket, tone(1200), tone(400, 100))
+            socket.send_json({"type": "input_audio_buffer.commit"})
+            piece, flushed = until(socket, "transcript.flushed")
+    assert (piece["start_ms"], piece["end_ms"]) == (0, end)
+    assert flushed["until_ms"] == end
+    (request,) = provider.uploads()
+    assert tone(400, 100) in request.read()
+
+
+def test_commit_recovers_only_the_retained_quiet_window_after_a_long_pause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pauses: None
+) -> None:
+    # Exercise the same sliding window with a short provider cap.
+    caps = Choice.caps.fget
+    monkeypatch.setattr(
+        Choice, "caps", property(lambda choice: replace(caps(choice), max_clip_ms=3000))
+    )
+    provider = Provider(monkeypatch)
+    with TestClient(create_app(settings_for(tmp_path))) as client:
+        use(client, "compatible")
+        with client.websocket_connect(
+            url(extra="&purpose=dictation&stream=true"), headers=SIDECAR
+        ) as socket:
+            socket.receive_json()
+            end = talk(socket, tone(1200), silence(900))
+            assert socket.receive_json()["final"] is True
+            end = talk(socket, silence(4100), tone(600, 100), start_ms=end)
+            socket.send_json({"type": "input_audio_buffer.commit"})
+            tail, flushed = until(socket, "transcript.flushed")
+    assert (tail["start_ms"], tail["end_ms"]) == (end - 3000, end)
+    assert flushed == {"type": "transcript.flushed", "until_ms": end}
+    first, last = provider.uploads()
+    assert tone(600, 100) in last.read() and tone(600, 100) not in first.read()
+
+
+def test_stop_limits_the_running_upload_and_the_whole_queue_before_acknowledging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pauses: None
+) -> None:
+    first_started = threading.Event()
+    uploads = []
+
+    async def slow(request: httpx.Request) -> httpx.Response:
+        uploads.append(request)
+        first_started.set()
+        await asyncio.sleep(1.5)
+        return httpx.Response(200, json={"text": f"piece {len(uploads)}"})
+
+    monkeypatch.setattr("gunther.main.AsrHttpTransport", lambda: httpx.MockTransport(slow))
+    with TestClient(create_app(settings_for(tmp_path))) as client:
+        use(client, "compatible")
+        with client.websocket_connect(
+            url(extra="&purpose=dictation&stream=true"), headers=SIDECAR
+        ) as socket:
+            socket.receive_json()
+            end = talk(
+                socket, tone(1500), silence(800), tone(1500), silence(800), tone(1500)
+            )
+            assert first_started.wait(2)
+            started = time.monotonic()
+            socket.send_json({"type": "input_audio_buffer.commit"})
+            events = until(socket, "transcript.flushed")
+            assert time.monotonic() - started < realtime.DICTATION_SEGMENT_FINISH_BUDGET
+    assert [e.get("text") for e in events[:-2]] == ["piece 1", "piece 2"]
+    assert events[-2]["code"] == "segment_failed"
+    assert events[-1]["until_ms"] == end
+    assert len(uploads) == 3
+
+
+def test_stop_aborts_an_in_flight_piece_and_skips_expired_requests_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pauses: None
+) -> None:
+    monkeypatch.setattr(realtime, "DICTATION_SEGMENT_FINISH_BUDGET", 0.45)
+    provider = Provider(monkeypatch, slow_first=30.0)
+    with TestClient(create_app(settings_for(tmp_path))) as client:
+        use(client, "compatible")
+        with client.websocket_connect(
+            url(extra="&purpose=dictation&stream=true"), headers=SIDECAR
+        ) as socket:
+            socket.receive_json()
+            end = talk(socket, tone(1200), silence(900), tone(1200), silence(900), tone(1200))
+            started = time.monotonic()
+            socket.send_json({"type": "input_audio_buffer.commit"})
+            events = until(socket, "transcript.flushed")
+            assert time.monotonic() - started < 0.8
+            assert [e["code"] for e in events[:-1]] == ["segment_failed"] * 3
+            assert events[-1]["until_ms"] == end
+            assert len(provider.uploads()) == 1
+            # A second take on this socket has its own deadline.
+            end = talk(socket, tone(500), start_ms=end)
+            socket.send_json({"type": "input_audio_buffer.commit"})
+            piece, flushed = until(socket, "transcript.flushed")
+            assert piece["text"] == "text 2" and flushed["until_ms"] == end
+
+
+def test_sensevoice_reset_is_bounded_and_a_timed_out_final_keeps_the_draft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pauses: None
+) -> None:
+    monkeypatch.setattr(realtime, "DICTATION_SEGMENT_FINISH_BUDGET", 0.4)
+    reset = threading.Event()
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        if request.url.path.endswith("/health"):
+            return httpx.Response(200, json={"ok": True})
+        if request.url.path.endswith("/reset"):
+            assert request.extensions["timeout"]["read"] == 0.8
+            reset.set()
+            await asyncio.sleep(30)
+        calls += 1
+        if calls > 1:
+            await asyncio.sleep(30)
+        return httpx.Response(200, json={"text": "visible"})
+
+    monkeypatch.setattr("gunther.main.AsrHttpTransport", lambda: httpx.MockTransport(handler))
+    with TestClient(create_app(settings_for(tmp_path))) as client:
+        use(client, "sensevoice")
+        started = time.monotonic()
+        with client.websocket_connect(
+            url(extra="&purpose=dictation&stream=true"), headers=SIDECAR
+        ) as socket:
+            assert socket.receive_json()["live"] == "segments"
+            assert reset.is_set() and time.monotonic() - started < 1.5
+            end = talk(socket, tone(2400))
+            draft = socket.receive_json()
+            socket.send_json({"type": "input_audio_buffer.commit"})
+            error, promoted, flushed = until(socket, "transcript.flushed")
+    assert error["code"] == "segment_failed"
+    assert promoted["final"] and promoted["id"] == draft["id"]
+    assert promoted["text"] == draft["text"] == "visible"
+    assert flushed["until_ms"] == end
+
+
+def configure_dictation(client: TestClient, kind: str, model: str, *, stream: bool) -> None:
+    added = client.post(
+        "/api/settings/speech/providers",
+        headers=SIDECAR,
+        json={"kind": kind, "apiKey": "sk-test-speech-key", "models": [model]},
+    )
+    assert added.status_code == 201
+    job = {"dictation": {"model": f"{kind}/{model}", "stream": stream}}
+    saved = client.put("/api/settings/speech/roles", headers=SIDECAR, json={"roles": job})
+    assert saved.is_success
+
+
+def test_rolling_clip_cap_recovers_quiet_audio_before_eviction_but_skips_silence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pauses: None
+) -> None:
+    provider = Provider(monkeypatch)
+    with TestClient(create_app(settings_for(tmp_path))) as client:
+        configure_dictation(client, "glm", "glm-asr-2512", stream=True)
+        with client.websocket_connect(
+            url(extra="&purpose=dictation&stream=true"), headers=SIDECAR
+        ) as socket:
+            assert socket.receive_json()["live"] == "segments"
+            quiet = tone(800, 100)
+            end = talk(socket, quiet, silence(28_200))
+            socket.send_json({"type": "input_audio_buffer.commit"})
+            piece, flushed = until(socket, "transcript.flushed")
+            assert piece["start_ms"] == 0 and 800 <= piece["end_ms"] <= 28_000
+            assert flushed["until_ms"] == end
+
+            end = talk(socket, silence(30_000), start_ms=end)
+            socket.send_json({"type": "input_audio_buffer.commit"})
+            assert socket.receive_json() == {"type": "transcript.flushed", "until_ms": end}
+    (upload,) = provider.uploads()
+    assert quiet in upload.read()
+
+
+def test_large_append_skips_the_silent_window_ahead_of_an_expiring_quiet_word(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pauses: None
+) -> None:
+    provider = Provider(monkeypatch)
+    with TestClient(create_app(settings_for(tmp_path))) as client:
+        configure_dictation(client, "glm", "glm-asr-2512", stream=True)
+        with client.websocket_connect(
+            url(extra="&purpose=dictation&stream=true"), headers=SIDECAR
+        ) as socket:
+            assert socket.receive_json()["live"] == "segments"
+            end = talk(socket, silence(28_000), step_ms=28_000)
+            quiet = tone(100, 100)
+            end = talk(
+                socket, silence(100), quiet, silence(28_200), start_ms=end, step_ms=28_400
+            )
+            socket.send_json({"type": "input_audio_buffer.commit"})
+            piece, flushed = until(socket, "transcript.flushed")
+            assert 28_000 <= piece["start_ms"] <= 28_100
+            assert 28_200 <= piece["end_ms"] <= piece["start_ms"] + 28_000
+            assert flushed["until_ms"] == end
+    (upload,) = provider.uploads()
+    assert quiet in upload.read()
+
+
+def test_rolling_eviction_keeps_the_open_draft_when_the_quiet_prefix_is_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pauses: None
+) -> None:
+    uploads: list[bytes] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/health"):
+            return httpx.Response(200, json={"ok": True})
+        if request.url.path.endswith("/reset"):
+            return httpx.Response(200, json={})
+        uploads.append(request.read())
+        # Both the evicted prefix and the speech final return empty text.
+        return httpx.Response(200, json={"text": "ongoing speech" if len(uploads) == 1 else ""})
+
+    monkeypatch.setattr("gunther.main.AsrHttpTransport", lambda: httpx.MockTransport(handler))
+    with TestClient(create_app(settings_for(tmp_path))) as client:
+        use(client, "sensevoice")
+        with client.websocket_connect(url(), headers=SIDECAR) as socket:
+            socket.receive_json()
+            end = talk(socket, tone(100, 100), silence(147_500), tone(2300))
+            draft = socket.receive_json()
+            assert not draft["final"] and draft["text"] == "ongoing speech"
+            assert draft["start_ms"] == 147_416
+            end = talk(socket, tone(500), start_ms=end)
+            socket.send_json({"type": "input_audio_buffer.commit"})
+            events = until(socket, "transcript.flushed")
+    final, flushed = events
+    assert final["final"] and final["id"] == draft["id"]
+    assert (final["start_ms"], final["end_ms"], final["text"]) == (
+        draft["start_ms"], end, draft["text"]
+    )
+    assert flushed["until_ms"] == end
+    preview, prefix, speech = uploads
+    assert tone(100, 100) in prefix and tone(100, 100) not in speech
+    assert tone(1000) in preview and tone(2800) in speech
+
+
+@pytest.mark.parametrize(
+    ("kind", "model", "limit_ms"),
+    [("deepseek", "deepseek-asr", 115_000), ("glm", "glm-asr-2512", 28_000)],
+)
+def test_whole_takes_are_cut_before_exceeding_the_providers_clip_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, model: str, limit_ms: int
+) -> None:
+    provider = Provider(monkeypatch)
+    with TestClient(create_app(settings_for(tmp_path))) as client:
+        configure_dictation(client, kind, model, stream=False)
+        with client.websocket_connect(url(extra="&purpose=dictation"), headers=SIDECAR) as socket:
+            assert socket.receive_json()["live"] == "whole"
+            end = talk(socket, tone(limit_ms + 200), step_ms=2000)
+            socket.send_json({"type": "input_audio_buffer.commit"})
+            first, last, flushed = until(socket, "transcript.flushed")
+    assert (first["start_ms"], first["end_ms"]) == (0, limit_ms)
+    assert (last["start_ms"], last["end_ms"]) == (limit_ms, end)
+    assert flushed["until_ms"] == end and len(provider.requests) == 2
 
 
 def test_pieces_are_written_one_at_a_time_in_order_even_when_the_first_is_slow(

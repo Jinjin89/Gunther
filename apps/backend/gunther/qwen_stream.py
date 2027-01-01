@@ -15,21 +15,15 @@ from urllib.parse import urlsplit
 
 import numpy as np
 
-LIVE_RATE = 16_000
+from gunther.speech_registry import SPEECH_RATE, SpeechError, resolve_capabilities
+
+LIVE_RATE = SPEECH_RATE
 # 16 kHz mono 16-bit audio is 32 bytes per millisecond.
 BYTES_PER_MS = 32
 # Qwen keeps at most 5 context turns of 400 characters each and cuts longer ones silently.
 CONTEXT_TURN_CHARS = 400
 MAX_CONTEXT_TURNS = 5
 SENTENCE_END = tuple("。！？!?.；;")
-# Documented DashScope Qwen-Audio streaming endpointing parameters.
-QWEN_MAX_SENTENCE_SILENCE_MS = 500
-
-
-def is_qwen_audio_streaming_model(model: str) -> bool:
-    """Whether ``model`` is a Qwen-Audio streaming model supporting silence/threshold controls."""
-
-    return model.startswith("qwen-audio-") and model.endswith("-streaming")
 
 
 def stream_url(base_url: str) -> str:
@@ -51,15 +45,28 @@ def format_context_turns(texts: Sequence[str]) -> list[dict[str, Any]]:
 
 
 def run_task_message(
-    task_id: str, model: str, context: list[dict[str, Any]], sample_rate: int = LIVE_RATE
+    task_id: str,
+    model: str,
+    context: list[dict[str, Any]],
+    sample_rate: int = LIVE_RATE,
+    *,
+    language: str = "",
 ) -> str:
+    caps = resolve_capabilities("qwen", model)
+    if caps.audio_problem:
+        raise SpeechError(caps.audio_problem)
     payload_input: dict[str, Any] = {}
-    if context:
+    if context and caps.accepts_hints and caps.live_protocol == "qwen_audio":
         payload_input["context"] = context
     parameters: dict[str, Any] = {"format": "pcm", "sample_rate": sample_rate}
-    if is_qwen_audio_streaming_model(model):
-        parameters["max_sentence_silence"] = QWEN_MAX_SENTENCE_SILENCE_MS
+    if caps.max_sentence_silence_ms is not None:
+        parameters["max_sentence_silence"] = caps.max_sentence_silence_ms
+    if caps.multi_threshold_mode_enabled:
         parameters["multi_threshold_mode_enabled"] = True
+    if language and caps.accepts_language:
+        parameters["language_hints"] = [language]
+    elif caps.default_languages:
+        parameters["language_hints"] = list(caps.default_languages)
     return json.dumps(
         {
             "header": {"action": "run-task", "task_id": task_id, "streaming": "duplex"},

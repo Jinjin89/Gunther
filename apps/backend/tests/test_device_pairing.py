@@ -160,6 +160,18 @@ def test_pairing_is_one_time_hashed_and_device_is_revocable(tmp_path: Path) -> N
 
         device_cannot_administer = client.post("/api/pairing/sessions", headers=bearer, json={})
         assert device_cannot_administer.status_code == 403
+        for method, path in (
+            ("POST", "/api/mobile-gateway/relay/test"),
+            ("GET", "/api/settings/developer"),
+            ("DELETE", "/api/developer/traces"),
+            ("POST", "/api/developer/jobs/unknown/retry"),
+            ("GET", "/api/developer/diagnostics"),
+            ("GET", "/api/storage"),
+            ("GET", "/api/storage/settings-export"),
+        ):
+            assert client.request(method, path, headers=bearer).status_code == 403
+        forbidden = client.put("/api/settings/developer", headers=bearer, json={"traces": True})
+        assert forbidden.status_code == 403
 
         listed = client.get("/api/devices", headers=SIDECAR_HEADERS)
         assert listed.status_code == 200

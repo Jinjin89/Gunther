@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SettingsPageV2 } from "../components/AtlasUtilities";
@@ -8,7 +8,7 @@ import type { UsageRequest, UsageSummary } from "./types";
 const api = vi.hoisted(() => ({
   usageSummary: vi.fn(), usageRecent: vi.fn(), clearUsage: vi.fn(),
   modelsOverview: vi.fn(), speechOverview: vi.fn(), ttsOverview: vi.fn(),
-  health: vi.fn(), pairedDevices: vi.fn(), mobileGatewayStatus: vi.fn(),
+  health: vi.fn(), pairedDevices: vi.fn(), mobileGatewayStatus: vi.fn(), mobileRelaySettings: vi.fn(), storage: vi.fn(),
 }));
 vi.mock("../api", () => ({ knowledgeApi: api }));
 
@@ -42,6 +42,8 @@ describe("Usage settings", () => {
     api.health.mockResolvedValue({ status: "ok" });
     api.pairedDevices.mockResolvedValue([]);
     api.mobileGatewayStatus.mockResolvedValue(null);
+    api.mobileRelaySettings.mockResolvedValue({ enabled: false });
+    api.storage.mockResolvedValue({ foldersEnabled: true });
   });
 
   it("renders totals, sorted model and job tables, daily stacks and recent requests", async () => {
@@ -191,14 +193,16 @@ describe("Usage settings", () => {
     expect(screen.getByRole("button", { name: "Clear history" })).toBeEnabled();
   });
 
-  it("appears after Models in Settings and opens the real usage pane", async () => {
+  it("restores Usage as the active tab in Models & Voice", async () => {
     window.localStorage.setItem("gunther:settings-pane", "usage");
     render(<SettingsPageV2 theme="light" onTheme={vi.fn()} onNotify={vi.fn()} />);
     const nav = within(screen.getByRole("navigation", { name: "Settings topics" }));
     const labels = nav.getAllByRole("button").map((button) => button.textContent);
-    expect(labels.slice(1, 3)).toEqual(["Models", "Usage"]);
-    expect(nav.getByRole("button", { name: "Usage" })).toHaveAttribute("aria-current", "page");
-    const pane = screen.getByRole("region", { name: "Usage" });
-    await waitFor(() => expect(within(pane).getByRole("table", { name: "By model" })).toBeInTheDocument());
+    expect(labels).toHaveLength(7);
+    expect(labels.slice(1, 3)).toEqual(["Models & Voice", "Search & Feeds"]);
+    expect(nav.getByRole("button", { name: "Models & Voice" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("tab", { name: "Usage" })).toHaveAttribute("aria-selected", "true");
+    const panel = screen.getByRole("tabpanel", { name: "Usage" });
+    expect(await within(panel).findByRole("table", { name: "By model" })).toBeVisible();
   });
 });

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import errno
 import json
+import logging
 import os
 import socket
 import ssl
@@ -18,7 +19,7 @@ from cryptography import x509
 from fastapi.testclient import TestClient
 
 import gunther.desktop_server as desktop_server
-from gunther import mobile_gateway_pki
+from gunther import mobile_gateway_pki, relay_tunnel
 from gunther.config import Settings
 from gunther.main import create_app
 from gunther.mobile_gateway_runtime import MobileGatewayRuntime
@@ -354,6 +355,66 @@ def test_gateway_stop_timeout_is_visible_and_never_reports_running() -> None:
         thread.join(timeout=1)
 
 
+def test_lan_discovery_recovery_resets_backoff_before_listener_setup(tmp_path, monkeypatch):
+    online = threading.Event()
+    long_wait = threading.Event()
+    short_wait = threading.Event()
+    delays = []
+    attempts = []
+    runtime = MobileGatewayRuntime(enabled=True)
+
+    def discover():
+        if not online.is_set():
+            raise desktop_server.MobileGatewayNetworkUnavailableError("Offline at boot")
+        return desktop_server.MobileGatewayInterface("en0", "192.168.50.8", True)
+
+    def bind(_host, _port):
+        attempts.append(runtime.snapshot())
+        raise OSError(errno.EADDRINUSE, "Listener unavailable")
+
+    monkeypatch.setattr(desktop_server, "_discover_mobile_gateway_interface", discover)
+    monkeypatch.setattr(desktop_server, "_bind_gateway_socket", bind)
+    controller = desktop_server.MobileGatewayController(
+        tmp_path, settings_for(tmp_path), runtime, 19000, retry_delays=(5.0, 10.0, 300.0)
+    )
+    wait_for_wake = controller._wake.wait
+
+    def wait(delay):
+        delays.append(delay)
+        if len(delays) < 3:
+            return False
+        if len(delays) == 3:
+            long_wait.set()
+        else:
+            short_wait.set()
+        return wait_for_wake(timeout=5)
+
+    monkeypatch.setattr(controller._wake, "wait", wait)
+    try:
+        controller.start()
+        assert long_wait.wait(timeout=5)
+        assert delays == [5.0, 10.0, 300.0]
+        assert runtime.snapshot().error == "Offline at boot"
+        backoff = runtime.snapshot()
+        assert backoff.phase == "retrying" and backoff.attempt == 3
+        assert backoff.next_retry_at is not None and backoff.proxy_route == "direct"
+        online.set()
+        # The short delay must resume even if this newly selected address cannot bind.
+        failure = controller.refresh()
+        assert len(attempts) == 1
+        assert attempts[0].mode == "lan"
+        assert attempts[0].phase == "starting" and attempts[0].next_retry_at is None
+        assert attempts[0].error is None and not attempts[0].running
+        assert failure.error and failure.error != "Offline at boot"
+        assert short_wait.wait(timeout=5)
+        assert delays == [5.0, 10.0, 300.0, 5.0]
+        assert runtime.snapshot().attempt == 1
+    finally:
+        controller.stop(timeout=1)
+    assert controller._maintenance is not None and not controller._maintenance.is_alive()
+    assert runtime.snapshot().next_retry_at is None
+
+
 def test_gateway_controller_recovers_after_offline_start_and_rebinds_on_ip_change(
     tmp_path: Path,
     monkeypatch,
@@ -426,6 +487,85 @@ def test_gateway_controller_recovers_after_offline_start_and_rebinds_on_ip_chang
     finally:
         controller.stop()
     assert runtime.snapshot().running is False
+
+
+def test_saving_a_relay_waits_for_the_probe_to_release_its_reverse_port(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    settings = settings_for(tmp_path)
+    runtime = MobileGatewayRuntime(enabled=True)
+    store = ServiceSettingsStore(tmp_path / "service-settings.json")
+    url = "https://relay.example.net"
+    draft = {
+        "url": url, "publicUrl": "https://phone.example.net:8443",
+        "token": "synthetic-draft-credential",
+    }
+    headers = {"X-Gunther-Token": SIDECAR_TOKEN}
+    held = threading.Event()
+    release = threading.Event()
+    waiting = threading.Event()
+    occupied = set()
+    binds = []
+    wait_for_probe = runtime.wait_for_relay_probe
+
+    def signal_start(endpoint, stopping):
+        waiting.set()
+        wait_for_probe(endpoint, stopping)
+
+    class ExclusiveRelay:
+        running = False
+
+        def start(self, control, _token, remote, _local, **kwargs):
+            self.binding = control, remote
+            assert self.binding not in occupied, "a controller startup collided with the probe"
+            occupied.add(self.binding)
+            self.running = True
+            if "connect_timeout" in kwargs:
+                binds.append("probe")
+                held.set()
+                assert release.wait(timeout=10)
+            else:
+                binds.append("gateway")
+
+        def stop(self, timeout=5.0):
+            if self.running:
+                occupied.remove(self.binding)
+                self.running = False
+
+        def is_running(self):
+            return self.running
+
+    bind = desktop_server._bind_loopback_socket
+    monkeypatch.setattr(desktop_server, "_bind_loopback_socket", lambda _port: bind(0))
+    monkeypatch.setattr(desktop_server, "ChiselTunnel", ExclusiveRelay)
+    monkeypatch.setattr(relay_tunnel, "ChiselTunnel", ExclusiveRelay)
+    monkeypatch.setattr(runtime, "wait_for_relay_probe", signal_start)
+    controller = desktop_server.MobileGatewayController(
+        tmp_path, settings, runtime, 19000, store
+    )
+    app = create_app(
+        settings, mobile_gateway=runtime, service_settings=store, background_tasks=False,
+    )
+    try:
+        with TestClient(app) as client, ThreadPoolExecutor(max_workers=2) as pool:
+            path = "/api/mobile-gateway/relay"
+            probe = pool.submit(client.post, f"{path}/test", headers=headers, json=draft)
+            try:
+                assert held.wait(timeout=5)
+                save = pool.submit(client.put, path, headers=headers, json=draft)
+                assert waiting.wait(timeout=5)
+                assert runtime.snapshot().phase == "starting"
+                assert not save.done() and binds == ["probe"]
+            finally:
+                release.set()
+            assert probe.result(timeout=5).raise_for_status().json()["ok"]
+            assert save.result(timeout=10).raise_for_status().json()["enabled"]
+            assert runtime.snapshot().running and binds == ["probe", "gateway"]
+            assert occupied == {(url, 8443)}
+    finally:
+        release.set()
+        controller.stop()
+    assert not occupied
 
 
 def test_relay_binds_only_loopback_and_refreshes_the_transport_and_leaf(
@@ -530,12 +670,14 @@ def test_relay_binds_only_loopback_and_refreshes_the_transport_and_leaf(
         tunnels[0].running = False
         tunnels[0].on_state_change(False, "The relay connection dropped. Reconnecting.")
         assert not runtime.snapshot().running
+        assert runtime.snapshot().phase == "retrying" and runtime.snapshot().next_retry_at is None
         assert runtime.snapshot().error == "The relay connection dropped. Reconnecting."
-        assert not controller.refresh().running
+        assert controller.refresh().phase == "retrying"
         assert len(tunnels) == 1
         assert_local_health_response()
         tunnels[0].running = True
         tunnels[0].on_state_change(True, None)
+        assert runtime.snapshot().phase == "running"
         assert runtime.snapshot() == first
 
         tunnels[0].running = False
@@ -592,7 +734,31 @@ def test_relay_binds_only_loopback_and_refreshes_the_transport_and_leaf(
     assert not runtime.snapshot().running
 
 
+def test_relay_startup_reports_unknown_route_for_a_rejected_proxy(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("HTTPS_PROXY", "http://user:private-password@proxy.example.net:3128")
+    monkeypatch.setenv("NO_PROXY", "unrelated.example.net")
+    store = ServiceSettingsStore(tmp_path / "service-settings.json")
+    store.save_relay(url="https://relay.example.net", token="synthetic-relay-token")
+    runtime = MobileGatewayRuntime(enabled=True)
+    handle = desktop_server._start_mobile_gateway(
+        tmp_path, settings_for(tmp_path), runtime, 19000, store
+    )
+    try:
+        assert handle.wait_settled()
+        snapshot = runtime.snapshot()
+        assert snapshot.mode == "relay" and snapshot.phase == "error"
+        assert snapshot.proxy_route == "unknown"
+        assert snapshot.error and "Authenticated proxies" in snapshot.error
+        for secret in ("private-password", "proxy.example.net"):
+            assert secret not in snapshot.error and secret not in caplog.text
+    finally:
+        handle.stop()
+
+
 def test_relay_rejects_an_occupied_port_without_falling_back(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.net:3128")
+    monkeypatch.setenv("NO_PROXY", "unrelated.example.net")
+
     def occupied(port: int) -> socket.socket:
         assert port == 8788
         raise OSError(errno.EADDRINUSE, "Address already in use")
@@ -613,6 +779,7 @@ def test_relay_rejects_an_occupied_port_without_falling_back(tmp_path: Path, mon
         assert handle.wait_settled()
         snapshot = runtime.snapshot()
         assert snapshot.mode == "relay"
+        assert snapshot.proxy_route == "proxy (http://proxy.example.net:3128)"
         assert snapshot.address is None
         assert not snapshot.running
         assert snapshot.error is not None and "port 8788" in snapshot.error
@@ -627,7 +794,7 @@ def test_relay_rejects_an_occupied_port_without_falling_back(tmp_path: Path, mon
             json.dumps({"relay": {"url": "http://relay.example.net"}}),
             "Saved relay settings are invalid.",
         ),
-        ('{"relay":', "Saved settings could not be read."),
+        ('{"relay":', "Saved relay settings could not be read."),
     ],
     ids=["invalid-relay", "truncated-settings"],
 )
@@ -648,9 +815,10 @@ def test_invalid_saved_relay_never_discovers_lan(
     )
     try:
         controller.start()
-        wait_until(lambda: runtime.snapshot().error is not None)
+        wait_until(lambda: runtime.snapshot().phase == "retrying")
         initial = runtime.snapshot()
         assert initial.mode == "relay"
+        assert initial.proxy_route == "unknown"
         assert initial.error == store.relay_error()
         assert initial.error is not None and initial.error.startswith(expected_error)
         assert not initial.running and initial.address is None
@@ -688,6 +856,157 @@ def test_failed_relay_start_disposes_gateway_resources(tmp_path: Path, monkeypat
             assert failed.error == "Relay test failure"
             assert not store._listeners
         assert calls == [1, 1, 1]
+    finally:
+        controller.stop()
+
+
+def test_relay_logs_only_changes_in_failure_and_readiness(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="gunther.desktop_server")
+    store = ServiceSettingsStore(tmp_path / "service-settings.json")
+    store.save_relay(url="https://relay.example.net", token="synthetic-relay-token")
+    bind = desktop_server._bind_loopback_socket
+    monkeypatch.setattr(desktop_server, "_bind_loopback_socket", lambda _port: bind(0))
+    unreachable = "Could not reach the relay server."
+    lookup_failed = "Could not resolve the relay server address."
+    failure = unreachable
+    callbacks = []
+
+    def connect(*_args, on_state_change, **_kwargs):
+        if failure is not None:
+            raise desktop_server.ChiselTunnelError(failure)
+        callbacks.append(on_state_change)
+
+    monkeypatch.setattr(desktop_server.ChiselTunnel, "start", connect)
+    monkeypatch.setattr(desktop_server.ChiselTunnel, "is_running", lambda _self: failure is None)
+    runtime = MobileGatewayRuntime(enabled=True)
+    controller = desktop_server.MobileGatewayController(
+        tmp_path, settings_for(tmp_path), runtime, 19000, store
+    )
+    try:
+        for _ in range(3):
+            assert controller.refresh().error == unreachable
+
+        failure = lookup_failed
+        assert controller.refresh().error == lookup_failed
+        assert controller.refresh().error == lookup_failed
+
+        failure = None
+        assert controller.refresh().running
+        assert controller.refresh().running
+        assert len(callbacks) == 1
+        assert runtime.snapshot().error is None
+
+        failure = lookup_failed
+        callbacks[0](False, failure)
+        callbacks[0](False, failure)
+        assert runtime.snapshot().error == failure
+        assert not runtime.snapshot().running
+    finally:
+        controller.stop()
+    assert runtime.snapshot().error is None
+    assert [
+        (record.levelname, record.getMessage())
+        for record in caplog.records
+        if record.name == "gunther.desktop_server"
+    ] == [
+        ("WARNING", f"HTTPS mobile gateway stopped: {unreachable}"),
+        ("WARNING", f"HTTPS mobile gateway stopped: {lookup_failed}"),
+        ("INFO", "HTTPS mobile gateway listening in relay mode"),
+        ("WARNING", f"HTTPS mobile gateway stopped: {lookup_failed}"),
+    ]
+
+
+def test_relay_background_retry_keeps_error_until_connection_settles(tmp_path, monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://Proxy.Example.Net:8080/")
+    monkeypatch.setenv("NO_PROXY", "unrelated.example.net")
+    store = ServiceSettingsStore(tmp_path / "service-settings.json")
+    store.save_relay(url="https://relay.example.net", token="synthetic-relay-token")
+    runtime = MobileGatewayRuntime(enabled=True)
+    original = "Could not reach the relay server."
+    changed = "Could not resolve the relay server address."
+    starting_errors = []
+    connecting = threading.Event()
+    release = threading.Event()
+    bind = desktop_server._bind_loopback_socket
+
+    def bind_for_test(_port):
+        starting_errors.append(runtime.snapshot().error)
+        return bind(0)
+
+    def connect(*_args, **_kwargs):
+        if len(starting_errors) == 1:
+            raise desktop_server.ChiselTunnelError(original)
+        connecting.set()
+        assert release.wait(timeout=5)
+        raise desktop_server.ChiselTunnelError(changed)
+
+    monkeypatch.setattr(desktop_server, "_bind_loopback_socket", bind_for_test)
+    monkeypatch.setattr(desktop_server.ChiselTunnel, "start", connect)
+    controller = desktop_server.MobileGatewayController(
+        tmp_path, settings_for(tmp_path), runtime, 19000, store, retry_delays=(0.02, 60.0)
+    )
+    before_refresh = []
+    refresh = controller.refresh
+
+    def observe_refresh():
+        before_refresh.append(runtime.snapshot())
+        return refresh()
+
+    monkeypatch.setattr(controller, "refresh", observe_refresh)
+    try:
+        # Let the first failure settle before starting the maintenance timer.
+        assert refresh().phase == "error"
+        controller.start()
+        assert connecting.wait(timeout=5)
+        assert before_refresh[0].phase == "retrying" and before_refresh[0].next_retry_at is None
+        assert starting_errors == [None, original]
+        retry = runtime.snapshot()
+        assert retry.mode == "relay"
+        assert retry.phase == "starting" and retry.next_retry_at is None
+        assert retry.proxy_route == "proxy (http://proxy.example.net:8080)"
+        assert retry.address is not None
+        assert not retry.running
+        assert retry.error == original
+        release.set()
+        wait_until(lambda: runtime.snapshot().error == changed)
+        wait_until(lambda: runtime.snapshot().phase == "retrying")
+        assert runtime.snapshot().attempt == 2
+        assert runtime.snapshot().proxy_route == retry.proxy_route
+    finally:
+        release.set()
+        controller.stop()
+    assert runtime.snapshot().error is None
+
+
+def test_control_port_change_clears_failure_before_listener_setup(tmp_path, monkeypatch):
+    store = ServiceSettingsStore(tmp_path / "service-settings.json")
+    public_url = "https://phone.example.net:8443"
+    token = "synthetic-relay-token"
+    store.save_relay(url="https://relay.example.net:9443", token=token, public_url=public_url)
+    runtime = MobileGatewayRuntime(enabled=True)
+    attempts = []
+
+    def bind_for_test(_port):
+        attempts.append(runtime.snapshot())
+        raise OSError(errno.EADDRINUSE, "Listener unavailable")
+
+    monkeypatch.setattr(desktop_server, "_bind_loopback_socket", bind_for_test)
+    controller = desktop_server.MobileGatewayController(
+        tmp_path, settings_for(tmp_path), runtime, 19000, store
+    )
+    try:
+        first = controller.refresh()
+        assert first.error and first.address is None
+        assert controller.refresh().error == first.error
+        assert attempts[1].error == first.error
+        store.save_relay(url="https://relay.example.net:9444", token=token, public_url=public_url)
+        # The new attempt can fail identically. Check its state before bind fails again.
+        assert controller.refresh().error == first.error
+        assert [attempt.error for attempt in attempts] == [None, first.error, None]
+        assert all(attempt.address is None for attempt in attempts)
+        assert token not in repr(attempts)
+        assert "relay.example.net" not in repr(attempts)
+        assert public_url not in repr(attempts)
     finally:
         controller.stop()
 
@@ -750,18 +1069,114 @@ def test_gateway_maintenance_retries_and_renews_the_leaf(tmp_path: Path, monkeyp
     assert not runtime.snapshot().running
 
 
+@pytest.mark.parametrize("recovery", ["manual", "new-binding", "self-recovery", "terminal-exit"])
+def test_recovery_resets_gateway_backoff(tmp_path, monkeypatch, recovery):
+    store = ServiceSettingsStore(tmp_path / "service-settings.json")
+    store.save_relay(url="https://relay.example.net", token="synthetic-relay-token")
+    bind = desktop_server._bind_loopback_socket
+    monkeypatch.setattr(desktop_server, "_bind_loopback_socket", lambda _port: bind(0))
+    online = threading.Event()
+    disconnects = []
+    state_changes = []
+
+    def connect(*_args, on_disconnect, on_state_change, **_kwargs):
+        if not online.is_set():
+            raise desktop_server.ChiselTunnelError("Could not reach the relay server.")
+        disconnects.append(on_disconnect)
+        state_changes.append(on_state_change)
+
+    monkeypatch.setattr(desktop_server.ChiselTunnel, "start", connect)
+    monkeypatch.setattr(desktop_server.ChiselTunnel, "is_running", lambda _self: online.is_set())
+    runtime = MobileGatewayRuntime(enabled=True)
+    controller = desktop_server.MobileGatewayController(
+        tmp_path, settings_for(tmp_path), runtime, 19000, store,
+        retry_delays=(5.0, 10.0, 300.0), renewal_interval=60.0,
+    )
+    clock = 0.0
+    delays = []
+    backing_off = threading.Event()
+    polling = threading.Event()
+    callbacks_done = threading.Event()
+    advance = threading.Event()
+    wait_for_wake = controller._wake.wait
+
+    def wait(delay):
+        nonlocal clock
+        if wait_for_wake(timeout=0):
+            return True
+        delays.append(delay)
+        if len(delays) == 3:
+            # The old renewal deadline passes while maintenance is in the long wait.
+            clock += 120
+            backing_off.set()
+            if recovery in ("self-recovery", "terminal-exit"):
+                # Both callbacks can arrive before maintenance gets to inspect readiness.
+                assert callbacks_done.wait(timeout=5)
+            return wait_for_wake(timeout=5)
+        if len(delays) == 4:
+            polling.set()
+            assert advance.wait(timeout=5)
+        elif len(delays) > 4:
+            return wait_for_wake(timeout=5)
+        clock += delay
+        return False
+
+    monkeypatch.setattr(desktop_server, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(controller._wake, "wait", wait)
+    try:
+        # Settle the initial target selection before advancing the maintenance clock.
+        if recovery in ("self-recovery", "terminal-exit"):
+            online.set()
+            assert controller.refresh().running
+            online.clear()
+            state_changes[0](False, "The relay connection dropped. Reconnecting.")
+        else:
+            assert controller.refresh().error == "Could not reach the relay server."
+        assert not runtime.snapshot().running
+        controller.start()
+        assert backing_off.wait(timeout=5)
+        assert delays == [5.0, 10.0, 300.0]
+        if recovery == "new-binding":
+            store.save_relay(url="https://next.example.net", token="synthetic-relay-token")
+            assert not controller.refresh().running
+        elif recovery == "manual":
+            online.set()
+            assert controller.refresh().running
+        else:
+            online.set()
+            if recovery == "self-recovery":
+                state_changes[0](True, None)
+                assert runtime.snapshot().running
+                assert controller._wake.is_set()
+            disconnects[0]("The relay tunnel stopped unexpectedly (exit status 23)")
+            assert controller._wake.is_set()
+            callbacks_done.set()
+        assert polling.wait(timeout=5)
+        assert delays[-1] == 5.0
+        if recovery == "new-binding":
+            online.set()
+        elif recovery == "manual":
+            disconnects[0]("The relay tunnel stopped unexpectedly (exit status 23)")
+        assert not runtime.snapshot().running
+        advance.set()
+        wait_until(lambda: runtime.snapshot().running)
+        assert len(disconnects) == (1 if recovery == "new-binding" else 2)
+        assert clock == 140.0
+    finally:
+        callbacks_done.set()
+        advance.set()
+        controller.stop(timeout=1)
+    assert controller._maintenance is not None and not controller._maintenance.is_alive()
+
+
 def test_gateway_maintenance_recovers_from_a_refresh_oserror(tmp_path: Path, monkeypatch, caplog):
-    fail_next_discovery = threading.Event()
-    failed = threading.Event()
-    retry_allowed = threading.Event()
+    offline = threading.Event()
+    failures = []
 
     def discover() -> desktop_server.MobileGatewayInterface:
-        if fail_next_discovery.is_set():
-            fail_next_discovery.clear()
-            failed.set()
+        if offline.is_set():
+            failures.append(time.monotonic())
             raise OSError(errno.EIO, "synthetic private discovery detail")
-        if failed.is_set():
-            assert retry_allowed.wait(timeout=5)
         return desktop_server.MobileGatewayInterface("en0", "192.168.50.8", True)
 
     monkeypatch.setattr(desktop_server, "_discover_mobile_gateway_interface", discover)
@@ -788,22 +1203,31 @@ def test_gateway_maintenance_recovers_from_a_refresh_oserror(tmp_path: Path, mon
         wait_until(lambda: runtime.snapshot().running)
         initial = runtime.snapshot()
 
-        fail_next_discovery.set()
-        wait_until(lambda: runtime.snapshot().error is not None)
+        offline.set()
+        wait_until(lambda: len(failures) >= 3)
         failure = runtime.snapshot()
         assert not failure.running
         assert failure.error == (
             f"HTTPS mobile gateway could not bind port 19000: {os.strerror(errno.EIO)}"
         )
-        assert "HTTPS mobile gateway refresh failed" in caplog.text
-        assert "synthetic private discovery detail" not in caplog.text
+        def gateway_warnings():
+            return [
+                record.getMessage() for record in caplog.records
+                if record.name == "gunther.desktop_server" and record.levelno == logging.WARNING
+            ]
 
-        retry_allowed.set()
+        warning = f"HTTPS mobile gateway refresh failed: {failure.error}"
+        assert gateway_warnings() == [warning]
+        offline.clear()
         wait_until(lambda: runtime.snapshot().running)
         assert runtime.snapshot() == initial
         assert len(listeners) == 1
+        offline.set()
+        wait_until(lambda: runtime.snapshot().error == failure.error)
+        assert gateway_warnings() == [warning, warning]
+        assert "synthetic private discovery detail" not in caplog.text
     finally:
-        retry_allowed.set()
+        offline.clear()
         controller.stop()
 
 

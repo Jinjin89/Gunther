@@ -14,7 +14,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import QueryParams
 from starlette.requests import HTTPConnection
 
-from gunther import speech_registry
+from gunther import relay_tunnel, speech_registry
 from gunther.api_common import _service
 from gunther.device_auth import (
     WORKSPACE_PROTOCOL_VERSION,
@@ -28,6 +28,7 @@ from gunther.device_auth import (
     PairingNotFoundError,
     parse_bearer_authorization,
 )
+from gunther.mobile_gateway_pki import normalize_public_https_origin
 from gunther.mobile_gateway_runtime import MobileGatewaySnapshot
 from gunther.pairing_exchange_guard import PairingExchangeRejected
 from gunther.schemas import (
@@ -40,6 +41,7 @@ from gunther.schemas import (
     MediaTicketOut,
     MobileGatewayStatusOut,
     MobileRelaySettingsOut,
+    MobileRelayTestOut,
     PairedDeviceOut,
     SaveMobileRelayInput,
     WorkspaceBootstrapOut,
@@ -322,6 +324,10 @@ def _gateway_status_out(snapshot: MobileGatewaySnapshot) -> MobileGatewayStatusO
         protocol_version=snapshot.protocol_version,
         error=snapshot.error,
         mode=snapshot.mode,
+        phase=snapshot.phase,
+        attempt=snapshot.attempt,
+        next_retry_at=snapshot.next_retry_at,
+        proxy_route=snapshot.proxy_route,
     )
 
 
@@ -382,14 +388,52 @@ def mobile_relay_settings(request: Request) -> MobileRelaySettingsOut:
     return MobileRelaySettingsOut.model_validate(request.app.state.service_settings.relay_public())
 
 
-@router.put("/mobile-gateway/relay", response_model=MobileRelaySettingsOut)
-async def save_mobile_relay_settings(request: Request) -> MobileRelaySettingsOut:
+async def _relay_input(request: Request) -> SaveMobileRelayInput:
     _require_sidecar_admin(request)
     # FastAPI's default validation response includes the rejected input.
     try:
-        payload = SaveMobileRelayInput.model_validate_json(await request.body())
+        return SaveMobileRelayInput.model_validate_json(await request.body())
     except ValidationError:
         raise HTTPException(status_code=422, detail="Invalid relay settings") from None
+
+
+@router.post("/mobile-gateway/relay/test", response_model=MobileRelayTestOut)
+async def test_mobile_relay(request: Request) -> MobileRelayTestOut:
+    payload = await _relay_input(request)
+    if not payload.url or not payload.url.strip():
+        raise HTTPException(422, "Enter a relay URL to test.")
+    store = request.app.state.service_settings
+    try:
+        store.validate_relay(url=payload.url, token=payload.token, public_url=payload.public_url)
+    except ServiceSettingsError as error:
+        raise HTTPException(422, str(error)) from None
+
+    token = payload.token
+    if not token:
+        # Validation is read-only. Recheck the binding in case of a concurrent save.
+        saved = store.relay()
+        origin = normalize_public_https_origin(payload.url)
+        if not saved or saved["url"] != origin or not saved["token"]:
+            raise HTTPException(422, "Enter the relay token for this server address")
+        token = saved["token"]
+    public_url = payload.public_url if payload.public_url and payload.public_url.strip() else None
+
+    def probe() -> tuple[bool, str, str]:
+        endpoint = relay_tunnel.derive_relay_endpoint(payload.url, public_url, "")
+        # The worker owns the reservation through tunnel cleanup, even if the
+        # requesting client goes away before the worker returns.
+        with request.app.state.mobile_gateway.reserve_relay_probe(endpoint, token) as result:
+            if result is not None:
+                return result
+            return relay_tunnel.test_relay_connection(payload.url, token, public_url)
+
+    ok, message, route = await run_in_threadpool(probe)
+    return MobileRelayTestOut(ok=ok, message=message, proxy_route=route)
+
+
+@router.put("/mobile-gateway/relay", response_model=MobileRelaySettingsOut)
+async def save_mobile_relay_settings(request: Request) -> MobileRelaySettingsOut:
+    payload = await _relay_input(request)
     return await _save_relay_and_refresh(
         request, url=payload.url, token=payload.token, public_url=payload.public_url
     )

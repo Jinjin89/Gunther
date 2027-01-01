@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from gunther import tts_narration, tts_providers
+from gunther import model_registry, speech_registry, tts_narration, tts_providers, tts_service
 from gunther.config import Settings
 from gunther.database import session_scope
 from gunther.main import create_app
@@ -178,6 +178,142 @@ def test_settings_saved_before_providers_are_carried_over(tmp_path: Path) -> Non
     assert found["autoRead"] is True and found["problem"] is None
 
 
+@pytest.mark.parametrize(
+    "providers",
+    [
+        {"qwen": {}},
+        {},
+        {"qwen": {
+            "model": "qwen3-tts-flash", "apiKey": KEY, "baseUrl": "https://voice.example.net",
+        }},
+    ],
+)
+def test_legacy_active_supplier_without_a_default_model_starts_and_exports(
+    tmp_path: Path, providers: dict,
+) -> None:
+    legacy = {"active": "qwen", "providers": providers, "autoRead": True}
+    (tmp_path / "service-settings.json").write_text(json.dumps({"tts": legacy}))
+    with app_for(tmp_path) as client:
+        found = client.get("/api/settings/tts", headers=SIDECAR).json()
+        exported = client.get("/api/storage/settings-export", headers=SIDECAR)
+        exported.raise_for_status()
+    [provider] = found["providers"]
+    [public] = exported.json()["settings"]["tts"]["providers"]
+    assert provider["id"] == public["id"] == "qwen"
+    assert KEY not in exported.text
+    job = answers_job(found)
+    if providers.get("qwen", {}).get("model"):
+        assert provider["keySet"] and provider["baseUrl"] == "https://voice.example.net"
+        assert job["model"] == "qwen/qwen3-tts-flash" and job["autoRead"]
+        assert public["models"] == ["qwen3-tts-flash"]
+    else:
+        assert provider["models"] == public["models"] == []
+        assert job["model"] is None and not job["autoRead"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("saved_ref", [QWEN_TTS, f" {QWEN_TTS} "])
+def test_orphaned_read_aloud_job_waits_for_an_explicit_voice_selection(
+    tmp_path: Path, reverse: bool, saved_ref: str,
+) -> None:
+    addresses = ["https://one.example", "https://two.example"]
+    model = QWEN_TTS.split("/", 1)[1]
+    providers = [
+        {"kind": "qwen", "baseUrl": url, "apiKey": KEY, "models": [model]}
+        for url in addresses
+    ]
+    config = {
+        "providers": providers[::-1] if reverse else providers,
+        "roles": {"answers": {"model": saved_ref, "autoRead": True}},
+    }
+    (tmp_path / "service-settings.json").write_text(json.dumps({"tts": config}))
+    with app_for(tmp_path) as client:
+        found = client.get("/api/settings/tts", headers=SIDECAR).json()
+        assert answers_job(found)["model"] is None and not found["autoRead"]
+        store = client.app.state.service_settings
+        assert tts_service.resolve(store.tts())[0] is None
+        refs = {p["baseUrl"]: p["models"][0]["ref"] for p in found["providers"]}
+        assert set(refs) == set(addresses)
+        assert len(set(refs.values())) == 2 and QWEN_TTS not in refs.values()
+        for address, ref in refs.items():
+            selected = choose(client, model=ref, auto_read=True)
+            assert answers_job(selected)["model"] == ref and selected["autoRead"]
+            voice, problem = tts_service.resolve(store.tts())
+            assert problem is None and voice is not None
+            assert voice.config.base_url == address
+
+
+def test_unnamed_voice_cannot_inherit_the_job_of_a_broken_explicit_connection(
+    tmp_path: Path,
+) -> None:
+    # Even a skipped entry owns its saved id for this read.
+    voice = {"kind": "qwen", "models": ["reader"]}
+    config = {
+        "providers": [
+            {**voice, "baseUrl": "https://other.example"},
+            {**voice, "id": "qwen", "baseUrl": "https://["},
+        ],
+        "roles": {"answers": {"model": "qwen/reader"}},
+    }
+    (tmp_path / "service-settings.json").write_text(json.dumps({"tts": config}))
+    with app_for(tmp_path) as client:
+        saved = client.get("/api/settings/tts", headers=SIDECAR).json()
+        [connection] = saved["providers"]
+        assert connection["baseUrl"] == "https://other.example"
+        assert connection["id"] != "qwen"
+        assert answers_job(saved)["model"] is None
+
+
+def test_invalid_saved_voice_is_rejected_on_save_and_skipped_on_restore(tmp_path: Path) -> None:
+    good = {"id": "kept", "kind": "qwen", "models": ["reader"]}
+    raw = {
+        "providers": [good, {**good, "id": "broken", "baseUrl": "https://host:99999"}],
+        "roles": {"answers": {"model": "kept/reader"}},
+    }
+    with pytest.raises(tts_service.TtsConfigError):
+        tts_service.clean_config(raw)
+
+    (tmp_path / "service-settings.json").write_text(json.dumps({"tts": raw}))
+    with app_for(tmp_path) as client:
+        for fields in ({"baseUrl": "https://["}, {"models": [{"id": [KEY]}]}):
+            refused = client.post(
+                "/api/settings/tts/providers", headers=SIDECAR, json={"kind": "qwen", **fields},
+            )
+            assert refused.status_code == 422 and KEY not in refused.text
+        found = client.get("/api/settings/tts", headers=SIDECAR).json()
+        assert [provider["id"] for provider in found["providers"]] == ["kept"]
+        assert answers_job(found)["model"] == "kept/reader"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"name": {"apiKey": KEY}},
+        {"id": ["recording"]},
+        {"baseUrl": []},
+        {"apiKey": 123},
+        {"models": [{"id": True}]},
+        {"models": [{"id": "reader", "label": {"apiKey": KEY}}]},
+    ],
+)
+def test_voice_provider_text_fields_reject_non_string_values(fields: dict) -> None:
+    with pytest.raises(tts_service.TtsConfigError) as error:
+        tts_service.clean_config({"providers": [{"kind": "qwen", **fields}], "roles": {}})
+    assert KEY not in str(error.value)
+
+
+@pytest.mark.parametrize("value", [{"apiKey": KEY}, [], False, 0])
+def test_voice_options_and_legacy_models_require_text(value: object) -> None:
+    config = {
+        "providers": [{"kind": "qwen", "models": ["reader"]}],
+        "roles": {"answers": {"model": "qwen/reader", "options": {"voice": value}}},
+    }
+    with pytest.raises(tts_service.TtsConfigError):
+        tts_service.clean_config(config)
+    with pytest.raises(tts_service.TtsConfigError):
+        tts_service.clean_config({"active": "qwen", "providers": {"qwen": {"model": value}}})
+
+
 def test_a_key_saved_for_qwen_models_is_shared(tmp_path: Path) -> None:
     intl = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
     with app_for(tmp_path) as client:
@@ -194,8 +330,35 @@ def test_a_key_saved_for_qwen_models_is_shared(tmp_path: Path) -> None:
         found = choose(client)
         [qwen] = found["providers"]
         assert found["problem"] is None and qwen["keyShared"] is True and qwen["keySet"] is False
+        assert qwen["keySource"] == "saved"
+        assert qwen["sharedFrom"] == {
+            "area": "models", "providerId": "qwen", "providerName": "Qwen",
+        }
+        assert KEY not in json.dumps(qwen)
         # The key belongs to one region, so the voice follows its address.
         assert qwen["baseUrl"] == "https://dashscope-intl.aliyuncs.com"
+
+
+def test_voice_provider_rename_keeps_a_job_change_that_saved_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with app_for(tmp_path) as client:
+        setup(client, voice="Ethan")
+        store = client.app.state.service_settings
+        commit = store.mutate_tts_providers
+
+        def interleave(mutate):
+            monkeypatch.setattr(store, "mutate_tts_providers", commit)
+            choose(client, voice="Kai", auto_read=True)
+            commit(mutate)
+
+        monkeypatch.setattr(store, "mutate_tts_providers", interleave)
+        saved = client.put(
+            "/api/settings/tts/providers/qwen", headers=SIDECAR, json={"name": "Renamed"},
+        ).raise_for_status().json()
+        [provider] = saved["providers"]
+        assert provider["name"] == "Renamed"
+        assert saved["autoRead"] and answers_job(saved)["options"] == {"voice": "Kai"}
 
 
 def test_providers_are_added_edited_and_removed_like_transcription(tmp_path: Path) -> None:
@@ -562,6 +725,75 @@ def test_a_sample_that_speaks_marks_the_provider_connected_until_its_key_changes
         assert changed["status"]["check"] is None
 
 
+
+def test_voice_sample_does_not_credit_a_key_changed_during_playback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    with app_for(tmp_path) as client:
+        setup(client)
+        path = "/api/settings/tts"
+
+        async def rotate(config, text):
+            assert config.api_key == KEY
+            updated = await asyncio.to_thread(
+                client.put, f"{path}/providers/qwen",
+                headers=SIDECAR, json={"apiKey": "changed-during-test"},
+            )
+            updated.raise_for_status()
+            return wav()
+
+        monkeypatch.setitem(
+            tts_providers.PROVIDERS,
+            "qwen",
+            dataclasses.replace(tts_providers.PROVIDERS["qwen"], synthesize=rotate),
+        )
+
+        client.post(
+            f"{path}/sample", headers=SIDECAR, json={"providerId": "qwen"},
+        ).raise_for_status()
+        [changed] = client.get(path, headers=SIDECAR).json()["providers"]
+        assert changed["status"]["check"] is None
+
+
+def test_bad_draft_voice_never_displaces_a_connected_saved_voice(
+    tmp_path: Path, spoken, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with app_for(tmp_path) as client:
+        setup(client)
+        url = "/api/settings/tts"
+        sample = f"{url}/sample"
+        payload = {"providerId": "qwen"}
+        client.post(sample, headers=SIDECAR, json=payload).raise_for_status()
+
+        def status():
+            [provider] = client.get(url, headers=SIDECAR).json()["providers"]
+            return provider["status"]
+
+        saved = status()
+        current_id = client.get(url, headers=SIDECAR).json()["providers"][0]["models"][0]["id"]
+        assert saved["check"]["ok"]
+
+        async def broken(config, text):
+            raise TtsError("The sample was rejected.")
+
+        monkeypatch.setitem(
+            tts_providers.PROVIDERS,
+            "qwen",
+            dataclasses.replace(tts_providers.PROVIDERS["qwen"], synthesize=broken),
+        )
+        for draft in (
+            {"model": "preview-only"},
+            {"model": "preview-only", "models": ["preview-only"]},
+            {"models": [current_id, "additional"]},
+            {"apiKey": "replacement"},
+        ):
+            response = client.post(sample, headers=SIDECAR, json={**payload, **draft})
+            assert response.status_code == 502, response.text
+            assert status() == saved
+
+
 def test_split_for_listening_starts_with_the_first_paragraph() -> None:
     first = ("First paragraph, long enough to stand alone. " * 4).strip()
     parts = split_for_listening(f"{first}\n\nShort.\n\nAlso short.", 500)
@@ -635,3 +867,68 @@ def test_qwen_speaks_through_the_synthesizer_address_with_the_documented_body(
             "sample_rate": 24000,
         },
     }
+
+
+def test_voice_keys_follow_origin_across_accounts_and_then_transcription() -> None:
+    first = {"kind": "qwen", "id": "first", "name": "West", "apiKey": KEY,
+             "baseUrl": "https://west.example/compatible-mode/v1"}
+    east = "https://east.example"
+    second = {**first, "apiKey": "east-key", "baseUrl": f"{east}:443/api/v1", "id": "second"}
+    speech = {**first, "id": "stt", "name": "Lectures", "apiKey": "speech", "baseUrl": east}
+    models = model_registry.Registry([first, second], {}, False)
+    transcription = speech_registry.Registry([speech], {}, True)
+    [initial] = tts_service.providers_in_use({}, models, transcription)
+    assert initial["baseUrl"] == "https://west.example"
+    assert tts_service.key_for(initial, models, transcription) == (KEY, True)
+    regional = {**initial, "baseUrl": f"{east}/v1/tts"}
+    assert tts_service.key_for(regional, models, transcription) == ("east-key", True)
+    assert tts_service.key_for({**regional, "apiKey": "direct"}, models) == ("direct", False)
+    for url in ("https://other.example", f"{east}:8443", "http://east.example", "https://u@h"):
+        draft = {**regional, "baseUrl": url}
+        assert tts_service.key_details(draft, models, transcription) == (None, "none", None)
+    models.providers.pop()
+    assert tts_service.key_details(regional, models, transcription) == (
+        "speech", "environment",
+        {"area": "transcription", "providerId": "stt", "providerName": "Lectures"},
+    )
+
+
+def test_saved_and_borrowed_voice_keys_never_follow_an_edited_origin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def unexpected(*args):
+        pytest.fail("A changed origin must supply its own credential before synthesis.")
+
+    monkeypatch.setitem(
+        tts_providers.PROVIDERS, "qwen",
+        dataclasses.replace(tts_providers.PROVIDERS["qwen"], synthesize=unexpected),
+    )
+    with app_for(tmp_path) as client:
+        path = "/api/settings/tts"
+        client.post(
+            "/api/settings/speech/providers", headers=SIDECAR,
+            json={"kind": "qwen", "name": "Lectures", "apiKey": KEY},
+        ).raise_for_status()
+        [voice] = client.get(path, headers=SIDECAR).json()["providers"]
+        assert voice["sharedFrom"] == {
+            "area": "transcription", "providerId": "qwen", "providerName": "Lectures",
+        }
+        assert voice["keyShared"] and not voice["keySet"]
+        assert KEY not in json.dumps(voice)
+        sample = {
+            "providerId": "qwen", "baseUrl": "https://elsewhere.example",
+            "model": "qwen-audio-3.1-tts-flash",
+        }
+        for own in (False, True):
+            if own:
+                [voice] = setup(client)["providers"]
+                assert voice["keySource"] == "saved" and voice["sharedFrom"] is None
+            refused = client.post(f"{path}/sample", headers=SIDECAR, json=sample)
+            assert refused.status_code == 422 and KEY not in refused.text
+        saved = client.put(
+            f"{path}/providers/qwen", headers=SIDECAR, json={"baseUrl": sample["baseUrl"]}
+        ).raise_for_status().json()
+        [changed] = saved["providers"]
+        assert changed["sharedFrom"] is None and changed["keySource"] == "none"
+        assert not changed["keySet"] and not changed["keyShared"]
+        assert KEY not in json.dumps(saved)

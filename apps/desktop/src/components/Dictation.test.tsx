@@ -1,3 +1,5 @@
+// @vitest-environment jsdom
+import "../test/setup";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { DictationStatus } from "./Dictation";
@@ -49,6 +51,10 @@ describe("DictationStatus", () => {
       act(() => vi.advanceTimersByTime(1_200));
       fireEvent.click(screen.getByRole("button", { name: "Done" }));
       expect(onFinishNow).toHaveBeenCalledTimes(1);
+      rerender(<DictationStatus state="idle" />);
+      expect(screen.queryByRole("button", { name: "Done" })).not.toBeInTheDocument();
+      rerender(<DictationStatus state="finishing" onFinishNow={onFinishNow} />);
+      expect(screen.queryByRole("button", { name: "Done" })).not.toBeInTheDocument();
     } finally {
       vi.useRealTimers();
     }

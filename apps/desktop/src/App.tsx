@@ -30,7 +30,7 @@ import type { RecorderSnapshot } from "./components/LectureRecorder";
 import { applyTheme, readThemePreference, resolveTheme, THEME_STORAGE_KEY, watchSystemTheme, type ThemePreference } from "./design/theme";
 import { ItemPage } from "./items/ItemPage";
 import { canLeaveNote, type SourceEditState } from "./items/SourceItem";
-import { OPEN_SETTINGS_EVENT } from "./models/askModel";
+import { confirmDiscardSettingsDrafts, OPEN_SETTINGS_EVENT, snapshotSettingsGuardState } from "./models/askModel";
 import { OPEN_HOME_SESSION_KEY } from "./pages/useHomeAsk";
 import { itemKey, sameItem, type ItemRef } from "./items/itemRef";
 import { ShortcutSheet } from "./shortcuts/ShortcutSheet";
@@ -114,6 +114,8 @@ export default function App() {
   const [bases, setBases] = useState<KnowledgeBase[]>([]);
   const [basesReady, setBasesReady] = useState(false);
   const [view, setView] = useState<AtlasView>("home");
+  const currentView = useRef(view);
+  const settingsEdit = useRef(0);
   const [activeBaseId, setActiveBaseId] = useState<string | null>(null);
   const [outputActivity, setOutputActivity] = useState<OutputActivityOpen | null>(null);
   const trashedOutputs = useRef(new Map<string, OutputActivityOpen>());
@@ -126,7 +128,8 @@ export default function App() {
     noteEdit.current = state;
   }, []);
   const confirmLeaveEditors = useCallback(() => {
-    return canLeaveNote(noteEdit.current) && discardOutputEdit(editDirty);
+    return canLeaveNote(noteEdit.current) && discardOutputEdit(editDirty)
+      && (currentView.current !== "settings" || confirmDiscardSettingsDrafts());
   }, []);
   const chatVisible = useRef(true);
   const onChatVisible = useCallback((value: boolean) => { chatVisible.current = value; }, []);
@@ -164,6 +167,8 @@ export default function App() {
   const basesRevision = useRef(0);
   const [captureWorkspaceId, setCaptureWorkspaceId] = useState<string | null>(null);
   const [openItemState, setOpenItemState] = useState<OpenItemState | null>(null);
+  const openItemStateRef = useRef(openItemState);
+  useLayoutEffect(() => { currentView.current = view; }, [view]);
   const [itemTitle, setItemTitle] = useState("");
   const [lastItemKey, setLastItemKey] = useState<string | null>(null);
   const [homeResume, setHomeResume] = useState(false);
@@ -253,6 +258,11 @@ export default function App() {
 
   /** Move to a top-level view; Home only restores a search when coming back from a result. */
   const navigate = useCallback((next: AtlasView) => {
+    // A Settings deep link has already checked the draft before dispatch.
+    if (next === currentView.current) {
+      if (next === "home") setHomeResume(false);
+      return true;
+    }
     if (!confirmLeaveEditors()) return false;
     setHomeResume(false);
     setView(next);
@@ -264,12 +274,29 @@ export default function App() {
     setSearchFocusRequest((current) => current + 1);
   }, [navigate]);
 
-  const showItem = useCallback((ref: ItemRef, from: PageView, queue: ItemRef[] = [ref]) => {
-    setOpenItemState({ ref, from, queue: queue.some((candidate) => sameItem(candidate, ref)) ? queue : [ref, ...queue] });
-    setItemTitle("");
-    setLastItemKey(itemKey(ref));
-    setView("item");
+  // Several decisions can settle before React commits a render. Reduce each
+  // transition against the last queued selection, including its queue removals.
+  const updateOpenItem = useCallback((transition: (current: OpenItemState | null) => OpenItemState | null) => {
+    const current = openItemStateRef.current;
+    const next = transition(current);
+    if (!next || next === current) return;
+    openItemStateRef.current = next;
+    setOpenItemState(next);
+    if (!next.queue.length) {
+      setHomeResume(next.from === "home");
+      setView(next.from);
+    } else if (currentView.current !== "item" || !sameItem(current?.ref, next.ref)) {
+      setLastItemKey(itemKey(next.ref));
+      setItemTitle("");
+    }
   }, []);
+
+  const showItem = useCallback((ref: ItemRef, from: PageView, queue: ItemRef[] = [ref]) => {
+    updateOpenItem(() => ({
+      ref, from, queue: queue.some((candidate) => sameItem(candidate, ref)) ? queue : [ref, ...queue],
+    }));
+    setView("item");
+  }, [updateOpenItem]);
 
   const openItem = useCallback((ref: ItemRef, from: PageView, queue?: ItemRef[]) => {
     if (confirmLeaveEditors()) showItem(ref, from, queue);
@@ -289,38 +316,31 @@ export default function App() {
   }, [confirmLeaveEditors, returnFromItem]);
 
   const stepItem = useCallback((delta: number) => {
-    setOpenItemState((current) => {
+    updateOpenItem((current) => {
       if (!current) return current;
       const index = current.queue.findIndex((candidate) => sameItem(candidate, current.ref));
       const next = current.queue[index + delta];
-      if (!next) return current;
-      setLastItemKey(itemKey(next));
-      setItemTitle("");
-      return { ...current, ref: next };
+      return next ? { ...current, ref: next } : current;
     });
-  }, []);
+  }, [updateOpenItem]);
 
-  // The open item is done with (decided, or moved to Trash): move to the next one.
-  const advanceItem = useCallback(() => {
-    const current = openItemState;
-    if (!current) return;
-    const index = current.queue.findIndex((candidate) => sameItem(candidate, current.ref));
-    const remaining = current.queue.filter((candidate) => !sameItem(candidate, current.ref));
-    const next = remaining[Math.min(Math.max(index, 0), remaining.length - 1)];
-    if (next) {
-      setOpenItemState({ ...current, ref: next, queue: remaining });
-      setLastItemKey(itemKey(next));
-      setItemTitle("");
-    } else {
-      setOpenItemState({ ...current, queue: remaining });
-      setHomeResume(current.from === "home");
-      setView(current.from);
-    }
-  }, [openItemState]);
+  const advanceItem = useCallback((origin: ItemRef) => {
+    updateOpenItem((current) => {
+      if (!current) return current;
+      const index = current.queue.findIndex((candidate) => sameItem(candidate, origin));
+      if (index < 0) return current;
+      const remaining = current.queue.filter((candidate) => !sameItem(candidate, origin));
+      if (!sameItem(current.ref, origin)) return { ...current, queue: remaining };
+      const next = remaining[Math.min(index, remaining.length - 1)];
+      return { ...current, ref: next ?? current.ref, queue: remaining };
+    });
+  }, [updateOpenItem]);
 
-  const resolveItem = useCallback((message: string) => {
+  const resolveItem = useCallback((message: string, origin: ItemRef, originWorkspaceId: string | null) => {
     notify(message);
-    if (confirmLeaveEditors()) advanceItem();
+    if (currentView.current !== "item" || verifiedWorkspaceId.current !== originWorkspaceId) return;
+    if (sameItem(openItemStateRef.current?.ref, origin) && !confirmLeaveEditors()) return;
+    advanceItem(origin);
   }, [advanceItem, confirmLeaveEditors, notify]);
 
   // A toast can outlive the view that created it. Check the library mounted when Undo finishes.
@@ -377,17 +397,22 @@ export default function App() {
 
   const openQuickNote = useCallback(async () => {
     if (!confirmLeaveEditors()) return;
+    const beforeGuard = snapshotSettingsGuardState();
+    const startView = currentView.current;
     const confirmed = noteEdit.current;
+    const beforeSettingsEdit = settingsEdit.current;
     try {
       const created = await knowledgeApi.createNote();
       window.dispatchEvent(new CustomEvent("gunther:inbox-updated"));
-      // Keep a draft started while the request was pending behind the same guard.
-      if (noteEdit.current !== confirmed && !confirmLeaveEditors()) return;
-      showItem({ type: "note", id: created.id }, originOf(view));
+      // Note creation may finish after another view or a new draft has mounted.
+      const recheck = currentView.current !== startView || noteEdit.current !== confirmed
+        || settingsEdit.current !== beforeSettingsEdit || snapshotSettingsGuardState() !== beforeGuard;
+      if (recheck && !confirmLeaveEditors()) return;
+      showItem({ type: "note", id: created.id }, originOf(startView));
     } catch (reason) {
       notify(reason instanceof Error ? `Note not created: ${reason.message}` : "A new note could not be created.");
     }
-  }, [confirmLeaveEditors, notify, showItem, originOf, view]);
+  }, [confirmLeaveEditors, notify, showItem, originOf]);
 
   function openLibraryDraft(base: KnowledgeBase | null) {
     if (!workspaceId || workspaceId !== verifiedWorkspaceId.current) {
@@ -749,7 +774,8 @@ export default function App() {
       <AtlasTitlebar path={path} theme={theme} sidebarCollapsed={sidebar.collapsed} onSidebar={sidebar.toggle} status={<ActivityStatus serviceOnline={serviceOnline} onOpen={openActivity} isHere={isActivityHere} />} navigation={view === "base" && activeBase ? <LibraryActions onEdit={() => openLibraryDraft(activeBase)} onExport={exportBase} /> : null} showSearch={view !== "home"} onHome={() => navigate("home")} onSearch={openSearch} onCapture={() => openCapture()} onTheme={() => setThemePreference(theme === "light" ? "dark" : "light")} />
       <div className="atlas-app-body">
         <AtlasRail active={view} inboxCount={pendingCount} feedsUnread={feedsUnread} bases={bases} basesReady={basesReady} activeBaseId={activeBaseId} profileName={profileName} onNavigate={navigate} onOpenBase={(id) => openBase(id)} onCreateBase={() => openLibraryDraft(null)} onSidebarAuto={sidebar.reset} sidebarAutomatic={sidebar.automatic} />
-        <main className="atlas-workspace" id="main-content">
+        <main className="atlas-workspace" id="main-content"
+          onChangeCapture={view === "settings" ? () => { settingsEdit.current++; } : undefined}>
           {view === "home" && <AtlasPage className="gx-page-home"><HomePage bases={bases} onOpenActivity={openActivity} basesReady={basesReady} inboxCount={pendingCount} focusRequest={searchFocusRequest} onCapture={(kind?: HomeCaptureKind) => openCapture(kind ?? null)} onOpenBase={openBase} onOpenNote={(id) => openItem({ type: "note", id }, "home")} onOpenItem={(ref, queue) => openItem(ref, "home", queue)} resumeSearch={homeResume} onCreateBase={() => openLibraryDraft(null)} onOpenInbox={() => navigate("inbox")} onNotify={notify} resolveWorkspaceId={refreshWorkspaceId}
             onOpenFeeds={() => navigate("feeds")} onFeedsUnreadChange={setFeedsUnread} initialFeedAsk={feedAsk} /></AtlasPage>}
           {view === "library" && <AtlasPage><AtlasLibraryPage bases={bases} loading={!basesReady} onOpen={openBase} onAdd={() => openCapture()} onCreateBase={() => openLibraryDraft(null)} /></AtlasPage>}
@@ -794,13 +820,20 @@ export default function App() {
             onBack={returnFromItem}
             onPrevious={itemIndex > 0 ? () => stepItem(-1) : null}
             onNext={itemIndex >= 0 && itemIndex < openItemState.queue.length - 1 ? () => stepItem(1) : null}
-            onResolved={resolveItem}
+            onResolved={(message) => resolveItem(message, openItemState.ref, workspaceId)}
             onOpenBase={(id) => openBase(id)}
             onOpenNotebook={(id) => { if (navigate("notebook")) setFocusNoteId(id); }}
             onCreateBase={() => openLibraryDraft(null)}
             onNotify={notify}
             onTitle={setItemTitle}
-            onTrashed={(entry, boundWorkspaceId) => { trashed(entry, undefined, boundWorkspaceId); advanceItem(); }}
+            onTrashed={(entry, boundWorkspaceId) => {
+              trashed(entry, undefined, boundWorkspaceId);
+              // The mutation and its Undo belong to the original workspace. Only
+              // advance if that specific item is still open when Trash finishes.
+              const shown = openItemStateRef.current?.ref;
+              if (currentView.current === "item" && verifiedWorkspaceId.current === boundWorkspaceId
+                && shown?.type === entry.kind && shown.id === entry.id) advanceItem(shown);
+            }}
           /></AtlasPage>}
           {view === "trash" && <AtlasPage><TrashPage onNotify={notify} onRestored={(entry) => {
             if (entry.kind === "library") void refreshKnowledgeBases().catch(() => undefined);

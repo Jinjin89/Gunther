@@ -1324,6 +1324,60 @@ def overview(client: TestClient) -> dict:
     return response.json()
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_orphaned_language_job_needs_an_explicit_connection_choice(
+    tmp_path: Path, reverse: bool,
+) -> None:
+    addresses = ["https://one.example/v1", "https://two.example/v1"]
+    providers = [
+        {"kind": "qwen", "baseUrl": url, "apiKey": KEY, "models": ["reader"]} for url in addresses
+    ]
+    job = {"model": "qwen/reader", "effort": "max"}
+    saved = {"providers": providers[::-1] if reverse else providers, "roles": {"ask": job}}
+    (tmp_path / "service-settings.json").write_text(json.dumps(saved))
+    with TestClient(create_app(settings_for(tmp_path), background_tasks=False)) as client:
+        found = overview(client)
+        ask = next(role for role in found["roles"] if role["id"] == "ask")
+        assert ask["model"] is None and ask["effort"] == job["effort"]
+        refs = {p["baseUrl"]: p["models"][0]["ref"] for p in found["providers"]}
+        assert set(refs) == set(addresses)
+        assert len(set(refs.values())) == 2 and job["model"] not in refs.values()
+        selected = refs[addresses[1]]
+        client.put(
+            "/api/settings/model-roles", headers=SIDECAR,
+            json={"roles": {"ask": {**job, "model": selected}}},
+        ).raise_for_status()
+
+    providers, choices = ServiceSettingsStore(tmp_path / "service-settings.json").models()
+    assert choices["ask"] == {**job, "model": selected}
+    restored = {p["id"]: p["baseUrl"] for p in providers}
+    assert restored[selected.split("/", 1)[0]] == addresses[1]
+
+
+def test_restoring_language_jobs_clears_only_missing_models_and_keeps_effort(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "service-settings.json"
+    path.write_text(json.dumps({
+        "providers": [
+            {"id": "dropped", "kind": "compatible", "baseUrl": "https://[", "models": ["reader"]},
+            {"id": "kept", "kind": "compatible", "models": ["reader"]},
+        ],
+        "roles": {
+            "ask": {"model": "dropped/reader", "effort": "max"},
+            "analysis": {"model": "kept/removed", "effort": "low"},
+            "outputs": {"model": "kept/reader", "effort": "high"},
+        },
+    }))
+    providers, jobs = ServiceSettingsStore(path).models()
+    assert [provider["id"] for provider in providers] == ["kept"]
+    assert jobs == {
+        "ask": {"model": None, "effort": "max"},
+        "analysis": {"model": None, "effort": "low"},
+        "outputs": {"model": "kept/reader", "effort": "high"},
+    }
+
+
 def test_an_existing_setup_becomes_a_deepseek_provider(tmp_path: Path) -> None:
     with TestClient(create_app(settings_for(tmp_path, deepseek_api_key=KEY))) as client:
         models = overview(client)
@@ -1375,6 +1429,36 @@ def test_a_language_model_saved_by_the_first_settings_page_carries_over(tmp_path
     assert saved["values"]["stt_provider"] == "sensevoice"
     assert saved["providers"][0]["name"] == "Lab server"
     assert saved["providers"][0]["apiKey"] == KEY
+
+
+def test_provider_rename_preserves_an_intervening_add_and_job_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with TestClient(create_app(settings_for(tmp_path, deepseek_api_key=KEY))) as client:
+        store = client.app.state.service_settings
+        commit = store.mutate_model_providers
+        selection = {"ask": {"model": "kimi/kimi-k3", "effort": "max"}}
+
+        def interleave(*args, **kwargs):
+            # Both writes finish after the request starts, before its locked mutation.
+            monkeypatch.setattr(store, "mutate_model_providers", commit)
+            client.post(
+                "/api/settings/providers", headers=SIDECAR,
+                json={"kind": "kimi", "apiKey": KEY, "models": ["kimi-k3"]},
+            ).raise_for_status()
+            client.put(
+                "/api/settings/model-roles", headers=SIDECAR, json={"roles": selection},
+            ).raise_for_status()
+            commit(*args, **kwargs)
+
+        monkeypatch.setattr(store, "mutate_model_providers", interleave)
+        client.put(
+            "/api/settings/providers/deepseek", headers=SIDECAR, json={"name": "Renamed"},
+        ).raise_for_status()
+
+    providers, roles = ServiceSettingsStore(tmp_path / "service-settings.json").models()
+    assert {p["id"]: p["name"] for p in providers} == {"deepseek": "Renamed", "kimi": "Kimi"}
+    assert roles["ask"] == selection["ask"]
 
 
 def test_providers_are_added_tested_and_given_jobs(tmp_path: Path, listed_models) -> None:
@@ -1444,6 +1528,9 @@ def test_providers_are_added_tested_and_given_jobs(tmp_path: Path, listed_models
     [
         ({"kind": "somebody"}, "Choose a kind of provider."),
         ({"kind": "glm", "baseUrl": "open.bigmodel.cn"}, "Base URL: use a full address"),
+        ({"kind": "glm", "baseUrl": "https://["}, "Base URL: use a full address"),
+        ({"kind": "glm", "baseUrl": "https://host:99999"}, "Base URL: use a full address"),
+        ({"kind": "glm", "models": [{"id": [KEY]}]}, "Model"),
         ({"kind": "glm", "apiKey": "two words"}, "API key: paste the key on its own"),
         ({"kind": "glm", "models": ["glm 5"]}, "Model: use the model's id"),
         ({"kind": "glm", "models": ["glm-5.3", "glm-5.3"]}, "A model is listed twice."),
@@ -1739,3 +1826,46 @@ def test_provider_test_uses_unsaved_model_ids_without_changing_the_configuration
             json={"models": ["another-model"]},
         ).json()
         assert changed["warning"] == "another-model is not in this account's model list."
+
+
+def test_checking_a_draft_preserves_the_saved_check_and_probe_until_matching_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gunther import models_api
+    from gunther.service_settings import CheckResult
+    async def listed(url, key, name, *, key_optional=False):
+        return CheckResult(True, "Connected."), ["draft-id"]
+
+    def probed(model, **kwargs):
+        return {"ok": True, "modelId": model.model_id, "wireApi": "chat"}
+
+    monkeypatch.setattr(models_api, "list_models", listed)
+    monkeypatch.setattr(models_api, "probe_provider_tools", probed)
+    with TestClient(create_app(settings_for(tmp_path))) as client:
+        path = "/api/settings/providers/compatible"
+        client.post(
+            path.rsplit("/", 1)[0], headers=SIDECAR,
+            json={"kind": "compatible", "models": ["old-model"]},
+        ).raise_for_status()
+
+        def check(snapshot):
+            account = next(item for item in snapshot["providers"] if item["id"] == "compatible")
+            return account["status"]["check"]
+
+        def probe(model):
+            return client.post(
+                f"{path}/test", headers=SIDECAR, json={"models": [model], "probeTools": True},
+            ).raise_for_status().json()
+
+        saved = check(probe("old-model")["overview"])
+        assert saved["warning"]
+        assert saved["toolProbe"]["models"]["old-model"]["ok"]
+        draft = probe("draft-id")
+        assert check(draft["overview"]) == saved
+        assert check(probe("unlisted")["overview"]) == saved
+        assert check(overview(client)) == saved
+        changed = client.put(
+            path, headers=SIDECAR, json={"models": ["draft-id"]},
+        ).raise_for_status().json()
+        assert check(changed)["warning"] is None
+        assert check(changed)["toolProbe"]["models"] == draft["models"]

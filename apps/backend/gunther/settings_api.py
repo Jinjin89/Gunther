@@ -86,7 +86,7 @@ async def test_service(
     except (ServiceSettingsError, KeyError) as error:
         raise _invalid(error) from error
     result = await service.check(settings)
-    entry = store.record_check(service, settings, result)
+    entry = store.record_check(service, settings, result, base=base)
     return {
         "ok": result.ok,
         "message": result.message,

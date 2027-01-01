@@ -97,13 +97,17 @@ export async function saveBlob(blob: Blob, filename: string, options?: SaveBlobO
       return false;
     }
   }
-  const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
+  if (!("download" in anchor) || typeof URL.createObjectURL !== "function") return false;
+  const url = URL.createObjectURL(blob);
   anchor.href = url;
   anchor.download = safeName;
   document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  try {
+    anchor.click();
+  } finally {
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  }
   return true;
 }

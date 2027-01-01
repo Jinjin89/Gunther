@@ -36,7 +36,7 @@ import idna
 from openai import OpenAI
 from pydantic import TypeAdapter, ValidationError
 
-from gunther import speech_registry
+from gunther import model_registry, speech_registry, tts_service
 from gunther.config import Settings
 from gunther.llm import (
     ModelError,
@@ -48,7 +48,7 @@ from gunther.llm import (
 )
 from gunther.mobile_gateway_pki import normalize_public_https_origin
 from gunther.model_profiles import Effort, ResolvedWireApi, messages_endpoint, messages_headers
-from gunther.model_registry import LEGACY_KEYS, RegistryError, clean_provider, clean_roles
+from gunther.model_registry import LEGACY_KEYS, clean_provider, clean_roles
 from gunther.online_search import check_key as check_tavily_key
 from gunther.provider_settings import provider_fingerprint
 from gunther.schemas import FeedPreferencesOut
@@ -70,8 +70,11 @@ _INVALID_RELAY_MESSAGE = (
     "Saved relay settings are invalid. Re-enter or clear them in Settings → Devices."
 )
 _UNREADABLE_SETTINGS_MESSAGE = (
-    "Saved settings could not be read. Re-enter or clear relay settings in Settings → Devices."
+    "Saved relay settings could not be read. "
+    "Re-enter or clear relay settings in Settings → Devices."
 )
+# Keep recovery blocked across restarts even after another pane writes fresh settings.
+_UNREADABLE_RELAY = {"settingsUnreadable": True}
 
 
 @dataclass(frozen=True)
@@ -116,6 +119,7 @@ class CheckResult:
     ok: bool
     message: str
     warning: str | None = None
+    key_rejected: bool = False
 
 
 @dataclass(frozen=True)
@@ -227,10 +231,14 @@ async def list_models(
             response = await client.get(url, headers=headers)
     except httpx.TimeoutException:
         return CheckResult(False, f"{_host(base_url)} did not answer in time."), []
-    except httpx.HTTPError:
-        return CheckResult(False, f"Could not reach {_host(base_url)}. Check the address."), []
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, ImportError):
+        return CheckResult(
+            False, f"Could not reach {_host(base_url)}. Check your proxy and address settings."
+        ), []
     if response.status_code in (401, 403):
-        return CheckResult(False, f"{service_name} did not accept this API key."), []
+        return CheckResult(
+            False, f"{service_name} did not accept this API key.", key_rejected=True
+        ), []
     if response.status_code == 404:
         return CheckResult(
             False, "No API answered at this address. Check the base URL (many end in /v1)."
@@ -561,6 +569,144 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
+def _model_refs(providers: list[dict[str, Any]]) -> set[str]:
+    return {speech_registry.model_ref(p, m) for p in providers for m in p["models"]}
+
+
+def _clear_missing_models(
+    providers: list[dict[str, Any]] | None, roles: dict[str, dict[str, Any]] | None,
+) -> None:
+    # An absent list uses environment providers later. An explicit empty list has no models.
+    if providers is None or not roles:
+        return
+    refs = _model_refs(providers)
+    for choice in roles.values():
+        if choice.get("model") is not None and choice["model"] not in refs:
+            choice["model"] = None
+
+
+def _publish_settings_file(path: Path, content: bytes, *, exclusive: bool = False) -> None:
+    """Stage a private, synced file before exposing it at its final name."""
+
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=".service-settings.", suffix=".json", dir=path.parent
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.name != "nt":
+            os.chmod(temporary, 0o600)
+        if exclusive:
+            # Never replace an earlier recovery copy, even in the same second.
+            os.link(temporary, path)
+        else:
+            os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def _preserve_unreadable(path: Path) -> None:
+    """Keep the exact bytes once, including when a second app opens the same workspace."""
+
+    original = path.read_bytes()
+    prefix = f"{path.stem}.corrupt-"
+    for previous in path.parent.glob(f"{prefix}*{path.suffix}"):
+        if previous.is_file() and not previous.is_symlink() and previous.read_bytes() == original:
+            return
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    backup = path.with_name(f"{prefix}{stamp}{path.suffix}")
+    try:
+        _publish_settings_file(backup, original, exclusive=True)
+    except FileExistsError:
+        if backup.is_symlink() or backup.read_bytes() != original:
+            raise
+
+
+def _role_provider_ids(raw_roles: Any) -> set[str]:
+    """Reserve the connection part of saved references before allocating any new ids."""
+    if not isinstance(raw_roles, dict):
+        return set()
+    return {
+        choice["model"].strip().split("/", 1)[0].strip()
+        for choice in raw_roles.values()
+        if isinstance(choice, dict)
+        and isinstance(choice.get("model"), str)
+        and "/" in choice["model"]
+    }
+
+
+def _saved_providers(
+    raw: Any, area: str, validate: Callable[[dict[str, Any], set[str]], dict[str, Any]],
+    *, reserved_ids: set[str],
+) -> list[dict[str, Any]] | None:
+    """Keep the order and stable ids of usable connections. Never log provider data."""
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        logger.warning("Ignoring saved %s providers: expected a list", area)
+        return None
+
+    def explicit_id(item: Any) -> str:
+        value = item.get("id") if isinstance(item, dict) else None
+        return value.strip() if isinstance(value, str) else ""
+
+    # A job can be the only surviving evidence of an id. Only an explicit row may reclaim it.
+    reserved = reserved_ids | {saved_id for item in raw if (saved_id := explicit_id(item))}
+    providers = []
+    taken: set[str] = set()
+    for position, item in enumerate(raw, start=1):
+        try:
+            provider = validate(item, taken if explicit_id(item) else reserved | taken)
+        except (ValueError, TypeError, AttributeError):
+            logger.warning("Skipping invalid saved %s provider at position %d", area, position)
+            continue
+        if provider["id"] in taken:
+            logger.warning("Skipping duplicate saved %s provider at position %d", area, position)
+            continue
+        taken.add(provider["id"])
+        providers.append(provider)
+    return providers
+
+
+def _saved_roles(
+    raw: Any, area: str, validate: Callable[[dict[str, Any]], dict[str, dict[str, Any]]],
+) -> dict[str, dict[str, Any]] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        logger.warning("Ignoring saved %s jobs: expected an object", area)
+        return None
+    roles = {}
+    for position, (role_id, choice) in enumerate(raw.items(), start=1):
+        try:
+            roles.update(validate({role_id: choice}))
+        except (ValueError, TypeError, AttributeError):
+            logger.warning("Skipping invalid saved %s job at position %d", area, position)
+    return roles
+
+
+def _saved_tts(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    try:
+        config = tts_service.upgrade_config(raw)
+    except (ValueError, TypeError, AttributeError):
+        logger.warning("Saved read-aloud settings could not be read")
+        return None
+    providers = _saved_providers(
+        config["providers"], "read-aloud", tts_service.clean_provider,
+        reserved_ids=_role_provider_ids(config["roles"]),
+    )
+    # An assignment to a skipped connection must not invalidate the remaining voices.
+    roles = _saved_roles(
+        config["roles"], "read-aloud",
+        lambda choices: tts_service.clean_roles(choices, providers or []),
+    )
+    return {"providers": providers, "roles": roles or {}}
+
+
 class ServiceSettingsStore:
     """Values saved from the app, and the result of the last check of each service.
 
@@ -575,10 +721,12 @@ class ServiceSettingsStore:
 
     def __init__(self, path: Path | None) -> None:
         self.path = path
-        self._lock = threading.Lock()
+        # A check can read a settings snapshot while comparing it under the same lock.
+        self._lock = threading.RLock()
         self._values: dict[str, Any] = {}
-        # Test can precede creation, when there is no stable provider ID yet.
-        self._pending_model_checks: dict[str, dict[str, Any]] = {}
+        # Draft results stay in memory and never displace a different saved connection.
+        # A missing provider id denotes a tool test run before provider creation.
+        self._draft_checks: dict[tuple[str, str | None, str], dict[str, Any]] = {}
         self._checks: dict[str, dict[str, Any]] = {}
         # None until someone saves them: the environment's model is used meanwhile.
         self._providers: list[dict[str, Any]] | None = None
@@ -599,7 +747,7 @@ class ServiceSettingsStore:
         self._relay: dict[str, str | None] | None = None
         self._relay_error: str | None = None
         self._invalid_relay: object = None
-        self._settings_unreadable = False
+        self._backup_pending = False
         self._listeners: list[Callable[[], None]] = []
         self._model_listeners: list[Callable[[], None]] = []
         self._load()
@@ -626,7 +774,12 @@ class ServiceSettingsStore:
         except (OSError, ValueError):
             self._relay = None
             self._relay_error = _UNREADABLE_SETTINGS_MESSAGE
-            self._settings_unreadable = True
+            self._invalid_relay = _UNREADABLE_RELAY
+            try:
+                _preserve_unreadable(self.path)
+            except OSError:
+                self._backup_pending = True
+                logger.warning("Could not preserve the unreadable service settings")
             logger.warning("Saved service settings could not be read")
             return
         stored = {}
@@ -643,8 +796,6 @@ class ServiceSettingsStore:
                 except ValidationError:
                     logger.warning("Ignoring a saved setting that is no longer valid: %s", key)
         self._values = _updated_values(self._values, stored, loading=True)
-        if isinstance(payload.get("tts"), dict):
-            self._tts = payload["tts"]
         developer = payload.get("developer")
         if isinstance(developer, dict) and isinstance(developer.get("traces"), bool):
             self._developer["traces"] = developer["traces"]
@@ -660,7 +811,10 @@ class ServiceSettingsStore:
                     saved = FeedPreferencesOut.model_validate({key: feeds[key]}, strict=True)
                     self._feeds.update(saved.model_dump(exclude_unset=True))
         relay = payload.get("relay")
-        if relay is not None:
+        if relay == _UNREADABLE_RELAY:
+            self._invalid_relay = _UNREADABLE_RELAY
+            self._relay_error = _UNREADABLE_SETTINGS_MESSAGE
+        elif relay is not None:
             if isinstance(relay, dict):
                 with suppress(ServiceSettingsError):
                     self._relay = _checked_relay(
@@ -674,32 +828,21 @@ class ServiceSettingsStore:
         self._checks = {
             key: dict(value) for key, value in (raw_checks or {}).items() if isinstance(value, dict)
         }
-        try:
-            if payload.get("providers") is not None:
-                taken: set[str] = set()
-                providers = []
-                for raw in payload["providers"]:
-                    provider = clean_provider(raw, taken)
-                    taken.add(provider["id"])
-                    providers.append(provider)
-                self._providers = providers
-            if payload.get("roles") is not None:
-                self._roles = clean_roles(payload["roles"])
-        except (RegistryError, TypeError, AttributeError):
-            logger.warning("Saved model providers could not be read; using the defaults")
-        try:
-            if payload.get("speechProviders") is not None:
-                taken = set()
-                speech = []
-                for raw in payload["speechProviders"]:
-                    provider = speech_registry.clean_provider(raw, taken)
-                    taken.add(provider["id"])
-                    speech.append(provider)
-                self._speech_providers = speech
-            if payload.get("speechRoles") is not None:
-                self._speech_roles = speech_registry.clean_roles(payload["speechRoles"])
-        except (speech_registry.SpeechError, TypeError, AttributeError):
-            logger.warning("Saved transcription providers could not be read; using the defaults")
+        self._providers = _saved_providers(
+            payload.get("providers"), "model", clean_provider,
+            reserved_ids=_role_provider_ids(payload.get("roles")),
+        )
+        self._roles = _saved_roles(payload.get("roles"), "model", clean_roles)
+        _clear_missing_models(self._providers, self._roles)
+        self._speech_providers = _saved_providers(
+            payload.get("speechProviders"), "transcription", speech_registry.clean_provider,
+            reserved_ids=_role_provider_ids(payload.get("speechRoles")),
+        )
+        self._speech_roles = _saved_roles(
+            payload.get("speechRoles"), "transcription", speech_registry.clean_roles,
+        )
+        _clear_missing_models(self._speech_providers, self._speech_roles)
+        self._tts = _saved_tts(payload.get("tts"))
         try:
             if payload.get("speechVocabulary") is not None:
                 self._speech_vocabulary = speech_registry.clean_vocabulary(
@@ -712,8 +855,13 @@ class ServiceSettingsStore:
         if self.path is None:
             return
         changes = changes or {}
-        if self._settings_unreadable and "_relay" not in changes:
-            raise OSError(_UNREADABLE_SETTINGS_MESSAGE)
+        if self._backup_pending:
+            # Retry transient backup errors before replacing the only copy of the original.
+            try:
+                _preserve_unreadable(self.path)
+            except OSError:
+                raise OSError("The original settings could not be backed up.") from None
+            self._backup_pending = False
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "version": self.VERSION,
@@ -731,20 +879,8 @@ class ServiceSettingsStore:
                 "_relay", self._invalid_relay if self._relay_error is not None else self._relay
             ),
         }
-        descriptor, temporary = tempfile.mkstemp(
-            prefix=".service-settings.", suffix=".json", dir=self.path.parent
-        )
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                json.dump(payload, stream, indent=2, sort_keys=True)
-                stream.flush()
-                os.fsync(stream.fileno())
-            if os.name != "nt":
-                os.chmod(temporary, 0o600)
-            os.replace(temporary, self.path)
-        except BaseException:
-            Path(temporary).unlink(missing_ok=True)
-            raise
+        content = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
+        _publish_settings_file(self.path, content)
 
     def _commit_settings(
         self, changes: dict[str, Any], *, reconnect_models: bool = True,
@@ -798,30 +934,55 @@ class ServiceSettingsStore:
                     provider["_toolProbe"] = copy.deepcopy(probe)
             return providers, copy.deepcopy(self._roles)
 
+    def _commit_provider_edits(
+        self, changes: dict[str, Any], shared: speech_registry.SharedKeys | None = None
+    ) -> list[Callable[[], None]]:
+        """Promote draft evidence together with the matching provider, after a successful write."""
+
+        pending = []
+        checks = self._checks.copy()
+        if self._draft_checks:
+            for namespace, field in (("provider", "_providers"), ("speech", "_speech_providers")):
+                previous = {p["id"] for p in getattr(self, field) or ()}
+                for provider in changes.get(field) or ():
+                    key = (
+                        speech_registry.key_for(provider, shared)[0]
+                        if namespace == "speech" else provider.get("apiKey")
+                    )
+                    fingerprint = provider_fingerprint(provider, key)
+                    provider_id = provider["id"]
+                    identity = (namespace, provider_id, fingerprint)
+                    if (
+                        namespace == "provider" and provider_id not in previous
+                        and identity not in self._draft_checks
+                    ):
+                        identity = (namespace, None, fingerprint)
+                    if saved := self._draft_checks.get(identity):
+                        checks[f"{namespace}:{provider_id}"] = saved
+                        pending.append(identity)
+        if pending:
+            changes["_checks"] = checks
+        listeners = self._commit_settings(changes)
+        for identity in pending:
+            self._draft_checks.pop(identity)
+        return listeners
+
     def _save_provider_settings(
-        self, candidates: dict[str, Any], legacy_keys: tuple[str, ...] = ()
+        self, stage: Callable[[], dict[str, Any]], legacy_keys: tuple[str, ...] = (),
     ) -> None:
-        changes = {
-            name: copy.deepcopy(value) for name, value in candidates.items() if value is not None
-        }
         with self._lock:
+            # Draft against the current settings, then publish the whole change once.
+            changes = {
+                key: copy.deepcopy(value) for key, value in stage().items() if value is not None
+            }
+            for provider in changes.get("_providers") or ():
+                # Runtime capability evidence lives solely in the fingerprinted check.
+                provider.pop("_toolProbe", None)
             if legacy_keys:
                 changes["_values"] = {
                     key: value for key, value in self._values.items() if key not in legacy_keys
                 }
-            pending = []
-            if changes.get("_providers") and self._pending_model_checks:
-                checks = self._checks.copy()
-                for provider in changes["_providers"]:
-                    fingerprint = provider_fingerprint(provider, provider.get("apiKey"))
-                    if saved := self._pending_model_checks.get(fingerprint):
-                        checks[f"provider:{provider['id']}"] = saved
-                        pending.append(fingerprint)
-                if pending:
-                    changes["_checks"] = checks
-            listeners = self._commit_settings(changes)
-            for fingerprint in pending:
-                self._pending_model_checks.pop(fingerprint, None)
+            listeners = self._commit_provider_edits(changes)
         for listener in listeners:
             listener()
 
@@ -832,14 +993,39 @@ class ServiceSettingsStore:
     ) -> None:
         """Save providers and/or roles, already checked (see model_registry)."""
 
-        if providers is not None:
-            # Runtime capability evidence lives solely in the fingerprinted check.
-            providers = [
-                {k: v for k, v in provider.items() if k != "_toolProbe"} for provider in providers
-            ]
         self._save_provider_settings(
-            {"_providers": providers, "_roles": roles}, LEGACY_KEYS if providers is not None else ()
+            lambda: {"_providers": providers, "_roles": roles},
+            LEGACY_KEYS if providers is not None else (),
         )
+
+    def mutate_model_providers(
+        self,
+        mutate: Callable[[list[dict[str, Any]], dict[str, dict[str, Any]]], None],
+        *,
+        fallback_providers: list[dict[str, Any]],
+        fallback_roles: dict[str, dict[str, Any]],
+    ) -> None:
+        """Apply the requested edit to the latest model providers and explicit jobs."""
+
+        def stage() -> dict[str, Any]:
+            providers = copy.deepcopy(
+                fallback_providers if self._providers is None else self._providers
+            )
+            defaults = (
+                fallback_roles if self._providers is None
+                else model_registry.default_roles(providers)
+            )
+            saved = self._roles or {}
+            # A following job stays implicit until someone explicitly selects it.
+            roles = {
+                role.id: dict(saved.get(role.id, defaults[role.id]))
+                for role in model_registry.ROLES
+                if not role.follows or role.id in saved
+            }
+            mutate(providers, roles)
+            return {"_providers": providers, "_roles": roles}
+
+        self._save_provider_settings(stage, LEGACY_KEYS)
 
     def speech(self) -> tuple[list[dict[str, Any]] | None, dict[str, dict[str, Any]] | None]:
         """Saved transcription providers and jobs, or None for each not saved yet."""
@@ -869,22 +1055,56 @@ class ServiceSettingsStore:
                 copy.deepcopy(self._speech_vocabulary),
             )
 
-    def save_speech(
+    def _commit_speech(
         self,
-        providers: list[dict[str, Any]] | None = None,
-        roles: dict[str, dict[str, Any]] | None = None,
+        providers: list[dict[str, Any]],
+        roles: dict[str, dict[str, Any]],
         vocabulary: list[str] | None = None,
-    ) -> None:
-        """Save transcription providers, jobs and/or vocabulary (see speech_registry)."""
+        *,
+        shared: speech_registry.SharedKeys | None = None,
+    ) -> list[Callable[[], None]]:
+        """Persist a complete provider and job snapshot while holding the settings lock."""
 
-        self._save_provider_settings(
-            {
-                "_speech_providers": providers,
-                "_speech_roles": roles,
-                "_speech_vocabulary": vocabulary,
-            },
-            speech_registry.LEGACY_KEYS if providers is not None else (),
+        updates: dict[str, Any] = {"_speech_providers": providers, "_speech_roles": roles}
+        if vocabulary is not None:
+            updates["_speech_vocabulary"] = copy.deepcopy(vocabulary)
+        updates["_values"] = {
+            key: value for key, value in self._values.items()
+            if key not in speech_registry.LEGACY_KEYS
+        }
+        return self._commit_provider_edits(updates, shared)
+
+    def _speech_draft(
+        self,
+        fallback_providers: list[dict[str, Any]],
+        fallback_roles: dict[str, dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+        """Stage the latest snapshot under lock, including an explicitly empty provider list."""
+
+        return (
+            copy.deepcopy(
+                fallback_providers if self._speech_providers is None else self._speech_providers
+            ),
+            copy.deepcopy(fallback_roles if self._speech_roles is None else self._speech_roles),
         )
+
+    def mutate_speech_providers(
+        self,
+        mutate: Callable[[list[dict[str, Any]]], None],
+        *,
+        fallback_providers: list[dict[str, Any]],
+        fallback_roles: dict[str, dict[str, Any]],
+        shared: speech_registry.SharedKeys | None = None,
+    ) -> None:
+        """Apply one edit to the latest providers and prune removed model references atomically."""
+
+        with self._lock:
+            providers, roles = self._speech_draft(fallback_providers, fallback_roles)
+            mutate(providers)
+            _clear_missing_models(providers, roles)
+            listeners = self._commit_speech(providers, roles, shared=shared)
+        for listener in listeners:
+            listener()
 
     def save_speech_roles(
         self,
@@ -900,23 +1120,16 @@ class ServiceSettingsStore:
         deleted provider.
         """
 
+        if not changes:
+            # Saving vocabulary alone keeps environment providers and credentials out of the file.
+            if vocabulary is not None:
+                self._save_provider_settings(lambda: {"_speech_vocabulary": vocabulary})
+            return
         with self._lock:
-            from_env = self._speech_providers is None
-            current_providers = (
-                copy.deepcopy(fallback_providers)
-                if from_env
-                else copy.deepcopy(self._speech_providers)
+            current_providers, current_roles = self._speech_draft(
+                fallback_providers, fallback_roles
             )
-            current_roles = (
-                copy.deepcopy(fallback_roles)
-                if self._speech_roles is None
-                else copy.deepcopy(self._speech_roles)
-            )
-            refs = {
-                speech_registry.model_ref(p, m)
-                for p in current_providers
-                for m in p["models"]
-            }
+            refs = _model_refs(current_providers)
             merged_changes: dict[str, dict[str, Any]] = {}
             for role_id, choice in changes.items():
                 if choice["model"] is not None and choice["model"] not in refs:
@@ -932,19 +1145,7 @@ class ServiceSettingsStore:
                     updated["check_again"] = previous
                 merged_changes[role_id] = updated
             merged_roles = {**current_roles, **merged_changes}
-            commit_changes: dict[str, Any] = {
-                "_speech_providers": current_providers,
-                "_speech_roles": merged_roles,
-            }
-            if vocabulary is not None:
-                commit_changes["_speech_vocabulary"] = copy.deepcopy(vocabulary)
-            if from_env:
-                commit_changes["_values"] = {
-                    key: value
-                    for key, value in self._values.items()
-                    if key not in speech_registry.LEGACY_KEYS
-                }
-            listeners = self._commit_settings(commit_changes)
+            listeners = self._commit_speech(current_providers, merged_roles, vocabulary)
         for listener in listeners:
             listener()
 
@@ -957,7 +1158,14 @@ class ServiceSettingsStore:
     def save_tts(self, config: dict[str, Any]) -> None:
         """Save read-aloud settings, already checked (see tts_service)."""
 
-        self._save_provider_settings({"_tts": config})
+        self._save_provider_settings(lambda: {"_tts": config})
+
+    def mutate_tts_providers(
+        self, mutate: Callable[[dict[str, Any] | None], dict[str, Any]]
+    ) -> None:
+        """Stage a read-aloud edit on the current providers and jobs under the store lock."""
+
+        self._save_provider_settings(lambda: {"_tts": mutate(copy.deepcopy(self._tts))})
 
     def relay(self) -> dict[str, str | None] | None:
         """The relay settings for the local gateway controller."""
@@ -998,7 +1206,6 @@ class ServiceSettingsStore:
                     "_relay": candidate,
                     "_relay_error": None,
                     "_invalid_relay": None,
-                    "_settings_unreadable": False,
                 }
             )
         for listener in listeners:
@@ -1051,37 +1258,63 @@ class ServiceSettingsStore:
         return candidate.copy()
 
     def remember_model_probe(self, result: dict[str, Any]) -> None:
-        """Bind an unsaved draft's check to its exact settings until Save."""
+        """Bind a check made before provider creation to the next matching new provider."""
         with self._lock:
-            self._pending_model_checks[result["fingerprint"]] = {
-                **copy.deepcopy(result), "checkedAt": _now(),
-            }
+            self._remember_draft(("provider", None, result["fingerprint"]), result)
+
+    def _remember_draft(self, identity: tuple[str, str | None, str], entry: dict[str, Any]) -> None:
+        # Bound abandoned tests independently of how many drafts a client tries.
+        self._draft_checks.pop(identity, None)
+        self._draft_checks[identity] = {**copy.deepcopy(entry), "checkedAt": _now()}
+        if len(self._draft_checks) > 128:
+            del self._draft_checks[next(iter(self._draft_checks))]
+
+    def _save_check(
+        self, key: str, entry: dict[str, Any], check: str = "connection test",
+    ) -> bool:
+        """Publish a single check under the lock before making it visible to readers."""
+        checks = self._checks.copy()
+        checks[key] = entry
+        try:
+            self._write({"_checks": checks})
+        except OSError:
+            logger.warning("The result of a %s could not be saved", check, exc_info=True)
+            return False
+        self._checks = checks
+        return True
 
     def record_provider_check(
         self,
         namespace: Literal["provider", "speech", "tts"],
         provider_id: str,
         entry: dict[str, Any],
+        *,
+        current: Callable[[], str | None] | None = None,
     ) -> None:
+        """Recheck the current connection and publish its evidence in one critical section."""
         with self._lock:
+            fingerprint = entry["fingerprint"]
             key = f"{namespace}:{provider_id}"
+            identity = (namespace, provider_id, fingerprint)
+            matches = current is None or current() == fingerprint
+            if namespace == "tts" and not matches:
+                return
             previous = self._checks.get(key, {})
-            if (
-                namespace == "provider" and "toolProbe" not in entry
-                and previous.get("fingerprint") == entry.get("fingerprint")
-                and "toolProbe" in previous
-            ):
+            if previous.get("fingerprint") != fingerprint:
+                previous = self._draft_checks.get(identity, {})
+            if namespace == "provider" and "toolProbe" not in entry and "toolProbe" in previous:
                 entry = {**entry, "toolProbe": previous["toolProbe"]}
-            self._checks[key] = {**entry, "checkedAt": _now()}
+            if not matches:
+                self._remember_draft(identity, entry)
+                return
+            check = "voice sample" if namespace == "tts" else "connection test"
+            if not self._save_check(key, {**entry, "checkedAt": _now()}, check):
+                return
+            self._draft_checks.pop(identity, None)
             refresh = (
                 namespace == "provider" and previous.get("toolProbe") != entry.get("toolProbe")
             )
             listeners = list(self._model_listeners) if refresh else []
-            try:
-                self._write()
-            except OSError:
-                check = "voice sample" if namespace == "tts" else "connection test"
-                logger.warning("The result of a %s could not be saved", check, exc_info=True)
         for listener in listeners:
             listener()
 
@@ -1094,6 +1327,8 @@ class ServiceSettingsStore:
             entry = self._checks.get(f"{namespace}:{provider_id}")
             if entry and entry.get("fingerprint") == fingerprint:
                 result = {key: entry[key] for key in ("ok", "message", "warning", "checkedAt")}
+                if namespace == "speech" and isinstance(entry.get("models"), list):
+                    result["models"] = copy.deepcopy(entry["models"])
                 if namespace == "provider" and isinstance(entry.get("toolProbe"), dict):
                     result["toolProbe"] = copy.deepcopy(entry["toolProbe"])
                 return result
@@ -1120,7 +1355,8 @@ class ServiceSettingsStore:
         return unsubscribe
 
     def record_check(
-        self, service: Service, settings: Settings, result: CheckResult
+        self, service: Service, settings: Settings, result: CheckResult, *,
+        base: Settings | None = None,
     ) -> dict[str, Any]:
         entry = {
             "ok": result.ok,
@@ -1130,11 +1366,10 @@ class ServiceSettingsStore:
             "fingerprint": fingerprint(service, settings),
         }
         with self._lock:
-            self._checks[service.id] = entry
-            try:
-                self._write()
-            except OSError:
-                logger.warning("The result of a connection test could not be saved", exc_info=True)
+            # A draft or a late result belongs only to the request that tested it.
+            if base is not None and entry["fingerprint"] != fingerprint(service, self.apply(base)):
+                return entry
+            self._save_check(service.id, entry)
         return entry
 
     def last_check(self, service: Service, settings: Settings) -> dict[str, Any] | None:

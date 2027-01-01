@@ -54,20 +54,19 @@ const surface = new URLSearchParams(window.location.search).get("surface");
 const opened = performance.now();
 log.info("startup", `${surface ?? "main"} window opened`);
 
-void initializePersistentStorage().then(() => {
+void initializePersistentStorage().then(async () => {
   applyTheme(resolveTheme(readThemePreference()));
   applyTypography();
-  return ensureBackendReady();
-})
-  .then(() => {
-    log.info("startup", `${surface ?? "main"} window connected after ${Math.round(performance.now() - opened)} ms`);
-    root.render(
-      <StrictMode>
-        {surface === "dictation" ? <DictationWindowApp /> : surface === "capture" ? <CaptureWindowApp /> : <App />}
-      </StrictMode>,
-    );
-  })
-  .catch((reason: unknown) => {
-    log.error("startup", `${surface ?? "main"} window could not connect: ${describeError(reason)}`);
-    root.render(<StartupError reason={reason instanceof Error ? reason.message : String(reason)} />);
-  });
+  if (surface === "dictation") {
+    // Shortcut delivery and microphone release are local even on a cold boot.
+    root.render(<StrictMode><DictationWindowApp /></StrictMode>);
+    void ensureBackendReady().catch(() => undefined);
+    return;
+  }
+  await ensureBackendReady();
+  log.info("startup", `${surface ?? "main"} window connected after ${Math.round(performance.now() - opened)} ms`);
+  root.render(<StrictMode>{surface === "capture" ? <CaptureWindowApp /> : <App />}</StrictMode>);
+}).catch((reason: unknown) => {
+  log.error("startup", `${surface ?? "main"} window could not connect: ${describeError(reason)}`);
+  root.render(<StartupError reason={reason instanceof Error ? reason.message : String(reason)} />);
+});

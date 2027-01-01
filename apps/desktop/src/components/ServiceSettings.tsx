@@ -1,9 +1,9 @@
 import type { ServiceField, ServiceSettings as Service, ServiceSettingValue, ServiceTestResult } from "@gunther/contracts";
 import { AudioLines, Check, ChevronRight, CircleAlert, FileText, Globe, Plug, TriangleAlert } from "lucide-react";
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { knowledgeApi } from "../api";
-import { SecretField, ServiceStatusBadge } from "./SettingsFields";
-import { announceModelsChanged, MODELS_CHANGED_EVENT } from "../models/askModel";
+import { SecretField, ServiceStatusBadge, useSaveGuard } from "./SettingsFields";
+import { announceModelsChanged, confirmDiscardSettingsDrafts, MODELS_CHANGED_EVENT } from "../models/askModel";
 
 type Draft = Record<string, ServiceSettingValue>;
 type Values = Record<string, ServiceSettingValue>;
@@ -122,8 +122,13 @@ function ServiceEditor({ service, persisted, onSaved, onNotify }: {
 }) {
   const baseId = useId();
   const [draft, setDraft] = useState<Draft>({});
+  const [secretResets, setSecretResets] = useState<Record<string, number>>({});
+  const latestDraft = useRef<Draft | null>(draft);
+  const editRevision = useRef(0);
+  const testSeq = useRef(0);
   const [showProblems, setShowProblems] = useState(false);
-  const [saving, setSaving] = useState(false);
+  const [submission, setSubmission] = useState<Draft | null>(null);
+  const saving = submission !== null;
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState<ServiceTestResult | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -133,9 +138,30 @@ function ServiceEditor({ service, persisted, onSaved, onNotify }: {
   const changed = Object.keys(draft).length > 0;
   const invalid = Object.keys(problems).length > 0;
 
-  const change = (field: ServiceField, next: ServiceSettingValue | undefined) => {
+  const unsaved = Object.keys(draft).some((key) => submission?.[key] !== draft[key]);
+  const reportFailure = useSaveGuard(
+    unsaved ? `Discard unsaved changes to ${service.title}?` : null,
+    saving ? `${service.title} changes are still saving.` : null,
+    onNotify, setError, editRevision,
+  );
+
+  useLayoutEffect(() => {
+    latestDraft.current = draft;
+    return () => { latestDraft.current = null; };
+  }, [draft]);
+
+  useEffect(() => () => { testSeq.current++; }, []);
+
+  const invalidateTest = () => {
+    testSeq.current++;
+    setTesting(false);
     setResult(null);
     setError(null);
+  };
+
+  const change = (field: ServiceField, next: ServiceSettingValue | undefined) => {
+    editRevision.current += 1;
+    invalidateTest();
     setDraft((current) => {
       const updated = { ...current };
       const incoming: Draft = field.kind === "select" && typeof next === "string"
@@ -144,8 +170,8 @@ function ServiceEditor({ service, persisted, onSaved, onNotify }: {
       if (next === undefined) delete updated[field.key];
       for (const [key, value] of Object.entries(incoming)) {
         const original = service.fields.find((item) => item.key === key);
-        // Back to what is in use: nothing to save for this field.
-        if (original && original.kind !== "secret" && original.value === value) delete updated[key];
+        // A return to the previous value during Save is an edit to the submitted value.
+        if (original && original.kind !== "secret" && original.value === value && !(submission && key in submission)) delete updated[key];
         else updated[key] = value;
       }
       return updated;
@@ -153,44 +179,62 @@ function ServiceEditor({ service, persisted, onSaved, onNotify }: {
   };
 
   const test = async (payload: Draft = draft) => {
+    const seq = ++testSeq.current;
     setTesting(true);
     setError(null);
     try {
       const tested = await knowledgeApi.testServiceSettings(service.id, payload);
+      if (seq !== testSeq.current) return;
       setResult(tested);
       if (Object.keys(payload).length === 0) onSaved(tested.service);
     } catch (reason) {
-      setError(message(reason, "The connection could not be tested."));
+      if (seq === testSeq.current) setError(message(reason, "The connection could not be tested."));
     } finally {
-      setTesting(false);
+      if (seq === testSeq.current) setTesting(false);
     }
   };
 
-  const save = async () => {
-    setShowProblems(true);
-    if (invalid || !changed) return;
-    setSaving(true);
-    setError(null);
-    try {
-      const saved = await knowledgeApi.saveServiceSettings(service.id, draft);
-      setDraft({});
-      setShowProblems(false);
-      onSaved(saved);
-      onNotify(`${service.title} saved.${persisted ? "" : " It lasts until the service restarts."}`);
-      // Check what was just saved, so the status says whether it works.
-      if (service.canTest && saved.status.state !== "not_configured" && saved.status.state !== "off") void test({});
-    } catch (reason) {
-      setError(message(reason, `${service.title} could not be saved.`));
-    } finally {
-      setSaving(false);
-    }
+  const resetDraft = (remaining: Draft) => {
+    editRevision.current += 1;
+    setDraft(remaining);
+    // A saved hint can stay the same after replacement. Mask only secrets
+    // whose edit session ended, leaving any newer replacements in place.
+    setSecretResets((previous) => {
+      const next = { ...previous };
+      for (const field of service.fields) {
+        if (field.kind === "secret" && !(field.key in remaining)) next[field.key] = (next[field.key] ?? 0) + 1;
+      }
+      return next;
+    });
+    setShowProblems(false);
   };
 
   const discard = () => {
-    setDraft({});
-    setShowProblems(false);
-    setError(null);
-    setResult(null);
+    invalidateTest();
+    resetDraft({});
+  };
+
+  const save = async () => {
+    invalidateTest();
+    setShowProblems(true);
+    if (saving || invalid || !changed) return;
+    const submitted = { ...draft };
+    setSubmission(submitted);
+    try {
+      const saved = await knowledgeApi.saveServiceSettings(service.id, submitted);
+      onSaved(saved);
+      onNotify(`${service.title} saved.${persisted ? "" : " It lasts until the service restarts."}`);
+      if (!latestDraft.current) return;
+      const remaining = Object.fromEntries(Object.entries(latestDraft.current)
+        .filter(([key, value]) => submitted[key] !== value));
+      resetDraft(remaining);
+      if (Object.keys(remaining).length === 0 && service.canTest
+        && saved.status.state !== "not_configured" && saved.status.state !== "off") void test({});
+    } catch (reason) {
+      reportFailure(message(reason, `${service.title} could not be saved.`));
+    } finally {
+      if (latestDraft.current) setSubmission(null);
+    }
   };
 
   const outcome = error
@@ -217,7 +261,7 @@ function ServiceEditor({ service, persisted, onSaved, onNotify }: {
             {field.source === "environment" && !(field.key in draft) && <span className="service-source" title={`Set as ${field.envVar} in the backend’s environment or .env file. Saving here takes its place.`}>from .env</span>}
           </label>
           <div className="service-control">
-            <FieldControl field={field} value={values[field.key] ?? null} draftValue={draft[field.key]} onChange={(next) => change(field, next)} inputId={inputId} describedBy={helpId} invalid={Boolean(problem)} />
+            <FieldControl key={field.kind === "secret" ? `${field.key}-${secretResets[field.key] ?? 0}` : field.key} field={field} value={values[field.key] ?? null} draftValue={draft[field.key]} onChange={(next) => change(field, next)} inputId={inputId} describedBy={helpId} invalid={Boolean(problem)} />
             <small id={helpId} className={problem ? "is-problem" : ""}>{problem ?? help}</small>
           </div>
         </div>;
@@ -249,27 +293,35 @@ export function ServiceSettings({ onNotify, only, heading }: {
   const [problem, setProblem] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
 
+  const loadSeq = useRef(0);
   useEffect(() => {
-    let active = true;
-    const load = () => void knowledgeApi.serviceSettings().then((list) => {
-      if (!active) return;
-      setServices(list.services);
-      setPersisted(list.persisted);
-    }).catch((reason) => {
-      if (active) setProblem(message(reason, "Service settings could not be loaded."));
-    });
-    load();
+    const load = async () => {
+      const seq = ++loadSeq.current;
+      try {
+        const list = await knowledgeApi.serviceSettings();
+        if (seq !== loadSeq.current) return;
+        setServices(list.services);
+        setPersisted(list.persisted);
+        setProblem(null);
+      } catch (reason) {
+        if (seq === loadSeq.current) setProblem(message(reason, "Service settings could not be loaded."));
+      }
+    };
+    void load();
     // Summaries follow the Analysis model: their status changes with Models.
     window.addEventListener(MODELS_CHANGED_EVENT, load);
-    return () => { active = false; window.removeEventListener(MODELS_CHANGED_EVENT, load); };
+    return () => {
+      loadSeq.current++;
+      window.removeEventListener(MODELS_CHANGED_EVENT, load);
+    };
   }, []);
 
-  const replace = (next: Service) => setServices((current) => current?.map((service) => service.id === next.id ? next : service) ?? null);
   // Refresh every service after a save, and tell Ask (its Web switch follows the key).
   const saved = (next: Service) => {
-    replace(next);
+    // A read started before this save or check knows an older service state.
+    loadSeq.current++;
+    setServices((current) => current?.map((service) => service.id === next.id ? next : service) ?? null);
     announceModelsChanged();
-    void knowledgeApi.serviceSettings().then((list) => setServices(list.services)).catch(() => undefined);
   };
 
   return <section className="service-settings" aria-labelledby="service-settings-heading">
@@ -284,7 +336,9 @@ export function ServiceSettings({ onNotify, only, heading }: {
         const expanded = open === service.id;
         const panelId = `service-panel-${service.id}`;
         return <li key={service.id} className={`service-item ${expanded ? "is-open" : ""}`}>
-          <button type="button" className="service-summary" aria-expanded={expanded} aria-controls={panelId} onClick={() => setOpen(expanded ? null : service.id)}>
+          <button type="button" className="service-summary" aria-expanded={expanded} aria-controls={panelId} onClick={() => {
+            if (open === null || confirmDiscardSettingsDrafts()) setOpen(expanded ? null : service.id);
+          }}>
             <span className="service-icon" aria-hidden="true">{SERVICE_ICONS[service.id] ?? <Plug size={15} />}</span>
             <span className="service-heading"><strong>{service.title}</strong><small>{service.status.summary}</small></span>
             <ServiceStatusBadge status={service.status} />

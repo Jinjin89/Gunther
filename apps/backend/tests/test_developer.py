@@ -1,5 +1,6 @@
 import json
 import logging
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fake_models import FakeProvider, agent_replies
@@ -7,6 +8,8 @@ from test_agent import SIDECAR, app_for, ready_session
 
 from evals.sse import ask_turn
 from gunther import trace
+from gunther.database import session_scope
+from gunther.models import ProcessingJob, utc_now
 
 
 def ask(client, session_id: str, question: str = "What marks T cells?") -> dict:
@@ -27,9 +30,10 @@ def test_answers_keep_how_they_were_made_only_while_asked(tmp_path: Path) -> Non
     )
     with app_for(tmp_path, fake) as client:
         session_id = ready_session(client)
-        assert client.get("/api/settings/developer", headers=SIDECAR).json() == {"traces": False}
+        settings = "/api/settings/developer"
+        assert client.get(settings, headers=SIDECAR).json() == {"traces": False, "traceCount": 0}
         turned_on = client.put("/api/settings/developer", headers=SIDECAR, json={"traces": True})
-        assert turned_on.json() == {"traces": True}
+        assert turned_on.json() == {"traces": True, "traceCount": 0}
         first = ask(client, session_id)
         found = client.get(
             f"/api/sessions/{session_id}/messages/{first['id']}/trace", headers=SIDECAR
@@ -37,11 +41,21 @@ def test_answers_keep_how_they_were_made_only_while_asked(tmp_path: Path) -> Non
         # Another conversation cannot read it.
         other = client.get(f"/api/sessions/elsewhere/messages/{first['id']}/trace", headers=SIDECAR)
 
-        client.put("/api/settings/developer", headers=SIDECAR, json={"traces": False})
+        assert client.get(settings, headers=SIDECAR).json()["traceCount"] == 1
+        turned_off = client.put(settings, headers=SIDECAR, json={"traces": False})
+        assert turned_off.json() == {"traces": False, "traceCount": 1}
         second = ask(client, session_id, "And CD4?")
         missing = client.get(
             f"/api/sessions/{session_id}/messages/{second['id']}/trace", headers=SIDECAR
         )
+        assert client.delete("/api/developer/traces", headers=SIDECAR).json() == {
+            "deleted": 1, "traceCount": 0,
+        }
+        assert client.get(settings, headers=SIDECAR).json()["traceCount"] == 0
+        assert client.delete("/api/developer/traces", headers=SIDECAR).json()["deleted"] == 0
+        assert client.get(
+            f"/api/sessions/{session_id}/messages/{first['id']}/trace", headers=SIDECAR
+        ).status_code == 404
     assert found.status_code == 200 and other.status_code == 404
     assert missing.status_code == 404 and "Settings → Developer" in missing.json()["detail"]
     kept = found.json()
@@ -57,6 +71,82 @@ def test_answers_keep_how_they_were_made_only_while_asked(tmp_path: Path) -> Non
     assert (lookup["tool"], lookup["query"], lookup["found"]) == ("search_library", "CD3D", 1)
     assert first["context"]["checked"] and first["citations"][0]["sourceTitle"] == "Markers"
     assert first["content"] == "CD3D marks T cells [1]."
+
+
+def test_job_filter_precedes_limit_and_counts_the_whole_queue(tmp_path: Path) -> None:
+    with app_for(tmp_path, FakeProvider("unused")) as client:
+        library = client.post(
+            "/api/knowledge-bases", headers=SIDECAR,
+            json={"title": "Cells", "question": "How do cells divide?", "description": "Division"},
+        ).raise_for_status().json()["id"]
+        now = utc_now()
+        with session_scope(client.app.state.knowledge_service.sessions) as session:
+            for index in range(56):
+                job_id = f"job-{index:02d}"
+                session.add(ProcessingJob(
+                    id=job_id, dedupe_key=job_id, knowledge_base_id=library,
+                    kind="library_overview", state="failed" if index == 0 else "done",
+                    updated_at=now - timedelta(days=1) if index == 0 else now,
+                ))
+        path = "/api/developer/jobs"
+        counts = {"all": 56, "queued": 0, "running": 0, "failed": 1, "done": 55}
+        page = client.get(path, headers=SIDECAR).raise_for_status().json()
+        assert page["counts"] == counts and len(page["jobs"]) == 50
+        assert [row["id"] for row in page["jobs"]] == [f"job-{i:02d}" for i in range(55, 5, -1)]
+        failed = client.get(f"{path}?state=failed", headers=SIDECAR).raise_for_status().json()
+        assert failed["counts"] == counts
+        assert [row["id"] for row in failed["jobs"]] == ["job-00"]
+        done = client.get(f"{path}?state=done&limit=2", headers=SIDECAR).json()
+        assert done["counts"] == counts and done["jobs"] == page["jobs"][:2]
+        assert client.get(f"{path}?state=running", headers=SIDECAR).json()["jobs"] == []
+        assert client.get(f"{path}?state=unrecognized", headers=SIDECAR).status_code == 422
+        # Workers also write "completed", preserved on the row for older clients.
+        with session_scope(client.app.state.knowledge_service.sessions) as session:
+            session.get(ProcessingJob, "job-55").state = "completed"
+        done = client.get(f"{path}?state=done&limit=1", headers=SIDECAR).json()
+        assert done["counts"] == counts and done["jobs"][0]["state"] == "completed"
+
+
+def test_only_failed_jobs_are_retried_and_diagnostics_hide_private_data(tmp_path: Path) -> None:
+    with app_for(tmp_path, FakeProvider("unused")) as client:
+        ready_session(client)
+        jobs = "/api/developer/jobs"
+        job = client.get(jobs, headers=SIDECAR).json()["jobs"][0]
+        retry = f"{jobs}/{job['id']}/retry"
+        assert client.post(f"{jobs}/missing/retry", headers=SIDECAR).status_code == 404
+        assert client.post(retry, headers=SIDECAR).status_code == 409
+        private = "private-source-text-and-credentials"
+        sessions = client.app.state.knowledge_service.sessions
+        with session_scope(sessions) as session:
+            row = session.get(ProcessingJob, job["id"])
+            row.state = "failed"
+            row.error = private
+            row.attempts = 3
+            row.available_at = row.lease_until = utc_now() + timedelta(days=1)
+            row.lease_token = private
+        logger = logging.getLogger("gunther.processing")
+        for index in range(31):
+            logger.warning("%d %s", index, private)
+        logging.getLogger(f"gunther.{private}").error("Bearer %s", private)
+        details = client.get("/api/developer/diagnostics", headers=SIDECAR).raise_for_status()
+        assert private not in details.text and job["sourceTitle"] not in details.text
+        snapshot = details.json()
+        assert snapshot["failedJobs"] == 1
+        assert datetime.fromisoformat(snapshot["generatedAt"]).tzinfo == UTC
+        assert snapshot["storageRoot"] == str(tmp_path) == snapshot["configRoot"]
+        assert snapshot["gatewayPhase"] == "disabled" and snapshot["proxyRoute"] == "direct"
+        assert len(snapshot["recentWarnings"]) == 30
+        assert snapshot["recentWarnings"][0]["level"] == "error"
+        result = client.post(retry, headers=SIDECAR).raise_for_status().json()
+        assert result == client.get(jobs, headers=SIDECAR).json()["jobs"][0]
+        assert result["state"] == "queued" and result["attempts"] == 0 and result["error"] is None
+        assert result["updatedAt"] > job["updatedAt"]
+        assert client.post(retry, headers=SIDECAR).status_code == 409
+        with session_scope(sessions) as session:
+            retried = session.get(ProcessingJob, job["id"])
+            assert retried.lease_token is None and retried.lease_until is None
+            assert retried.available_at <= utc_now()
+        assert client.get("/api/developer/diagnostics", headers=SIDECAR).json()["failedJobs"] == 0
 
 
 def test_trace_text_is_clipped_and_nothing_is_kept_without_a_trace() -> None:

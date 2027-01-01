@@ -442,6 +442,10 @@ export interface StorageStatus {
   problem: string | null;
   lastSyncedAt: string | null;
   lastError: string | null;
+  usedBytes?: number | null;
+  quotaBytes?: number | null;
+  trashRetentionDays?: number | null;
+  lastBackupAt?: string | null;
 }
 
 /** A level a model can do, named its own way ("High", or "On" where thinking only switches). */
@@ -558,6 +562,8 @@ export interface ProviderProbe {
 }
 
 export interface ProviderTestResult extends ServiceCheck {
+  /** Tool round trips keyed by model ID, separate from the model directory. */
+  models?: Record<string, ProviderProbe>;
   wireApi?: ResolvedWireApi;
   probedApi?: ResolvedWireApi | null;
   nativeTools?: boolean;
@@ -568,28 +574,52 @@ export interface ProviderTestResult extends ServiceCheck {
   overview?: ModelsOverview;
 }
 
-export type SpeechKind = "sensevoice" | "qwen" | "openai" | "compatible";
+export type SpeechKind = "sensevoice" | "deepseek" | "qwen" | "glm" | "openai" | "compatible";
+
+export interface SharedKeySource {
+  area: "models" | "transcription" | "read_aloud";
+  providerId: string;
+  providerName: string;
+}
+
+export type SpeechHintMode = "none" | "prompt" | "context" | "hotwords";
 
 export interface SpeechModel {
   id: string;
   ref: string;
   label: string;
+  acceptsHints?: boolean;
+  acceptsLanguage?: boolean;
+  supportsUpload?: boolean;
+  supportsRecheck?: boolean;
+  supportsLive?: boolean;
+  hintMode?: SpeechHintMode;
+  maxClipMs?: number;
+  maxUploadBytes?: number;
+  defaultLanguages?: string[];
+  audioProblem?: string | null;
 }
 
 export interface SpeechProvider {
   id: string;
+  /** Single-model endpoints allow edits to the display name only. */
+  allowsCustomModels: boolean;
+  acceptsApiKey: boolean;
   name: string;
   kind: SpeechKind;
   baseUrl: string;
+  sharedFrom?: SharedKeySource | null;
   keySet: boolean;
   keyHint: string | null;
-  keySource: "saved" | "environment";
-  /** No key of its own: the one saved for the same company under Models is used. */
+  keySource: "saved" | "environment" | "none";
+  /** Uses a key saved for the same provider and server origin. */
   keyShared: boolean;
   keyOptional: boolean;
   note: string;
   models: SpeechModel[];
-  status: ProviderStatus;
+  status: ProviderStatus & {
+    check: (SpeechTestResult & { checkedAt: string }) | null;
+  };
 }
 
 /** A job: which transcription model does it, and whether it works live. */
@@ -604,6 +634,7 @@ export interface SpeechRole {
   problem: string | null;
   /** Recording only: the "Check each minute again" switch. */
   checkAgain?: boolean;
+  disabled?: boolean;
 }
 
 export interface SpeechPreset {
@@ -628,6 +659,14 @@ export interface SpeechOverview {
   vocabulary?: string[];
 }
 
+export interface SpeechRoleInput {
+  model: string | null;
+  disabled?: boolean;
+  stream?: boolean;
+  language?: string;
+  check_again?: boolean;
+}
+
 export interface SpeechProviderInput {
   kind?: SpeechKind;
   name?: string;
@@ -637,8 +676,16 @@ export interface SpeechProviderInput {
   models?: (string | { id: string; label?: string })[];
 }
 
+export interface SpeechModelCheck {
+  id: string;
+  ok: boolean;
+  message: string;
+  warning?: string | null;
+}
+
 export interface SpeechTestResult extends ServiceCheck {
   overview?: SpeechOverview;
+  models?: SpeechModelCheck[];
 }
 
 /** One option only a voice supplier has (voice, language, tone...). */
@@ -671,9 +718,11 @@ export interface TtsProvider {
   name: string;
   kind: string;
   baseUrl: string;
+  keySource?: "saved" | "environment" | "none";
+  sharedFrom?: SharedKeySource | null;
   keySet: boolean;
   keyHint: string | null;
-  /** No key of its own: the one saved for the same company under Models is used. */
+  /** Uses a key from a provider with the same server origin. */
   keyShared: boolean;
   keyOptional: boolean;
   readsStructure: boolean;
@@ -724,6 +773,8 @@ export interface TtsRoleInput {
 
 /** A short line spoken with the values on screen: a provider being edited, or the Answers job. */
 export interface TtsSampleInput {
+  /** Include the staged model list when previewing an unsaved configuration. */
+  models?: (string | { id: string; label?: string })[];
   providerId?: string;
   baseUrl?: string;
   apiKey?: string;
@@ -735,6 +786,7 @@ export interface TtsSampleInput {
 export interface DeveloperSettings {
   /** Each answer keeps how it was made, available through Trace. */
   traces: boolean;
+  traceCount?: number;
 }
 
 /**
@@ -763,6 +815,30 @@ export interface LogLine {
   level: "info" | "warning" | "error" | "critical" | string;
   logger: string;
   message: string;
+}
+
+export interface ClearTracesResult {
+  deleted: number;
+  traceCount: number;
+}
+
+export interface RedactedSettingsExport {
+  exportedAt: string;
+  version: number;
+  settings: Record<string, unknown>;
+}
+
+export interface DeveloperDiagnostics {
+  generatedAt: string;
+  platform: string;
+  storageRoot: string | null;
+  configRoot: string | null;
+  semanticMode: string;
+  ocrProvider: string;
+  gatewayPhase: string;
+  proxyRoute: string;
+  failedJobs: number;
+  recentWarnings: LogLine[];
 }
 
 export interface BackgroundJob {

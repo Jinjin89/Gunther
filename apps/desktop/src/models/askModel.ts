@@ -7,10 +7,55 @@ import { knowledgeApi } from "../api";
 /** Opens Settings from anywhere. */
 export const OPEN_SETTINGS_EVENT = "gunther:open-settings";
 /** The model and effort this device last chose for Ask; new conversations start from it. */
-const ASK_CHOICE_STORAGE_KEY = "gunther.askModel";
+const ASK_CHOICE_STORAGE_KEY = "gunther:ask-model";
+const LEGACY_CHOICE_KEY = "gunther.askModel";
 const ASK_CHOICE_EVENT = "gunther:ask-model";
 /** Providers or jobs changed in Settings: model menus and statuses reload. */
 export const MODELS_CHANGED_EVENT = "gunther:models-changed";
+
+export type SettingsDirtyGuardResult =
+  | string
+  | { message: string; saving?: boolean; revision?: number }
+  | null;
+export type SettingsDirtyGuard = () => SettingsDirtyGuardResult;
+
+const dirtyGuards = new Set<SettingsDirtyGuard>();
+let guardRevision = 0;
+
+export function registerSettingsDirtyGuard(guard: SettingsDirtyGuard): () => void {
+  const registered = () => guard();
+  dirtyGuards.add(registered);
+  guardRevision += 1;
+  return () => {
+    if (dirtyGuards.delete(registered)) guardRevision += 1;
+  };
+}
+
+function activeGuardResults() {
+  return Array.from(dirtyGuards, (guard) => guard()).filter((result) => result !== null);
+}
+
+/** Detect form replacement and changes from buttons that do not dispatch a DOM change. */
+export function snapshotSettingsGuardState(): string {
+  const states = activeGuardResults().map((result) =>
+    JSON.stringify(typeof result === "string" ? result : [result.message, result.saving, result.revision]),
+  );
+  return [guardRevision, ...states.sort()].join("\n");
+}
+
+export function confirmDiscardSettingsDrafts(): boolean {
+  const prompts = new Set<string>();
+  let saving = false;
+  for (const result of activeGuardResults()) {
+    if (typeof result === "string") prompts.add(result);
+    else {
+      prompts.add(result.message);
+      saving ||= Boolean(result.saving);
+    }
+  }
+  if (saving) prompts.add("Leave this page anyway? Saving will continue in the background.");
+  return prompts.size === 0 || window.confirm([...prompts].join("\n\n"));
+}
 
 export interface AskChoice {
   model: string | null;
@@ -38,7 +83,8 @@ export function resolveEffort(effort: Effort, levels: EffortLevel[]): EffortLeve
 
 function readDeviceChoice(): AskChoice | null {
   try {
-    const stored = JSON.parse(persistentStorage.getItem(ASK_CHOICE_STORAGE_KEY) ?? "null") as Partial<AskChoice> | null;
+    const raw = persistentStorage.getItem(ASK_CHOICE_STORAGE_KEY) ?? persistentStorage.getItem(LEGACY_CHOICE_KEY);
+    const stored = JSON.parse(raw ?? "null") as Partial<AskChoice> | null;
     if (!stored || !EFFORTS.includes(stored.effort as Effort)) return null;
     return { model: typeof stored.model === "string" ? stored.model : null, effort: stored.effort as Effort };
   } catch {

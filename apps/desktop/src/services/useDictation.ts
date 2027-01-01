@@ -7,6 +7,7 @@ import {
   openLiveTranscription,
   readLiveTranscriptionEvent,
 } from "./liveTranscriptionTransport";
+import { buildAudioConstraints } from "./microphone";
 import { encodePcm16, pcm16Length } from "./pcm";
 import {
   dictationText,
@@ -18,16 +19,24 @@ import {
 export type DictationState = "idle" | "starting" | "listening" | "finishing";
 export type DictationCompletion = "completed" | "no_speech" | "cancelled";
 const CONNECT_TIMEOUT_MS = 10_000;
-const STOP_BEFORE_READY_TIMEOUT_MS = 1_500;
-const FLUSH_TIMEOUT_MS = 2_800;
+// Allow live setup to finish, then cover the server's 2.2 s stream / 3.8 s
+// segmented finish budgets plus delivery of the last transcript and flush.
+const STOP_BEFORE_READY_TIMEOUT_MS = 5_000;
+const LIVE_FLUSH_TIMEOUT_MS = 2_800;
+const SEGMENTED_FLUSH_TIMEOUT_MS = 4_500;
+// At 16 kHz two seconds allows over 30 callbacks of scheduling slack. Silence
+// delivers the same blocks as speech, so only missing input trips this timer.
+const MIC_STALL_TIMEOUT_MS = 2_000;
+const MIC_INTERRUPTED = "Microphone input was interrupted. Please try again.";
 const RATE = 16_000;
 const BATCH_SAMPLES = 1_600; // 100 ms at 16 kHz, matching backend FRAME_BYTES.
 const MAX_PENDING_SAMPLES = RATE * 30;
 const MAX_BUFFERED_BYTES = 2 * 1024 * 1024;
 const LEVEL_INTERVAL_MS = 60;
 const MIC_DISCONNECTED = "The microphone disconnected. Please try again.";
-const SOCKET_UNAVAILABLE = "Could not reach the transcription service. Your text has been kept.";
-const SOCKET_CLOSED = "The transcription connection closed before it finished. Your text has been kept.";
+const CONNECT_FAILED = "Could not connect to live transcription. Please try again.";
+const SOCKET_UNAVAILABLE = "Could not reach the transcription service. Please try again.";
+const SOCKET_CLOSED = "The transcription connection closed before it finished. Please try again.";
 
 interface QueuedAudio {
   audio: string;
@@ -44,9 +53,11 @@ interface Session {
   graphReady: boolean;
   captured: boolean;
   ready: boolean;
+  isLiveStream: boolean;
   stopping: boolean;
   committed: boolean;
-  transientError: boolean;
+  partialLoss: string | null;
+  interruptedMessage: string | null;
   queue: QueuedAudio[];
   pendingSource: Float32Array[];
   pendingSourceLen: number;
@@ -60,8 +71,8 @@ interface Session {
 }
 export interface DictationOptions {
   onStart?: () => void;
-  onComplete?: (text: string, outcome: DictationCompletion) => void;
-  onError?: (message: string) => void;
+  onComplete?: (text: string, outcome: DictationCompletion, warning?: string) => void;
+  onError?: (message: string, warning?: string) => void;
 }
 let owner: Session | null = null;
 
@@ -112,11 +123,17 @@ function stopCapture(session: Session) {
   }
   session.source?.disconnect();
   session.source = null;
-  if (session.track) session.track.onended = null;
+  if (session.track) {
+    session.track.onended = null;
+    session.track.onmute = null;
+  }
   session.track = null;
   session.stream?.getTracks().forEach((track) => track.stop());
   session.stream = null;
-  if (session.context) void session.context.close().catch(() => undefined);
+  if (session.context) {
+    session.context.onstatechange = null;
+    if (session.context.state !== "closed") void session.context.close().catch(() => undefined);
+  }
   session.context = null;
 }
 
@@ -170,41 +187,58 @@ export function useDictation(onText: (text: string, pieces: DictationText) => vo
     if (mounted.current) setState("idle");
   }, [emitLevel]);
 
-  const completeWithPreservedText = useCallback((session: Session) => {
+  const fail = useCallback((session: Session, message: string) => {
+    if (current.current !== session) return;
+    if (mounted.current) setError(message);
+    release(session);
+    if (session.partialLoss) callbacks.current.onError?.(message, session.partialLoss);
+    else callbacks.current.onError?.(message);
+  }, [release]);
+
+  const completeWithPreservedText = useCallback((session: Session, failure?: string) => {
     if (current.current !== session) return;
     const finalized = finalizeDictation(session.pieces);
     const changed = finalized !== session.pieces;
     session.pieces = finalized;
     const text = dictationText(finalized);
-    if (session.transientError) {
-      session.transientError = false;
-      if (mounted.current) setError(null);
-    }
     if (mounted.current) {
       setPieces(finalized);
       setTranscript(text);
     }
     if (changed) handler.current(text, finalized);
+    // A device interruption salvages the final preview for manual Copy. Only
+    // user-requested Stop is allowed to automatically copy retained words.
+    const error = session.interruptedMessage ?? (!text.trim() ? session.partialLoss ?? failure : null);
+    if (error) {
+      fail(session, error);
+      return;
+    }
     release(session);
-    callbacks.current.onComplete?.(text, text.trim() ? "completed" : "no_speech");
-  }, [release]);
+    if (session.partialLoss) callbacks.current.onComplete?.(text, "completed", session.partialLoss);
+    else callbacks.current.onComplete?.(text, text.trim() ? "completed" : "no_speech");
+  }, [fail, release]);
 
-  const fail = useCallback((session: Session, message: string) => {
-    if (current.current !== session) return;
-    if (mounted.current) setError(message);
-    release(session);
-    callbacks.current.onError?.(message);
-  }, [release]);
+  const connectionFailed = useCallback((session: Session, message: string) => {
+    if (session.stopping) {
+      completeWithPreservedText(session, session.ready ? message : CONNECT_FAILED);
+    } else {
+      fail(session, message);
+    }
+  }, [completeWithPreservedText, fail]);
 
   const cancel = useCallback(() => {
     const session = current.current;
     if (session) release(session);
-    if (mounted.current) setError(null);
+    if (mounted.current) {
+      setError(null);
+      setTranscript("");
+      setPieces([]);
+    }
   }, [release]);
 
   const finishNow = useCallback(() => {
     const session = current.current;
-    if (!session) return;
+    if (!session?.stopping) return;
     completeWithPreservedText(session);
   }, [completeWithPreservedText]);
 
@@ -212,17 +246,13 @@ export function useDictation(onText: (text: string, pieces: DictationText) => vo
     const socket = session.socket;
     if (!session.ready || session.committed || !socket) return;
     if (socket.readyState !== WebSocket.OPEN) {
-      if (session.stopping && dictationText(finalizeDictation(session.pieces)).trim()) {
-        completeWithPreservedText(session);
-      } else {
-        fail(session, SOCKET_CLOSED);
-      }
+      connectionFailed(session, SOCKET_CLOSED);
       return;
     }
     try {
       flushAudio(session.queue, (chunk) => {
         if (socket.bufferedAmount > MAX_BUFFERED_BYTES) {
-          throw new Error("The transcription connection is too slow. Your text has been kept.");
+          throw new Error("The transcription connection is too slow. Please try again.");
         }
         appendLiveAudio(socket, chunk.audio, chunk.offsetMs);
       });
@@ -230,27 +260,26 @@ export function useDictation(onText: (text: string, pieces: DictationText) => vo
         commitLiveAudio(socket);
         session.committed = true;
         session.socketTimer = window.setTimeout(() => {
-          if (dictationText(finalizeDictation(session.pieces)).trim()) {
-            completeWithPreservedText(session);
-          } else {
-            fail(session, "The voice-input connection timed out. Your text is still here.");
-          }
-        }, FLUSH_TIMEOUT_MS);
+          connectionFailed(session, "The voice-input connection timed out. Please try again.");
+        }, session.isLiveStream ? LIVE_FLUSH_TIMEOUT_MS : SEGMENTED_FLUSH_TIMEOUT_MS);
       }
     } catch (reason) {
-      if (session.stopping && dictationText(finalizeDictation(session.pieces)).trim()) {
-        completeWithPreservedText(session);
-      } else {
-        fail(session, reason instanceof Error ? reason.message : "Could not send voice input. Your text has been kept.");
-      }
+      connectionFailed(session, reason instanceof Error ? reason.message : "Could not send voice input. Please try again.");
     }
-  }, [completeWithPreservedText, fail]);
+  }, [connectionFailed]);
 
-  const stop = useCallback(() => {
-    const session = current.current;
-    if (!session || session.stopping) return;
+  const finishInput = useCallback((session: Session, interruption?: string) => {
+    if (current.current !== session || session.stopping) return;
     session.stopping = true;
-    if (!session.graphReady) {
+    const hasAudio = session.captured && (session.submittedSamples > 0 || session.pendingOutputLen > 0);
+    if (interruption) {
+      if (!hasAudio || session.socket?.readyState !== WebSocket.OPEN) {
+        fail(session, interruption);
+        return;
+      }
+      session.interruptedMessage = interruption;
+    }
+    if (!session.graphReady || (!session.ready && !hasAudio)) {
       release(session);
       callbacks.current.onComplete?.("", "cancelled");
       return;
@@ -259,24 +288,22 @@ export function useDictation(onText: (text: string, pieces: DictationText) => vo
     encodePendingBatch(session);
     emitLevel(0);
     if (!session.ready) {
-      if (!session.captured || (session.submittedSamples === 0 && session.pendingOutputLen === 0)) {
-        release(session);
-        callbacks.current.onComplete?.("", "cancelled");
-        return;
-      }
       window.clearTimeout(session.socketTimer);
       session.socketTimer = window.setTimeout(() => {
-        if (dictationText(finalizeDictation(session.pieces)).trim()) {
-          completeWithPreservedText(session);
-        } else {
-          release(session);
-          callbacks.current.onComplete?.("", "cancelled");
-        }
+        fail(session, session.interruptedMessage ?? CONNECT_FAILED);
       }, STOP_BEFORE_READY_TIMEOUT_MS);
     }
     setState("finishing");
     drain(session);
-  }, [completeWithPreservedText, drain, emitLevel, release]);
+  }, [drain, emitLevel, fail, release]);
+
+  const stop = useCallback((): "stopping" | "already_stopping" | "idle" => {
+    const session = current.current;
+    if (!session) return "idle";
+    if (session.stopping) return "already_stopping";
+    finishInput(session);
+    return "stopping";
+  }, [finishInput]);
 
   const start = useCallback(async () => {
     if (!mounted.current || current.current) return;
@@ -289,7 +316,8 @@ export function useDictation(onText: (text: string, pieces: DictationText) => vo
     const session: Session = {
       stream: null, track: null, context: null, source: null, processor: null, socket: null,
       graphReady: false, captured: false, ready: false, stopping: false, committed: false,
-      transientError: false, queue: [], pendingSource: [], pendingSourceLen: 0, pendingOutputLen: 0,
+      isLiveStream: false, partialLoss: null, interruptedMessage: null,
+      queue: [], pendingSource: [], pendingSourceLen: 0, pendingOutputLen: 0,
       batchStartSource: 0, sourceRate: RATE, submittedSamples: 0, pieces: [],
       micTimer: undefined, socketTimer: undefined,
     };
@@ -306,28 +334,28 @@ export function useDictation(onText: (text: string, pieces: DictationText) => vo
     const onMessage = (message: MessageEvent) => {
       if (current.current !== session) return;
       const event = readLiveTranscriptionEvent(message);
-      if (!event) { fail(session, "The transcription service returned an invalid response."); return; }
+      if (!event || typeof event.type !== "string") {
+        connectionFailed(session, "The transcription service returned an invalid response.");
+        return;
+      }
       if (event.type === "service.ready") {
         if (session.ready) return;
         session.ready = true;
+        session.isLiveStream = event.live === "stream";
         window.clearTimeout(session.socketTimer);
         session.socketTimer = undefined;
         drain(session);
       } else if (event.type === "transcript.gap" || (event.type === "service.error" && event.code === "segment_failed")) {
-        session.transientError = true;
-        if (mounted.current) {
-          setError(String(event.message ?? "Some audio could not be transcribed. Your text has been kept."));
-        }
+        // Pieces have no recovery identity for a lost range. A later piece
+        // can belong to entirely different audio, even after a successful flush.
+        session.partialLoss = String(event.message || "Some audio could not be transcribed. Please try again.");
+        if (mounted.current) setError(session.partialLoss);
       } else if (event.type === "service.error") {
-        fail(session, String(event.message ?? "Some audio could not be transcribed. Your text has been kept."));
+        connectionFailed(session, String(event.message || "Some audio could not be transcribed. Please try again."));
       } else if (event.type === "transcript.piece") {
         const next = updateDictation(session.pieces, event);
         if (next === session.pieces) return;
         session.pieces = next;
-        if (session.transientError) {
-          session.transientError = false;
-          if (mounted.current) setError(null);
-        }
         const text = dictationText(next);
         if (mounted.current) {
           setPieces(next);
@@ -337,52 +365,28 @@ export function useDictation(onText: (text: string, pieces: DictationText) => vo
       } else if (event.type === "transcript.flushed" && session.stopping && session.committed) {
         const untilMs = event.until_ms;
         const expectedMs = Math.floor((session.submittedSamples * 1000) / RATE);
-        if (typeof untilMs !== "number" || !Number.isFinite(untilMs) || untilMs < expectedMs - 250) return;
+        if (typeof untilMs !== "number" || !Number.isInteger(untilMs) || untilMs !== expectedMs) return;
         completeWithPreservedText(session);
       }
     };
     session.socketTimer = window.setTimeout(() => {
-      fail(session, "Could not connect to live transcription. Please try again.");
+      fail(session, CONNECT_FAILED);
     }, CONNECT_TIMEOUT_MS);
     void openLiveTranscription(["", "dictation"], () => current.current === session, (socket) => {
       session.socket = socket;
       socket.onmessage = onMessage;
-      socket.onerror = () => {
-        if (session.stopping) {
-          if (dictationText(finalizeDictation(session.pieces)).trim()) {
-            completeWithPreservedText(session);
-          } else if (!session.ready) {
-            release(session);
-            callbacks.current.onComplete?.("", "cancelled");
-          } else {
-            fail(session, SOCKET_UNAVAILABLE);
-          }
-          return;
-        }
-        fail(session, SOCKET_UNAVAILABLE);
-      };
-      socket.onclose = () => {
-        if (session.stopping) {
-          if (dictationText(finalizeDictation(session.pieces)).trim()) {
-            completeWithPreservedText(session);
-          } else if (!session.ready) {
-            release(session);
-            callbacks.current.onComplete?.("", "cancelled");
-          } else {
-            fail(session, SOCKET_CLOSED);
-          }
-          return;
-        }
-        fail(session, SOCKET_CLOSED);
-      };
-    }).catch(() => fail(session, SOCKET_UNAVAILABLE));
+      socket.onerror = () => connectionFailed(session, SOCKET_UNAVAILABLE);
+      socket.onclose = () => connectionFailed(session, SOCKET_CLOSED);
+    }).catch(() => connectionFailed(session, SOCKET_UNAVAILABLE));
 
     session.micTimer = window.setTimeout(() => {
       fail(session, "The microphone could not start. Please try again.");
     }, CONNECT_TIMEOUT_MS);
     let stream: MediaStream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: { ideal: false } } });
+      stream = await navigator.mediaDevices.getUserMedia(
+        buildAudioConstraints({ echoCancellation: { ideal: false } }),
+      );
     } catch (reason) { fail(session, micMessage(reason)); return; }
     if (current.current !== session || session.stopping) {
       // A pending permission request can still grant a stream after the take ends.
@@ -394,9 +398,7 @@ export function useDictation(onText: (text: string, pieces: DictationText) => vo
       const track = stream.getAudioTracks()[0];
       if (!track || track.readyState !== "live") { fail(session, MIC_DISCONNECTED); return; }
       session.track = track;
-      track.onended = () => {
-        if (current.current === session && !session.stopping) fail(session, MIC_DISCONNECTED);
-      };
+      track.onended = () => finishInput(session, MIC_DISCONNECTED);
       const context = new AudioContext();
       session.context = context;
       session.sourceRate = context.sampleRate;
@@ -406,16 +408,41 @@ export function useDictation(onText: (text: string, pieces: DictationText) => vo
       session.source = source;
       const processor = context.createScriptProcessor(1_024, 1, 1);
       session.processor = processor;
+      // A recovered graph must deliver an unmuted block. A resolved resume()
+      // alone doesn't establish that the microphone is supplying audio again.
+      let resumeAttempted = false;
+      const interrupted = () => {
+        const state: string = context.state; // WebKit also reports "interrupted".
+        return state === "suspended" || state === "interrupted";
+      };
+      const checkInput = () => {
+        if (current.current !== session || session.stopping) return;
+        if (track.readyState !== "live") {
+          finishInput(session, MIC_DISCONNECTED);
+        } else if (context.state === "closed") {
+          finishInput(session, MIC_INTERRUPTED);
+        } else if (session.captured && interrupted() && !resumeAttempted) {
+          resumeAttempted = true;
+          void context.resume().catch(() => undefined);
+        }
+      };
+      track.onmute = checkInput;
+      context.onstatechange = checkInput;
+      const stalled = () => finishInput(session, MIC_INTERRUPTED);
       let lastLevel = -Infinity;
       processor.onaudioprocess = (event) => {
-        if (current.current !== session || session.stopping || track.readyState !== "live") return;
-        if (!session.captured && track.muted) return;
+        if (current.current !== session || session.stopping) return;
+        if (track.readyState !== "live" || context.state === "closed" || track.muted || interrupted()) {
+          checkInput();
+          return;
+        }
         const samples = event.inputBuffer.getChannelData(0);
         if (!samples.length) return;
+        window.clearTimeout(session.micTimer);
+        session.micTimer = window.setTimeout(stalled, MIC_STALL_TIMEOUT_MS);
+        resumeAttempted = false;
         if (!session.captured) {
           session.captured = true;
-          window.clearTimeout(session.micTimer);
-          session.micTimer = undefined;
           setState("listening");
         }
         const now = performance.now();
@@ -431,11 +458,9 @@ export function useDictation(onText: (text: string, pieces: DictationText) => vo
           fail(session, "The transcription service did not connect in time. Please try again.");
           return;
         }
-        if (samples.length > 0) {
-          session.pendingSource.push(new Float32Array(samples));
-          session.pendingSourceLen += samples.length;
-          session.pendingOutputLen += length;
-        }
+        session.pendingSource.push(new Float32Array(samples));
+        session.pendingSourceLen += samples.length;
+        session.pendingOutputLen += length;
         if (session.pendingOutputLen >= BATCH_SAMPLES) {
           encodePendingBatch(session);
           drain(session);
@@ -447,7 +472,7 @@ export function useDictation(onText: (text: string, pieces: DictationText) => vo
     } catch (reason) {
       fail(session, reason instanceof Error ? reason.message : "Voice input is unavailable.");
     }
-  }, [completeWithPreservedText, drain, emitLevel, fail]);
+  }, [completeWithPreservedText, connectionFailed, drain, emitLevel, fail, finishInput]);
 
   const toggle = useCallback(() => {
     if (current.current) stop();

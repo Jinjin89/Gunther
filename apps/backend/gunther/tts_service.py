@@ -19,11 +19,12 @@ from collections.abc import Awaitable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from gunther import speech_registry
+from gunther.config_validation import clean_api_key, clean_http_url, clean_text, model_list
 from gunther.database import session_scope
 from gunther.llm import ModelGateway
 from gunther.models import SessionMessage, SpeechClip
@@ -80,33 +81,16 @@ def default_config() -> dict[str, Any]:
     return {"providers": None, "roles": {}}
 
 
-def _clean_url(value: Any) -> str:
-    text = str(value or "").strip()
-    parts = urlsplit(text)
-    if parts.scheme not in ("http", "https") or not parts.netloc:
-        raise TtsConfigError("Address: use a full address starting with http:// or https://.")
-    return text.rstrip("/")
-
-
-def _clean_key(value: Any) -> str | None:
-    if value in (None, ""):
-        return None
-    text = str(value).strip()
-    if not text or len(text) > 500 or re.search(r"\s", text):
-        raise TtsConfigError("API key: paste the key on its own, without spaces.")
-    return text
-
-
 def _clean_model(item: Any) -> dict[str, str]:
     if isinstance(item, str):
         item = {"id": item}
     if not isinstance(item, dict):
         raise TtsConfigError("Each model needs an id.")
-    model_id = str(item.get("id") or "").strip()
+    model_id = clean_text(item.get("id"), TtsConfigError, "Model: enter an id.")
     if not model_id or len(model_id) > 200 or re.search(r"\s", model_id):
         raise TtsConfigError("Model: use the model's id, without spaces.")
-    label = str(item.get("label") or "").strip()[:60] or model_id
-    return {"id": model_id, "label": label}
+    label = clean_text(item.get("label"), TtsConfigError, "Model label: enter text.")[:60]
+    return {"id": model_id, "label": label or model_id}
 
 
 def new_provider_id(kind: str, taken: set[str]) -> str:
@@ -119,40 +103,54 @@ def new_provider_id(kind: str, taken: set[str]) -> str:
 
 
 def clean_provider(raw: dict[str, Any], existing_ids: set[str] = frozenset()) -> dict[str, Any]:
-    kind = raw.get("kind")
+    if not isinstance(raw, dict):
+        raise TtsConfigError("Each provider needs its own settings.")
+    kind = clean_text(raw.get("kind"), TtsConfigError, "Choose a kind of provider.")
     if kind not in PROVIDERS:
         raise TtsConfigError("Choose a kind of provider.")
     supplier = PROVIDERS[kind]
-    provider_id = str(raw.get("id") or "").strip() or new_provider_id(kind, set(existing_ids))
+    provider_id = clean_text(raw.get("id"), TtsConfigError, "Provider id: enter text.")
+    if not provider_id:
+        provider_id = new_provider_id(kind, set(existing_ids))
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", provider_id):
         raise TtsConfigError("A provider's id must be short, lowercase letters and digits.")
-    given = raw.get("models")
-    models = [_clean_model(item) for item in (supplier.models if given is None else given)]
+    given = model_list(raw.get("models"), TtsConfigError, supplier.models)
+    models = [_clean_model(item) for item in given]
     ids = [model["id"] for model in models]
     if len(set(ids)) != len(ids):
         raise TtsConfigError("A model is listed twice.")
     if len(models) > 50:
         raise TtsConfigError("Choose at most 50 models per provider.")
+    name = clean_text(raw.get("name"), TtsConfigError, "Provider name: enter text.")[:60]
+    address = raw.get("baseUrl")
+    if address in (None, ""):
+        address = supplier.base_url
     return {
         "id": provider_id,
-        "name": str(raw.get("name") or "").strip()[:60] or supplier.name,
+        "name": name or supplier.name,
         "kind": kind,
-        "baseUrl": _clean_url(raw.get("baseUrl") or supplier.base_url),
-        "apiKey": _clean_key(raw.get("apiKey")),
+        "baseUrl": clean_http_url(address, "Address", TtsConfigError),
+        "apiKey": clean_api_key(raw.get("apiKey"), TtsConfigError),
         "models": models,
     }
 
 
-def clean_options(supplier: TtsProvider, given: Any) -> dict[str, str]:
+def clean_options(supplier: TtsProvider | None, given: Any) -> dict[str, str]:
     """A supplier's options (voice, language...), each checked against its choices."""
 
     if given is None:
         given = {}
     if not isinstance(given, dict):
         raise TtsConfigError("Options are not in a shape Gunther understands.")
+    values = {
+        key: clean_text(value, TtsConfigError, "Voice option: enter text.")
+        for key, value in given.items()
+    }
+    if supplier is None:
+        return {}
     options: dict[str, str] = {}
     for option in supplier.options:
-        value = str(given.get(option.key) or option.default).strip()
+        value = values.get(option.key) or option.default
         allowed = {choice.value for choice in option.choices}
         if not value or len(value) > 80:
             raise TtsConfigError(f"{option.label}: choose one.")
@@ -182,16 +180,15 @@ def clean_role(role_id: str, raw: Any, providers: list[dict[str, Any]]) -> dict[
         raise TtsConfigError(f"Unknown job: {role_id}")
     if not isinstance(raw, dict):
         raise TtsConfigError(f"{role.label}: choose a model.")
-    ref = raw.get("model")
-    if ref is not None and not isinstance(ref, str):
-        raise TtsConfigError(f"{role.label}: choose a model.")
+    ref = clean_text(raw.get("model"), TtsConfigError, f"{role.label}: choose a model.")
     found = find_model(providers, ref) if ref else None
     if ref and found is None:
         raise TtsConfigError(f"{role.label}: that model is not set up.")
     auto_read = raw.get("autoRead", False)
     if not isinstance(auto_read, bool):
         raise TtsConfigError("Reading automatically must be on or off.")
-    options = clean_options(PROVIDERS[found[0]["kind"]], raw.get("options")) if found else {}
+    supplier = PROVIDERS[found[0]["kind"]] if found else None
+    options = clean_options(supplier, raw.get("options"))
     return {"model": ref or None, "options": options, "autoRead": auto_read}
 
 
@@ -202,71 +199,82 @@ def upgrade_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     becomes a provider per saved supplier and the Answers job on the active one.
     """
 
-    if not raw:
+    if raw is None:
         return default_config()
+    if not isinstance(raw, dict):
+        raise TtsConfigError("Read-aloud settings must be an object.")
     if "roles" in raw or not isinstance(raw.get("providers"), dict):
-        return {"providers": raw.get("providers"), "roles": dict(raw.get("roles") or {})}
+        roles = raw.get("roles")
+        return {"providers": raw.get("providers"), "roles": {} if roles is None else roles}
     providers: list[dict[str, Any]] = []
     roles: dict[str, Any] = {}
-    active = raw.get("active")
-    for kind, entry in raw["providers"].items():
+    active = clean_text(raw.get("active"), TtsConfigError, "Active provider: enter text.")
+    entries = raw["providers"].copy()
+    if active in PROVIDERS:
+        # The active supplier may have been chosen without ever being edited.
+        entries.setdefault(active, {})
+    for kind, entry in entries.items():
         if kind not in PROVIDERS or not isinstance(entry, dict):
             continue
-        model = str(entry.get("model") or PROVIDERS[kind].models[0])
+        models = list(PROVIDERS[kind].models)
+        default_model = models[0] if models else None
+        model = clean_text(entry.get("model"), TtsConfigError, "Enter a model id.") or default_model
+        if model and model not in models:
+            models.append(model)
         providers.append(
             {
                 "id": kind,
                 "kind": kind,
                 "baseUrl": entry.get("baseUrl"),
                 "apiKey": entry.get("apiKey"),
-                "models": list(dict.fromkeys([*PROVIDERS[kind].models, model])),
+                "models": models,
             }
         )
-        if kind == active:
+        if kind == active and model:
             roles["answers"] = {
                 "model": f"{kind}/{model}",
-                "options": entry.get("options") or {},
+                "options": entry.get("options"),
                 "autoRead": bool(raw.get("autoRead")),
             }
-    if active in PROVIDERS and active not in raw["providers"]:
-        # Chosen but never edited: the supplier as it comes.
-        providers.append({"id": active, "kind": active})
-        roles["answers"] = {
-            "model": f"{active}/{PROVIDERS[active].models[0]}",
-            "autoRead": bool(raw.get("autoRead")),
-        }
     return {"providers": providers or None, "roles": roles}
+
+
+def clean_roles(raw: Any, providers: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        raise TtsConfigError("Read-aloud jobs must be an object.")
+    return {key: clean_role(key, choice, providers) for key, choice in raw.items()}
 
 
 def clean_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     config = upgrade_config(raw)
     providers: list[dict[str, Any]] | None = None
     if config["providers"] is not None:
+        if not isinstance(config["providers"], (list, tuple)):
+            raise TtsConfigError("Providers must be a list.")
         providers = []
+        taken: set[str] = set()
         for item in config["providers"]:
-            if not isinstance(item, dict):
-                raise TtsConfigError("A provider is not in a shape Gunther understands.")
-            if item.get("id") in {provider["id"] for provider in providers}:
+            provider = clean_provider(item, taken)
+            if provider["id"] in taken:
                 raise TtsConfigError("Two providers have the same id.")
-            providers.append(clean_provider(item, {provider["id"] for provider in providers}))
-    roles = {
-        role_id: clean_role(role_id, choice, providers or [])
-        for role_id, choice in (config["roles"] or {}).items()
-    }
+            taken.add(provider["id"])
+            providers.append(provider)
+    roles = clean_roles(config["roles"], providers or [])
     return {"providers": providers, "roles": roles}
 
 
-def shared_key(kind: str, *registries: Any) -> tuple[str, str | None] | None:
-    """A key already saved for the same company elsewhere (Qwen's, for its models).
+def _shared_keys(kind: str, *registries: Any) -> list[speech_registry.SharedKey]:
+    """Keep every direct credential in Models then Transcription order."""
 
-    Returned with the address it was saved with: DashScope keys belong to one region.
-    """
-
+    candidates = []
     for registry in registries:
-        for provider in getattr(registry, "providers", []) or []:
+        area = "transcription" if isinstance(registry, speech_registry.Registry) else "models"
+        for provider in getattr(registry, "providers", ()) or ():
             if provider.get("kind") == kind and provider.get("apiKey"):
-                return provider["apiKey"], provider.get("baseUrl")
-    return None
+                candidates.append(speech_registry.SharedKey.from_provider(
+                    provider, area, from_environment=getattr(registry, "from_environment", False)
+                ))
+    return candidates
 
 
 def _speech_root(supplier: TtsProvider, base_url: str | None) -> str:
@@ -284,19 +292,31 @@ def providers_in_use(config: dict[str, Any], *registries: Any) -> list[dict[str,
         return config["providers"]
     providers = []
     for kind, supplier in PROVIDERS.items():
-        shared = shared_key(kind, *registries)
-        base_url = _speech_root(supplier, shared[1] if shared else None)
+        candidates = _shared_keys(kind, *registries)
+        base_url = _speech_root(supplier, candidates[0].base_url if candidates else None)
         providers.append(clean_provider({"id": kind, "kind": kind, "baseUrl": base_url}))
     return providers
 
 
-def key_for(provider: dict[str, Any], *registries: Any) -> tuple[str | None, bool]:
-    """The key a provider calls with, and whether it is one saved elsewhere."""
+def key_details(
+    provider: dict[str, Any], *registries: Any
+) -> tuple[str | None, str, dict[str, str] | None]:
+    """Only inherit a key bound to the scheme, host and port of this speech endpoint."""
 
     if provider.get("apiKey"):
-        return provider["apiKey"], False
-    shared = shared_key(provider["kind"], *registries)
-    return (shared[0], True) if shared else (None, False)
+        return provider["apiKey"], "saved", None
+    kind = provider["kind"]
+    found = speech_registry.matching_key(
+        provider["baseUrl"], PROVIDERS[kind].base_url, _shared_keys(kind, *registries)
+    )
+    if found:
+        return found.api_key, "environment" if found.from_environment else "saved", found.source()
+    return None, "none", None
+
+
+def key_for(provider: dict[str, Any], *registries: Any) -> tuple[str | None, bool]:
+    key, _, source = key_details(provider, *registries)
+    return key, source is not None
 
 
 def problem_with(provider: dict[str, Any], *registries: Any) -> str | None:
@@ -336,10 +356,10 @@ def resolve(
     config = clean_config(saved)
     choice = config["roles"].get(role) or {}
     if not choice.get("model"):
-        return None, "Choose a voice in Settings → Read aloud."
+        return None, "Choose a voice in Settings → Models & Voice."
     found = find_model(providers_in_use(config, *registries), choice["model"])
     if found is None:
-        return None, "Its model was removed. Choose another in Settings → Read aloud."
+        return None, "Its model was removed. Choose another in Settings → Models & Voice."
     provider, model = found
     return resolve_model(provider, model["id"], choice.get("options"), *registries)
 

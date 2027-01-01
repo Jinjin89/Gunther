@@ -1,5 +1,7 @@
+// @vitest-environment jsdom
+import "./test/setup";
 import type { CreationTurn, WorkPlan, WorkPlanPatch } from "@gunther/contracts";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { AnswerStoppedError, AnswerStreamError, ApiRequestError, knowledgeApi, OutputStoppedError, recordingAssetUrl, recordingSocketUrl, ServiceUnavailableError, sourceAssetUrl } from "./api";
 import { ACTIVITY_CHANGED_EVENT } from "./activity/events";
 import { RunStreamError } from "./sse";
@@ -29,6 +31,25 @@ describe("desktop knowledge API contract", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("accepts disabled speech roles without streaming or language options", async () => {
+    const roles = { recording: { model: null, disabled: true }, dictation: { model: "voice", check_again: true } };
+    await knowledgeApi.saveSpeechRoles(roles, []);
+    expect(fetchMock).toHaveBeenCalledWith("/api/settings/speech/roles", expect.objectContaining({
+      method: "PUT", body: JSON.stringify({ roles, vocabulary: [] }),
+    }));
+  });
+
+  it("restricts Developer filters to states accepted by the service", async () => {
+    expectTypeOf(knowledgeApi.developerJobsPage).parameter(0).toEqualTypeOf<
+      "queued" | "running" | "done" | "failed" | null | undefined
+    >();
+    await knowledgeApi.developerJobsPage("done");
+    await knowledgeApi.developerJobsPage(null);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "/api/developer/jobs?state=done", "/api/developer/jobs",
+    ]);
   });
 
   it("encodes Inbox filters and keeps credentials out of web URLs", async () => {
@@ -575,10 +596,128 @@ describe("desktop knowledge API contract", () => {
     expect(fetchMock.mock.calls[0]?.[1].method).toBe("POST");
   });
 
-  async function installedMediaApi() {
-    const invoke = vi.fn().mockResolvedValue({ baseUrl: "http://127.0.0.1:28789", authToken: "desktop-token" });
+  const desktopConnection = { baseUrl: "http://127.0.0.1:28789", authToken: "desktop-token" };
+
+  function installDesktopRuntime() {
+    const invoke = vi.fn().mockResolvedValue(desktopConnection);
     vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
     vi.resetModules();
+    return invoke;
+  }
+
+  it("shares the shell's startup diagnostic and retries the connection on the next take", async () => {
+    const invoke = installDesktopRuntime();
+    const why = "The local knowledge service exited during startup. Please reopen the app.";
+    invoke.mockRejectedValueOnce(why);
+    const api = await import("./api");
+    const { log } = await import("./log");
+    const startupError = vi.spyOn(log, "error").mockImplementation(() => {});
+    const pending = await Promise.allSettled([api.ensureBackendReady(), api.ensureBackendReady()]);
+    expect(startupError).toHaveBeenCalledExactlyOnceWith("startup", why);
+    startupError.mockRestore();
+    for (const result of pending) {
+      expect(result).toMatchObject({ status: "rejected", reason: { message: why } });
+    }
+    expect(invoke).toHaveBeenCalledOnce();
+    expect(fetchMock).not.toHaveBeenCalled();
+    fetchMock.mockResolvedValueOnce(response({ status: "ok", extractionMode: "local" }));
+    await expect(api.ensureBackendReady()).resolves.toBeUndefined();
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("accepts a 70-second cold launch inside the shell's startup window", async () => {
+    const invoke = installDesktopRuntime();
+    const api = await import("./api");
+    vi.useFakeTimers();
+    try {
+      invoke.mockReturnValueOnce(new Promise((resolve) => {
+        window.setTimeout(() => resolve(desktopConnection), 70_000);
+      }));
+      fetchMock.mockResolvedValueOnce(response({ status: "ok", extractionMode: "local" }));
+      await Promise.all([
+        expect(api.ensureBackendReady()).resolves.toBeUndefined(),
+        vi.advanceTimersByTimeAsync(70_000),
+      ]);
+      expect(invoke).toHaveBeenCalledOnce();
+      expect(fetchMock).toHaveBeenCalledExactlyOnceWith(`${desktopConnection.baseUrl}/api/health`, expect.anything());
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["timeout", "reconnect"] as const)("ignores a late shell connection after %s and a successful new launch", async (cause) => {
+    const invoke = installDesktopRuntime();
+    let finishFirst!: (connection: { baseUrl: string; authToken: string }) => void;
+    invoke.mockReturnValueOnce(new Promise((resolve) => { finishFirst = resolve; }));
+    const api = await import("./api");
+    vi.useFakeTimers();
+    try {
+      const first = Promise.allSettled([api.ensureBackendReady(), api.ensureBackendReady()]);
+      fetchMock.mockResolvedValueOnce(response({ status: "ok", extractionMode: "local" }));
+      if (cause === "timeout") {
+        await vi.advanceTimersByTimeAsync(94_999);
+        expect(invoke).toHaveBeenCalledOnce();
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(1);
+        await vi.advanceTimersByTimeAsync(1);
+        for (const result of await first) {
+          expect(result).toMatchObject({ status: "rejected", reason: { message: expect.stringContaining("timed out") } });
+        }
+        await api.ensureBackendReady();
+      } else {
+        await api.reconnectBackend();
+      }
+      finishFirst({ baseUrl: "http://127.0.0.1:28790", authToken: "old-token" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect((await first).map((result) => result.status)).toEqual(["rejected", "rejected"]);
+      await api.knowledgeApi.inbox();
+      expect(invoke.mock.calls.filter(([command]) => command === "backend_connection")).toHaveLength(2);
+      const [url, init] = fetchMock.mock.calls.at(-1)!;
+      expect(url).toBe("http://127.0.0.1:28789/api/inbox");
+      expect(new Headers(init.headers).get("X-Gunther-Token")).toBe("desktop-token");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["fetch", "body"])("aborts a stalled health %s and evicts the failed shared readiness check", async (stage) => {
+    const invoke = installDesktopRuntime();
+    const api = await import("./api");
+    vi.useFakeTimers();
+    try {
+      const stalled = new Promise<never>(() => {});
+      if (stage === "fetch") fetchMock.mockReturnValue(stalled);
+      else fetchMock.mockResolvedValue({ ok: true, json: () => stalled });
+      const first = api.ensureBackendReady();
+      const shared = api.ensureBackendReady();
+      const settled = Promise.allSettled([first, shared]);
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(fetchMock).toHaveBeenCalledOnce();
+      const signal = fetchMock.mock.calls[0]![1].signal as AbortSignal;
+      expect(signal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(signal.aborted).toBe(true);
+      await vi.runAllTimersAsync();
+      for (const result of await settled) {
+        expect(result).toMatchObject({ status: "rejected", reason: { message: expect.stringContaining("health check") } });
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(40);
+      expect(fetchMock.mock.calls.every(([, init]) => init.signal.aborted)).toBe(true);
+      fetchMock.mockResolvedValueOnce(response({ status: "ok", extractionMode: "local" }));
+      await expect(api.ensureBackendReady()).resolves.toBeUndefined();
+      expect(invoke.mock.calls.filter(([name]) => name === "backend_connection")).toHaveLength(1);
+      expect(fetchMock).toHaveBeenCalledTimes(41);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  async function installedMediaApi() {
+    installDesktopRuntime();
     const api = await import("./api");
     fetchMock.mockResolvedValueOnce(response({ status: "ok", extractionMode: "local" }));
     await api.ensureBackendReady();
@@ -628,6 +767,53 @@ describe("desktop knowledge API contract", () => {
       expect(api.recordingAssetUrl("lecture")).not.toContain("ticket=");
       expect(await api.resolveMediaUrl(path)).toContain("?ticket=fresh");
       expect(fetchMock).toHaveBeenCalledTimes(3);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it.each(["POST", "response body"])("aborts a stalled media ticket %s and releases the next take", async (stage) => {
+    const api = await installedMediaApi();
+    vi.useFakeTimers();
+    try {
+      const stalled = new Promise<never>(() => {});
+      if (stage === "POST") fetchMock.mockReturnValueOnce(stalled);
+      else fetchMock.mockResolvedValueOnce({ ok: true, json: () => stalled });
+      const open = () => api.recordingSocketUrlAsync("", "dictation");
+      const waiters = Promise.allSettled([open(), open()]);
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(fetchMock).toHaveBeenCalledOnce();
+      const signal = fetchMock.mock.calls[0]![1].signal as AbortSignal;
+      expect(signal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(signal.aborted).toBe(true);
+      for (const result of await waiters) {
+        expect(result).toMatchObject({ status: "rejected", reason: { message: expect.stringContaining("timed out") } });
+      }
+      fetchMock.mockResolvedValueOnce(ticket("fresh"));
+      expect(await open()).toContain("&ticket=fresh");
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds retries when live tickets expire between validation and consumption", async () => {
+    const api = await installedMediaApi();
+    const now = Date.now();
+    const grant = ticket("short");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      fetchMock.mockImplementation(async () => {
+        // The grant is live at POST validation and expired by the time it is taken.
+        clock.mockReturnValueOnce(now).mockReturnValue(now + 60_001);
+        return grant;
+      });
+      await expect(api.recordingSocketUrlAsync("", "dictation")).rejects.toThrow("valid live transcription ticket");
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      fetchMock.mockResolvedValueOnce(ticket("renewed"));
+      expect(await api.recordingSocketUrlAsync("", "dictation")).toContain("&ticket=renewed");
     } finally {
       clock.mockRestore();
     }

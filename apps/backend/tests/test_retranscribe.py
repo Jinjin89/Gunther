@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 from recording_fixtures import completed_recording
 from sqlalchemy import func, select
 
-from gunther import retranscribe
+from gunther import retranscribe, speech_registry
 from gunther.database import session_scope
 from gunther.main import create_app
 from gunther.models import (
@@ -298,6 +298,64 @@ def test_a_recording_is_cut_in_ten_minute_stretches_and_a_short_tail_joins() -> 
 # Providers that answer text only ----------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("amplitude", "probability"), [(1000, 1.0), (100, 0.0), (-32, 0.0), (32, 0.0), (0, 0.0)]
+)
+def test_speech_pieces_keep_continuous_and_quiet_audio_in_glm_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, amplitude: int, probability: float
+) -> None:
+    rate = 16_000
+    total_ms = 56_000
+    path, _ = retranscribe.listen_copy.copy_paths(tmp_path, REC)
+    path.write_bytes(amplitude.to_bytes(2, "little", signed=True) * (rate * total_ms // 1000))
+    monkeypatch.setattr(retranscribe.vad, "new_detector", lambda: lambda frame: probability)
+    pieces = retranscribe.speech_pieces(tmp_path, REC, total_ms, max_piece_ms=28_000)
+    if not amplitude:
+        assert pieces == []
+        return
+    assert pieces[0][0] == 0 and pieces[-1][1] == total_ms
+    assert all(1_000 <= end - start <= 28_000 for start, end in pieces)
+    assert all(left[1] == right[0] for left, right in zip(pieces, pieces[1:], strict=False))
+    if probability == 0.0:
+        assert pieces == [(0, 28_000), (28_000, 56_000)]
+
+
+@pytest.mark.parametrize(
+    ("leading", "trailing"), [(100, 0), (0, -100), (-32, 32), (0, 0), (-31, 31)]
+)
+def test_speech_pieces_recover_quiet_edges_without_filling_interior_pauses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, leading: int, trailing: int,
+) -> None:
+    def pcm16(amplitude: int, ms: int) -> bytes:
+        return amplitude.to_bytes(2, "little", signed=True) * (ms * retranscribe.BYTES_PER_MS // 2)
+
+    def detector(frame: bytes) -> float:
+        return float(int.from_bytes(frame[:2], "little", signed=True) > 500)
+
+    monkeypatch.setattr(retranscribe.vad, "new_detector", lambda: detector)
+    path, _ = retranscribe.listen_copy.copy_paths(tmp_path, REC)
+    # Two loud phrases with a three-second pause. Digital silence around a
+    # phrase shares a read block with loud PCM because the detector pads its cuts.
+    audio = (
+        pcm16(leading, 4_800) + pcm16(1_000, 1_600) + pcm16(0, 3_200)
+        + pcm16(1_000, 1_600) + pcm16(trailing, 4_800)
+    )
+    path.write_bytes(audio)
+    limit = 3_000
+    pieces = retranscribe.speech_pieces(tmp_path, REC, 16_000, max_piece_ms=limit)
+    assert all(0 < end - start <= limit for start, end in pieces)
+    assert (pieces[0][0] == 0) is (abs(leading) >= 32)
+    assert (pieces[-1][1] == 16_000) is (abs(trailing) >= 32)
+    # Every included sample is covered once, with just the padded internal pause omitted.
+    gaps = [
+        (left[1], right[0])
+        for left, right in zip(pieces, pieces[1:], strict=False)
+        if left[1] != right[0]
+    ]
+    assert len(gaps) == 1
+    assert 6_400 <= gaps[0][0] < 8_000 < gaps[0][1] <= 9_600
+
+
 def test_text_windows_start_and_end_at_pieces_and_are_a_minute_or_more() -> None:
     pieces = [(i * 15_000, i * 15_000 + 14_000) for i in range(10)]
     assert text_windows(pieces) == [(0, 74_000), (75_000, 149_000)]
@@ -305,6 +363,20 @@ def test_text_windows_start_and_end_at_pieces_and_are_a_minute_or_more() -> None
     # A long silence is never inside a window.
     assert text_windows([(0, 14_000), (600_000, 614_000)]) == [(0, 14_000), (600_000, 614_000)]
     assert text_windows([]) == []
+
+
+@pytest.mark.parametrize("max_ms", [28_000, 115_000])
+def test_text_windows_keep_the_entire_piece_and_bound_every_merge(max_ms: int) -> None:
+    long_end = 2 * max_ms + 1_001
+    windows = text_windows(
+        [(0, long_end), (long_end + 100, long_end + 2_000), (4 * max_ms, 5 * max_ms)],
+        min_ms=min(max_ms, 60_000), max_ms=max_ms,
+    )
+    assert windows == [
+        (0, max_ms), (max_ms, 2 * max_ms), (2 * max_ms, long_end + 2_000),
+        (4 * max_ms, 5 * max_ms),
+    ]
+    assert all(0 < end - start <= max_ms for start, end in windows)
 
 
 def test_each_text_window_is_one_sentence() -> None:
@@ -682,6 +754,61 @@ def test_when_grouping_fails_what_was_heard_is_kept_one_paragraph_per_window(
         assert "Paragraph grouping was unavailable" in activity["detail"]
 
 
+def _recording_model(client: TestClient, kind: str, model: str) -> None:
+    added = client.post(
+        "/api/settings/speech/providers", headers=SIDECAR,
+        json={"kind": kind, "models": [model], "apiKey": "test-key"},
+    )
+    assert added.status_code == 201
+    saved = client.put(
+        "/api/settings/speech/roles", headers=SIDECAR,
+        json={"roles": {"recording": {"model": f"{kind}/{model}", "stream": True}}},
+    )
+    assert saved.status_code == 200
+
+
+@pytest.mark.parametrize("model", ["paraformer-realtime-v2", "fun-asr-realtime"])
+def test_live_only_recording_rejects_listen_again_and_transcribe_again(
+    tmp_path: Path, model: str, heard: FakeRecording
+) -> None:
+    with make_app(tmp_path) as client:
+        seed(client, tmp_path)
+        _recording_model(client, "qwen", model)
+        manual = client.post(
+            f"/api/recordings/{REC}/relisten", headers=SIDECAR,
+            json={"startMs": 0, "endMs": 5_000},
+        )
+        for result in (manual, press(client)):
+            assert result.status_code == 409
+            assert "live streaming" in result.json()["detail"]
+            assert "Settings" in result.json()["detail"]
+        assert status_of(client)["state"] == "idle"
+        assert heard.requests == 0
+
+
+@pytest.mark.parametrize(("kind", "max_ms"), [("deepseek", 115_000), ("glm", 28_000)])
+def test_long_recordings_are_sent_in_bounded_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, max_ms: int
+) -> None:
+    windows = []
+
+    async def text_only(choice: Any, pcm: bytes, **request: Any) -> dict[str, Any]:
+        windows.append((request["start_ms"], request["end_ms"]))
+        return {"text": f"Heard {request['start_ms']}", "sentences": []}
+
+    monkeypatch.setattr(retranscribe, "relisten_audio", text_only)
+    monkeypatch.setattr(retranscribe.vad, "new_detector", lambda: None)
+    with make_app(tmp_path) as client:
+        seed(client, tmp_path, seconds=130.0)
+        _recording_model(client, kind, speech_registry.PRESETS[kind].models[0])
+        client.app.state.models = SimpleNamespace(for_role=lambda role: None)
+        assert press(client).status_code == 202
+        assert finished(client)["state"] == "done"
+    assert windows[0][0] == 0 and windows[-1][1] == 130_000
+    assert all(end - start <= max_ms for start, end in windows)
+    assert sum(end - start for start, end in windows) == 130_000
+
+
 def test_a_provider_without_word_times_gives_one_paragraph_per_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -692,7 +819,7 @@ def test_a_provider_without_word_times_gives_one_paragraph_per_window(
     monkeypatch.setattr(
         retranscribe,
         "speech_pieces",
-        lambda directory, recording_id, total: [(1_000, 14_000), (20_000, 34_000)],
+        lambda directory, recording_id, total, *, max_piece_ms: [(1_000, 14_000), (20_000, 34_000)],
     )
     with make_app(tmp_path) as client:
         seed(client, tmp_path)
@@ -803,6 +930,41 @@ def test_it_says_why_it_cant_start(tmp_path: Path, heard: FakeRecording) -> None
         assert no_model.status_code == 409
         assert "Recording model in Settings" in no_model.json()["detail"]
         assert heard.requests == 0 and status_of(client)["state"] == "idle"
+
+
+@pytest.mark.parametrize("failure_mode", ["scheme", "bad_port", "unexpected"])
+def test_proxy_configuration_is_never_exposed_in_job_status_or_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    failure_mode: str,
+) -> None:
+    proxy = (
+        "http://user:secret@dummy.invalid:badport" if failure_mode == "bad_port"
+        else "badproxy://user:secret@proxy.internal:8080"
+    )
+    with make_app(tmp_path) as client:
+        seed(client, tmp_path, seconds=2)
+        with_provider(client, "compatible")
+        client.app.state.retranscriber.retry_waits = (0,)
+        monkeypatch.setattr(retranscribe.vad, "new_detector", lambda: None)
+        monkeypatch.delenv("all_proxy", raising=False)
+        monkeypatch.setenv("ALL_PROXY", proxy)
+        if failure_mode == "unexpected":
+            async def failure(*args, **kwargs):
+                raise RuntimeError(proxy)
+
+            monkeypatch.setattr(retranscribe, "relisten_audio", failure)
+        with caplog.at_level("WARNING", logger=retranscribe.__name__):
+            assert press(client).status_code == 202
+            result = finished(client)
+        assert result["state"] == "failed"
+        error = result["error"]
+        if failure_mode == "unexpected":
+            assert error == "Unexpected problem while transcribing again."
+        else:
+            assert "proxy" in error
+        for part in ("badproxy", "secret", "proxy.internal", "8080", "dummy.invalid", "badport"):
+            assert part not in error and part not in caplog.text
+        assert all(record.exc_info is None for record in caplog.records)
 
 
 def test_unreadable_audio_and_silence_fail_with_a_plain_message(
@@ -1104,7 +1266,7 @@ def test_malformed_middle_window_fails_without_overwriting_transcript(
     monkeypatch.setattr(
         retranscribe,
         "speech_pieces",
-        lambda directory, recording_id, total: [(0, 65_000), (70_000, 135_000)],
+        lambda directory, recording_id, total, *, max_piece_ms: [(0, 65_000), (70_000, 135_000)],
     )
     with make_app(tmp_path) as client:
         source_id = seed(client, tmp_path, seconds=140.0)

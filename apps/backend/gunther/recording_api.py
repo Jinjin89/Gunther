@@ -280,8 +280,7 @@ async def live_recording(
         check_again=bool(
             listen is not None
             and choice is not None
-            # SenseVoice can't use what was said before: hearing it again gains nothing.
-            and choice.kind != "sensevoice"
+            and choice.caps.supports_recheck
             and speech_registry.check_again(registry)
         ),
         group_paragraphs=state.models.for_role("analysis") is not None,
@@ -329,7 +328,12 @@ async def relisten_recording(
     choice, _problem = speech_registry.resolve(registry, "recording")
     if choice is None:
         raise HTTPException(
-            status_code=424, detail="Choose a Recording model in Settings → Transcription."
+            status_code=424, detail="Choose a Recording model in Settings → Models & Voice."
+        )
+    if not choice.caps.supports_upload:
+        raise HTTPException(
+            status_code=409,
+            detail=f"{choice.live_only_message} {speech_registry.RECORDING_UPLOAD_HINT}",
         )
     directory = request.app.state.settings.recordings_dir
     padded_start = max(0, start - RELISTEN_PAD_MS)

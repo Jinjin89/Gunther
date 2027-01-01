@@ -1,9 +1,12 @@
+// @vitest-environment jsdom
+import "../test/setup";
 import type { TtsOverview } from "@gunther/contracts";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { readAloud } from "./readAloud";
 import { SpeakerButton } from "./SpeakerButton";
+import { MODELS_CHANGED_EVENT } from "../models/askModel";
 import { TtsSettings } from "./TtsSettings";
 
 const api = vi.hoisted(() => ({
@@ -19,7 +22,10 @@ const api = vi.hoisted(() => ({
   clearTtsCache: vi.fn(),
   speechScript: vi.fn(),
 }));
-vi.mock("../api", () => ({ knowledgeApi: api }));
+vi.mock("../api", async (importOriginal) => {
+  const { ApiRequestError } = await importOriginal<typeof import("../api")>();
+  return { ApiRequestError, knowledgeApi: api };
+});
 const speaker = vi.hoisted(() => ({ allow: vi.fn() }));
 vi.mock("./speakerAccess", () => ({ allowSpeakerSound: speaker.allow, SPEAKER_HINT: "Allow the microphone for the Mac's speakers." }));
 
@@ -193,6 +199,7 @@ describe("reading an answer aloud", () => {
 describe("TtsSettings", () => {
   beforeEach(() => {
     Object.values(api).forEach((mock) => mock.mockReset());
+    speaker.allow.mockReset().mockResolvedValue("granted");
     api.ttsOverview.mockResolvedValue(overview());
     players.length = 0;
     vi.stubGlobal("Audio", FakeAudio);
@@ -208,7 +215,10 @@ describe("TtsSettings", () => {
     await user.selectOptions(await screen.findByLabelText("Voice"), "Ethan");
     expect(api.saveTtsRoles).toHaveBeenCalledWith({ answers: { options: { voice: "Ethan" } } });
     await user.click(screen.getByRole("button", { name: "Hear" }));
-    expect(api.ttsSample).toHaveBeenCalledWith({ options: { voice: "Ethan" } });
+    const provider = overview().providers[0]!;
+    expect(api.ttsSample).toHaveBeenCalledWith({
+      providerId: provider.id, model: provider.models[0]!.id, options: { voice: "Ethan" },
+    });
   });
 
   it("releases the replaced sample and the current sample when Settings closes", async () => {
@@ -271,28 +281,129 @@ describe("TtsSettings", () => {
     expect(api.saveTtsRoles).toHaveBeenLastCalledWith({ answers: { model: null } });
   });
 
-  it("lists providers like Transcription: a new key and a new model save at once, each model has its own sample", async () => {
+  it("tests a draft voice, stages the key and model together, then adds another provider", async () => {
     const user = userEvent.setup();
     api.ttsSample.mockResolvedValue(new Blob(["x"]));
-    api.updateTtsProvider.mockResolvedValue(overview());
+    api.updateTtsProvider.mockImplementation(async (id: string, patch: { models: { id: string; label: string }[] }) => {
+      const next = overview();
+      next.providers[0]!.models = patch.models.map((entry) => ({
+        ...entry, ref: `${id}/${entry.id}`, label: entry.label || entry.id,
+      }));
+      return next;
+    });
     const two = overview();
     two.providers.push({ ...two.providers[0]!, id: "qwen-1a2b", name: "Qwen 2", keySet: false, keyHint: null, status: { state: "not_configured", summary: "Needs an API key.", check: null } });
     api.addTtsProvider.mockResolvedValue(two);
     render(<TtsSettings onNotify={() => undefined} />);
     await user.click(await screen.findByRole("button", { name: /Qwen\s+1 model/ }));
-    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(save).toBeDisabled();
     await user.click(screen.getByRole("button", { name: "Replace" }));
-    await user.type(screen.getByPlaceholderText("Paste your key"), "sk-new-5678");
-    // Leaving the key field saves it; the sample waits for that, then uses what is saved.
-    await user.click(screen.getByRole("button", { name: "Hear qwen-audio-3.1-tts-flash" }));
-    expect(api.updateTtsProvider).toHaveBeenCalledWith("qwen", expect.objectContaining({ apiKey: "sk-new-5678" }));
-    await waitFor(() => expect(api.ttsSample).toHaveBeenCalledWith({ providerId: "qwen", baseUrl: "https://maas.qianwenaiapi.com", model: "qwen-audio-3.1-tts-flash" }));
+    const replacement = screen.getByPlaceholderText("Paste your key");
+    await user.type(replacement, "sk-new-5678");
+    await user.tab();
+    expect(api.updateTtsProvider).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Test voice qwen-audio-3.1-tts-flash" }));
+    expect(api.ttsSample).toHaveBeenCalledWith({
+      providerId: "qwen", baseUrl: "https://maas.qianwenaiapi.com", apiKey: "sk-new-5678", model: "qwen-audio-3.1-tts-flash",
+    });
+    expect(api.updateTtsProvider).not.toHaveBeenCalled();
     await user.type(screen.getByLabelText("Model id to add"), "qwen-audio-3.0-tts-flash{Enter}");
-    expect(api.updateTtsProvider).toHaveBeenLastCalledWith("qwen", expect.objectContaining({ models: [{ id: "qwen-audio-3.1-tts-flash", label: expect.any(String) }, { id: "qwen-audio-3.0-tts-flash", label: "" }] }));
+    expect(api.updateTtsProvider).not.toHaveBeenCalled();
+    expect(screen.getByText("Unsaved changes")).toBeVisible();
+    await user.click(save);
+    expect(api.updateTtsProvider).toHaveBeenCalledExactlyOnceWith("qwen", expect.objectContaining({
+      apiKey: "sk-new-5678",
+      models: [{ id: "qwen-audio-3.1-tts-flash", label: expect.any(String) }, { id: "qwen-audio-3.0-tts-flash", label: "" }],
+    }));
     await user.click(screen.getByRole("button", { name: /Add provider/ }));
     await user.click(screen.getByRole("button", { name: "Qwen" }));
     expect(api.addTtsProvider).toHaveBeenCalledWith({ kind: "qwen" });
     expect(await screen.findByText("Qwen 2")).toBeTruthy();
+  });
+
+  it("lets Cancel, Undo and Discard restore the last saved voice key without a write", async () => {
+    const user = userEvent.setup();
+    render(<TtsSettings onNotify={vi.fn()} />);
+    await user.click(await screen.findByRole("button", { name: /^Qwen/ }));
+    const key = within(screen.getByText("API key", { selector: "label" }).closest(".service-field")!);
+    await user.click(key.getByRole("button", { name: "Replace" }));
+    await user.type(key.getByLabelText("API key"), "replacement");
+    await user.click(key.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    await user.click(key.getByRole("button", { name: "Remove" }));
+    expect(key.getByText("Removed when you save")).toBeVisible();
+    await user.click(key.getByRole("button", { name: "Undo" }));
+    expect(key.getByText(/1234/)).toBeVisible();
+    await user.click(key.getByRole("button", { name: "Remove" }));
+    await user.click(screen.getByRole("button", { name: "Discard" }));
+    expect(key.getByText(/1234/)).toBeVisible();
+    expect(api.updateTtsProvider).not.toHaveBeenCalled();
+  });
+
+  it("shows the shared source, .env and saved check warning, then previews affected jobs", async () => {
+    const saved = overview();
+    const provider = saved.providers[0]!;
+    provider.keySet = false;
+    provider.keyShared = true;
+    provider.keySource = "environment";
+    provider.sharedFrom = { area: "transcription", providerName: "Lectures", providerId: "lectures" };
+    provider.status.check = { checkedAt: "2026-01-01T00:00:00Z", ok: true, message: "Connected.", warning: "Some voices are unavailable." };
+    api.ttsOverview.mockResolvedValue(saved);
+    render(<TtsSettings onNotify={vi.fn()} />);
+    const user = userEvent.setup();
+    const row = await screen.findByRole("button", { name: /^Qwen/ });
+    expect(row).toHaveTextContent("Using Lectures key from Transcription");
+    expect(row).toHaveTextContent("from .env");
+    expect(row).toHaveTextContent("Connected · warning");
+    await user.click(row);
+    expect(screen.getByPlaceholderText(/Using Lectures key from Transcription/)).toBeVisible();
+    expect(screen.getByText("Some voices are unavailable.")).toBeVisible();
+    expect(screen.getByText(/Last checked/)).toBeVisible();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    await user.click(screen.getByRole("button", { name: "Remove" }));
+    expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/Answers.*Off/));
+    expect(api.removeTtsProvider).not.toHaveBeenCalled();
+    confirm.mockRestore();
+  });
+
+  it("warns about discarding a voice draft and keeps a rejected save for retry", async () => {
+    const user = userEvent.setup();
+    api.updateTtsProvider.mockRejectedValueOnce(new Error("Storage unavailable."));
+    render(<TtsSettings onNotify={vi.fn()} />);
+    const row = await screen.findByRole("button", { name: /^Qwen/ });
+    await user.click(row);
+    const name = screen.getByLabelText("Name");
+    await user.type(name, " suite");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Storage unavailable.");
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    await user.click(row);
+    expect(confirm).toHaveBeenCalledWith("Discard unsaved changes to Qwen?");
+    expect(name).toHaveValue("Qwen suite");
+    confirm.mockReturnValue(true);
+    await user.click(row);
+    await user.click(row);
+    expect(screen.getByLabelText("Name")).toHaveValue("Qwen");
+    confirm.mockRestore();
+  });
+
+  it("shows speaker help inline and broadcasts sample, job and cache updates", async () => {
+    speaker.allow.mockResolvedValue("denied");
+    api.ttsSample.mockResolvedValue(new Blob());
+    api.saveTtsRoles.mockResolvedValue(overview({ autoRead: true }, { autoRead: true }));
+    api.clearTtsCache.mockResolvedValue(overview({ cache: { clips: 0, bytes: 0 } }));
+    const changed = vi.fn();
+    window.addEventListener(MODELS_CHANGED_EVENT, changed);
+    render(<TtsSettings onNotify={vi.fn()} />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Hear" }));
+    expect(await screen.findByText("Allow the microphone for the Mac's speakers.")).toBeVisible();
+    expect(players[0]?.play).toHaveBeenCalled();
+    await user.click(screen.getByRole("switch"));
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    expect(changed).toHaveBeenCalledTimes(3);
+    window.removeEventListener(MODELS_CHANGED_EVENT, changed);
   });
 
   it("clears the saved recordings and says tables are described first", async () => {
@@ -303,5 +414,298 @@ describe("TtsSettings", () => {
     await user.click(screen.getByRole("button", { name: "Delete" }));
     expect(api.clearTtsCache).toHaveBeenCalled();
     expect(await screen.findByText("None yet.")).toBeTruthy();
+  });
+
+  it("confirms a staged sample inline and restores the saved warning on Discard", async () => {
+    const saved = overview();
+    const provider = saved.providers[0]!;
+    provider.status.check = {
+      ok: true, message: "Voice connected.", warning: "Some voices need a regional account.",
+      checkedAt: "2026-02-01T12:34:56Z",
+    };
+    api.ttsOverview.mockResolvedValueOnce(saved).mockResolvedValueOnce(overview());
+    api.ttsSample.mockResolvedValue(new Blob(["x"]));
+    const user = userEvent.setup();
+    render(<TtsSettings onNotify={vi.fn()} />);
+    const row = await screen.findByRole("button", { name: /^Qwen/ });
+    await user.click(row);
+    await user.type(screen.getByLabelText("Model id to add"), "new-voice{Enter}");
+    await user.click(screen.getByRole("button", { name: "Test voice new-voice" }));
+    expect(await screen.findByText("Sample played.")).toBeVisible();
+    expect(api.ttsSample).toHaveBeenCalledWith(expect.objectContaining({
+      model: "new-voice", models: expect.arrayContaining([expect.objectContaining({ id: "new-voice" })]),
+    }));
+    await user.click(screen.getByRole("button", { name: "Discard" }));
+    expect(screen.getByText(provider.status.check.warning!)).toBeVisible();
+    expect(row).toHaveTextContent("Connected · warning");
+    expect(api.updateTtsProvider).not.toHaveBeenCalled();
+  });
+
+  it("serializes voice and language changes across remounts and ignores a stale cache response", async () => {
+    const initial = overview();
+    initial.presets[0]!.options = [...initial.presets[0]!.options, {
+      key: "locale", label: "Language", default: "auto", allowCustom: false, help: "",
+      choices: [{ value: "auto", label: "Automatic" }, { value: "fr", label: "French" }],
+    }];
+    let finishVoice!: (value: TtsOverview) => void;
+    let finishClear!: (value: TtsOverview) => void;
+    const voice = { voice: "Ethan" };
+    const options = { ...voice, locale: "fr" };
+    api.ttsOverview.mockResolvedValueOnce(initial).mockResolvedValue(overview({ presets: initial.presets }, { options }));
+    api.saveTtsRoles.mockReturnValueOnce(new Promise((resolve) => { finishVoice = resolve; }))
+      .mockResolvedValueOnce(overview({ presets: initial.presets }, { options }));
+    api.clearTtsCache.mockReturnValueOnce(new Promise((resolve) => { finishClear = resolve; }));
+
+    const user = userEvent.setup();
+    const first = render(<TtsSettings onNotify={vi.fn()} />);
+    await user.selectOptions(await screen.findByLabelText("Voice"), voice.voice);
+    await user.selectOptions(screen.getByLabelText("Language"), "fr");
+    expect(api.saveTtsRoles).toHaveBeenCalledTimes(1);
+    first.unmount();
+    render(<TtsSettings onNotify={vi.fn()} />);
+    expect(api.ttsOverview).toHaveBeenCalledTimes(1);
+    await act(async () => finishVoice(overview({}, { options: voice })));
+    expect(api.saveTtsRoles).toHaveBeenLastCalledWith({ answers: { options } });
+    expect(await screen.findByLabelText("Voice")).toHaveValue(voice.voice);
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    await act(async () => finishClear(overview({ cache: { clips: 0, bytes: 0 } })));
+    expect(screen.getByLabelText("Voice")).toHaveValue(voice.voice);
+    expect(screen.getByLabelText("Language")).toHaveValue("fr");
+    expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled();
+  });
+
+  it("keeps a newer voice choice when a provider write returns an older overview", async () => {
+    const user = userEvent.setup();
+    let finish!: (value: TtsOverview) => void;
+    api.updateTtsProvider.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const options = { voice: "Ethan" };
+    api.saveTtsRoles.mockResolvedValue(overview({}, { options }));
+    render(<TtsSettings onNotify={vi.fn()} />);
+    await user.click(await screen.findByRole("button", { name: /^Qwen/ }));
+    await user.type(screen.getByLabelText("Name"), " reader");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await user.selectOptions(screen.getByLabelText("Voice"), options.voice);
+    await act(async () => finish(overview()));
+    expect(screen.getByLabelText("Voice")).toHaveValue(options.voice);
+  });
+
+  it("previews the displayed voice while its job save is pending", async () => {
+    const initial = overview();
+    const previous = initial.providers[0]!;
+    const voice = { id: "second", ref: "other/second", label: "Second" };
+    const other = { ...previous, id: "other", name: "Other account", models: [voice] };
+    initial.providers.push(other);
+    api.ttsOverview.mockResolvedValue(initial);
+    api.ttsSample.mockResolvedValue(new Blob(["audio"]));
+    let finish!: (next: TtsOverview) => void;
+    api.saveTtsRoles.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const user = userEvent.setup();
+    render(<TtsSettings onNotify={vi.fn()} />);
+    await user.selectOptions(await screen.findByLabelText("Answers"), voice.ref);
+    await user.click(screen.getByRole("button", { name: "Hear" }));
+    expect(api.ttsSample).toHaveBeenCalledExactlyOnceWith({
+      providerId: other.id, model: voice.id, options: initial.roles[0]!.options,
+    });
+    await act(async () => finish(overview({ providers: initial.providers }, { model: voice.ref })));
+  });
+
+  it.each(["resolves", "rejects"])("clears a superseded provider preview that %s after Hear fails", async (outcome) => {
+    const provider = overview().providers[0]!;
+    const model = provider.models[0]!;
+    let finish!: () => void;
+    api.ttsSample.mockReturnValueOnce(new Promise((resolve, reject) => {
+      finish = () => {
+        if (outcome === "rejects") reject(new Error("Earlier preview failed."));
+        else resolve(new Blob(["stale"]));
+      };
+    })).mockRejectedValueOnce(new Error("Hear failed."));
+    const notify = vi.fn();
+    const user = userEvent.setup();
+    render(<TtsSettings onNotify={notify} />);
+    await user.click(await screen.findByText(provider.name, { selector: "strong" }));
+    const test = screen.getByRole("button", { name: `Test voice ${model.id}` });
+    await user.click(test);
+    await user.click(screen.getByRole("button", { name: "Hear" }));
+    expect(notify).toHaveBeenCalledWith("Hear failed.");
+    await act(async () => finish());
+    expect(test).toBeEnabled();
+    expect(screen.queryByText("Sample played.")).toBeNull();
+    expect(screen.queryByText("Earlier preview failed.")).toBeNull();
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("follows the server's first voice default when enabled is %s", async (enabled) => {
+    const empty = overview({ providers: [] }, { model: null, kind: null });
+    const next = enabled ? overview() : overview({}, { model: null, kind: null });
+    api.ttsOverview.mockResolvedValue(empty);
+    api.addTtsProvider.mockResolvedValue(next);
+    const user = userEvent.setup();
+    render(<TtsSettings onNotify={vi.fn()} />);
+    const answers = await screen.findByLabelText("Answers");
+    expect(answers).toHaveValue("");
+    await user.click(screen.getByRole("button", { name: /Add provider/ }));
+    await user.click(screen.getByRole("button", { name: empty.presets[0]!.name }));
+    expect(answers).toHaveValue(next.roles[0]!.model ?? "");
+    expect(screen.queryByRole("button", { name: "Hear" }) !== null).toBe(enabled);
+  });
+
+  it("keeps Answers Off when a provider rename returns the earlier assignment", async () => {
+    const user = userEvent.setup();
+    const provider = overview().providers[0]!;
+    const rename = overview({ providers: [{ ...provider, name: "Renamed voice" }] });
+    let finish!: (next: TtsOverview) => void;
+    api.updateTtsProvider.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    api.saveTtsRoles.mockResolvedValueOnce(overview({ providers: rename.providers }, { model: null, kind: null }));
+    const notify = vi.fn();
+    render(<TtsSettings onNotify={notify} />);
+    await user.click(await screen.findByText(provider.name, { selector: "strong" }));
+    await user.type(screen.getByLabelText("Name"), " reader");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(api.updateTtsProvider).toHaveBeenCalledOnce();
+
+    await user.selectOptions(screen.getByLabelText("Answers"), "");
+    expect(api.saveTtsRoles).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Answers")).toHaveValue("");
+    await act(async () => finish(rename));
+    expect(api.saveTtsRoles).toHaveBeenCalledWith({ answers: { model: null } });
+    expect(notify).toHaveBeenCalledWith("Answers saved.");
+    expect(screen.getByLabelText("Name")).toHaveValue("Renamed voice");
+    expect(screen.getByLabelText("Answers")).toHaveValue("");
+    expect(screen.queryByRole("button", { name: "Hear" })).toBeNull();
+  });
+
+  it("commits Answers Off before submitting a later provider rename", async () => {
+    const user = userEvent.setup();
+    const provider = overview().providers[0]!;
+    const off = overview({}, { model: null, kind: null });
+    const renamed = overview({ providers: [{ ...provider, name: "Renamed voice" }] }, { model: null, kind: null });
+    let finishOff!: (reply: TtsOverview) => void;
+    let finishRename!: (reply: TtsOverview) => void;
+    api.saveTtsRoles.mockReturnValueOnce(new Promise((resolve) => { finishOff = resolve; }));
+    api.updateTtsProvider.mockReturnValueOnce(new Promise((resolve) => { finishRename = resolve; }));
+    render(<TtsSettings onNotify={vi.fn()} />);
+    await user.click(await screen.findByText(provider.name, { selector: "strong" }));
+    const answers = screen.getByLabelText("Answers");
+    await user.selectOptions(answers, "");
+    expect(api.saveTtsRoles).toHaveBeenCalledWith({ answers: { model: null } });
+    const name = screen.getByLabelText("Name");
+    await user.clear(name);
+    await user.type(name, "Renamed voice");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(api.updateTtsProvider).not.toHaveBeenCalled();
+    expect(answers).toHaveValue("");
+    await act(async () => finishOff(off));
+    expect(api.updateTtsProvider).toHaveBeenCalledOnce();
+    expect(answers).toHaveValue("");
+    await act(async () => finishRename(renamed));
+    expect(name).toHaveValue("Renamed voice");
+    expect(answers).toHaveValue("");
+    expect(screen.queryByRole("button", { name: "Hear" })).toBeNull();
+  });
+
+  const sampleOverview = (ok: boolean) => {
+    const checked = overview();
+    const provider = checked.providers[0]!;
+    const check = {
+      ok, message: ok ? "Connected." : "Voice unavailable.", warning: null, checkedAt: "2026-01-01T00:00:00Z",
+    };
+    provider.status = { state: ok ? "configured" : "error", summary: check.message, check };
+    return checked;
+  };
+
+  it("applies a failed sample after a job save replaces the provider object", async () => {
+    const user = userEvent.setup();
+    const initial = sampleOverview(true);
+    const provider = initial.providers[0]!;
+    const checked = sampleOverview(false);
+    const changed = structuredClone(initial);
+    changed.roles[0]!.autoRead = true;
+    api.ttsOverview.mockResolvedValueOnce(initial).mockResolvedValueOnce(checked);
+    api.saveTtsRoles.mockResolvedValueOnce(changed);
+    let fail!: (reason: Error) => void;
+    api.ttsSample.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    render(<TtsSettings onNotify={vi.fn()} />);
+    const row = await screen.findByRole("button", { name: new RegExp(`^${provider.name}`) });
+    expect(row).toHaveTextContent("Connected");
+    await user.click(screen.getByRole("button", { name: "Hear" }));
+    const toggle = screen.getByRole("switch");
+    await user.click(toggle);
+    expect(api.saveTtsRoles).toHaveBeenCalledOnce();
+    await act(async () => fail(new Error("Sample unavailable.")));
+    await waitFor(() => expect(row).toHaveTextContent("Needs attention"));
+    expect(toggle).toBeChecked();
+  });
+
+  it.each(["name", "address", "key"])("merges an overlapping sample when saving a voice provider's %s", async (field) => {
+    const user = userEvent.setup();
+    const initial = overview();
+    const provider = initial.providers[0]!;
+    const reply = overview();
+    const saved = reply.providers[0]!;
+    saved.name += " team";
+    const tested = sampleOverview(false);
+    api.ttsOverview.mockResolvedValueOnce(initial).mockResolvedValueOnce(tested);
+    api.ttsSample.mockRejectedValueOnce(new Error("Sample unavailable."));
+    let finish!: (next: TtsOverview) => void;
+    api.updateTtsProvider.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    render(<TtsSettings onNotify={vi.fn()} />);
+    const row = await screen.findByRole("button", { name: new RegExp(`^${provider.name}`) });
+    await user.click(row);
+    await user.type(screen.getByLabelText("Name"), " team");
+    if (field === "address") {
+      saved.baseUrl += "/v2";
+      await user.type(screen.getByLabelText("Address"), "/v2");
+    } else if (field === "key") {
+      saved.keyHint = "5678";
+      await user.click(screen.getByRole("button", { name: "Replace" }));
+      await user.type(screen.getByLabelText("API key"), "replacement");
+    }
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(api.updateTtsProvider).toHaveBeenCalledOnce();
+    await user.click(screen.getByRole("button", { name: "Hear" }));
+    await waitFor(() => expect(row).toHaveTextContent("Needs attention"));
+    await act(async () => finish(reply));
+    expect(row).toHaveTextContent(saved.name);
+    expect(row).toHaveTextContent(field === "name" ? "Needs attention" : "Set up");
+  });
+
+  it.each(["before", "during"])("keeps a failed voice check that finishes %s cache deletion", async (order) => {
+    const user = userEvent.setup();
+    const checked = sampleOverview(false);
+    const provider = checked.providers[0]!;
+    const check = provider.status.check!;
+    api.ttsOverview.mockResolvedValueOnce(overview()).mockResolvedValueOnce(checked);
+    api.ttsSample.mockRejectedValueOnce(new Error(check.message));
+    let finish!: (reply: TtsOverview) => void;
+    api.clearTtsCache.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    render(<TtsSettings onNotify={vi.fn()} />);
+    const row = await screen.findByRole("button", { name: new RegExp(`^${provider.name}`) });
+    const clear = screen.getByRole("button", { name: "Delete" });
+    if (order === "during") await user.click(clear);
+    await user.click(screen.getByRole("button", { name: "Hear" }));
+    await waitFor(() => expect(row).toHaveTextContent("Needs attention"));
+    if (order === "before") await user.click(clear);
+    expect(api.clearTtsCache).toHaveBeenCalledOnce();
+    await act(async () => finish(overview({ cache: { clips: 0, bytes: 0 } })));
+    expect(screen.getByText("None yet.")).toBeVisible();
+    expect(clear).toBeDisabled();
+    expect(row).toHaveTextContent("Needs attention");
+  });
+
+  it("pauses voice changes until Retry verifies a lost Off reply", async () => {
+    const user = userEvent.setup();
+    const off = overview({}, { model: null, kind: null });
+    api.ttsOverview.mockResolvedValueOnce(overview()).mockRejectedValueOnce(new Error("Offline"))
+      .mockResolvedValueOnce(off);
+    api.saveTtsRoles.mockRejectedValueOnce(new TypeError("Reply lost."));
+    render(<TtsSettings onNotify={vi.fn()} />);
+    const answers = await screen.findByLabelText("Answers");
+    await user.selectOptions(answers, "");
+    expect(answers).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(answers).toBeEnabled();
+    expect(answers).toHaveValue("");
+    expect(api.saveTtsRoles).toHaveBeenCalledOnce();
+    expect(api.ttsOverview).toHaveBeenCalledTimes(3);
   });
 });

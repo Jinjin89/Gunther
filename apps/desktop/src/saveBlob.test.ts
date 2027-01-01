@@ -64,6 +64,27 @@ describe("saveBlob", () => {
     click.mockRestore();
   });
 
+  it.each(["download", "createObjectURL"])("leaves the page alone when the browser lacks %s", async (missing) => {
+    const create = vi.fn();
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click");
+    vi.stubGlobal("URL", { createObjectURL: missing === "createObjectURL" ? undefined : create });
+    const createElement = vi.spyOn(document, "createElement");
+    if (missing === "download") {
+      // Simulate an anchor without a download attribute.
+      createElement.mockReturnValueOnce(document.createElement("span"));
+    }
+    try {
+      await expect(saveBlob(new Blob(["data"]), "settings.json")).resolves.toBe(false);
+      expect(create).not.toHaveBeenCalled();
+      expect(click).not.toHaveBeenCalled();
+      expect(document.body).toBeEmptyDOMElement();
+    } finally {
+      createElement.mockRestore();
+      click.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("writes exact bytes via Tauri dialog and fs without calling fetch or createObjectURL", async () => {
     tauriWindow.__TAURI_INTERNALS__ = {};
     const fetchSpy = vi.fn();

@@ -96,7 +96,7 @@ import type {
   ProviderTestResult,
   SpeechOverview,
   SpeechProviderInput,
-  SpeechRole,
+  SpeechRoleInput,
   SpeechTestResult,
   SpeechStart,
   TtsProviderInput,
@@ -108,6 +108,9 @@ import type {
   AnswerTrace,
   BackgroundJob,
   DeveloperSettings,
+  DeveloperDiagnostics,
+  ClearTracesResult,
+  RedactedSettingsExport,
   LogLine,
   ServiceSettingValue,
   ServiceTestResult,
@@ -125,6 +128,7 @@ import type {
   DevicePairingSession,
   MobileGatewayStatus,
   MobileRelaySettings,
+  MobileRelayTestResult,
   PairedDevice,
   SaveMobileRelayInput,
   WorkspaceBootstrap,
@@ -192,26 +196,63 @@ let desktopBackendReady: Promise<void> | null = null;
 
 const wait = (milliseconds: number) => new Promise<void>((resolve) => window.setTimeout(resolve, milliseconds));
 
+// The ready local sidecar should answer quickly. Preserve startup retries for
+// unpacking while bounding even a response whose body never finishes.
+const HEALTH_ATTEMPT_TIMEOUT_MS = 2_000;
+// BACKEND_WAIT_TENTHS in the shell allows 90 seconds for a cold launch. Give IPC five more seconds
+// to deliver the shell's own startup diagnostic before releasing the attempt.
+const BACKEND_CONNECTION_TIMEOUT_MS = 95_000;
+
+async function withLocalDeadline<T>(
+  milliseconds: number,
+  message: string,
+  request: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: number | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = window.setTimeout(() => {
+      reject(new Error(message));
+      controller.abort();
+    }, milliseconds);
+  });
+  try {
+    return await Promise.race([request(controller.signal), deadline]);
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 async function initializeBackendConnection(): Promise<void> {
-  connectionInitialization ??= (async () => {
-    if (!tauriRuntime) return;
-    let connection: BackendConnection;
-    try {
-      connection = await invoke<BackendConnection>("backend_connection");
-    } catch (reason) {
-      // The shell says why: the service stopped (and what it said), or it took too long.
-      const why = typeof reason === "string" && reason ? reason : "Gunther's knowledge service did not start.";
-      log.error("startup", why);
-      throw new Error(why);
-    }
+  if (!tauriRuntime) return;
+  if (connectionInitialization) return connectionInitialization;
+  const pending: Promise<void> = withLocalDeadline(
+    BACKEND_CONNECTION_TIMEOUT_MS,
+    "Gunther's knowledge service connection timed out. Please try again.",
+    () => invoke<BackendConnection>("backend_connection"),
+  ).catch((reason: unknown) => {
+    const diagnostic = reason instanceof Error ? reason.message : reason;
+    const why = typeof diagnostic === "string" && diagnostic
+      ? diagnostic : "Gunther's knowledge service did not start.";
+    log.error("startup", why);
+    throw new Error(why);
+  }).then((connection) => {
+    // Native IPC cannot be cancelled. Only the active launch can publish its connection.
+    if (connectionInitialization !== pending) throw new Error("The local service reconnected.");
     if (!isLocalServiceAddress(connection.baseUrl)) {
       throw new Error("Gunther refused an unsafe local knowledge service address.");
     }
     configuredBase = connection.baseUrl;
     apiBase = `${connection.baseUrl}/api`;
     authToken = connection.authToken;
-  })();
-  return connectionInitialization;
+  });
+  connectionInitialization = pending;
+  try {
+    await pending;
+  } catch (reason) {
+    if (connectionInitialization === pending) connectionInitialization = null;
+    throw reason;
+  }
 }
 
 /** Send against the connection established by the readiness check. */
@@ -231,21 +272,23 @@ class RecordingChunkRequestError extends Error {
 async function waitForDesktopBackend(): Promise<void> {
   await initializeBackendConnection();
   if (!tauriRuntime) return;
-  desktopBackendReady ??= (async () => {
+  if (desktopBackendReady) return desktopBackendReady;
+  const pending = (async () => {
     let last = "no answer";
     for (let attempt = 0; attempt < 40; attempt += 1) {
       try {
-        const response = await authenticatedFetch("/health", { cache: "no-store" });
-        if (response.ok) {
-          const health = (await response.json().catch(() => null)) as Partial<Health> | null;
-          if (health?.status === "ok" && typeof health.extractionMode === "string") return;
-          last = "an answer that was not Gunther's";
-        } else {
-          last = `status ${response.status}`;
-        }
-      } catch (reason) {
+        const problem = await withLocalDeadline(HEALTH_ATTEMPT_TIMEOUT_MS, "Health check timed out.", async (signal) => {
+          const response = await authenticatedFetch("/health", { cache: "no-store", signal });
+          if (!response.ok) return `status ${response.status}`;
+          const health = await response.json() as Partial<Health> | null;
+          if (health?.status === "ok" && typeof health.extractionMode === "string") return null;
+          return "an unrecognized response";
+        });
+        if (problem === null) return;
+        last = problem;
+      } catch {
         // The frozen Python sidecar may still be unpacking on first launch.
-        last = reason instanceof Error ? reason.message : "no answer";
+        last = "no answer";
       }
       await wait(250);
     }
@@ -254,7 +297,13 @@ async function waitForDesktopBackend(): Promise<void> {
       `Gunther's knowledge service started but did not answer its health check (${last}). No local data was sent.`,
     );
   })();
-  return desktopBackendReady;
+  desktopBackendReady = pending;
+  try {
+    await pending;
+  } catch (reason) {
+    if (desktopBackendReady === pending) desktopBackendReady = null;
+    throw reason;
+  }
 }
 
 export const ensureBackendReady = (): Promise<void> => waitForDesktopBackend();
@@ -278,6 +327,8 @@ const mediaTickets = new Map<string, MediaTicketOut>();
 const mediaRequests = new Map<string, Promise<void>>();
 // Allow a seek or a queued image request to reach the service before the 60 s ticket expires.
 const MEDIA_RENEW_MS = 5_000;
+const MEDIA_TICKET_TIMEOUT_MS = 5_000;
+const LIVE_TICKET_RETRIES = 2;
 const LIVE_PATH = "/api/recordings/live";
 const isLivePath = (path: string) => path === LIVE_PATH || path.startsWith(`${LIVE_PATH}?`);
 
@@ -301,14 +352,16 @@ async function fetchMediaTicket(path: string): Promise<MediaTicketOut> {
   const target = new URL(path, configuredBase);
   const workspaceId = target.pathname.startsWith("/api/tools/runs/")
     ? (await knowledgeApi.workspaceBootstrap()).workspaceId : target.searchParams.get("workspace_id");
-  const response = await authenticatedFetch("/auth/media-ticket", {
-    method: "POST", cache: "no-store", redirect: "error",
-    headers: { "Content-Type": "application/json", ...(workspaceId && { "X-Gunther-Workspace-Id": workspaceId }) },
-    // The service compares the decoded route and parses the original query separately.
-    body: JSON.stringify({ path: decodeURIComponent(target.pathname) + target.search }),
+  const grant = await withLocalDeadline(MEDIA_TICKET_TIMEOUT_MS, "The local media ticket request timed out. Please try again.", async (signal) => {
+    const response = await authenticatedFetch("/auth/media-ticket", {
+      method: "POST", cache: "no-store", redirect: "error", signal,
+      headers: { "Content-Type": "application/json", ...(workspaceId && { "X-Gunther-Workspace-Id": workspaceId }) },
+      // The service compares the decoded route and parses the original query separately.
+      body: JSON.stringify({ path: decodeURIComponent(target.pathname) + target.search }),
+    });
+    if (!response.ok) throw new Error("The local service could not authorize this file.");
+    return response.json() as Promise<MediaTicketOut>;
   });
-  if (!response.ok) throw new Error("The local service could not authorize this file.");
-  const grant = await response.json() as MediaTicketOut;
   if (typeof grant?.ticket !== "string" || !grant.ticket || !(Date.parse(grant.expiresAt) > Date.now())) {
     throw new Error("The local service returned an invalid media ticket.");
   }
@@ -341,7 +394,9 @@ export async function warmMediaTicket(input: string): Promise<void> {
   return pending;
 }
 
-function mediaUrl(path: string, warm = true): string {
+function mediaUrl(path: string): string;
+function mediaUrl(path: string, warm: false): string | null;
+function mediaUrl(path: string, warm = true): string | null {
   const live = isLivePath(path);
   const origin = configuredBase?.replace(/\/$/, "") ?? "";
   const url = live ? (origin || window.location.origin).replace(/^http/, "ws") + path : origin + path;
@@ -351,7 +406,7 @@ function mediaUrl(path: string, warm = true): string {
   if (warm && remaining <= MEDIA_RENEW_MS) {
     void warmMediaTicket(path).catch(() => log.warn("media", "The local service did not issue a media ticket."));
   }
-  if (!grant || remaining <= 0) return url;
+  if (!grant?.ticket || !(remaining > 0)) return live && !warm ? null : url;
   if (live) mediaTickets.delete(path); // Each socket handshake consumes its own ticket.
   return `${url}${path.includes("?") ? "&" : "?"}ticket=${encodeURIComponent(grant.ticket)}`;
 }
@@ -359,12 +414,15 @@ function mediaUrl(path: string, warm = true): string {
 /** Use before a download, a new playback or a socket that cannot wait for another render. */
 export async function resolveMediaUrl(input: string): Promise<string> {
   const path = mediaPath(input);
-  if (tauriRuntime) {
+  if (!tauriRuntime) return mediaUrl(path);
+  // Concurrent handshakes can consume a shared grant or it can expire while
+  // waiting. Take and validate the single-use grant in the same turn.
+  for (let attempt = 0; attempt <= LIVE_TICKET_RETRIES; attempt += 1) {
     await warmMediaTicket(path);
-    // A simultaneous socket opener may already have consumed the warmed ticket.
-    while (isLivePath(path) && !mediaTickets.has(path)) await warmMediaTicket(path);
+    const url = mediaUrl(path, false);
+    if (url !== null) return url;
   }
-  return mediaUrl(path, false);
+  throw new Error("Could not obtain a valid live transcription ticket. Please try again.");
 }
 
 function recordingSocketPath(
@@ -641,7 +699,7 @@ interface RequestOptions {
   expectedWorkspaceId?: string | undefined;
   logErrors?: boolean;
   jsonHeader?: boolean;
-  errorDetails?: boolean;
+  errorDetails?: boolean | "validation";
 }
 
 async function requestResponse(
@@ -667,11 +725,19 @@ async function requestResponse(
   if (!response.ok) {
     const fallback = `Request failed with status ${response.status}`;
     // Credential forms must not expose the body of a validation error, which may echo inputs.
-    if (!errorDetails) throw new ApiRequestError(fallback, response.status);
+    if (!errorDetails || (errorDetails === "validation" && response.status !== 422)) {
+      throw new ApiRequestError(fallback, response.status);
+    }
     const body: unknown = await response.json().catch((reason: unknown) => {
       if (init?.signal?.aborted) throw reason;
       return null;
     });
+    if (errorDetails === "validation") {
+      // The relay parser publishes safe validation text. Discard structured
+      // validation issues, which can contain the submitted credentials.
+      const detail = body && typeof body === "object" && "detail" in body ? body.detail : null;
+      throw new ApiRequestError(typeof detail === "string" ? detail : fallback, response.status);
+    }
     const error = apiError(body, response.status, fallback);
     if (logErrors) logFailure(init, path, `${response.status} ${error.message}`);
     throw error;
@@ -718,13 +784,21 @@ async function writeKnowledgeBase(payload: UpdateKnowledgeBaseInput, expectedWor
   }, expectedWorkspaceId);
 }
 
+export type DeveloperJobFilter = "all" | "queued" | "running" | "done" | "failed";
+export interface DeveloperJobsPage {
+  jobs: BackgroundJob[];
+  counts?: Record<DeveloperJobFilter, number>;
+}
+
 export const knowledgeApi = {
   health: () => request<Health>("/health"),
   mobileGatewayStatus: () => request<MobileGatewayStatus>("/mobile-gateway/status"),
   refreshMobileGateway: () => request<MobileGatewayStatus>("/mobile-gateway/refresh", { method: "POST" }),
   mobileRelaySettings: () => request<MobileRelaySettings>("/mobile-gateway/relay"),
+  testMobileRelaySettings: (payload: SaveMobileRelayInput) =>
+    request<MobileRelayTestResult>("/mobile-gateway/relay/test", { method: "POST", body: JSON.stringify(payload) }, { errorDetails: "validation", logErrors: false }),
   saveMobileRelaySettings: (payload: SaveMobileRelayInput) =>
-    request<MobileRelaySettings>("/mobile-gateway/relay", { method: "PUT", body: JSON.stringify(payload) }, { errorDetails: false, logErrors: false }),
+    request<MobileRelaySettings>("/mobile-gateway/relay", { method: "PUT", body: JSON.stringify(payload) }, { errorDetails: "validation", logErrors: false }),
   clearMobileRelaySettings: () => request<MobileRelaySettings>("/mobile-gateway/relay", { method: "DELETE" }),
   workspaceBootstrap: () => request<WorkspaceBootstrap>("/workspace/bootstrap"),
   createDevicePairing: (payload: CreateDevicePairingInput) =>
@@ -867,7 +941,8 @@ export const knowledgeApi = {
       method: "POST",
       body: JSON.stringify({ knowledgeBaseId }),
     }, options?.workspaceId),
-  storage: () => request<StorageStatus>("/storage"),
+  storage: (measure = false) => request<StorageStatus>(measure ? "/storage?measure=1" : "/storage"),
+  exportRedactedSettings: () => request<RedactedSettingsExport>("/storage/settings-export"),
   retrievalStatus: () => request<RetrievalStatus>("/retrieval/status"),
   revealLibraryFolder: () => request<{ opened: boolean }>("/storage/reveal", { method: "POST" }),
   serviceSettings: () => request<ServiceSettingsList>("/settings/services"),
@@ -917,6 +992,10 @@ export const knowledgeApi = {
   saveTtsRoles: (roles: Partial<Record<TtsRole["id"], TtsRoleInput>>) =>
     request<TtsOverview>("/settings/tts/roles", { method: "PUT", body: JSON.stringify({ roles }) }),
   clearTtsCache: () => request<TtsOverview>("/settings/tts/cache", { method: "DELETE" }),
+  clearDeveloperTraces: () => request<ClearTracesResult>("/developer/traces", { method: "DELETE" }),
+  retryDeveloperJob: (jobId: string) =>
+    request<BackgroundJob>(`/developer/jobs/${encodeURIComponent(jobId)}/retry`, { method: "POST" }),
+  developerDiagnostics: () => request<DeveloperDiagnostics>("/developer/diagnostics"),
   developerSettings: () => request<DeveloperSettings>("/settings/developer"),
   saveDeveloperSettings: (settings: DeveloperSettings) =>
     request<DeveloperSettings>("/settings/developer", { method: "PUT", body: JSON.stringify(settings) }),
@@ -925,7 +1004,9 @@ export const knowledgeApi = {
     request<AnswerTrace>(`/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/trace`),
   developerLogs: (level: "info" | "warning" | "error" = "info") =>
     request<{ lines: LogLine[] }>(`/developer/logs?level=${level}`).then((body) => body.lines),
-  developerJobs: () => request<{ jobs: BackgroundJob[] }>("/developer/jobs").then((body) => body.jobs),
+  developerJobsPage: (state?: Exclude<DeveloperJobFilter, "all"> | null) =>
+    request<DeveloperJobsPage>(state ? `/developer/jobs?state=${encodeURIComponent(state)}` : "/developer/jobs"),
+  developerJobs: (): Promise<BackgroundJob[]> => knowledgeApi.developerJobsPage().then((page) => page.jobs),
   /** A short line spoken with the settings on screen, saved or not. */
   ttsSample: (payload: TtsSampleInput) => requestBlob("/settings/tts/sample", { method: "POST", body: JSON.stringify(payload) }),
   /** Find the audio of an answer, or start making it in parts that can play as they arrive. */
@@ -936,7 +1017,7 @@ export const knowledgeApi = {
   speechScript: (source: { clipId: string } | { jobId: string }) =>
     request<{ script: string }>("clipId" in source ? `/speech/clips/${encodeURIComponent(source.clipId)}/script` : `/speech/jobs/${encodeURIComponent(source.jobId)}/script`),
   speechAudio: (clipId: string) => requestBlob(`/speech/clips/${encodeURIComponent(clipId)}/audio`),
-  saveSpeechRoles: (roles: Partial<Record<SpeechRole["id"], { model: string | null; stream: boolean; language: string; check_again?: boolean }>>, vocabulary?: string[]) =>
+  saveSpeechRoles: (roles: Record<string, SpeechRoleInput>, vocabulary?: string[]) =>
     request<SpeechOverview>("/settings/speech/roles", { method: "PUT", body: JSON.stringify({ roles, ...(vocabulary !== undefined ? { vocabulary } : {}) }) }),
   /** Listen again to a stretch of a recording that is being captured (the backend keeps a copy of its audio). */
   relistenRecording: (id: string, body: {

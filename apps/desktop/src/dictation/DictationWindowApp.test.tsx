@@ -1,19 +1,22 @@
+// @vitest-environment jsdom
+import "../test/setup";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import type { DictationText } from "../services/dictationText";
 import type { DictationCompletion, DictationState } from "../services/useDictation";
-import type { CompleteResult, DictationEvent, DictationOutcome, DictationRequest, VisibleOutcome } from "./bridge";
+import type { CompleteResult, DictationEvent, DictationOutcome, DictationRequest, StopResult, VisibleOutcome } from "./bridge";
 import DictationWindowApp from "./DictationWindowApp";
 
 type HookOptions = {
-  onComplete: (text: string, outcome: DictationCompletion) => void;
-  onError: (message: string) => void;
+  onComplete: (text: string, outcome: DictationCompletion, warning?: string) => void;
+  onError: (message: string, warning?: string) => void;
 };
 
 const mock = vi.hoisted(() => ({
   options: null as HookOptions | null,
   onText: null as ((text: string) => void) | null,
   request: null as ((event: DictationEvent) => void) | null,
+  listen: vi.fn<(handler: (event: DictationEvent) => void) => Promise<() => void>>(),
   realCapture: false,
   capture: { state: "idle" as DictationState, transcript: "", pieces: [] as DictationText, error: null as string | null },
   levelListener: null as ((level: number) => void) | null,
@@ -29,7 +32,7 @@ const mock = vi.hoisted(() => ({
   stop: vi.fn(),
   cancel: vi.fn(),
   complete: vi.fn<(takeId: number, outcome: DictationOutcome) => Promise<CompleteResult>>(),
-  stopWindow: vi.fn<(takeId: number, revision: number) => Promise<void>>(),
+  stopWindow: vi.fn<(takeId: number, revision: number) => Promise<StopResult>>(),
   drag: vi.fn(),
 }));
 
@@ -55,10 +58,7 @@ vi.mock("../services/useDictation", async (importOriginal) => {
 });
 
 vi.mock("./bridge", () => ({
-  listenForDictation: async (handler: NonNullable<typeof mock.request>) => {
-    mock.request = handler;
-    return vi.fn();
-  },
+  listenForDictation: mock.listen,
   pendingDictationRequest: () => mock.snapshot(),
   completeDictation: (takeId: number, outcome: DictationOutcome) => mock.complete(takeId, outcome),
   stopDictation: (takeId: number, revision: number) => mock.stopWindow(takeId, revision),
@@ -87,6 +87,10 @@ beforeEach(() => {
   mock.options = null;
   mock.onText = null;
   mock.request = null;
+  mock.listen.mockReset().mockImplementation(async (handler) => {
+    mock.request = handler;
+    return vi.fn<() => void>();
+  });
   mock.realCapture = false;
   mock.capture = { state: "starting", transcript: "", pieces: [], error: null };
   mock.levelListener = null;
@@ -95,10 +99,10 @@ beforeEach(() => {
   mock.finishNow.mockReset();
   mock.snapshot.mockReset().mockResolvedValue(startRequest);
   mock.start.mockReset().mockResolvedValue(undefined);
-  mock.stop.mockReset();
+  mock.stop.mockReset().mockReturnValue("stopping");
   mock.cancel.mockReset();
   mock.complete.mockReset().mockResolvedValue({ status: "applied", copied: false });
-  mock.stopWindow.mockReset().mockResolvedValue(undefined);
+  mock.stopWindow.mockReset().mockResolvedValue({ status: "applied", request: stopRequest });
   mock.drag.mockReset().mockResolvedValue(undefined);
 });
 
@@ -139,6 +143,39 @@ const preview = () => screen.getByLabelText("Transcribed text");
 const stopButton = () => screen.getByRole("button", { name: "Stop voice input" });
 const dismissButton = () => screen.getByRole("button", { name: "Dismiss voice input" });
 
+it("handles shortcut Stop while backend readiness is still pending on cold startup", async () => {
+  const ready = deferred<void>();
+  const ensureBackendReady = vi.fn(() => ready.promise);
+  vi.doMock("../api", () => ({ ensureBackendReady }));
+  vi.doMock("../App", () => ({ default: () => null }));
+  vi.doMock("../capture/CaptureWindowApp", () => ({ default: () => null }));
+  const { createRoot } = await import("react-dom/client");
+  const container = document.createElement("div");
+  container.id = "root";
+  document.body.append(container);
+  const root = createRoot(container);
+  vi.doMock("react-dom/client", () => ({ createRoot: () => root }));
+  const previousUrl = window.location.href;
+  try {
+    window.history.replaceState(null, "", "?surface=dictation");
+    await act(async () => { await import("../main"); });
+    expect(ensureBackendReady).toHaveBeenCalledOnce();
+    expect(mock.start).toHaveBeenCalledOnce();
+    deliver(stopRequest);
+    expect(mock.stop).toHaveBeenCalledOnce();
+    await act(async () => ready.reject(new Error("Unavailable")));
+    expect(preview()).toBeVisible();
+  } finally {
+    act(() => root.unmount());
+    container.remove();
+    window.history.replaceState(null, "", previousUrl);
+    vi.doUnmock("react-dom/client");
+    vi.doUnmock("../App");
+    vi.doUnmock("../capture/CaptureWindowApp");
+    vi.doUnmock("../api");
+  }
+});
+
 it("shows startup, capture and finishing using the actual microphone state", async () => {
   const panel = await openPanel();
   expect(screen.getByRole("status")).toHaveTextContent("Voice input");
@@ -154,7 +191,7 @@ it("shows startup, capture and finishing using the actual microphone state", asy
 
   deliver(stopRequest);
   expect(mock.stop).toHaveBeenCalledTimes(1);
-  expect(mock.snapshot).toHaveBeenCalledTimes(1);
+  expect(mock.snapshot).toHaveBeenCalledTimes(2); // At mount and once the listener attaches.
   panel.capture("finishing", "听到的文字", 0.6);
   expect(screen.getByRole("status")).toHaveTextContent("Finishing…");
   expect(preview()).toHaveTextContent("听到的文字");
@@ -248,6 +285,20 @@ it("settles a no-speech take through native closure without asking for dismissal
   expect(mock.start).toHaveBeenCalledTimes(2);
 });
 
+it("releases the microphone when native rolls back a delivered Start to a newer idle revision", async () => {
+  const panel = await openPanel();
+  panel.capture("listening", "Discard this take");
+  deliver({ revision: 2, takeId: 0, action: "idle" });
+  expect(mock.cancel).toHaveBeenCalledOnce();
+  expect(preview()).toHaveTextContent("Starting…");
+  deliver(startRequest);
+  await act(async () => mock.options!.onComplete("Late words", "completed"));
+  expect(mock.start).toHaveBeenCalledOnce();
+  expect(mock.complete).not.toHaveBeenCalled();
+  deliver(nextStart);
+  expect(mock.start).toHaveBeenCalledTimes(2);
+});
+
 it("keeps a settled empty take idle when an older initial snapshot arrives", async () => {
   const initial = deferred<DictationRequest>();
   mock.snapshot.mockReturnValueOnce(initial.promise);
@@ -305,7 +356,7 @@ it("cancels on an outcome notice before fetching its details and ignores the sta
   deliver({ revision: copyRefused.revision, takeId: copyRefused.takeId, action: "outcome" });
 
   expect(mock.cancel).toHaveBeenCalledTimes(1);
-  expect(mock.snapshot).toHaveBeenCalledTimes(2);
+  expect(mock.snapshot).toHaveBeenCalledTimes(3);
   deliver(nextStart);
   await act(async () => details.resolve(copyRefused));
   expect(mock.start).toHaveBeenCalledTimes(2);
@@ -354,7 +405,7 @@ it("retains the latest preview and reports capture and transcription errors", as
   expect(mock.complete).toHaveBeenLastCalledWith(1, { kind: "completed", text });
 });
 
-it("omits Copy on blank error outcomes and lets the user cancel while finishing", async () => {
+it.each(["rejected", "stale", "busy"] as const)("keeps the live preview and session through a %s Cancel", async (status) => {
   const panel = await openPanel();
   panel.capture("listening", "听到的文字");
   deliver(stopRequest);
@@ -362,21 +413,542 @@ it("omits Copy on blank error outcomes and lets the user cancel while finishing"
   const cancel = screen.getByRole("button", { name: "Cancel voice input" });
   expect(cancel).toHaveAttribute("title", "Cancel voice input");
 
-  mock.stopWindow.mockRejectedValueOnce(new Error("close failed"));
+  mock.snapshot.mockResolvedValueOnce(stopRequest);
+  if (status === "rejected") mock.stopWindow.mockRejectedValueOnce(new Error("close failed"));
+  else mock.stopWindow.mockResolvedValueOnce({ status, request: stopRequest });
   await act(async () => { fireEvent.click(cancel); });
-  expect(mock.cancel).toHaveBeenCalledTimes(1);
+  expect(mock.cancel).not.toHaveBeenCalled();
+  expect(mock.snapshot).toHaveBeenCalledTimes(3);
+  expect(preview()).toHaveTextContent("听到的文字");
+  expect(cancel).toBeEnabled();
   expect(mock.stopWindow).toHaveBeenCalledExactlyOnceWith(stopRequest.takeId, stopRequest.revision);
   expect(screen.getByRole("alert")).toHaveTextContent("Could not close voice input. Try again.");
 
   await deliverOutcome(outcomeRequest({ kind: "error", copied: false, text: "   ", message: "No connection" }));
+  expect(mock.cancel).toHaveBeenCalledTimes(1);
   expect(screen.queryByRole("button", { name: "Copy" })).not.toBeInTheDocument();
   expect(dismissButton()).toBeVisible();
+});
+
+it.each(["stale", "applied"] as const)("recovers missed Stop from a %s reply without retargeting the button", async (status) => {
+  const panel = await openPanel();
+  panel.capture("listening", "Still recording");
+  mock.stopWindow.mockResolvedValueOnce({ status, request: stopRequest });
+  mock.snapshot.mockResolvedValueOnce(stopRequest);
+  await act(async () => { fireEvent.click(stopButton()); });
+  expect(mock.stopWindow).toHaveBeenCalledExactlyOnceWith(1, 1);
+  expect(mock.stop).toHaveBeenCalledOnce();
+  expect(mock.cancel).not.toHaveBeenCalled();
+  expect(mock.snapshot).toHaveBeenCalledTimes(status === "stale" ? 3 : 2);
+  deliver(stopRequest);
+  expect(mock.stop).toHaveBeenCalledOnce();
+});
+
+it("keeps capture until an accepted Cancel returns idle even if the native event is lost", async () => {
+  const panel = await openPanel();
+  deliver(stopRequest);
+  panel.capture("finishing", "Pending draft");
+  const closing = deferred<StopResult>();
+  mock.stopWindow.mockReturnValueOnce(closing.promise);
+  fireEvent.click(screen.getByRole("button", { name: "Cancel voice input" }));
+  expect(mock.cancel).not.toHaveBeenCalled();
+  expect(preview()).toHaveTextContent("Pending draft");
+  await act(async () => closing.resolve({ status: "applied", request: idleRequest }));
+  expect(mock.cancel).toHaveBeenCalledOnce();
+  expect(preview()).toHaveTextContent("Starting…");
+  expect(preview()).not.toHaveTextContent("Pending draft");
+});
+
+it("reconciles a rejected Stop that was already applied", async () => {
+  await openPanel();
+  mock.stopWindow.mockRejectedValueOnce(new Error("Lost response"));
+  mock.snapshot.mockResolvedValueOnce(stopRequest);
+  await act(async () => { fireEvent.click(stopButton()); });
+  expect(mock.stop).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("detects a lost Stop in a visible panel and stops polling immediately after acceptance", async () => {
+  vi.useFakeTimers();
+  try {
+    mock.capture.state = "listening";
+    const view = render(<DictationWindowApp />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(mock.start).toHaveBeenCalledOnce();
+    const read = deferred<DictationRequest>();
+    mock.snapshot.mockReturnValueOnce(read.promise);
+    await act(async () => vi.advanceTimersByTimeAsync(2_000));
+    expect(mock.snapshot).toHaveBeenCalledTimes(3);
+    expect(mock.stop).not.toHaveBeenCalled();
+    await act(async () => read.resolve(stopRequest));
+    expect(mock.stop).toHaveBeenCalledOnce();
+    expect(mock.stopWindow).not.toHaveBeenCalled();
+    mock.capture.state = "finishing";
+    view.rerender(<DictationWindowApp />);
+    await act(async () => vi.advanceTimersByTimeAsync(3_000));
+    expect(mock.snapshot).toHaveBeenCalledTimes(4); // One coalesced read follows the slow read.
+    expect(mock.stop).toHaveBeenCalledOnce();
+    expect(mock.cancel).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("loads the take through a hung listener, retries registration and removes the late listener", async () => {
+  vi.useFakeTimers();
+  try {
+    const registration = deferred<() => void>();
+    const removeLate = vi.fn<() => void>();
+    const removeActive = vi.fn<() => void>();
+    mock.listen.mockReturnValueOnce(registration.promise).mockImplementationOnce(async (handler) => {
+      mock.request = handler;
+      return removeActive;
+    });
+    const panel = render(<DictationWindowApp />);
+    const detached = mock.listen.mock.calls[0]![0];
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    expect(mock.start).toHaveBeenCalledOnce();
+    expect(mock.request).toBeNull();
+    await act(async () => vi.advanceTimersByTimeAsync(5_500));
+    expect(mock.listen).toHaveBeenCalledTimes(2);
+    act(() => detached(stopRequest));
+    expect(mock.stop).not.toHaveBeenCalled();
+    await act(async () => registration.resolve(removeLate));
+    expect(removeLate).toHaveBeenCalledOnce();
+    deliver(stopRequest);
+    expect(mock.stop).toHaveBeenCalledOnce();
+    panel.unmount();
+    expect(removeActive).toHaveBeenCalledOnce();
+    expect(removeLate).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("coalesces wake and registration into one fresh read after an old idle snapshot", async () => {
+  const first = deferred<DictationRequest>();
+  const registration = deferred<() => void>();
+  mock.listen.mockReturnValueOnce(registration.promise);
+  mock.snapshot.mockReturnValueOnce(first.promise).mockResolvedValueOnce(startRequest);
+  render(<DictationWindowApp />);
+  expect(mock.snapshot).toHaveBeenCalledOnce();
+  // A Start is published while the old idle read and listener registration are pending.
+  await act(async () => {
+    registration.resolve(vi.fn<() => void>());
+    window.dispatchEvent(new Event("pageshow"));
+    window.dispatchEvent(new Event("pageshow"));
+  });
+  expect(mock.snapshot).toHaveBeenCalledOnce();
+  expect(mock.start).not.toHaveBeenCalled();
+  await act(async () => first.resolve({ revision: 0, takeId: 0, action: "idle" }));
+  expect(mock.snapshot).toHaveBeenCalledTimes(2);
+  expect(mock.start).toHaveBeenCalledOnce();
+});
+
+it("recovers a missed Start when the post-registration read fails after an idle snapshot", async () => {
+  vi.useFakeTimers();
+  try {
+    const first = deferred<DictationRequest>();
+    mock.snapshot.mockReturnValueOnce(first.promise)
+      .mockRejectedValueOnce(new Error("Bridge busy"))
+      .mockResolvedValueOnce(startRequest);
+    render(<DictationWindowApp />);
+    // Start happened before attachment. Resolving the older read now triggers
+    // the queued reconciliation, and only that read fails.
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    await act(async () => first.resolve({ revision: 0, takeId: 0, action: "idle" }));
+    expect(mock.snapshot).toHaveBeenCalledTimes(2);
+    expect(mock.start).not.toHaveBeenCalled();
+    await act(async () => vi.advanceTimersByTimeAsync(1_000));
+    expect(mock.listen).toHaveBeenCalledOnce();
+    expect(mock.snapshot).toHaveBeenCalledTimes(3);
+    expect(mock.start).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(["newer notification", "unmount"])("ends repeated idle reconciliation retries on %s", async (end) => {
+  vi.useFakeTimers();
+  try {
+    mock.snapshot.mockResolvedValueOnce({ revision: 0, takeId: 0, action: "idle" })
+      .mockRejectedValue(new Error("Bridge busy"));
+    const panel = render(<DictationWindowApp />);
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    expect(mock.snapshot).toHaveBeenCalledTimes(2);
+    await act(async () => vi.advanceTimersByTimeAsync(1_000));
+    expect(mock.snapshot).toHaveBeenCalledTimes(3);
+    if (end === "unmount") panel.unmount();
+    else deliver(idleRequest);
+    await act(async () => vi.advanceTimersByTimeAsync(5_000));
+    expect(mock.snapshot).toHaveBeenCalledTimes(3);
+    expect(mock.listen).toHaveBeenCalledOnce();
+    expect(mock.start).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("retries initial listener registration, reconciles on success and detaches on unmount", async () => {
+  mock.listen.mockRejectedValueOnce(new Error("Bridge starting"));
+  vi.useFakeTimers();
+  try {
+    const panel = render(<DictationWindowApp />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(mock.start).toHaveBeenCalledOnce();
+    expect(mock.request).toBeNull();
+    const unlisten = vi.fn<() => void>();
+    mock.listen.mockImplementationOnce(async (handler) => {
+      mock.request = handler;
+      return unlisten;
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(500));
+    expect(mock.listen).toHaveBeenCalledTimes(2);
+    expect(mock.snapshot).toHaveBeenCalledTimes(3);
+    expect(mock.start).toHaveBeenCalledOnce();
+    deliver(stopRequest);
+    expect(mock.stop).toHaveBeenCalledOnce();
+    panel.unmount();
+    expect(unlisten).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(mock.listen).toHaveBeenCalledTimes(2);
+    expect(mock.snapshot).toHaveBeenCalledTimes(3);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("settles Stop when the hook has already gone idle", async () => {
+  await openPanel();
+  mock.stop.mockReturnValueOnce("idle");
+  await act(async () => { mock.request!(stopRequest); });
+  expect(mock.complete).toHaveBeenCalledExactlyOnceWith(1, { kind: "cancelled" });
+});
+
+it("makes a stalled submission and a stalled Retry read retryable and ignores both late replies", async () => {
+  await openPanel();
+  deliver(stopRequest);
+  vi.useFakeTimers();
+  try {
+    const lost = deferred<CompleteResult>();
+    const read = deferred<DictationRequest>();
+    const second = deferred<CompleteResult>();
+    mock.complete.mockReturnValueOnce(lost.promise).mockReturnValueOnce(second.promise);
+    mock.snapshot.mockReturnValueOnce(read.promise).mockResolvedValueOnce(stopRequest);
+    const retry = () => screen.getByRole("button", { name: "Retry" });
+    act(() => { mock.options!.onComplete("Retained", "completed"); });
+    await act(async () => vi.advanceTimersByTimeAsync(7_999));
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(screen.getByRole("alert")).toHaveTextContent("Please retry");
+    expect(preview()).toHaveTextContent("Retained");
+    fireEvent.click(retry());
+    await act(async () => vi.advanceTimersByTimeAsync(5_000));
+    expect(mock.complete).toHaveBeenCalledOnce();
+    expect(retry()).toBeEnabled();
+    await act(async () => { fireEvent.click(retry()); });
+    expect(mock.complete).toHaveBeenCalledTimes(2);
+    expect(mock.complete.mock.calls[1]).toEqual(mock.complete.mock.calls[0]);
+    await act(async () => {
+      lost.resolve({ status: "applied", copied: true, request: idleRequest });
+      read.resolve(nextStart);
+    });
+    expect(preview()).toHaveTextContent("Retained");
+    expect(mock.start).toHaveBeenCalledOnce();
+    expect(mock.stopWindow).not.toHaveBeenCalled();
+    await act(async () => second.resolve(reported(copyRefused, "copy_failed")));
+    expect(screen.getByRole("button", { name: "Retry copy" })).toBeEnabled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(["idle", "partial_copied"] as const)("accepts an authoritative %s after a timed-out completion without a false failure or duplicate", async (kind) => {
+  await openPanel();
+  deliver(stopRequest);
+  vi.useFakeTimers();
+  try {
+    const warning = "Some audio was lost.";
+    const text = "Already copied";
+    const message = `Copied partial text. ${warning}`;
+    mock.complete.mockReturnValueOnce(new Promise(() => {}));
+    act(() => { mock.options!.onComplete(text, "completed", kind === "idle" ? undefined : warning); });
+    await act(async () => vi.advanceTimersByTimeAsync(8_000));
+    mock.snapshot.mockResolvedValueOnce(kind === "idle" ? idleRequest : outcomeRequest({
+      kind, copied: true, text, message,
+    }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Retry" })); });
+    expect(mock.complete).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    if (kind === "idle") {
+      expect(preview()).toHaveTextContent("Starting…");
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    } else {
+      expect(preview()).toHaveTextContent(text);
+      expect(screen.getByRole("alert").textContent).toBe(message);
+      expect(dismissButton()).toBeVisible();
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("bounds a stalled Stop, keeps the preview and ignores a late reply after a second attempt", async () => {
+  const panel = await openPanel();
+  panel.capture("listening", "Retained speech");
+  vi.useFakeTimers();
+  try {
+    const stalled = deferred<StopResult>();
+    mock.stopWindow.mockReturnValueOnce(stalled.promise);
+    fireEvent.click(stopButton());
+    await act(async () => vi.advanceTimersByTimeAsync(5_000));
+    expect(screen.getByRole("alert")).toHaveTextContent("Try stopping again");
+    expect(preview()).toHaveTextContent("Retained speech");
+    expect(mock.cancel).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.click(stopButton()); });
+    expect(mock.stop).toHaveBeenCalledOnce();
+    await act(async () => stalled.resolve({ status: "applied", request: nextStart }));
+    expect(mock.start).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(["before", "after"])("forwards the loss notice when a fatal error reaches the panel %s Stop", async (delivery) => {
+  const panel = await openPanel();
+  const warning = "A segment is missing.";
+  const message = "Provider disconnected.";
+  const text = "Retained preview.";
+  panel.capture("listening", text);
+  const partial = outcomeRequest({
+    kind: "partial_copied", copied: true, text, message: `Copied partial text. ${warning}`,
+  });
+  const reply = deferred<CompleteResult>();
+  mock.complete.mockReturnValueOnce(reply.promise);
+  if (delivery === "after") deliver(stopRequest);
+  act(() => { mock.options!.onError(message, warning); });
+  if (delivery === "before") deliver(stopRequest);
+  await act(async () => reply.resolve(reported(partial)));
+  expect(mock.complete).toHaveBeenCalledExactlyOnceWith(1, { kind: "error", text, message, warning });
+  expect(screen.getByRole("alert")).toHaveTextContent(partial.outcome.message!);
+  expect(preview()).toHaveTextContent(text);
+  expect(screen.queryByRole("button", { name: /copy/i })).not.toBeInTheDocument();
+});
+
+it.each(["middle", "tail"])("passes a %s loss notice to Rust and keeps the copied preview dismissible", async (position) => {
+  const panel = await openPanel();
+  const warning = "One segment could not be transcribed.";
+  const text = position === "middle" ? "First. Last." : "First.";
+  panel.capture("listening", text);
+  deliver(stopRequest);
+  const snapshot = outcomeRequest({
+    kind: "partial_copied", copied: true, message: `Copied partial text. ${warning}`, text,
+  });
+  mock.complete.mockResolvedValueOnce(reported(snapshot));
+  await act(async () => { await mock.options!.onComplete(text, "completed", warning); });
+  expect(mock.complete).toHaveBeenCalledExactlyOnceWith(1, { kind: "completed", text, warning });
+  expect(screen.getByRole("alert")).toHaveTextContent(`Copied partial text. ${warning}`);
+  expect(preview()).toHaveTextContent(text);
+  expect(screen.queryByRole("button", { name: /copy/i })).not.toBeInTheDocument();
+  mock.stopWindow.mockResolvedValueOnce({ status: "applied", request: { ...idleRequest, revision: 4 } });
+  await act(async () => { fireEvent.click(dismissButton()); });
+  expect(mock.stopWindow).toHaveBeenCalledExactlyOnceWith(1, snapshot.revision);
+  expect(mock.complete).toHaveBeenCalledOnce();
+  expect(preview()).toHaveTextContent("Starting…");
+});
+
+it("keeps Retry available when a late idle snapshot predates the pending Stop", async () => {
+  await openPanel();
+  deliver(stopRequest);
+  mock.complete.mockRejectedValueOnce(new Error("Lost reply"));
+  await act(async () => { await mock.options!.onComplete("Keep these words", "completed"); });
+  mock.snapshot.mockResolvedValueOnce({ revision: 0, takeId: 0, action: "idle" }).mockResolvedValueOnce(stopRequest);
+  const retry = () => screen.getByRole("button", { name: "Retry" });
+  await act(async () => { fireEvent.click(retry()); });
+  expect(mock.complete).toHaveBeenCalledOnce();
+  expect(preview()).toHaveTextContent("Keep these words");
+  await act(async () => { fireEvent.click(retry()); });
+  expect(mock.complete).toHaveBeenCalledTimes(2);
+  expect(mock.complete).toHaveBeenLastCalledWith(1, { kind: "completed", text: "Keep these words" });
+});
+
+it("allows a failed completion to retry the retained payload after checking native state", async () => {
+  const panel = await openPanel();
+  deliver(stopRequest);
+  panel.capture("finishing", "Draft text");
+  mock.complete.mockRejectedValueOnce(new Error("lost invoke"));
+  await act(async () => { await mock.options!.onComplete("Exact final text", "completed"); });
+  expect(preview()).toHaveTextContent("Exact final text");
+  expect(stopButton()).toBeDisabled();
+  const retry = screen.getByRole("button", { name: "Retry" });
+  const native = deferred<DictationRequest>();
+  mock.snapshot.mockReturnValueOnce(native.promise);
+  mock.complete.mockResolvedValueOnce({ status: "applied", copied: true, request: idleRequest });
+  fireEvent.click(retry);
+  expect(mock.snapshot).toHaveBeenCalledTimes(3);
+  expect(mock.complete).toHaveBeenCalledOnce();
+  await act(async () => native.resolve(stopRequest));
+  expect(mock.complete).toHaveBeenCalledTimes(2);
+  expect(mock.complete.mock.calls[1]).toEqual([1, { kind: "completed", text: "Exact final text" }]);
+  expect(mock.stopWindow).not.toHaveBeenCalled();
+  expect(preview()).toHaveTextContent("Starting…");
+});
+
+it.each(["dismissed", "settled", "replaced"])("reconciles a %s take before retry so a lost reply cannot duplicate a copy", async (status) => {
+  await openPanel();
+  deliver(stopRequest);
+  mock.complete.mockRejectedValueOnce(new Error("Lost reply"));
+  await act(async () => { await mock.options!.onComplete("Ready", "completed"); });
+  const request = status === "dismissed" ? idleRequest : status === "settled" ? copyRefused : nextStart;
+  mock.snapshot.mockResolvedValueOnce(request);
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Retry" })); });
+  expect(mock.complete).toHaveBeenCalledOnce();
+  expect(mock.stopWindow).not.toHaveBeenCalled();
+  if (status === "settled") expect(screen.getByRole("button", { name: "Retry copy" })).toBeVisible();
+  else expect(preview()).toHaveTextContent("Starting…");
+});
+
+it.each([
+  ["Copy", outcomeRequest({ kind: "error", copied: false, text: "Recovered preview", message: "Transcription failed." })],
+  ["Retry copy", copyRefused],
+] as const)("restores %s and the original preview after invocation fails", async (label, snapshot) => {
+  await openPanel();
+  await deliverOutcome(snapshot);
+  const copy = () => screen.getByRole("button", { name: label });
+  mock.complete.mockRejectedValueOnce(new Error("copy failed"));
+  await act(async () => { fireEvent.click(copy()); });
+  expect(preview()).toHaveTextContent(snapshot.outcome.text!);
+  expect(copy()).toBeEnabled();
+  await act(async () => { fireEvent.click(copy()); });
+  expect(mock.complete).toHaveBeenCalledTimes(2);
+  expect(mock.complete).toHaveBeenLastCalledWith(snapshot.takeId, { kind: "completed", text: snapshot.outcome.text });
+  expect(mock.stopWindow).not.toHaveBeenCalled();
+});
+
+it("reconciles a timed-out manual Copy against the native result before offering another write", async () => {
+  await openPanel();
+  await deliverOutcome(copyRefused);
+  vi.useFakeTimers();
+  try {
+    mock.complete.mockReturnValueOnce(new Promise(() => {}));
+    fireEvent.click(screen.getByRole("button", { name: "Retry copy" }));
+    await act(async () => vi.advanceTimersByTimeAsync(8_000));
+    mock.snapshot.mockResolvedValueOnce({ ...idleRequest, revision: 4 });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Retry" })); });
+    expect(mock.complete).toHaveBeenCalledOnce();
+    expect(preview()).toHaveTextContent("Starting…");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("reconciles missed Stop and dismissal on pageshow and a visible document", async () => {
+  const panel = await openPanel();
+  panel.capture("listening", "Spoken words");
+  mock.snapshot.mockResolvedValueOnce(stopRequest).mockResolvedValueOnce(idleRequest);
+  await act(async () => { window.dispatchEvent(new Event("pageshow")); });
+  expect(mock.stop).toHaveBeenCalledOnce();
+  panel.capture("finishing", "Spoken words");
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValueOnce("hidden").mockReturnValue("visible");
+  try {
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    expect(mock.cancel).not.toHaveBeenCalled();
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    expect(mock.cancel).toHaveBeenCalledOnce();
+    expect(preview()).toHaveTextContent("Starting…");
+  } finally {
+    visibility.mockRestore();
+  }
+  panel.unmount();
+  window.dispatchEvent(new Event("pageshow"));
+  expect(mock.snapshot).toHaveBeenCalledTimes(4);
+});
+
+it("makes an outcome notice retryable after a stale snapshot and discards old previews", async () => {
+  const panel = await openPanel();
+  panel.capture("listening", "Retired words");
+  const event = { action: "outcome", revision: 3, takeId: 1 } as const;
+  mock.snapshot.mockResolvedValueOnce(startRequest).mockResolvedValueOnce(copyRefused);
+  await act(async () => { mock.request!(event); });
+  const retry = screen.getByRole("button", { name: "Retry loading" });
+  await act(async () => { fireEvent.click(retry); });
+  expect(screen.getByRole("button", { name: "Retry copy" })).toBeVisible();
+  expect(preview()).toHaveTextContent(copyRefused.outcome.text!);
+  deliver({ revision: 4, takeId: 1, action: "idle" });
+  expect(preview()).toHaveTextContent("Starting…");
+  const terminal = deferred<CompleteResult>();
+  mock.complete.mockReturnValueOnce(terminal.promise);
+  deliver({ revision: 6, takeId: 5, action: "stop" });
+  expect(preview()).toHaveTextContent("Finishing…");
+  expect(preview()).not.toHaveTextContent("Retired words");
+  expect(mock.complete).toHaveBeenCalledExactlyOnceWith(5, { kind: "cancelled" });
+  await act(async () => terminal.resolve({ status: "applied", copied: false }));
+});
+
+it("lets a stalled outcome read be retried safely even if the original reply eventually arrives", async () => {
+  await openPanel();
+  vi.useFakeTimers();
+  try {
+    const read = deferred<DictationRequest>();
+    mock.snapshot.mockReturnValueOnce(read.promise).mockResolvedValueOnce(copyRefused);
+    deliver({ takeId: 1, revision: 3, action: "outcome" });
+    await act(async () => vi.advanceTimersByTimeAsync(5_000));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Retry loading" })); });
+    expect(screen.getByRole("button", { name: "Retry copy" })).toBeVisible();
+    await act(async () => read.resolve(startRequest));
+    expect(preview()).toHaveTextContent(copyRefused.outcome.text!);
+    expect(mock.start).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("withholds Copy now while an interrupted microphone drains until native Stop commits", async () => {
+  const panel = await openPanel();
+  vi.useFakeTimers();
+  try {
+    panel.capture("finishing", "Saved preview");
+    act(() => vi.advanceTimersByTime(600));
+    expect(screen.queryByRole("button", { name: "Copy now" })).not.toBeInTheDocument();
+    expect(mock.finishNow).not.toHaveBeenCalled();
+    deliver(stopRequest);
+    fireEvent.click(screen.getByRole("button", { name: "Copy now" }));
+    expect(mock.finishNow).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("rejects a Copy now click during the render gap after a replacement Start", async () => {
+  const panel = await openPanel();
+  vi.useFakeTimers();
+  try {
+    deliver(stopRequest);
+    panel.capture("finishing", "Old preview");
+    act(() => vi.advanceTimersByTime(600));
+    const stale = screen.getByRole("button", { name: "Copy now" });
+    act(() => {
+      mock.request!(nextStart);
+      fireEvent.click(stale);
+    });
+    expect(mock.start).toHaveBeenCalledTimes(2);
+    expect(mock.finishNow).not.toHaveBeenCalled();
+    expect(mock.complete).not.toHaveBeenCalled();
+    expect(preview()).not.toHaveTextContent("Old preview");
+    expect(screen.queryByRole("button", { name: "Copy now" })).not.toBeInTheDocument();
+    await act(async () => { await mock.options!.onError("New capture failed"); });
+    expect(mock.complete).toHaveBeenCalledExactlyOnceWith(5, {
+      kind: "error", text: "", message: "New capture failed",
+    });
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("resubmits an ignored ASR error after the next Stop without calling the released hook", async () => {
   const panel = await openPanel();
   const reconciliation = deferred<DictationRequest>();
-  mock.snapshot.mockReturnValueOnce(reconciliation.promise);
+  mock.snapshot.mockResolvedValueOnce(startRequest).mockReturnValueOnce(reconciliation.promise);
   const text = "语音预览。";
   const message = "ASR disconnected.";
   mock.complete.mockResolvedValueOnce(ignored).mockResolvedValueOnce(reported(
@@ -384,10 +956,10 @@ it("resubmits an ignored ASR error after the next Stop without calling the relea
   ));
 
   mock.stopWindow.mockRejectedValueOnce(new Error("Stop delivery failed"));
-  fireEvent.click(stopButton());
+  await act(async () => { fireEvent.click(stopButton()); });
   panel.capture("idle", text);
   act(() => { mock.options!.onError(message); });
-  await waitFor(() => expect(mock.snapshot).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(mock.snapshot).toHaveBeenCalledTimes(4));
 
   const retriedStop: DictationRequest = { revision: 3, takeId: 1, action: "stop" };
   deliver(retriedStop);
@@ -410,7 +982,7 @@ it("retries an ignored reply once against the same active snapshot revision", as
   mock.complete.mockResolvedValue(ignored);
   await act(async () => mock.options!.onError("ASR disconnected."));
   expect(mock.complete).toHaveBeenCalledTimes(2);
-  expect(mock.snapshot).toHaveBeenCalledTimes(3);
+  expect(mock.snapshot).toHaveBeenCalledTimes(4);
   expect(mock.stop).not.toHaveBeenCalled();
 });
 
@@ -773,6 +1345,7 @@ it("protects capturedText against blank updates, styles draft tails distinctly, 
   vi.useFakeTimers();
   try {
     deliver(nextStart);
+    deliver({ ...nextStart, revision: nextStart.revision + 1, action: "stop" });
     panel.capture("finishing", "Almost done", 0, [{ id: "f1", start: 0, text: "Almost done", final: false }], "Transient gap.");
     expect(screen.getByRole("status")).toHaveTextContent("Finishing…");
     expect(screen.queryByRole("button", { name: "Copy now" })).not.toBeInTheDocument();

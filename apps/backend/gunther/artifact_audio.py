@@ -31,7 +31,7 @@ def _resolve(request: Request) -> tuple[Resolved | None, str | None]:
     try:
         return resolve(state.service_settings.tts(), state.model_registry, state.speech_registry)
     except TtsConfigError:
-        return None, "Choose a voice in Settings → Read aloud."
+        return None, "Choose a voice in Settings → Models & Voice."
 
 
 def _voice_option(resolved: Resolved):

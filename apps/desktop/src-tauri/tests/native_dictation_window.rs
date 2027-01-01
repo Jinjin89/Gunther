@@ -11,7 +11,7 @@ mod dictation_shell;
 mod check {
     use crate::dictation_shell::{
         self, native_window, placement, CompleteStatus, DictationAction, DictationOutcome,
-        DictationRequest,
+        DictationRequest, StopStatus,
     };
     use objc2::{
         msg_send,
@@ -168,7 +168,11 @@ mod check {
                         let first = request(&app);
                         assert_eq!(first.action, DictationAction::Start);
                         println!("PASS: toggle shows an opaque non-key panel on the pointer's display");
-                        toggle(&app);
+                        let reply = dictation_shell::stop_dictation_window(
+                            app.clone(), panel(&app), first.take_id, first.revision,
+                        ).unwrap();
+                        assert_eq!(reply.status, StopStatus::Applied);
+                        assert_eq!(reply.request, request(&app));
                         later(app, move |app| {
                             assert_visible(&app, first_area);
                             let stopped = request(&app);
@@ -197,9 +201,11 @@ mod check {
                                         let second = request(&app);
                                         assert_eq!(second.action, DictationAction::Start);
                                         assert!(second.take_id > first.take_id);
-                                        dictation_shell::stop_dictation_window(
+                                        let stale = dictation_shell::stop_dictation_window(
                                             app.clone(), panel(&app), stopped.take_id, stopped.revision,
                                         ).unwrap();
+                                        assert_eq!(stale.status, StopStatus::Stale);
+                                        assert_eq!(stale.request, second);
                                         assert_eq!(request(&app), second);
                                         assert_visible(&app, second_area);
                                         println!("PASS: reopening recovers an off-screen panel onto the pointer's display");

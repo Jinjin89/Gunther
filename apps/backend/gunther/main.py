@@ -190,21 +190,28 @@ def _connect_models(
 
 def _shared_speech_keys(
     models: model_registry.Registry, tts: dict | None
-) -> dict[str, speech_registry.SharedKey]:
-    """Qwen keys saved under Models or Read aloud, so transcription needs none of its own."""
+) -> dict[str, tuple[speech_registry.SharedKey, ...]]:
+    """Keep every Models key in order, then Read aloud keys for other Qwen regions."""
 
-    for provider in models.providers:
-        if provider.get("kind") == "qwen" and provider.get("apiKey"):
-            return {"qwen": speech_registry.SharedKey(provider["apiKey"], provider.get("baseUrl"))}
+    kinds = {preset.shared_key_kind for preset in speech_registry.PRESETS.values()}
     try:
         saved = tts_service.clean_config(tts).get("providers") or []
     except tts_service.TtsConfigError:
         saved = []
-    for provider in saved:
-        if provider["kind"] == "qwen" and provider.get("apiKey"):
-            # Read aloud's address is DashScope's root, not the compatible-mode one.
-            return {"qwen": speech_registry.SharedKey(provider["apiKey"])}
-    return {}
+    shared: dict[str, list[speech_registry.SharedKey]] = {}
+    sources = (
+        ("models", models.providers, models.from_environment),
+        ("read_aloud", saved, False),
+    )
+    for area, providers, from_environment in sources:
+        for provider in providers:
+            kind = provider.get("kind")
+            if kind in kinds and provider.get("apiKey"):
+                candidate = speech_registry.SharedKey.from_provider(
+                    provider, area, from_environment=from_environment
+                )
+                shared.setdefault(kind, []).append(candidate)
+    return {kind: tuple(keys) for kind, keys in shared.items()}
 
 
 def create_app(

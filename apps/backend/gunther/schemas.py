@@ -23,6 +23,7 @@ from pydantic.json_schema import SkipJsonSchema
 
 from gunther.brief import BriefChange, SettledItem
 from gunther.feed_language import FeedLanguage as FeedLanguage
+from gunther.mobile_gateway_runtime import GatewayPhase
 from gunther.model_profiles import Effort
 from gunther.output_shapes import OutputExport
 from gunther.output_types import (
@@ -481,6 +482,16 @@ class MobileGatewayStatusOut(ApiModel):
     protocol_version: int
     error: str | None
     mode: Literal["lan", "relay"] = "lan"
+    phase: GatewayPhase
+    attempt: int
+    next_retry_at: str | None
+    proxy_route: str
+
+
+class MobileRelayTestOut(ApiModel):
+    ok: bool
+    message: str
+    proxy_route: str
 
 
 class MobileRelaySettingsOut(ApiModel):

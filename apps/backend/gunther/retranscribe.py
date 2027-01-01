@@ -24,9 +24,10 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import httpx
+import numpy as np
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -60,7 +61,7 @@ MAX_SEAM_MS = 180_000
 PARALLEL_STRETCHES = 3
 # Providers that answer text only: windows of at least this long, ending at a pause.
 TEXT_WINDOW_MS = 60_000
-MAX_TEXT_WINDOW_MS = 150_000
+MAX_TEXT_WINDOW_MS = speech_registry.DEFAULT_MAX_CLIP_MS
 # How much text is sent along as context.
 CONTEXT_CHARS = 400
 # The most sentences one grouping request may hold (the endpoint's own limit).
@@ -314,24 +315,34 @@ async def mend_seams(hear: Hear, heard: list[Stretch]) -> Stretch:
     return merged
 
 
-def text_windows(
-    pieces: list[tuple[int, int]], min_ms: int = TEXT_WINDOW_MS
+def _bounded_pieces(
+    pieces: list[tuple[int, int]], max_ms: int
 ) -> list[tuple[int, int]]:
-    """Windows for providers that answer text only.
+    """Split long continuous speech without losing the tail or repeating a boundary."""
 
-    ``pieces`` are the stretches of speech the pause detector found (ms). A window starts
-    at its first piece and ends at a piece end once it is at least ``min_ms`` long, so it
-    never ends inside a phrase. The last window may be shorter. A window never runs past
-    the listen-again limit, so a long silence between two pieces ends the window before it.
+    return [
+        (cut, min(cut + max_ms, end))
+        for start, end in pieces
+        for cut in range(start, end, max_ms)
+    ]
+
+
+def text_windows(
+    pieces: list[tuple[int, int]],
+    min_ms: int = TEXT_WINDOW_MS,
+    max_ms: int = MAX_TEXT_WINDOW_MS,
+) -> list[tuple[int, int]]:
+    """Group speech through a pause after min_ms, never exceeding the upload limit.
+
+    Long silences can end a window early. Only a piece that exceeds the hard limit
+    needs a cut inside speech.
     """
 
     windows: list[tuple[int, int]] = []
     start: int | None = None
     end = 0
-    for piece_start, piece_end in sorted(pieces):
-        if piece_end <= piece_start:
-            continue
-        if start is not None and piece_end - start > MAX_TEXT_WINDOW_MS:
+    for piece_start, piece_end in _bounded_pieces(sorted(pieces), max_ms):
+        if start is not None and piece_end - start > max_ms:
             windows.append((start, end))
             start = None
         if start is None:
@@ -543,27 +554,63 @@ def render(state: dict[str, Any]) -> str:
 # Pauses in the audio ----------------------------------------------------------------------
 
 
-def speech_pieces(directory: Path, recording_id: str, total_ms: int) -> list[tuple[int, int]]:
-    """Stretches of speech (ms) in the listen copy, cut at pauses by the pause detector.
+# Read one second of mono PCM16 at a time, including when checking long detector gaps.
+PCM_BLOCK_BYTES = 1_000 * BYTES_PER_MS
 
-    Without the detector's model, fixed pieces of a minute (the live fallback).
-    """
+
+def _has_audio(pcm: BinaryIO, start_ms: int, end_ms: int) -> bool:
+    """Match live transcription's -60 dBFS floor, including negative PCM16 peaks."""
+
+    remaining = (end_ms - start_ms) * BYTES_PER_MS
+    if remaining <= 0:
+        return False
+    pcm.seek(start_ms * BYTES_PER_MS)
+    while remaining > 0:
+        block = pcm.read(min(remaining, PCM_BLOCK_BYTES))
+        if len(block) < 2:
+            break
+        samples = np.frombuffer(block, dtype="<i2", count=len(block) // 2)
+        if samples.min() <= -32 or samples.max() >= 32:
+            return True
+        remaining -= len(block)
+    return False
+
+
+def speech_pieces(
+    directory: Path, recording_id: str, total_ms: int, max_piece_ms: int = TEXT_WINDOW_MS
+) -> list[tuple[int, int]]:
+    """Stretches of speech in ms, cut at pauses or fixed boundaries without a detector."""
 
     detector = vad.new_detector()
+    # Keep the detector's 10 s quietest-frame search cadence and reserve both
+    # 200 ms pads under shorter upload limits. Its minimum speech piece is one second.
+    speech_ms = min(10_000, max(1_000, max_piece_ms - 400))
     segmenter: vad.Segmenter | vad.FixedBlocks
     segmenter = (
-        vad.Segmenter(detector)
+        vad.Segmenter(detector, max_piece_ms=speech_ms)
         if detector is not None
-        else vad.FixedBlocks(TEXT_WINDOW_MS * BYTES_PER_MS)
+        else vad.FixedBlocks(max_piece_ms * BYTES_PER_MS)
     )
     pieces: list[vad.Piece] = []
-    step = 1_000 * BYTES_PER_MS
     pcm_path, _ = listen_copy.copy_paths(directory, recording_id)
     with open(pcm_path, "rb") as handle:
-        while block := handle.read(step):
+        while block := handle.read(PCM_BLOCK_BYTES):
             pieces.extend(segmenter.feed(block))
-    pieces.extend(segmenter.flush())
-    return [(start // BYTES_PER_MS, min(end // BYTES_PER_MS, total_ms)) for start, end in pieces]
+        pieces.extend(segmenter.flush())
+        # Compare the samples with the actual padded boundaries, including within a block.
+        spans = [
+            (start // BYTES_PER_MS, min(end // BYTES_PER_MS, total_ms))
+            for start, end in pieces
+        ]
+        if detector is not None:
+            # With no detections the leading region is the entire recording. Between
+            # detections keep the detector's pause cuts, even when a gap contains noise.
+            leading_end = spans[0][0] if spans else total_ms
+            if _has_audio(handle, 0, leading_end):
+                spans.insert(0, (0, leading_end))
+            if spans and _has_audio(handle, spans[-1][1], total_ms):
+                spans.append((spans[-1][1], total_ms))
+    return _bounded_pieces(spans, max_piece_ms)
 
 
 # The job ----------------------------------------------------------------------------------
@@ -772,9 +819,13 @@ class Retranscriber:
         choice, problem = speech_registry.resolve(registry, "recording")
         if choice is None:
             raise RetranscribeError(
-                f"Set a Recording model in Settings → Transcription first ({problem})."
+                f"Set a Recording model in Settings → Models & Voice first ({problem})."
                 if problem
-                else "Set a Recording model in Settings → Transcription first."
+                else "Set a Recording model in Settings → Models & Voice first."
+            )
+        if not choice.caps.supports_upload:
+            raise RetranscribeError(
+                f"{choice.live_only_message} {speech_registry.RECORDING_UPLOAD_HINT}"
             )
         with session_scope(self.sessions) as session:
             recording = session.get(RecordingSession, recording_id)
@@ -837,8 +888,10 @@ class Retranscriber:
             job.state, job.error = "failed", str(error) or type(error).__name__
             logger.warning("Transcribing %s again failed: %s", job.recording_id, job.error)
         except Exception as error:
-            logger.warning("Transcribing %s again failed", job.recording_id, exc_info=True)
-            job.state, job.error = "failed", f"Unexpected problem: {error}"
+            job.state, job.error = "failed", "Unexpected problem while transcribing again."
+            logger.warning(
+                "Transcribing %s again failed (%s)", job.recording_id, type(error).__name__
+            )
         else:
             job.state = "done"
             logger.info(
@@ -911,17 +964,21 @@ class Retranscriber:
             async with gate:
                 return await work
 
-        if choice.kind == "qwen":
+        caps = choice.caps
+        word_timed = caps.wire_format == "dashscope"
+        if word_timed:
             works = [
                 hear_stretch(hear, start, end, reporter(number))
                 for number, (start, end) in enumerate(stretches(total_ms))
             ]
         else:
+            min_ms = min(TEXT_WINDOW_MS, caps.max_clip_ms)
             pieces = await asyncio.to_thread(
-                speech_pieces, self.recordings_dir, recording_id, total_ms
+                speech_pieces, self.recordings_dir, recording_id, total_ms,
+                max_piece_ms=caps.max_clip_ms,
             )
             runs: list[list[tuple[int, int]]] = []
-            for window in text_windows(pieces):
+            for window in text_windows(pieces, min_ms=min_ms, max_ms=caps.max_clip_ms):
                 if runs and window[0] - runs[-1][0][0] < STRETCH_MS:
                     runs[-1].append(window)
                 else:
@@ -937,7 +994,7 @@ class Retranscriber:
                 item.cancel()
             await asyncio.gather(*jobs, return_exceptions=True)
             raise
-        merged = await mend_seams(hear, heard) if choice.kind == "qwen" else _joined(heard)
+        merged = await mend_seams(hear, heard) if word_timed else _joined(heard)
         if not merged.sentences:
             raise RetranscribeError("Nothing was heard in the audio.")
         merged.sentences.sort(key=lambda item: (item.start_ms, item.end_ms))

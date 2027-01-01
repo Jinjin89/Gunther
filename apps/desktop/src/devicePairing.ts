@@ -42,11 +42,21 @@ export interface MobileGatewayStatus {
   enabled: boolean;
   running: boolean;
   mode?: "lan" | "relay";
+  phase?: "disabled" | "starting" | "running" | "retrying" | "error";
+  attempt?: number;
+  nextRetryAt?: string | null;
+  proxyRoute?: string;
   address: string | null;
   caFingerprint: string | null;
   caCertificatePem: string | null;
   protocolVersion: number;
   error: string | null;
+}
+
+export interface MobileRelayTestResult {
+  ok: boolean;
+  message: string;
+  proxyRoute: string;
 }
 
 export interface MobileRelaySettings {
@@ -193,14 +203,24 @@ export function mobileConnectionFromGateway(
   status: MobileGatewayStatus | null,
 ): MobileConnectionAddress {
   if (!status) return classifyMobileConnectionAddress(null);
-  if (!status.enabled) {
+  if (status.phase === "starting" || status.phase === "retrying") {
+    const retrying = status.phase === "retrying";
+    const retryAt = status.nextRetryAt && parseTime(status.nextRetryAt);
+    const next = retrying && retryAt ? " Next attempt at " + new Date(retryAt).toLocaleTimeString() + "." : "";
+    return {
+      ...classifyMobileConnectionAddress(null),
+      displayValue: retrying ? "Retrying secure mobile connection…" : "Starting secure mobile connection…",
+      explanation: (status.error || "Pairing will be available when the gateway is ready.") + next,
+    };
+  }
+  if (!status.enabled || status.phase === "disabled") {
     return {
       ...classifyMobileConnectionAddress(null),
       displayValue: "Unavailable · secure mobile gateway is disabled",
       explanation: status.error ?? "Enable the HTTPS gateway before connecting a phone.",
     };
   }
-  if (!status.running) {
+  if (!status.running || status.phase === "error") {
     return {
       ...classifyMobileConnectionAddress(null),
       displayValue: "Unavailable · secure mobile gateway is not running",

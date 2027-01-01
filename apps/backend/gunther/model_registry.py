@@ -22,9 +22,9 @@ import re
 import secrets
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit
 
 from gunther.config import Settings
+from gunther.config_validation import clean_api_key, clean_http_url, clean_text, model_list
 from gunther.llm import ModelGateway, ModelInfo
 from gunther.model_profiles import (
     DIALECTS,
@@ -128,21 +128,8 @@ class RegistryError(ValueError):
 # Checking what is saved ---------------------------------------------------------
 
 
-def _url(value: Any, what: str) -> str:
-    text = str(value or "").strip()
-    parts = urlsplit(text)
-    if parts.scheme not in ("http", "https") or not parts.netloc:
-        raise RegistryError(f"{what}: use a full address starting with http:// or https://.")
-    return text.rstrip("/")
-
-
 def clean_key(value: Any) -> str | None:
-    if value in (None, ""):
-        return None
-    text = str(value).strip()
-    if not text or len(text) > 500 or re.search(r"\s", text):
-        raise RegistryError("API key: paste the key on its own, without spaces.")
-    return text
+    return clean_api_key(value, RegistryError)
 
 
 def clean_model(item: Any) -> dict[str, Any]:
@@ -150,42 +137,50 @@ def clean_model(item: Any) -> dict[str, Any]:
         item = {"id": item}
     if not isinstance(item, dict):
         raise RegistryError("Each model needs an id.")
-    model_id = str(item.get("id") or "").strip()
+    model_id = clean_text(item.get("id"), RegistryError, "Model: enter an id.")
     if not model_id or len(model_id) > 200 or re.search(r"\s", model_id):
         raise RegistryError("Model: use the model's id, without spaces.")
-    label = str(item.get("label") or "").strip()[:60] or MODEL_LABELS.get(model_id, model_id)
+    label = clean_text(item.get("label"), RegistryError, "Model label: enter text.")[:60]
+    label = label or MODEL_LABELS.get(model_id, model_id)
     vision = item.get("vision")
     if vision is not None and not isinstance(vision, bool):
         raise RegistryError(f"{model_id}: images must be on or off.")
-    dialect = item.get("dialect") or None
+    dialect = clean_text(item.get("dialect"), RegistryError, "Choose a thinking setting.") or None
     if dialect is not None and dialect not in DIALECTS:
         raise RegistryError(f"{model_id}: unknown thinking setting.")
     return {"id": model_id, "label": label, "vision": vision, "dialect": dialect}
 
 
 def clean_provider(raw: dict[str, Any], existing_ids: set[str] = frozenset()) -> dict[str, Any]:
-    kind = raw.get("kind")
+    if not isinstance(raw, dict):
+        raise RegistryError("Each provider needs its own settings.")
+    kind = clean_text(raw.get("kind"), RegistryError, "Choose a kind of provider.")
     if kind not in PRESETS:
         raise RegistryError("Choose a kind of provider.")
     preset = PRESETS[kind]
     api = raw.get("api", "auto")
     if api not in ("auto", "chat", "responses", "messages"):
         raise RegistryError("Choose a supported API protocol.")
-    provider_id = str(raw.get("id") or "").strip() or new_provider_id(kind, existing_ids)
+    provider_id = clean_text(raw.get("id"), RegistryError, "Provider id: enter text.")
+    if not provider_id:
+        provider_id = new_provider_id(kind, existing_ids)
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", provider_id):
         raise RegistryError("A provider's id must be short, lowercase letters and digits.")
-    name = str(raw.get("name") or "").strip()[:60] or preset.name
-    models = [clean_model(item) for item in raw.get("models") or []]
+    name = clean_text(raw.get("name"), RegistryError, "Provider name: enter text.")[:60]
+    models = [clean_model(item) for item in model_list(raw.get("models"), RegistryError)]
     ids = [model["id"] for model in models]
     if len(set(ids)) != len(ids):
         raise RegistryError("A model is listed twice.")
     if len(models) > 200:
         raise RegistryError("Choose at most 200 models per provider.")
+    address = raw.get("baseUrl")
+    if address in (None, ""):
+        address = preset.base_url
     return {
         "id": provider_id,
-        "name": name,
+        "name": name or preset.name,
         "kind": kind,
-        "baseUrl": _url(raw.get("baseUrl") or preset.base_url, "Base URL"),
+        "baseUrl": clean_http_url(address, "Base URL", RegistryError),
         "api": api,
         "apiKey": clean_key(raw.get("apiKey")),
         "models": models,
